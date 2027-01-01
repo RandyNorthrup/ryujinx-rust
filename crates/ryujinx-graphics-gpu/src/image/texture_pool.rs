@@ -392,8 +392,8 @@ const fn is_rg(component: SwizzleComponent) -> bool {
     matches!(component, SwizzleComponent::Red | SwizzleComponent::Green)
 }
 
-/// Number of sets in [`RecentDescriptors`] (4 ways per set = 8192 entries).
-const RECENT_DESCRIPTORS_SETS: usize = 2048;
+/// Number of sets in [`RecentDescriptors`] (4 ways per set = 16384 entries).
+const RECENT_DESCRIPTORS_SETS: usize = 4096;
 
 /// Associativity of [`RecentDescriptors`].
 const RECENT_DESCRIPTORS_WAYS: usize = 4;
@@ -2375,13 +2375,24 @@ impl<R: Renderer + 'static> TexturePool<R> {
         cur_frame: u64,
         cache: &mut TextureCache<R>,
     ) -> Option<bool> {
-        if self.invalidator.has_pending_non_remap()
-            || self.pool.needs_non_volatile_sync()
+        if self.pool.needs_non_volatile_sync()
             || cur_frame != self.last_demote_check_frame
             || cur_frame != self.last_clean_check_frame
             || self.is_volatile_gc_due(cur_frame)
         {
             return None;
+        }
+        let prev_mod_seq = self.pool.modified_sequence_number();
+        if self.invalidator.has_pending_non_remap() {
+            if self.invalidator.has_pending() {
+                self.process_invalidations(cache);
+            }
+            if self.invalidator.has_pending_disposed() {
+                self.process_disposed();
+            }
+            if self.invalidator.has_pending_host_swaps() {
+                self.process_host_swaps();
+            }
         }
         let page_limit = cap_pages
             .min(self.volatile_page_checked_gen.len())
@@ -2505,7 +2516,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             TP_SYNC_VOL_DIR_CNT.fetch_add(1, AtomicOrdering::Relaxed);
             TP_SYNC_VOL_DIR_NS.fetch_add(ns, AtomicOrdering::Relaxed);
         }
-        Some(any_changed)
+        Some(any_changed || self.pool.modified_sequence_number() != prev_mod_seq)
     }
 
     /// Fast sub-range precise sync for DMA/I2M/2D/software writes that hit
@@ -2659,13 +2670,13 @@ impl<R: Renderer + 'static> TexturePool<R> {
         if !self.needs_volatile_sync_for_direct(volatile_gen, elem_count) {
             return false;
         }
+        let prev_mod_seq = self.pool.modified_sequence_number();
         let cap_pages = elem_count.min(self.pool.items().len()).div_ceil(128);
         if let Some(modified) =
             self.try_fast_sync_volatile_in_place(volatile_gen, cap_pages, cur_frame, cache)
         {
             return modified;
         }
-        let prev_mod_seq = self.pool.modified_sequence_number();
         let ctx_seq = self.pool.context().sequence_number();
         if self.pool.sequence_number() != ctx_seq {
             self.pool.set_sequence_number(ctx_seq);
@@ -4231,6 +4242,18 @@ impl<R: Renderer + 'static> TexturePool<R> {
         cache: &mut TextureCache<R>,
         flags: TextureSearchFlags,
     ) -> bool {
+        self.resolve_slot_from_descriptor_inner(idx, descriptor, memory_manager, cache, flags, None)
+    }
+
+    fn resolve_slot_from_descriptor_inner(
+        &mut self,
+        idx: usize,
+        descriptor: TextureDescriptor,
+        memory_manager: &MemoryManager,
+        cache: &mut TextureCache<R>,
+        flags: TextureSearchFlags,
+        batch_direct_scan_prepared: Option<&mut bool>,
+    ) -> bool {
         // Sampled before reading the page table, so that a remap in the meantime
         // makes what is recorded below outdated.
         let remap_gen = memory_manager.remap_generation();
@@ -4394,9 +4417,22 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 memory_manager.snapshot_va_mapping_stamp(info.gpu_address, total_size_u64);
             let range = memory_manager.get_physical_regions(info.gpu_address, total_size_u64);
             let is_pm = range_is_partially_mapped(&range);
-            let Some(tex) =
+            let tex_opt = if let Some(prepared) = batch_direct_scan_prepared {
+                if !*prepared {
+                    cache.prepare_direct_scan_eviction();
+                    *prepared = true;
+                }
+                cache.find_or_create_texture_for_direct_scan(
+                    address,
+                    info,
+                    flags,
+                    Some(range),
+                    layer_size,
+                )
+            } else {
                 cache.find_or_create_texture(address, info, flags, Some(range), layer_size)
-            else {
+            };
+            let Some(tex) = tex_opt else {
                 self.set_invalid_slot_with_descriptor(idx, descriptor);
                 return false;
             };
@@ -4436,9 +4472,22 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 memory_manager.snapshot_va_mapping_stamp(info.gpu_address, total_size_u64);
             let range = memory_manager.get_physical_regions(info.gpu_address, total_size_u64);
             let is_pm = range_is_partially_mapped(&range);
-            let Some(tex) =
+            let tex_opt = if let Some(prepared) = batch_direct_scan_prepared {
+                if !*prepared {
+                    cache.prepare_direct_scan_eviction();
+                    *prepared = true;
+                }
+                cache.find_or_create_texture_for_direct_scan(
+                    address,
+                    info,
+                    flags,
+                    Some(range),
+                    layer_size,
+                )
+            } else {
                 cache.find_or_create_texture(address, info, flags, Some(range), layer_size)
-            else {
+            };
+            let Some(tex) = tex_opt else {
                 self.set_invalid_slot_with_descriptor(idx, descriptor);
                 return false;
             };
@@ -4520,10 +4569,18 @@ impl<R: Renderer + 'static> TexturePool<R> {
         descriptor: TextureDescriptor,
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
+        evict_prepared: &mut bool,
     ) -> Option<Arc<Texture<R>>> {
         // Already set for the first upload, which happens on creation.
         let flags = TextureSearchFlags::FOR_SAMPLER | TextureSearchFlags::FOR_DIRECT_BINDLESS;
-        if !self.resolve_slot_from_descriptor(slot, descriptor, memory_manager, cache, flags) {
+        if !self.resolve_slot_from_descriptor_inner(
+            slot,
+            descriptor,
+            memory_manager,
+            cache,
+            flags,
+            Some(evict_prepared),
+        ) {
             return None;
         }
         let texture = self.pool.items()[slot].as_ref()?;
@@ -5177,6 +5234,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
             self.direct_populated_inv_gen = cur_inv_gen;
             return &self.direct_populated;
         }
+        let mut direct_evict_prepared = false;
         let can_patch = self.direct_populated_seq != i32::MIN && !self.direct_dirty_full_rebuild;
         if can_patch {
             let old_limit = self.direct_populated_limit;
@@ -5190,24 +5248,48 @@ impl<R: Renderer + 'static> TexturePool<R> {
                 return &self.direct_populated;
             }
             if self.direct_dirty_any {
-                self.patch_direct_dirty_slots(old_limit, memory_manager, cache);
+                self.patch_direct_dirty_slots(
+                    old_limit,
+                    memory_manager,
+                    cache,
+                    &mut direct_evict_prepared,
+                );
             }
             if !self.direct_dirty_any && added_mask != 0 && old_limit > 0 {
                 // Incrementally widen `direct_populated` for newly requested
                 // target bits without clearing existing entries or resetting
                 // `direct_deltas` for sibling bindless arrays.
-                self.scan_missing_direct_range(0, old_limit, added_mask, memory_manager, cache);
+                self.scan_missing_direct_range(
+                    0,
+                    old_limit,
+                    added_mask,
+                    memory_manager,
+                    cache,
+                    &mut direct_evict_prepared,
+                );
             }
             if !self.direct_dirty_any && need_tail_expand {
                 let full_mask = self.direct_wanted_targets_mask;
-                self.scan_missing_direct_range(old_limit, limit, full_mask, memory_manager, cache);
+                self.scan_missing_direct_range(
+                    old_limit,
+                    limit,
+                    full_mask,
+                    memory_manager,
+                    cache,
+                    &mut direct_evict_prepared,
+                );
                 self.direct_populated_limit = limit;
             }
             let scan_limit = self.direct_populated_limit;
             if self.direct_dirty_any {
                 // Resolve any secondary overlap invalidations triggered while
                 // populating newly added targets/tail slots.
-                self.patch_direct_dirty_slots(scan_limit, memory_manager, cache);
+                self.patch_direct_dirty_slots(
+                    scan_limit,
+                    memory_manager,
+                    cache,
+                    &mut direct_evict_prepared,
+                );
             }
             self.clear_direct_dirty_tail(scan_limit);
             if self.direct_dirty_any {
@@ -5379,7 +5461,13 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     if (wanted_mask & direct_target_bit(descriptor_host_target(&desc))) == 0 {
                         continue;
                     }
-                    if let Some(tex) = self.resolve_direct_slot(s, desc, memory_manager, cache) {
+                    if let Some(tex) = self.resolve_direct_slot(
+                        s,
+                        desc,
+                        memory_manager,
+                        cache,
+                        &mut direct_evict_prepared,
+                    ) {
                         let new_pos = self.direct_populated.len() as u32;
                         self.direct_populated.push((s as i32, tex));
                         self.direct_slot_to_pos[s] = new_pos;
@@ -5408,6 +5496,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         scan_limit: usize,
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
+        evict_prepared: &mut bool,
     ) {
         let mut cur_seq = self.pool.modified_sequence_number();
         if self.direct_populated_seq == cur_seq {
@@ -5487,7 +5576,13 @@ impl<R: Renderer + 'static> TexturePool<R> {
                                             &mut self.direct_suppressed_map,
                                             slot,
                                         );
-                                        self.resolve_direct_slot(slot, desc, memory_manager, cache)
+                                        self.resolve_direct_slot(
+                                            slot,
+                                            desc,
+                                            memory_manager,
+                                            cache,
+                                            evict_prepared,
+                                        )
                                     } else {
                                         Self::clear_direct_suppressed_slot(
                                             &mut self.direct_suppressed_map,
@@ -5532,7 +5627,13 @@ impl<R: Renderer + 'static> TexturePool<R> {
                                     &mut self.direct_suppressed_map,
                                     slot,
                                 );
-                                self.resolve_direct_slot(slot, desc, memory_manager, cache)
+                                self.resolve_direct_slot(
+                                    slot,
+                                    desc,
+                                    memory_manager,
+                                    cache,
+                                    evict_prepared,
+                                )
                             } else {
                                 Self::clear_direct_suppressed_slot(
                                     &mut self.direct_suppressed_map,
@@ -5638,6 +5739,7 @@ impl<R: Renderer + 'static> TexturePool<R> {
         target_mask: u16,
         memory_manager: &MemoryManager,
         cache: &mut TextureCache<R>,
+        evict_prepared: &mut bool,
     ) {
         const CHUNK_SLOTS: usize = 1024;
         const DESC_BYTES: usize = DESCRIPTOR_SIZE as usize;
@@ -5782,7 +5884,9 @@ impl<R: Renderer + 'static> TexturePool<R> {
                     if (target_mask & direct_target_bit(descriptor_host_target(&desc))) == 0 {
                         continue;
                     }
-                    if let Some(tex) = self.resolve_direct_slot(s, desc, memory_manager, cache) {
+                    if let Some(tex) =
+                        self.resolve_direct_slot(s, desc, memory_manager, cache, evict_prepared)
+                    {
                         self.append_direct_populated_incremental(s, tex);
                     }
                 }
@@ -7463,7 +7567,7 @@ mod tests {
         use crate::memory::physical_memory::tests::make_test_physical_memory;
         use crate::memory::{MemoryManager, PteKind};
 
-        assert_eq!(super::RECENT_DESCRIPTORS_LEN, 8192);
+        assert_eq!(super::RECENT_DESCRIPTORS_LEN, 16384);
 
         const POOL: u64 = 0x1000;
         let ctx = Arc::new(make_test_gpu_context());

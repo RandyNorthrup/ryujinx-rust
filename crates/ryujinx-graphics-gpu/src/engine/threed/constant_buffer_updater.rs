@@ -1497,15 +1497,127 @@ impl ConstantBufferUpdater {
             return unsafe { Self::compare_and_store_words_le_avx2(&dst[..len], &data[..len]) };
         }
         #[cfg(target_endian = "little")]
-        if len >= 2 {
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            match len {
+                2 => {
+                    if (dst.as_ptr() as usize).trailing_zeros() >= 3 {
+                        // SAFETY: `dst` is 8-byte aligned and holds 2 `AtomicU32`s (8 bytes).
+                        let slot = unsafe { &*dst.as_ptr().cast::<AtomicU64>() };
+                        let want = u64::from(data[0] as u32) | (u64::from(data[1] as u32) << 32);
+                        if slot.load(Ordering::Relaxed) == want {
+                            return false;
+                        }
+                        slot.store(want, Ordering::Relaxed);
+                        return true;
+                    }
+                    let w0 = data[0] as u32;
+                    let w1 = data[1] as u32;
+                    let c0 = dst[0].load(Ordering::Relaxed);
+                    let c1 = dst[1].load(Ordering::Relaxed);
+                    if ((c0 ^ w0) | (c1 ^ w1)) == 0 {
+                        return false;
+                    }
+                    if c0 != w0 {
+                        dst[0].store(w0, Ordering::Relaxed);
+                    }
+                    if c1 != w1 {
+                        dst[1].store(w1, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+                3 => {
+                    if (dst.as_ptr() as usize).trailing_zeros() >= 3 {
+                        // SAFETY: `dst` is 8-byte aligned and holds 3 `AtomicU32`s (12 bytes).
+                        let d01 = unsafe { &*dst.as_ptr().cast::<AtomicU64>() };
+                        let w01 = u64::from(data[0] as u32) | (u64::from(data[1] as u32) << 32);
+                        let w2 = data[2] as u32;
+                        let c01 = d01.load(Ordering::Relaxed);
+                        let c2 = dst[2].load(Ordering::Relaxed);
+                        if ((c01 ^ w01) | u64::from(c2 ^ w2)) == 0 {
+                            return false;
+                        }
+                        if c01 != w01 {
+                            d01.store(w01, Ordering::Relaxed);
+                        }
+                        if c2 != w2 {
+                            dst[2].store(w2, Ordering::Relaxed);
+                        }
+                        return true;
+                    }
+                    // SAFETY: `dst` is 4-byte aligned and not 8-byte aligned, so `dst[1..3]`
+                    // starts on an 8-byte boundary and spans 8 bytes within `dst`.
+                    let d12 = unsafe { &*dst.as_ptr().add(1).cast::<AtomicU64>() };
+                    let w0 = data[0] as u32;
+                    let w12 = u64::from(data[1] as u32) | (u64::from(data[2] as u32) << 32);
+                    let c0 = dst[0].load(Ordering::Relaxed);
+                    let c12 = d12.load(Ordering::Relaxed);
+                    if (u64::from(c0 ^ w0) | (c12 ^ w12)) == 0 {
+                        return false;
+                    }
+                    if c0 != w0 {
+                        dst[0].store(w0, Ordering::Relaxed);
+                    }
+                    if c12 != w12 {
+                        d12.store(w12, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+                4 => {
+                    if (dst.as_ptr() as usize).trailing_zeros() >= 3 {
+                        // SAFETY: `dst` is 8-byte aligned and holds 4 `AtomicU32`s (16 bytes).
+                        let (d0, d1) = unsafe {
+                            let p = dst.as_ptr().cast::<AtomicU64>();
+                            (&*p, &*p.add(1))
+                        };
+                        let w0 = u64::from(data[0] as u32) | (u64::from(data[1] as u32) << 32);
+                        let w1 = u64::from(data[2] as u32) | (u64::from(data[3] as u32) << 32);
+                        let c0 = d0.load(Ordering::Relaxed);
+                        let c1 = d1.load(Ordering::Relaxed);
+                        if ((c0 ^ w0) | (c1 ^ w1)) == 0 {
+                            return false;
+                        }
+                        if c0 != w0 {
+                            d0.store(w0, Ordering::Relaxed);
+                        }
+                        if c1 != w1 {
+                            d1.store(w1, Ordering::Relaxed);
+                        }
+                        return true;
+                    }
+                    // SAFETY: `dst` is 4-byte aligned and not 8-byte aligned, so `dst[1..3]`
+                    // starts on an 8-byte boundary and spans 8 bytes within `dst`.
+                    let d12 = unsafe { &*dst.as_ptr().add(1).cast::<AtomicU64>() };
+                    let w0 = data[0] as u32;
+                    let w12 = u64::from(data[1] as u32) | (u64::from(data[2] as u32) << 32);
+                    let w3 = data[3] as u32;
+                    let c0 = dst[0].load(Ordering::Relaxed);
+                    let c12 = d12.load(Ordering::Relaxed);
+                    let c3 = dst[3].load(Ordering::Relaxed);
+                    if (u64::from((c0 ^ w0) | (c3 ^ w3)) | (c12 ^ w12)) == 0 {
+                        return false;
+                    }
+                    if c0 != w0 {
+                        dst[0].store(w0, Ordering::Relaxed);
+                    }
+                    if c12 != w12 {
+                        d12.store(w12, Ordering::Relaxed);
+                    }
+                    if c3 != w3 {
+                        dst[3].store(w3, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
             let mut changed = false;
             let (rest_dst, rest) = if (dst.as_ptr() as usize).trailing_zeros() >= 3 {
                 (&dst[..len], &data[..len])
             } else {
                 let slot = &dst[0];
                 let want = data[0] as u32;
-                if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
-                    slot.store(want, std::sync::atomic::Ordering::Relaxed);
+                if slot.load(Ordering::Relaxed) != want {
+                    slot.store(want, Ordering::Relaxed);
                     changed = true;
                 }
                 (&dst[1..len], &data[1..len])
@@ -1516,23 +1628,20 @@ impl ConstantBufferUpdater {
                 // SAFETY: `rest_dst.as_ptr()` is 8-byte aligned and `pairs * 2`
                 // `AtomicU32` elements (`pairs * 8` bytes) lie inside `rest_dst`.
                 let dst64 = unsafe {
-                    std::slice::from_raw_parts(
-                        rest_dst.as_ptr().cast::<std::sync::atomic::AtomicU64>(),
-                        pairs,
-                    )
+                    std::slice::from_raw_parts(rest_dst.as_ptr().cast::<AtomicU64>(), pairs)
                 };
                 for (slot, chunk) in dst64.iter().zip(pair_src.chunks_exact(2)) {
                     let want = u64::from(chunk[0] as u32) | (u64::from(chunk[1] as u32) << 32);
-                    if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
-                        slot.store(want, std::sync::atomic::Ordering::Relaxed);
+                    if slot.load(Ordering::Relaxed) != want {
+                        slot.store(want, Ordering::Relaxed);
                         changed = true;
                     }
                 }
                 if let Some(&last) = tail_src.first() {
                     let slot = &rest_dst[pairs * 2];
                     let want = last as u32;
-                    if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
-                        slot.store(want, std::sync::atomic::Ordering::Relaxed);
+                    if slot.load(Ordering::Relaxed) != want {
+                        slot.store(want, Ordering::Relaxed);
                         changed = true;
                     }
                 }
@@ -1541,22 +1650,25 @@ impl ConstantBufferUpdater {
             if let Some(&last) = rest.first() {
                 let slot = &rest_dst[0];
                 let want = last as u32;
-                if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
-                    slot.store(want, std::sync::atomic::Ordering::Relaxed);
+                if slot.load(Ordering::Relaxed) != want {
+                    slot.store(want, Ordering::Relaxed);
                     changed = true;
                 }
             }
-            return changed;
+            changed
         }
-        let mut any = false;
-        for (slot, &w) in dst[..len].iter().zip(&data[..len]) {
-            let want = (w as u32).to_le();
-            if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
-                slot.store(want, std::sync::atomic::Ordering::Relaxed);
-                any = true;
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut any = false;
+            for (slot, &w) in dst[..len].iter().zip(&data[..len]) {
+                let want = (w as u32).to_le();
+                if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
+                    slot.store(want, std::sync::atomic::Ordering::Relaxed);
+                    any = true;
+                }
             }
+            any
         }
-        any
     }
 
     /// Resolves `va_page` from the 16-way MRU `hot_pages` cache and verifies

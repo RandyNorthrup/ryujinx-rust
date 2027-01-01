@@ -2535,6 +2535,14 @@ pub struct Texture<R: Renderer> {
     va_stamp_remap: AtomicU64,
     va_stamp_l0_start: AtomicU64,
     va_stamp_l0_end: AtomicU64,
+    /// Seqlock-protected secondary GPU VA alias mapping stamp `(gpu_va, remap, l0_start, l0_end)`
+    /// allowing `TextureCache::find_matching_texture_fast` to hit in O(1) when a live texture
+    /// or sub-layer/sub-level view is accessed through a distinct virtual alias.
+    alias_va_stamp_seq: AtomicU64,
+    alias_va_gpu_addr: AtomicU64,
+    alias_va_remap: AtomicU64,
+    alias_va_l0_start: AtomicU64,
+    alias_va_l0_end: AtomicU64,
     /// Actual host GPU allocation size in bytes (accounts for ASTC -> BC7/RGBA8
     /// format conversion, resolution scaling, and MSAA; `0` for views/buffers).
     host_memory_bytes: AtomicU64,
@@ -3053,6 +3061,11 @@ impl<R: Renderer> Texture<R> {
             va_stamp_remap: AtomicU64::new(0),
             va_stamp_l0_start: AtomicU64::new(0),
             va_stamp_l0_end: AtomicU64::new(0),
+            alias_va_stamp_seq: AtomicU64::new(0),
+            alias_va_gpu_addr: AtomicU64::new(0),
+            alias_va_remap: AtomicU64::new(0),
+            alias_va_l0_start: AtomicU64::new(0),
+            alias_va_l0_end: AtomicU64::new(0),
             recompress_astc,
             dropped_mips: AtomicU8::new(0),
             staging_used_frame: AtomicU64::new(0),
@@ -3200,6 +3213,11 @@ impl<R: Renderer> Texture<R> {
             va_stamp_remap: AtomicU64::new(0),
             va_stamp_l0_start: AtomicU64::new(0),
             va_stamp_l0_end: AtomicU64::new(0),
+            alias_va_stamp_seq: AtomicU64::new(0),
+            alias_va_gpu_addr: AtomicU64::new(0),
+            alias_va_remap: AtomicU64::new(0),
+            alias_va_l0_start: AtomicU64::new(0),
+            alias_va_l0_end: AtomicU64::new(0),
             recompress_astc,
             dropped_mips: AtomicU8::new(0),
             staging_used_frame: AtomicU64::new(0),
@@ -3350,6 +3368,11 @@ impl<R: Renderer> Texture<R> {
             va_stamp_remap: AtomicU64::new(0),
             va_stamp_l0_start: AtomicU64::new(0),
             va_stamp_l0_end: AtomicU64::new(0),
+            alias_va_stamp_seq: AtomicU64::new(0),
+            alias_va_gpu_addr: AtomicU64::new(0),
+            alias_va_remap: AtomicU64::new(0),
+            alias_va_l0_start: AtomicU64::new(0),
+            alias_va_l0_end: AtomicU64::new(0),
             recompress_astc,
             dropped_mips: AtomicU8::new(0),
             staging_used_frame: AtomicU64::new(0),
@@ -3618,6 +3641,158 @@ impl<R: Renderer> Texture<R> {
             self.va_stamp_l0_end.load(Ordering::Relaxed),
         );
         memory_manager.is_va_mapping_unchanged(self.info().gpu_address, self.size(), stamp)
+    }
+
+    /// First layer index within the parent storage texture (`0` for root textures).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn first_layer(&self) -> i32 {
+        self.first_layer
+    }
+
+    /// First mipmap level index within the parent storage texture (`0` for root textures).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn first_level(&self) -> i32 {
+        self.first_level
+    }
+
+    /// Records a verified secondary GPU VA alias mapping stamp so future fast lookups
+    /// at `gpu_va` bypass `get_physical_regions` in O(1).
+    #[inline]
+    pub(crate) fn set_alias_va_mapping_stamp(&self, gpu_va: u64, stamp: (u64, u64, u64)) {
+        if gpu_va == 0 {
+            return;
+        }
+        let s = self.alias_va_stamp_seq.load(Ordering::Relaxed);
+        self.alias_va_stamp_seq
+            .store(s.wrapping_add(1), Ordering::Release);
+        self.alias_va_gpu_addr.store(gpu_va, Ordering::Relaxed);
+        self.alias_va_remap.store(stamp.0, Ordering::Relaxed);
+        self.alias_va_l0_start.store(stamp.1, Ordering::Relaxed);
+        self.alias_va_l0_end.store(stamp.2, Ordering::Relaxed);
+        self.alias_va_stamp_seq
+            .store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Clears the secondary alias VA mapping stamp on unmap/remap.
+    #[inline]
+    fn clear_alias_va_mapping_stamp(&self) {
+        if self.alias_va_gpu_addr.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let s = self.alias_va_stamp_seq.load(Ordering::Relaxed);
+        self.alias_va_stamp_seq
+            .store(s.wrapping_add(1), Ordering::Release);
+        self.alias_va_gpu_addr.store(0, Ordering::Relaxed);
+        self.alias_va_stamp_seq
+            .store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Lock-free check for whether `gpu_va` matches this texture's cached secondary
+    /// alias VA stamp and remains un-remapped in `memory_manager`.
+    #[inline]
+    #[must_use]
+    fn is_alias_va_mapping_unchanged(
+        &self,
+        memory_manager: &crate::memory::MemoryManager,
+        gpu_va: u64,
+    ) -> bool {
+        if gpu_va == 0 {
+            return false;
+        }
+        let s0 = self.alias_va_stamp_seq.load(Ordering::Acquire);
+        if (s0 & 1) != 0 {
+            return false;
+        }
+        let alias_va = self.alias_va_gpu_addr.load(Ordering::Relaxed);
+        if alias_va != gpu_va {
+            return false;
+        }
+        let stamp = (
+            self.alias_va_remap.load(Ordering::Relaxed),
+            self.alias_va_l0_start.load(Ordering::Relaxed),
+            self.alias_va_l0_end.load(Ordering::Relaxed),
+        );
+        fence(Ordering::Acquire);
+        if self.alias_va_stamp_seq.load(Ordering::Relaxed) != s0 {
+            return false;
+        }
+        memory_manager.is_va_mapping_unchanged(gpu_va, self.size(), stamp)
+    }
+
+    /// Lock-free O(1) proof that `[gpu_va, gpu_va + self.size())` still maps to
+    /// this texture's physical range (given `memory_manager.translate(gpu_va) == first_pa`).
+    ///
+    /// Covers:
+    /// 1. Primary `gpu_address` with its own valid VA stamp or unchanged parent storage span,
+    /// 2. Cached secondary alias VA stamp (`alias_va_gpu_addr == gpu_va`),
+    /// 3. Single-4 KiB-page textures where `first_pa == range.base_address()`, and
+    /// 4. Sub-layer/sub-level views whose `[gpu_va, gpu_va + size)` is a contiguous
+    ///    sub-slice of an unchanged single-range parent storage texture.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_va_mapping_unchanged_for_address(
+        &self,
+        memory_manager: &crate::memory::MemoryManager,
+        gpu_va: u64,
+        first_pa: u64,
+    ) -> bool {
+        if self.changed_mapping() {
+            return false;
+        }
+        let own_va = self.info().gpu_address;
+        if own_va == gpu_va {
+            if self.is_va_mapping_unchanged(memory_manager) {
+                return true;
+            }
+            if self.is_view_texture {
+                if let Some(storage) = self.parent_storage.read().as_deref() {
+                    if !storage.changed_mapping() && storage.is_va_mapping_unchanged(memory_manager)
+                    {
+                        let s_va = storage.info().gpu_address;
+                        if gpu_va >= s_va
+                            && gpu_va.saturating_sub(s_va).saturating_add(self.size())
+                                <= storage.size()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if self.is_alias_va_mapping_unchanged(memory_manager, gpu_va) {
+            return true;
+        }
+        let self_range = self.range.read();
+        if self_range.base_address() != first_pa {
+            return false;
+        }
+        let sz = self.size();
+        if self_range.count() == 1 && (first_pa & 0xFFF).saturating_add(sz) <= 0x1000 {
+            return true;
+        }
+        if self.is_view_texture && self_range.count() == 1 {
+            drop(self_range);
+            if let Some(storage) = self.parent_storage.read().as_deref() {
+                if !storage.changed_mapping() && storage.is_va_mapping_unchanged(memory_manager) {
+                    let storage_range = storage.range.read();
+                    if storage_range.count() == 1 {
+                        let s_va = storage.info().gpu_address;
+                        if gpu_va >= s_va {
+                            let delta = gpu_va - s_va;
+                            if delta.saturating_add(sz) <= storage.size()
+                                && storage_range.base_address().saturating_add(delta) == first_pa
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Layer size in bytes.
@@ -4783,16 +4958,6 @@ impl<R: Renderer> Texture<R> {
         !self.views.read().is_empty()
     }
 
-    /// First layer offset for view textures.
-    pub const fn first_layer(&self) -> i32 {
-        self.first_layer
-    }
-
-    /// First mip level offset for view textures.
-    pub const fn first_level(&self) -> i32 {
-        self.first_level
-    }
-
     /// Whether a pool has ever owned this texture.
     pub fn had_pool_owner(&self) -> bool {
         *self.had_pool_owner.read()
@@ -5218,6 +5383,7 @@ impl<R: Renderer> Texture<R> {
     /// are being unmapped/remapped (mirrors C# `Texture.Unmapped`).
     pub fn unmapped(&self, unmap_range: &MultiRange) {
         self.va_stamp_valid.store(false, Ordering::Release);
+        self.clear_alias_va_mapping_stamp();
         if self.is_buffer_hint {
             *self.tbo_backing.lock() = None;
         }
@@ -6073,32 +6239,35 @@ impl<R: Renderer> Texture<R> {
             self.view_levels,
         );
         if let (Some(aff), Some(full)) = (affected_mask, full_mask) {
-            if aff == full {
-                self.clear_gpu_modified_fast();
-                self.with_group(|g| {
-                    g.clear_modified_all();
-                    g.reprotect_all();
-                });
-                return;
-            }
-            let prev = self
-                .subresource_modified_mask
-                .fetch_and(!aff, Ordering::AcqRel);
-            if self.gpu_modified_fast.swap(false, Ordering::AcqRel)
-                && !self.has_copy_links.load(Ordering::Acquire)
-            {
+            let prev = if aff == full {
+                self.subresource_modified_mask.swap(0, Ordering::AcqRel)
+            } else {
+                self.subresource_modified_mask
+                    .fetch_and(!aff, Ordering::AcqRel)
+            };
+            let was_mod = self.gpu_modified_fast.swap(false, Ordering::AcqRel);
+            let had_aff = (prev & aff) != 0;
+            if was_mod && !self.has_copy_links.load(Ordering::Acquire) {
                 self.bump_bindless_store_gen_if_exposed();
             }
-            self.copy_dependents_notified
-                .store(false, Ordering::Release);
-            self.copy_notify_clear_gen.fetch_add(1, Ordering::Release);
-            if (prev & !aff) == 0 {
-                self.modified_clear_gen.fetch_add(1, Ordering::Release);
+            let is_dirty = (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) != 0;
+            if !was_mod && !had_aff && !is_dirty {
+                return;
+            }
+            if was_mod || had_aff {
+                self.copy_dependents_notified
+                    .store(false, Ordering::Release);
+                self.copy_notify_clear_gen.fetch_add(1, Ordering::Release);
+            }
+            if aff == full || (prev & !aff) == 0 {
+                if was_mod || had_aff {
+                    self.modified_clear_gen.fetch_add(1, Ordering::Release);
+                }
                 self.with_group(|g| {
                     g.clear_modified_all();
                     g.reprotect_all();
                 });
-            } else if (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DIRTY) != 0 {
+            } else if is_dirty {
                 self.with_group(TextureGroup::reprotect_all);
             }
             return;
@@ -6482,11 +6651,22 @@ impl<R: Renderer> Texture<R> {
                 i = j;
             }
         }
-        if first_layer == 0
+        let covers_all_slices = first_layer == 0
             && first_level == 0
             && slices == storage.view_slices
-            && levels == storage.view_levels
-        {
+            && levels == storage.view_levels;
+        let covers_all_links = covers_all_slices
+            || (first_layer >= 0 && slices > 0 && first_level >= 0 && levels > 0 && {
+                let lyr_mask = storage.linked_layers_mask.load(Ordering::Acquire);
+                let lvl_mask = storage.linked_levels_mask.load(Ordering::Acquire);
+                let range_lyr = Self::range_layers_mask(first_layer, slices);
+                let range_lvl = Self::range_levels_mask(first_level, levels);
+                (lyr_mask & (1u64 << 63)) == 0
+                    && (lvl_mask & (1u32 << 31)) == 0
+                    && (lyr_mask & !range_lyr) == 0
+                    && (lvl_mask & !range_lvl) == 0
+            });
+        if covers_all_links {
             storage
                 .copy_dependents_notified
                 .store(true, Ordering::Release);

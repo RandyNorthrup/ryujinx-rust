@@ -395,7 +395,11 @@ pub struct RegionHandleState {
     /// Shared flag owned by the parent [`super::MultiRegionHandle`] set to
     /// `true` if any child handle transitions to unmapped, enabling O(pages/64)
     /// bitmap arm-ahead scanning when all child handles remain mapped.
-    parent_any_unmapped: OnceLock<Arc<AtomicBool>>,
+    ///
+    /// Stored behind a `Mutex<Option<...>>` so handles inherited into a merged
+    /// [`super::MultiRegionHandle`] cleanly rebind to the new parent's flag
+    /// instead of poisoning `any_unmapped = true`.
+    parent_any_unmapped: Mutex<Option<Arc<AtomicBool>>>,
 
     // Actions
     pre_action: Mutex<PreActionSlot>,
@@ -879,7 +883,7 @@ impl RegionHandleState {
             self.unmapped.store(!mapped, Ordering::Release);
 
             if !mapped {
-                if let Some(flag) = self.parent_any_unmapped.get() {
+                if let Some(flag) = self.parent_any_unmapped.lock().as_ref() {
                     flag.store(true, Ordering::Release);
                 }
                 self.clear_volatile();
@@ -1592,7 +1596,7 @@ impl RegionHandle {
             dirty_ahead: AtomicBool::new(false),
             parent_dirty_ahead: OnceLock::new(),
             use_local_dirty_ahead: AtomicBool::new(false),
-            parent_any_unmapped: OnceLock::new(),
+            parent_any_unmapped: Mutex::new(None),
             pre_action: Mutex::new(PreActionSlot::default()),
             has_pre_action: AtomicBool::new(false),
             pre_action_in_flight: AtomicU32::new(0),
@@ -1808,11 +1812,15 @@ impl RegionHandle {
         }
     }
 
-    /// Wire this handle's unmap notification to its parent
-    /// [`super::MultiRegionHandle`]'s shared `any_unmapped` flag. Returns
-    /// `false` if this handle was inherited from an earlier multi-region owner.
+    /// Wire (or rebind on inheritance into a merged [`super::MultiRegionHandle`])
+    /// this handle's unmap notification to its parent's shared `any_unmapped` flag.
+    ///
+    /// Returns `true` if this handle remains mapped after binding, or `false` if
+    /// it was already unmapped (preventing a concurrent `signal_mapping_changed(false)`
+    /// race from being missed).
     pub(crate) fn set_parent_any_unmapped(&self, flag: Arc<AtomicBool>) -> bool {
-        self.state.parent_any_unmapped.set(flag).is_ok()
+        *self.state.parent_any_unmapped.lock() = Some(flag);
+        !self.state.unmapped.load(Ordering::Acquire)
     }
 
     /// Wire this handle's `dirty_ahead` check to its parent

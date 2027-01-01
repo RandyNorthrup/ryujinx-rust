@@ -4026,10 +4026,99 @@ impl<R: Renderer> TextureCache<R> {
         best
     }
 
+    /// Returns `true` when `overlap` is an existing live view over a storage
+    /// texture whose normalized view info (`create_info_for_level_view` /
+    /// `FormatAlias`) matches `info` at physical base `address`.
+    #[inline]
+    fn view_matches_normalized_info(
+        &self,
+        overlap: &Arc<Texture<R>>,
+        address: u64,
+        info: &TextureInfo,
+        flags: TextureSearchFlags,
+    ) -> bool {
+        if !overlap.is_view() || overlap.changed_mapping() {
+            return false;
+        }
+        let oinfo = overlap.info();
+        if oinfo.levels != info.levels
+            || oinfo.get_layers() != info.get_layers()
+            || oinfo.format_info.bytes_per_pixel != info.format_info.bytes_per_pixel
+            || overlap.range().base_address() != address
+        {
+            return false;
+        }
+        let is_sampler = flags.contains(TextureSearchFlags::FOR_SAMPLER);
+        let storage = overlap.storage_texture();
+        let storage_info = storage.info();
+        let caps = self.context.capabilities();
+        let first_level = overlap.first_level();
+        let first_layer = overlap.first_layer();
+        let fmt_compat = super::texture_compatibility::view_format_compatible(
+            &storage_info,
+            info,
+            caps,
+            flags,
+            storage.recompresses_astc(),
+        );
+        if fmt_compat < crate::image::TextureViewCompatibility::FormatAlias {
+            return false;
+        }
+        if super::texture_compatibility::view_target_compatible(&storage_info, info, caps)
+            < crate::image::TextureViewCompatibility::FormatAlias
+        {
+            return false;
+        }
+        if storage_info.target.is_multisample()
+            && info.target.is_multisample()
+            && (storage_info.samples_in_x != info.samples_in_x
+                || storage_info.samples_in_y != info.samples_in_y)
+        {
+            return false;
+        }
+        if fmt_compat == crate::image::TextureViewCompatibility::Full
+            && storage_info.format_info.format != info.format_info.format
+            && !caps.supports_mismatching_view_format
+        {
+            return false;
+        }
+        if !super::texture_compatibility::view_layout_compatible(&storage_info, info, first_level) {
+            return false;
+        }
+        if super::texture_compatibility::view_size_matches(
+            &storage_info,
+            info,
+            is_sampler,
+            first_level,
+        ) < crate::image::TextureViewCompatibility::FormatAlias
+        {
+            return false;
+        }
+        if super::texture_compatibility::view_sub_images_in_bounds(
+            &storage_info,
+            info,
+            first_layer,
+            first_level,
+        ) < crate::image::TextureViewCompatibility::FormatAlias
+        {
+            return false;
+        }
+        let aliased = fmt_compat == crate::image::TextureViewCompatibility::FormatAlias;
+        let view_info = if !is_sampler {
+            info.create_info_for_level_view(&storage_info, first_level, aliased)
+        } else if aliased {
+            info.create_info_with_format(storage_info.format_info)
+        } else {
+            *info
+        };
+        overlap.is_exact_match(&view_info, flags) != TextureMatchQuality::NoMatch
+    }
+
     /// Fast exact-match cache lookup using the first physical page `address`
     /// and a lock-free GPU VA page-table generation check, completely bypassing
     /// per-page `MemoryManager::get_physical_regions` walks on ring-buffer TIC
-    /// hits (returns `None` on any miss or page-table change).
+    /// and sub-layer/sub-level view/alias RT hits (returns `None` on any miss
+    /// or page-table change).
     #[must_use]
     pub fn find_matching_texture_fast(
         &self,
@@ -4040,6 +4129,7 @@ impl<R: Renderer> TextureCache<R> {
     ) -> Option<Arc<Texture<R>>> {
         let mut best: Option<Arc<Texture<R>>> = None;
         let mut best_sequence = 0;
+        let mut unverified_candidate: Option<(Arc<Texture<R>>, i64)> = None;
 
         self.textures
             .for_each_overlap_range(address, 1, |candidate| {
@@ -4049,23 +4139,73 @@ impl<R: Renderer> TextureCache<R> {
                     return;
                 }
 
-                if overlap.is_exact_match(info, flags) == TextureMatchQuality::NoMatch {
+                let exact = overlap.is_exact_match(info, flags) != TextureMatchQuality::NoMatch;
+                let view_norm = !exact
+                    && overlap.is_view()
+                    && self.view_matches_normalized_info(overlap, address, info, flags);
+                if !exact && !view_norm {
                     return;
                 }
 
-                if overlap.info().gpu_address != info.gpu_address
-                    || overlap.changed_mapping()
-                    || !overlap.is_va_mapping_unchanged(memory_manager)
+                let same_va = overlap.info().gpu_address == info.gpu_address;
+                if !same_va
+                    && (info.get_slices() > 1
+                        || overlap.info().format_info.bytes_per_pixel
+                            != info.format_info.bytes_per_pixel)
                 {
                     return;
                 }
 
-                let sequence = overlap.modified_sequence();
-                if best.is_none() || sequence > best_sequence {
-                    best_sequence = sequence;
-                    best = Some(Arc::clone(overlap));
+                if overlap.is_va_mapping_unchanged_for_address(
+                    memory_manager,
+                    info.gpu_address,
+                    address,
+                ) {
+                    let sequence = overlap.modified_sequence();
+                    if best.is_none() || sequence > best_sequence {
+                        best_sequence = sequence;
+                        best = Some(Arc::clone(overlap));
+                    }
+                    return;
+                }
+
+                // Candidate matched by descriptor/view info at the same physical
+                // base `address` but had no valid VA stamp yet (e.g. a live
+                // sub-layer/sub-level view or secondary VA alias). Remember the
+                // most recently modified one to verify once and stamp for O(1)
+                // hits on all subsequent lookups.
+                if !overlap.changed_mapping()
+                    && info.gpu_address != 0
+                    && overlap.range().base_address() == address
+                {
+                    let sequence = overlap.modified_sequence();
+                    if unverified_candidate
+                        .as_ref()
+                        .is_none_or(|(_, s)| sequence > *s)
+                    {
+                        unverified_candidate = Some((Arc::clone(overlap), sequence));
+                    }
                 }
             });
+
+        if best.is_none() {
+            if let Some((cand, _)) = unverified_candidate {
+                let sz = cand.size();
+                if sz > 0 && sz <= 64 * 1024 * 1024 {
+                    let map_stamp = memory_manager.snapshot_va_mapping_stamp(info.gpu_address, sz);
+                    let range = memory_manager.get_physical_regions(info.gpu_address, sz);
+                    if cand.range_equals(&range) {
+                        if cand.info().gpu_address == info.gpu_address {
+                            cand.note_mapping_verified();
+                            cand.set_va_mapping_stamp(map_stamp);
+                        } else {
+                            cand.set_alias_va_mapping_stamp(info.gpu_address, map_stamp);
+                        }
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
 
         if best.is_none() && info.target == Target::TextureBuffer {
             best = self
@@ -4140,6 +4280,15 @@ impl<R: Renderer> TextureCache<R> {
         None
     }
 
+    /// Hoisted once-per-direct-scan eviction maintenance: drains completed
+    /// asynchronous eviction readbacks and runs one VRAM-pressure trim pass
+    /// ahead of a batch of [`Self::find_or_create_texture_for_direct_scan`]
+    /// calls instead of repeating both per slot.
+    pub(crate) fn prepare_direct_scan_eviction(&mut self) {
+        super::texture::drain_retired_eviction_buffers(&self.context);
+        self.evict_for_vram_pressure(0);
+    }
+
     /// Find a matching cached texture for `info` at `address`, or create one
     /// (reusing a compatible view over an overlapping storage texture when
     /// possible, and flushing incompatible GPU-modified overlaps to guest RAM).
@@ -4152,7 +4301,27 @@ impl<R: Renderer> TextureCache<R> {
         range: Option<MultiRange>,
         layer_size: i32,
     ) -> Option<Arc<Texture<R>>> {
-        let texture = self.find_or_create_texture_inner(address, info, flags, range, layer_size)?;
+        let texture =
+            self.find_or_create_texture_inner(address, info, flags, range, layer_size, false)?;
+        self.note_handed_out(&texture);
+        Some(texture)
+    }
+
+    /// Direct-bindless batch-scan variant of [`Self::find_or_create_texture`]:
+    /// assumes the caller already ran `Self::prepare_direct_scan_eviction`
+    /// once for this scan pass, avoiding per-slot retired-eviction drains and
+    /// `evict_for_vram_pressure` checks while preserving range-specific async
+    /// eviction flushes.
+    pub fn find_or_create_texture_for_direct_scan(
+        &mut self,
+        address: u64,
+        info: TextureInfo,
+        flags: TextureSearchFlags,
+        range: Option<MultiRange>,
+        layer_size: i32,
+    ) -> Option<Arc<Texture<R>>> {
+        let texture =
+            self.find_or_create_texture_inner(address, info, flags, range, layer_size, true)?;
         self.note_handed_out(&texture);
         Some(texture)
     }
@@ -4171,6 +4340,7 @@ impl<R: Renderer> TextureCache<R> {
         flags: TextureSearchFlags,
         range: Option<MultiRange>,
         layer_size: i32,
+        batch_direct_scan: bool,
     ) -> Option<Arc<Texture<R>>> {
         if let Some(existing) = self.find_matching_texture(address, &info, flags, range.as_ref()) {
             count_sampler_resolve(
@@ -4217,7 +4387,9 @@ impl<R: Renderer> TextureCache<R> {
 
         // Retire any in-flight asynchronous eviction readbacks overlapping this
         // physical range before uploading from guest memory or inspecting overlaps.
-        super::texture::drain_retired_eviction_buffers(&self.context);
+        if !batch_direct_scan {
+            super::texture::drain_retired_eviction_buffers(&self.context);
+        }
         super::texture::flush_pending_async_evictions_overlapping(
             &self.physical_memory,
             &self.context,
@@ -4233,12 +4405,14 @@ impl<R: Renderer> TextureCache<R> {
         // Before looking for overlaps: a render target evicted here was written back,
         // so the new texture loads its content from guest memory. As an overlap it
         // would be the source of a copy instead, without a host texture to copy.
-        let upcoming_bytes = self.upcoming_target_bytes(
-            &texture_range,
-            flags.contains(TextureSearchFlags::FOR_SAMPLER),
-            scale_mode,
-        );
-        self.evict_for_vram_pressure(upcoming_bytes);
+        if !batch_direct_scan {
+            let upcoming_bytes = self.upcoming_target_bytes(
+                &texture_range,
+                flags.contains(TextureSearchFlags::FOR_SAMPLER),
+                scale_mode,
+            );
+            self.evict_for_vram_pressure(upcoming_bytes);
+        }
 
         let is_sampler = flags.contains(TextureSearchFlags::FOR_SAMPLER);
         let for_storage = flags.contains(TextureSearchFlags::FOR_STORAGE);
@@ -4306,9 +4480,18 @@ impl<R: Renderer> TextureCache<R> {
                     first_layer,
                     first_level,
                 ) {
-                    if view.info().gpu_address == storage.info().gpu_address
-                        && view.size() <= storage.size()
-                        && !storage.changed_mapping()
+                    let s_va = storage.info().gpu_address;
+                    let s_size = storage.size();
+                    let v_va = view.info().gpu_address;
+                    let v_size = view.size();
+                    if !storage.changed_mapping()
+                        && v_size > 0
+                        && s_size > 0
+                        && v_va >= s_va
+                        && v_va.saturating_sub(s_va).saturating_add(v_size) <= s_size
+                        && (v_va >> 26) == (s_va >> 26)
+                        && (v_va.saturating_add(v_size - 1) >> 26)
+                            == (s_va.saturating_add(s_size - 1) >> 26)
                     {
                         if let Some(stamp) = storage.va_mapping_stamp() {
                             view.set_va_mapping_stamp(stamp);

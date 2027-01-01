@@ -20,21 +20,21 @@ use super::flush_batched_reprotects;
 use super::region_handle::{RegionHandle, SharedRegionSignal, SubPageHandler};
 
 /// Capacity of the lock-free faulted-page ring on [`MultiRegionHandle`].
-pub const FAULT_PAGE_RING_CAP: usize = 16;
+pub const FAULT_PAGE_RING_CAP: usize = 64;
 
 /// Sentinel page index stored in [`FaultPageRing`] when a child handle is
 /// detached or its page index exceeds `u32::MAX - 1`, forcing a full re-arm.
 const FAULT_RING_OVERFLOW_PAGE: u32 = u32::MAX;
 
-/// Wait-free 16-entry faulted-page ring paired with `fault_disarm_gen` so
-/// callers can fold `1..=16` isolated CPU-fault disarms into an incremental
+/// Wait-free 64-entry faulted-page ring paired with `fault_disarm_gen` so
+/// callers can fold `1..=64` isolated CPU-fault disarms into an incremental
 /// re-arm instead of walking every modified span.
 pub struct FaultPageRing {
     /// Monotonic count of completed fault-disarms (`fault_disarm_gen`).
     disarm_gen: AtomicU64,
     /// Monotonic slot reservation cursor claimed before publishing a slot.
     claim_seq: AtomicU64,
-    /// 16-entry lock-free ring packing `((tag_nonzero: u32) << 32) | (page_idx: u32)`.
+    /// 64-entry lock-free ring packing `((tag_nonzero: u32) << 32) | (page_idx: u32)`.
     slots: [AtomicU64; FAULT_PAGE_RING_CAP],
 }
 
@@ -379,9 +379,9 @@ pub struct MultiRegionHandle {
     /// `[address + i * granularity, granularity)`, letting hot dirty scans
     /// compute page addresses arithmetically without chasing `self.handles[i]`.
     uniform_page_bounds: bool,
-    /// Shared flag set to `true` if any child handle is or becomes unmapped
-    /// (or was inherited from an earlier multi-region handle), gating the
-    /// lock-free `O(pages / 64)` bitmap scan in [`Self::extend_clean_arm_ahead_bounds`].
+    /// Shared flag set to `true` if any child handle is or becomes unmapped,
+    /// gating the lock-free `O(pages / 64)` bitmap scan in
+    /// [`Self::extend_clean_arm_ahead_bounds`].
     any_unmapped: Arc<AtomicBool>,
     /// Sequence number at which every sub-handle was already checked (`unchecked_handles == 0`),
     /// enabling a 1-instruction lock-free early exit in `query_modified_seq`.
@@ -5314,6 +5314,35 @@ mod tests {
             Some((61, 131))
         );
 
+        // Inheriting mapped child handles into a merged `MultiRegionHandle`
+        // must rebind `parent_any_unmapped` cleanly without poisoning
+        // `any_unmapped = true` (preserving O(pages/64) bitmap scanning).
+        let inherited_base = 0x500_0000_u64;
+        let inherited_pages = 80usize;
+        let inherited_size = inherited_pages as u64 * 0x1000;
+        let existing = tracking.begin_tracking(inherited_base, 0x1000, 0, RegionFlags::NONE);
+        assert!(existing.set_parent_any_unmapped(Arc::new(AtomicBool::new(false))));
+        let merged = tracking.begin_granular_tracking(
+            inherited_base,
+            inherited_size,
+            Some(vec![existing]),
+            0x1000,
+            0,
+            RegionFlags::NONE,
+        );
+        merged.query_modified(&|_, _| {});
+        assert_eq!(
+            merged.extend_clean_arm_ahead_bounds(10, 12, 0, inherited_pages),
+            Some((0, inherited_pages)),
+            "inherited mapped handles must not poison any_unmapped"
+        );
+        merged.handles[0].signal_mapping_changed(false);
+        assert_eq!(
+            merged.extend_clean_arm_ahead_bounds(10, 12, 0, inherited_pages),
+            None,
+            "unmapping a rebound inherited handle must flip new parent's any_unmapped"
+        );
+
         // Unmapping any child handle flips `any_unmapped` so bitmap scan falls
         // back conservatively (`None`).
         multi.handles[10].signal_mapping_changed(false);
@@ -5363,16 +5392,16 @@ mod tests {
     }
 
     #[test]
-    fn fault_page_ring_tracks_up_to_sixteen_disarms_and_overflows_on_seventeenth() {
-        const { assert!(FAULT_PAGE_RING_CAP == 16) };
+    fn fault_page_ring_tracks_up_to_sixty_four_disarms_and_overflows_on_sixty_fifth() {
+        const { assert!(FAULT_PAGE_RING_CAP == 64) };
         let tracking = make_tracking();
         let base = 0x20_0000_u64;
         let multi =
-            tracking.begin_granular_tracking(base, 0x2_0000, None, 0x1000, 0, RegionFlags::NONE);
+            tracking.begin_granular_tracking(base, 0x5_0000, None, 0x1000, 0, RegionFlags::NONE);
         multi.query_modified(&|_, _| {});
 
         let action: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
-        multi.arm_action_spans(&[(base, 0x2_0000)], &action);
+        multi.arm_action_spans(&[(base, 0x5_0000)], &action);
         let gen0 = multi.fault_disarm_gen();
         assert!(multi.can_fold_faults_since(gen0));
         assert_eq!(
@@ -5380,10 +5409,11 @@ mod tests {
             Some(([0; FAULT_PAGE_RING_CAP], 0, gen0))
         );
 
-        // Up to 16 isolated read faults stay foldable and report exact page indices.
-        let fault_seq = [
-            1_usize, 5, 2, 7, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 31,
-        ];
+        // Up to 64 isolated read faults stay foldable and report exact page indices.
+        let mut fault_seq = [0usize; FAULT_PAGE_RING_CAP];
+        for (i, slot) in fault_seq.iter_mut().enumerate() {
+            *slot = i + 1;
+        }
         for (expected_count, &page) in fault_seq.iter().enumerate() {
             let addr = base + (page as u64) * 0x1000;
             let _ = tracking.virtual_memory_event(addr, 1, false, false, None, true);
@@ -5391,32 +5421,32 @@ mod tests {
             assert!(multi.can_fold_faults_since(gen0));
             let (pages, len, cur_gen) = multi
                 .take_faulted_pages_since(gen0)
-                .expect("1..=16 faults must fold without overflowing");
+                .expect("1..=64 faults must fold without overflowing");
             assert_eq!(len, count);
             assert_eq!(cur_gen, gen0 + count as u64);
             assert_eq!(pages[expected_count], page);
         }
 
-        let (pages16, len16, gen16) = multi.take_faulted_pages_since(gen0).expect("16 faults");
-        assert_eq!(len16, 16);
-        assert_eq!(pages16, fault_seq);
-        assert_eq!(gen16, gen0 + 16);
+        let (pages64, len64, gen64) = multi.take_faulted_pages_since(gen0).expect("64 faults");
+        assert_eq!(len64, 64);
+        assert_eq!(pages64, fault_seq);
+        assert_eq!(gen64, gen0 + 64);
 
-        // 17th fault overflows the 16-entry ring relative to `gen0`, while remaining
-        // foldable relative to `gen16`.
-        let _ = tracking.virtual_memory_event(base + 3 * 0x1000, 1, false, false, None, true);
+        // 65th fault overflows the 64-entry ring relative to `gen0`, while remaining
+        // foldable relative to `gen64`.
+        let _ = tracking.virtual_memory_event(base + 70 * 0x1000, 1, false, false, None, true);
         assert!(!multi.can_fold_faults_since(gen0));
         assert_eq!(multi.take_faulted_pages_since(gen0), None);
-        assert!(multi.can_fold_faults_since(gen16));
-        let (pages1, len1, gen17) = multi
-            .take_faulted_pages_since(gen16)
-            .expect("single fault since gen16 must fold");
+        assert!(multi.can_fold_faults_since(gen64));
+        let (pages1, len1, gen65) = multi
+            .take_faulted_pages_since(gen64)
+            .expect("single fault since gen64 must fold");
         assert_eq!(len1, 1);
-        assert_eq!(pages1[0], 3);
-        assert_eq!(gen17, gen16 + 1);
+        assert_eq!(pages1[0], 70);
+        assert_eq!(gen65, gen64 + 1);
         assert_eq!(
-            multi.take_faulted_pages_since(gen17),
-            Some(([0; FAULT_PAGE_RING_CAP], 0, gen17))
+            multi.take_faulted_pages_since(gen65),
+            Some(([0; FAULT_PAGE_RING_CAP], 0, gen65))
         );
     }
 

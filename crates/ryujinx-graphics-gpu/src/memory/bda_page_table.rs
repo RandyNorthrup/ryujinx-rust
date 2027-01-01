@@ -97,12 +97,19 @@ pub(crate) fn take_last_sync_buf_ns() -> u64 {
 
 /// Minimum missing host DRAM slabs before [`ensure_host_slabs_parallel_in`] fans
 /// out `commit_backing_range` and `create_buffer_from_host_memory` across workers.
-const PARALLEL_SLAB_IMPORT_MIN: usize = 4;
-/// Upper bound on concurrent slab-import workers on Windows to avoid
-/// overwhelming WDDM / NVIDIA kernel page-pinning locks
-/// (`MmProbeAndLockPages` / `vkAllocateMemory`) on 4 GiB GPUs.
+const PARALLEL_SLAB_IMPORT_MIN: usize = 2;
+/// Upper bound on concurrent slab-import workers on Windows `<= 6 GiB` GPUs
+/// (including `<= 4.5 GiB` GPUs) to avoid overwhelming WDDM / NVIDIA kernel
+/// page-pinning locks (`MmProbeAndLockPages` / `vkAllocateMemory`).
 #[cfg(windows)]
 const PARALLEL_SLAB_IMPORT_MAX_WORKERS: usize = 2;
+/// Higher slab-import worker cap on Windows hosts with `> 6 GiB` VRAM.
+#[cfg(windows)]
+const PARALLEL_SLAB_IMPORT_MAX_WORKERS_HIGH_VRAM: usize = 4;
+/// Device-local VRAM threshold (`6 GiB`) above which Windows hosts allow 4
+/// concurrent slab-import workers.
+#[cfg(windows)]
+const PARALLEL_SLAB_IMPORT_HIGH_VRAM_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 /// Upper bound on concurrent slab-import workers on Linux to bound concurrent
 /// NVIDIA `pin_user_pages(FOLL_WRITE)` bursts during cold init.
 #[cfg(target_os = "linux")]
@@ -325,11 +332,124 @@ fn record_unoverlaid_range(
     ranges.push((start, end));
 }
 
+/// Computes a 64-bit physical-address bloom mask (1 bit per 64 MiB physical
+/// bucket modulo 64) covering `[start_pa, end_pa)` with zero false negatives.
+#[inline]
+fn pa_range_bloom(start_pa: u64, end_pa: u64) -> u64 {
+    if end_pa <= start_pa {
+        return 0;
+    }
+    let first = start_pa >> 26;
+    let last = (end_pa - 1) >> 26;
+    if last - first >= 63 {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    for b in first..=last {
+        mask |= 1u64 << (b & 63);
+    }
+    mask
+}
+
+/// Computes the union [`pa_range_bloom`] across a slice of `[start, end)` ranges.
+#[inline]
+fn pa_ranges_bloom(ranges: &[(u64, u64)]) -> u64 {
+    let mut mask = 0u64;
+    for &(s, e) in ranges {
+        mask |= pa_range_bloom(s, e);
+        if mask == u64::MAX {
+            break;
+        }
+    }
+    mask
+}
+
+/// Builds `(pa_bloom, pa_runs)` for an [`L2Table`]'s `runs`, where `pa_runs`
+/// holds `(cpu_pa_start, prefix_max_end_pa, run_idx)` sorted by `cpu_pa_start`.
+fn rebuild_table_pa_index(
+    runs: &[(u64, u64, u64, u8)],
+    pa_runs: &mut Vec<(u64, u64, usize)>,
+) -> u64 {
+    pa_runs.clear();
+    let mut bloom = 0u64;
+    for (run_idx, &(_, cpu_va, size, _)) in runs.iter().enumerate() {
+        if size == 0 || cpu_va == 0 {
+            continue;
+        }
+        let end_pa = cpu_va.saturating_add(size);
+        bloom |= pa_range_bloom(cpu_va, end_pa);
+        pa_runs.push((cpu_va, end_pa, run_idx));
+    }
+    pa_runs.sort_unstable_by_key(|&(start_pa, _, run_idx)| (start_pa, run_idx));
+    let mut running_max = 0u64;
+    for entry in pa_runs.iter_mut() {
+        running_max = running_max.max(entry.1);
+        entry.1 = running_max;
+    }
+    bloom
+}
+
+/// Returns `true` if any sorted [`Overlay`] in `overlaid` overlaps `[start_pa, end_pa)`.
+#[inline]
+fn overlaid_overlaps_range(overlaid: &[Overlay], start_pa: u64, end_pa: u64) -> bool {
+    if overlaid.is_empty() || start_pa >= end_pa {
+        return false;
+    }
+    let hi = overlaid.partition_point(|ov| ov.start_pa < end_pa);
+    for ov in overlaid[..hi].iter().rev() {
+        if ov.prefix_max_end_pa <= start_pa {
+            break;
+        }
+        if ov.end_pa > start_pa {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if any sorted [`Overlay`] in `overlaid` overlaps at least one
+/// sorted, disjoint interval in `deltas`.
+#[inline]
+fn overlaid_overlaps_deltas(overlaid: &[Overlay], deltas: &[(u64, u64)]) -> bool {
+    if overlaid.is_empty() || deltas.is_empty() {
+        return false;
+    }
+    if deltas.len() <= 8 || deltas.len() <= overlaid.len() {
+        for &(ds, de) in deltas {
+            if overlaid_overlaps_range(overlaid, ds, de) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let deltas_min = deltas[0].0;
+    let deltas_max = deltas[deltas.len() - 1].1;
+    let hi = overlaid.partition_point(|ov| ov.start_pa < deltas_max);
+    let lo = overlaid[..hi].partition_point(|ov| ov.prefix_max_end_pa <= deltas_min);
+    for ov in &overlaid[lo..hi] {
+        if ov.end_pa <= deltas_min {
+            continue;
+        }
+        let next = deltas.partition_point(|&(_, end)| end <= ov.start_pa);
+        if deltas
+            .get(next)
+            .is_some_and(|&(start, _)| start < ov.end_pa)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct L2Table {
     handle: BufferHandle,
     bda: u64,
     /// Cached contiguous `(gpu_va, cpu_va, size, kind)` runs inside this L0 slot.
     runs: Vec<(u64, u64, u64, u8)>,
+    /// 64-bit bloom filter (1 bit per 64 MiB physical bucket) over `runs`.
+    pa_bloom: u64,
+    /// Sorted `(cpu_pa_start, prefix_max_end_pa, run_idx)` index over `runs`.
+    pa_runs: Vec<(u64, u64, usize)>,
     /// Bounding CPU PA interval `[min_pa, max_pa)` across `runs` for O(1) buffer-overlap rejection.
     min_pa: u64,
     max_pa: u64,
@@ -364,6 +484,9 @@ struct Overlay {
     key: usize,
     start_pa: u64,
     end_pa: u64,
+    /// Running prefix maximum of `end_pa` across `L2Table::overlaid` (sorted
+    /// ascending by `start_pa`) for `O(log M)` `partition_point` queries.
+    prefix_max_end_pa: u64,
 }
 
 /// Counts the [`L2Table`]s that each buffer is overlaid in, so that the ones shaders can no
@@ -408,11 +531,21 @@ impl OverlayRefs {
                 (Arc::downgrade(&buffer), 0)
             });
             *count += 1;
+            let end_pa = buffer.end_address();
             overlaid.push(Overlay {
                 key,
                 start_pa: buffer.address(),
-                end_pa: buffer.end_address(),
+                end_pa,
+                prefix_max_end_pa: end_pa,
             });
+        }
+        if !overlaid.is_sorted_by_key(|ov| ov.start_pa) {
+            overlaid.sort_unstable_by_key(|ov| (ov.start_pa, ov.end_pa, ov.key));
+        }
+        let mut running_max = 0u64;
+        for ov in overlaid.iter_mut() {
+            running_max = running_max.max(ov.end_pa);
+            ov.prefix_max_end_pa = running_max;
         }
     }
 
@@ -454,12 +587,13 @@ struct L2PaIndexEntry {
     min_pa: u64,
     max_pa: u64,
     prefix_max_pa: u64,
+    pa_bloom: u64,
     l0: usize,
 }
 
 /// Appends to `out` every L0 slot in `index` whose bounding PA interval
-/// `[min_pa, max_pa)` overlaps at least one sorted, disjoint interval in
-/// `ranges`. Produces each matching `l0` at most once.
+/// `[min_pa, max_pa)` and 64-bit `pa_bloom` overlap at least one sorted,
+/// disjoint interval in `ranges`. Produces each matching `l0` at most once.
 fn collect_overlapping_l0s(index: &[L2PaIndexEntry], ranges: &[(u64, u64)], out: &mut Vec<usize>) {
     let (Some(&(r_min, _)), Some(&(_, r_max))) = (ranges.first(), ranges.last()) else {
         return;
@@ -467,18 +601,19 @@ fn collect_overlapping_l0s(index: &[L2PaIndexEntry], ranges: &[(u64, u64)], out:
     if index.is_empty() || r_min >= r_max {
         return;
     }
+    let ranges_bloom = pa_ranges_bloom(ranges);
     let end_idx = index.partition_point(|e| e.min_pa < r_max);
     let start_idx = index[..end_idx].partition_point(|e| e.prefix_max_pa <= r_min);
     if ranges.len() == 1 {
         for entry in &index[start_idx..end_idx] {
-            if entry.max_pa > r_min {
+            if entry.max_pa > r_min && (entry.pa_bloom & ranges_bloom) != 0 {
                 out.push(entry.l0);
             }
         }
         return;
     }
     for entry in &index[start_idx..end_idx] {
-        if entry.max_pa <= r_min {
+        if entry.max_pa <= r_min || (entry.pa_bloom & ranges_bloom) == 0 {
             continue;
         }
         let r_idx = ranges.partition_point(|&(_, end)| end <= entry.min_pa);
@@ -704,6 +839,7 @@ impl BdaPageTable {
                     min_pa: table.min_pa,
                     max_pa: table.max_pa,
                     prefix_max_pa: table.max_pa,
+                    pa_bloom: table.pa_bloom,
                     l0,
                 });
             }
@@ -1274,6 +1410,8 @@ impl BdaPageTable {
                         handle,
                         bda,
                         runs: Vec::new(),
+                        pa_bloom: 0,
+                        pa_runs: Vec::new(),
                         min_pa: u64::MAX,
                         max_pa: 0,
                         host_entries: vec![0u64; L1_ENTRIES]
@@ -1330,10 +1468,16 @@ impl BdaPageTable {
                 };
                 let prev_min_pa = table.min_pa;
                 let prev_max_pa = table.max_pa;
+                let prev_pa_bloom = table.pa_bloom;
                 table.runs = runs;
+                table.pa_bloom = rebuild_table_pa_index(&table.runs, &mut table.pa_runs);
                 table.min_pa = min_pa;
                 table.max_pa = max_pa;
-                if newly_created || prev_min_pa != min_pa || prev_max_pa != max_pa {
+                if newly_created
+                    || prev_min_pa != min_pa
+                    || prev_max_pa != max_pa
+                    || prev_pa_bloom != table.pa_bloom
+                {
                     self.l2_pa_index_dirty = true;
                 }
                 any_eligible_dirty_l0 |= has_bda_eligible_run;
@@ -1456,17 +1600,21 @@ impl BdaPageTable {
                     .incremental
                     .filter(|_| use_zero_copy && !zero_copy_fell_back)
                 {
-                    let l1_start = diff.l1_start;
-                    let l1_end = diff.l1_end;
+                    let diff_windows = diff.windows;
+                    let diff_window_count = diff.window_count;
+                    let active_windows = &diff_windows[..diff_window_count];
                     let old_min_pa = diff.old_min_pa;
                     let old_max_pa = diff.old_max_pa;
                     let old_subruns = diff.old_subruns;
                     let new_subruns = diff.new_subruns;
-                    let old_had_host_entries = table.host_entries[l1_start..l1_end]
-                        .iter()
-                        .any(|&addr| addr != 0);
-                    table.host_entries[l1_start..l1_end].fill(0);
-                    self.scratch_l2[l1_start..l1_end].fill(0);
+                    let mut old_had_host_entries = false;
+                    for &(w_start, w_end) in active_windows {
+                        old_had_host_entries |= table.host_entries[w_start..w_end]
+                            .iter()
+                            .any(|&addr| addr != 0);
+                        table.host_entries[w_start..w_end].fill(0);
+                        self.scratch_l2[w_start..w_end].fill(0);
+                    }
 
                     let sub_might_overlap = diff.new_min_pa < diff.new_max_pa
                         && buffer_cache.has_physical_buffer_overlap(
@@ -1477,7 +1625,9 @@ impl BdaPageTable {
                     let mut sub_unoverlaid_ranges: Vec<(u64, u64)> = Vec::new();
                     let mut sub_unoverlaid_overflow = false;
                     if sub_might_overlap {
-                        self.scratch_buf_mask[l1_start..l1_end].fill(0);
+                        for &(w_start, w_end) in active_windows {
+                            self.scratch_buf_mask[w_start..w_end].fill(0);
+                        }
                         stamp_buffer_overlays(
                             renderer,
                             buffer_cache,
@@ -1551,11 +1701,27 @@ impl BdaPageTable {
                                     p = next_p.max(p + 1);
                                     continue;
                                 }
-                                let Some(dram_pa) = phys.translate_to_backing_pa(cva) else {
+                                let mut limit_cva = run_end_cva;
+                                if bl_idx < large_bl_slice.len() {
+                                    limit_cva = limit_cva.min(large_bl_slice[bl_idx].0);
+                                }
+                                let avail_bytes = limit_cva.saturating_sub(cva).max(PAGE_SIZE);
+                                let (dram_pa, contig_bytes) = if let Some((pa, contig)) =
+                                    phys.translate_contiguous_backing_run(cva, avail_bytes)
+                                {
+                                    (pa, contig)
+                                } else if let Some(pa) = phys.translate_to_backing_pa(cva) {
+                                    (pa, PAGE_SIZE)
+                                } else {
                                     p += 1;
                                     continue;
                                 };
                                 let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
+                                let in_slab = (dram_pa as usize) % HOST_SLAB_BYTES;
+                                let rem_in_slab = (HOST_SLAB_BYTES - in_slab) as u64;
+                                let step_bytes = contig_bytes.min(rem_in_slab).min(avail_bytes);
+                                let step_pages =
+                                    ((step_bytes >> 12) as usize).max(1).min(pages - p);
                                 let slab_state =
                                     if slab_idx == cached_slab.0 && kind_raw == cached_slab.1 {
                                         cached_slab.2
@@ -1625,48 +1791,117 @@ impl BdaPageTable {
                                     };
                                 match slab_state {
                                     CachedSlabState::Imported(slab_bda) => {
-                                        if slab_idx != slab_seen_last {
-                                            if !table.used_slabs.contains(&slab_idx) {
-                                                table.used_slabs.push(slab_idx);
+                                        let mut addr = slab_bda.wrapping_add(in_slab as u64);
+                                        if sub_might_overlap {
+                                            let mut any_filled = false;
+                                            for k in 0..step_pages {
+                                                let cur_idx = idx + k;
+                                                if self.scratch_buf_mask[cur_idx] == 0 {
+                                                    table.host_entries[cur_idx] = addr;
+                                                    self.scratch_l2[cur_idx] = addr;
+                                                    any_filled = true;
+                                                }
+                                                addr = addr.wrapping_add(PAGE_SIZE);
                                             }
-                                            slab_seen_last = slab_idx;
+                                            if any_filled && slab_idx != slab_seen_last {
+                                                if !table.used_slabs.contains(&slab_idx) {
+                                                    table.used_slabs.push(slab_idx);
+                                                }
+                                                slab_seen_last = slab_idx;
+                                            }
+                                        } else {
+                                            if slab_idx != slab_seen_last {
+                                                if !table.used_slabs.contains(&slab_idx) {
+                                                    table.used_slabs.push(slab_idx);
+                                                }
+                                                slab_seen_last = slab_idx;
+                                            }
+                                            for (h, s) in table.host_entries[idx..idx + step_pages]
+                                                .iter_mut()
+                                                .zip(&mut self.scratch_l2[idx..idx + step_pages])
+                                            {
+                                                *h = addr;
+                                                *s = addr;
+                                                addr = addr.wrapping_add(PAGE_SIZE);
+                                            }
                                         }
-                                        let in_slab =
-                                            dram_pa - ((slab_idx * HOST_SLAB_BYTES) as u64);
-                                        let addr = slab_bda.wrapping_add(in_slab);
-                                        table.host_entries[idx] = addr;
-                                        self.scratch_l2[idx] = addr;
                                     }
                                     #[cfg(target_os = "linux")]
                                     CachedSlabState::SkippedAllHole => {
-                                        let page_end = cva.saturating_add(PAGE_SIZE);
-                                        match skipped_hole_ranges.last_mut() {
-                                            Some(last) if last.1 == cva => last.1 = page_end,
-                                            _ => skipped_hole_ranges.push((cva, page_end)),
+                                        let mut any_skipped = false;
+                                        if sub_might_overlap {
+                                            for k in 0..step_pages {
+                                                if self.scratch_buf_mask[idx + k] != 0 {
+                                                    continue;
+                                                }
+                                                any_skipped = true;
+                                                let page_cva =
+                                                    cva.wrapping_add((k as u64) * PAGE_SIZE);
+                                                let page_end = page_cva.saturating_add(PAGE_SIZE);
+                                                match skipped_hole_ranges.last_mut() {
+                                                    Some(last) if last.1 == page_cva => {
+                                                        last.1 = page_end;
+                                                    }
+                                                    _ => skipped_hole_ranges
+                                                        .push((page_cva, page_end)),
+                                                }
+                                            }
+                                        } else {
+                                            any_skipped = true;
+                                            let span_end =
+                                                cva.saturating_add((step_pages as u64) * PAGE_SIZE);
+                                            match skipped_hole_ranges.last_mut() {
+                                                Some(last) if last.1 == cva => last.1 = span_end,
+                                                _ => skipped_hole_ranges.push((cva, span_end)),
+                                            }
                                         }
-                                        if let Some(slab_off) =
-                                            slab_idx.checked_mul(HOST_SLAB_BYTES)
-                                        {
-                                            if slab_off < backing_size {
-                                                let slab_len =
-                                                    (backing_size - slab_off).min(HOST_SLAB_BYTES);
-                                                let pa_s = slab_off as u64;
-                                                let pa_e = pa_s.saturating_add(slab_len as u64);
-                                                if skipped_pa_ranges.last() != Some(&(pa_s, pa_e)) {
-                                                    skipped_pa_ranges.push((pa_s, pa_e));
+                                        if any_skipped {
+                                            if let Some(slab_off) =
+                                                slab_idx.checked_mul(HOST_SLAB_BYTES)
+                                            {
+                                                if slab_off < backing_size {
+                                                    let slab_len = (backing_size - slab_off)
+                                                        .min(HOST_SLAB_BYTES);
+                                                    let pa_s = slab_off as u64;
+                                                    let pa_e = pa_s.saturating_add(slab_len as u64);
+                                                    if skipped_pa_ranges.last()
+                                                        != Some(&(pa_s, pa_e))
+                                                    {
+                                                        skipped_pa_ranges.push((pa_s, pa_e));
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                     CachedSlabState::Failed => {
-                                        let page_end = cva.saturating_add(PAGE_SIZE);
-                                        match failed_slab_gaps.last_mut() {
-                                            Some(last) if last.1 == cva => last.1 = page_end,
-                                            _ => failed_slab_gaps.push((cva, page_end)),
+                                        if sub_might_overlap {
+                                            for k in 0..step_pages {
+                                                if self.scratch_buf_mask[idx + k] != 0 {
+                                                    continue;
+                                                }
+                                                let page_cva =
+                                                    cva.wrapping_add((k as u64) * PAGE_SIZE);
+                                                let page_end = page_cva.saturating_add(PAGE_SIZE);
+                                                match failed_slab_gaps.last_mut() {
+                                                    Some(last) if last.1 == page_cva => {
+                                                        last.1 = page_end;
+                                                    }
+                                                    _ => {
+                                                        failed_slab_gaps.push((page_cva, page_end));
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            let span_end =
+                                                cva.saturating_add((step_pages as u64) * PAGE_SIZE);
+                                            match failed_slab_gaps.last_mut() {
+                                                Some(last) if last.1 == cva => last.1 = span_end,
+                                                _ => failed_slab_gaps.push((cva, span_end)),
+                                            }
                                         }
                                     }
                                 }
-                                p += 1;
+                                p += step_pages;
                             }
                         }
                     }
@@ -1739,15 +1974,11 @@ impl BdaPageTable {
                         );
                     }
                     let old_overlaps_overlay = old_min_pa < old_max_pa
-                        && table
-                            .overlaid
-                            .iter()
-                            .any(|ov| ov.start_pa < old_max_pa && ov.end_pa > old_min_pa);
+                        && overlaid_overlaps_range(&table.overlaid, old_min_pa, old_max_pa);
                     if old_overlaps_overlay {
-                        let l0_base_va = (l0 as u64) << 26;
-                        let win_start_va = l0_base_va + (l1_start as u64) * PAGE_SIZE;
-                        let win_end_va = l0_base_va + (l1_end as u64) * PAGE_SIZE;
                         let table_runs: &[(u64, u64, u64, u8)] = &table.runs;
+                        let table_pa_runs: &[(u64, u64, usize)] = &table.pa_runs;
+                        let table_pa_bloom = table.pa_bloom;
                         let is_dropped = |ov: &Overlay| {
                             let hits_old = old_subruns.iter().any(|&(_, opa, olen, _)| {
                                 opa != 0
@@ -1756,10 +1987,12 @@ impl BdaPageTable {
                                     && ov.end_pa > opa
                             });
                             hits_old
-                                && !run_outside_window_overlaps_pa(
+                                && !run_outside_windows_overlaps_pa(
                                     table_runs,
-                                    win_start_va,
-                                    win_end_va,
+                                    table_pa_runs,
+                                    table_pa_bloom,
+                                    l0,
+                                    active_windows,
                                     ov.start_pa,
                                     ov.end_pa,
                                 )
@@ -1808,12 +2041,17 @@ impl BdaPageTable {
                             );
                         }
                     }
-                    let sub_hides_slabs = table.host_entries[l1_start..l1_end]
-                        .iter()
-                        .zip(&self.scratch_l2[l1_start..l1_end])
-                        .any(|(&host, &entry)| host != 0 && host != entry);
+                    let mut sub_hides_slabs = false;
+                    for &(w_start, w_end) in active_windows {
+                        sub_hides_slabs |= table.host_entries[w_start..w_end]
+                            .iter()
+                            .zip(&self.scratch_l2[w_start..w_end])
+                            .any(|(&host, &entry)| host != 0 && host != entry);
+                    }
                     table.hides_slabs |= old_had_host_entries || sub_hides_slabs;
-                    upload_l2_diff_range(renderer, table, &self.scratch_l2, l1_start, l1_end);
+                    for &(w_start, w_end) in active_windows {
+                        upload_l2_diff_range(renderer, table, &self.scratch_l2, w_start, w_end);
+                    }
                     let has_unoverlaid = table.has_unoverlaid;
                     self.set_l0_unoverlaid(l0, has_unoverlaid);
                     if sub_has_unoverlaid {
@@ -1910,11 +2148,26 @@ impl BdaPageTable {
                                 p = next_p.max(p + 1);
                                 continue;
                             }
-                            let Some(dram_pa) = phys.translate_to_backing_pa(cva) else {
+                            let mut limit_cva = run_end_cva;
+                            if bl_idx < large_bl_slice.len() {
+                                limit_cva = limit_cva.min(large_bl_slice[bl_idx].0);
+                            }
+                            let avail_bytes = limit_cva.saturating_sub(cva).max(PAGE_SIZE);
+                            let (dram_pa, contig_bytes) = if let Some((pa, contig)) =
+                                phys.translate_contiguous_backing_run(cva, avail_bytes)
+                            {
+                                (pa, contig)
+                            } else if let Some(pa) = phys.translate_to_backing_pa(cva) {
+                                (pa, PAGE_SIZE)
+                            } else {
                                 p += 1;
                                 continue;
                             };
                             let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
+                            let in_slab = (dram_pa as usize) % HOST_SLAB_BYTES;
+                            let rem_in_slab = (HOST_SLAB_BYTES - in_slab) as u64;
+                            let step_bytes = contig_bytes.min(rem_in_slab).min(avail_bytes);
+                            let step_pages = ((step_bytes >> 12) as usize).max(1).min(pages - p);
                             let slab_state = if slab_idx == cached_slab.0
                                 && kind_raw == cached_slab.1
                             {
@@ -1988,45 +2241,110 @@ impl BdaPageTable {
                             };
                             match slab_state {
                                 CachedSlabState::Imported(slab_bda) => {
-                                    if slab_idx != slab_seen_last {
-                                        if !table.used_slabs.contains(&slab_idx) {
-                                            table.used_slabs.push(slab_idx);
+                                    let mut addr = slab_bda.wrapping_add(in_slab as u64);
+                                    if might_overlap {
+                                        let mut any_filled = false;
+                                        for k in 0..step_pages {
+                                            let cur_idx = idx + k;
+                                            if self.scratch_buf_mask[cur_idx] == 0 {
+                                                table.host_entries[cur_idx] = addr;
+                                                self.scratch_l2[cur_idx] = addr;
+                                                any_filled = true;
+                                            }
+                                            addr = addr.wrapping_add(PAGE_SIZE);
                                         }
-                                        slab_seen_last = slab_idx;
+                                        if any_filled && slab_idx != slab_seen_last {
+                                            if !table.used_slabs.contains(&slab_idx) {
+                                                table.used_slabs.push(slab_idx);
+                                            }
+                                            slab_seen_last = slab_idx;
+                                        }
+                                    } else {
+                                        if slab_idx != slab_seen_last {
+                                            if !table.used_slabs.contains(&slab_idx) {
+                                                table.used_slabs.push(slab_idx);
+                                            }
+                                            slab_seen_last = slab_idx;
+                                        }
+                                        for (h, s) in table.host_entries[idx..idx + step_pages]
+                                            .iter_mut()
+                                            .zip(&mut self.scratch_l2[idx..idx + step_pages])
+                                        {
+                                            *h = addr;
+                                            *s = addr;
+                                            addr = addr.wrapping_add(PAGE_SIZE);
+                                        }
                                     }
-                                    let in_slab = dram_pa - ((slab_idx * HOST_SLAB_BYTES) as u64);
-                                    let addr = slab_bda.wrapping_add(in_slab);
-                                    table.host_entries[idx] = addr;
-                                    self.scratch_l2[idx] = addr;
                                 }
                                 #[cfg(target_os = "linux")]
                                 CachedSlabState::SkippedAllHole => {
-                                    let page_end = cva.saturating_add(PAGE_SIZE);
-                                    match skipped_hole_ranges.last_mut() {
-                                        Some(last) if last.1 == cva => last.1 = page_end,
-                                        _ => skipped_hole_ranges.push((cva, page_end)),
+                                    let mut any_skipped = false;
+                                    if might_overlap {
+                                        for k in 0..step_pages {
+                                            if self.scratch_buf_mask[idx + k] != 0 {
+                                                continue;
+                                            }
+                                            any_skipped = true;
+                                            let page_cva = cva.wrapping_add((k as u64) * PAGE_SIZE);
+                                            let page_end = page_cva.saturating_add(PAGE_SIZE);
+                                            match skipped_hole_ranges.last_mut() {
+                                                Some(last) if last.1 == page_cva => {
+                                                    last.1 = page_end;
+                                                }
+                                                _ => skipped_hole_ranges.push((page_cva, page_end)),
+                                            }
+                                        }
+                                    } else {
+                                        any_skipped = true;
+                                        let span_end =
+                                            cva.saturating_add((step_pages as u64) * PAGE_SIZE);
+                                        match skipped_hole_ranges.last_mut() {
+                                            Some(last) if last.1 == cva => last.1 = span_end,
+                                            _ => skipped_hole_ranges.push((cva, span_end)),
+                                        }
                                     }
-                                    if let Some(slab_off) = slab_idx.checked_mul(HOST_SLAB_BYTES) {
-                                        if slab_off < backing_size {
-                                            let slab_len =
-                                                (backing_size - slab_off).min(HOST_SLAB_BYTES);
-                                            let pa_s = slab_off as u64;
-                                            let pa_e = pa_s.saturating_add(slab_len as u64);
-                                            if skipped_pa_ranges.last() != Some(&(pa_s, pa_e)) {
-                                                skipped_pa_ranges.push((pa_s, pa_e));
+                                    if any_skipped {
+                                        if let Some(slab_off) =
+                                            slab_idx.checked_mul(HOST_SLAB_BYTES)
+                                        {
+                                            if slab_off < backing_size {
+                                                let slab_len =
+                                                    (backing_size - slab_off).min(HOST_SLAB_BYTES);
+                                                let pa_s = slab_off as u64;
+                                                let pa_e = pa_s.saturating_add(slab_len as u64);
+                                                if skipped_pa_ranges.last() != Some(&(pa_s, pa_e)) {
+                                                    skipped_pa_ranges.push((pa_s, pa_e));
+                                                }
                                             }
                                         }
                                     }
                                 }
                                 CachedSlabState::Failed => {
-                                    let page_end = cva.saturating_add(PAGE_SIZE);
-                                    match failed_slab_gaps.last_mut() {
-                                        Some(last) if last.1 == cva => last.1 = page_end,
-                                        _ => failed_slab_gaps.push((cva, page_end)),
+                                    if might_overlap {
+                                        for k in 0..step_pages {
+                                            if self.scratch_buf_mask[idx + k] != 0 {
+                                                continue;
+                                            }
+                                            let page_cva = cva.wrapping_add((k as u64) * PAGE_SIZE);
+                                            let page_end = page_cva.saturating_add(PAGE_SIZE);
+                                            match failed_slab_gaps.last_mut() {
+                                                Some(last) if last.1 == page_cva => {
+                                                    last.1 = page_end;
+                                                }
+                                                _ => failed_slab_gaps.push((page_cva, page_end)),
+                                            }
+                                        }
+                                    } else {
+                                        let span_end =
+                                            cva.saturating_add((step_pages as u64) * PAGE_SIZE);
+                                        match failed_slab_gaps.last_mut() {
+                                            Some(last) if last.1 == cva => last.1 = span_end,
+                                            _ => failed_slab_gaps.push((cva, span_end)),
+                                        }
                                     }
                                 }
                             }
-                            p += 1;
+                            p += step_pages;
                         }
                     }
                 }
@@ -3224,36 +3542,35 @@ fn refresh_overlay_deltas<R: Renderer>(
         return (false, false);
     }
     let deltas = &deltas[first..last];
-    let deltas_min = deltas[0].0;
-    let deltas_max = deltas[deltas.len() - 1].1;
+    let deltas_bloom = pa_ranges_bloom(deltas);
+    if (table.pa_bloom & deltas_bloom) == 0 {
+        return (false, false);
+    }
 
-    let has_existing_overlay = table.overlaid.iter().any(|overlay| {
-        if overlay.end_pa <= deltas_min || overlay.start_pa >= deltas_max {
-            return false;
-        }
-        let next = deltas.partition_point(|&(_, end)| end <= overlay.start_pa);
-        deltas
-            .get(next)
-            .is_some_and(|&(start, _)| start < overlay.end_pa)
-    });
+    let has_existing_overlay = overlaid_overlaps_deltas(&table.overlaid, deltas);
 
     let mut touched = false;
     let mut skipped_clean = false;
     let mut dirty_spans: Vec<(usize, usize)> = Vec::new();
     let mut cur_dirty_start = usize::MAX;
     let mut cur_dirty_end = 0usize;
-    for &(gpu_va, cpu_va, size, kind) in &table.runs {
-        if size == 0 || cpu_va == 0 {
+    for &(delta_start, delta_end) in deltas {
+        if delta_start >= delta_end
+            || (table.pa_bloom & pa_range_bloom(delta_start, delta_end)) == 0
+        {
             continue;
         }
-        let run_end_pa = cpu_va.saturating_add(size);
-        if run_end_pa <= deltas_min || cpu_va >= deltas_max {
-            continue;
-        }
-        let from = deltas.partition_point(|&(_, end)| end <= cpu_va);
-        for &(delta_start, delta_end) in &deltas[from..] {
-            if delta_start >= run_end_pa {
+        let hi = table
+            .pa_runs
+            .partition_point(|&(start_pa, _, _)| start_pa < delta_end);
+        for &(_, prefix_max_end, run_idx) in table.pa_runs[..hi].iter().rev() {
+            if prefix_max_end <= delta_start {
                 break;
+            }
+            let (gpu_va, cpu_va, size, kind) = table.runs[run_idx];
+            let run_end_pa = cpu_va.saturating_add(size);
+            if run_end_pa <= delta_start {
+                continue;
             }
             // Runs and physical buffers are both page-aligned.
             let pa_start = delta_start.max(cpu_va);
@@ -3450,10 +3767,15 @@ fn upload_l2_diff<R: Renderer>(
     upload_l2_diff_range(renderer, table, scratch_l2, 0, L1_ENTRIES);
 }
 
+/// Maximum disjoint changed L1 windows handled incrementally per L0 slot.
+const MAX_INCREMENTAL_L0_WINDOWS: usize = 4;
+/// Maximum total changed L1 pages handled incrementally (`3/4` of L1).
+const MAX_INCREMENTAL_L0_PAGES: usize = (L1_ENTRIES * 3) / 4;
+
 /// Result of diffing an existing L0 table's old vs new sorted mapped runs.
 struct IncrementalL0Diff {
-    l1_start: usize,
-    l1_end: usize,
+    windows: [(usize, usize); MAX_INCREMENTAL_L0_WINDOWS],
+    window_count: usize,
     old_min_pa: u64,
     old_max_pa: u64,
     new_min_pa: u64,
@@ -3462,33 +3784,58 @@ struct IncrementalL0Diff {
     new_subruns: Vec<(u64, u64, u64, u8)>,
 }
 
-/// Returns `true` if any page of `runs` strictly outside `[win_start_va, win_end_va)`
-/// maps a physical address overlapping `[pa_start, pa_end)`.
-fn run_outside_window_overlaps_pa(
+/// Returns `true` if any page of `runs` strictly outside all `windows`
+/// (sorted, disjoint `[l1_start, l1_end)` windows in `l0`) maps a physical
+/// address overlapping `[pa_start, pa_end)`.
+fn run_outside_windows_overlaps_pa(
     runs: &[(u64, u64, u64, u8)],
-    win_start_va: u64,
-    win_end_va: u64,
+    pa_runs: &[(u64, u64, usize)],
+    pa_bloom: u64,
+    l0: usize,
+    windows: &[(usize, usize)],
     pa_start: u64,
     pa_end: u64,
 ) -> bool {
-    for &(va, pa, len, _) in runs {
-        if pa == 0 || len == 0 {
+    if (pa_bloom & pa_range_bloom(pa_start, pa_end)) == 0 {
+        return false;
+    }
+    let l0_base_va = (l0 as u64) << 26;
+    let hi = pa_runs.partition_point(|&(start_pa, _, _)| start_pa < pa_end);
+    for &(_, prefix_max_end, run_idx) in pa_runs[..hi].iter().rev() {
+        if prefix_max_end <= pa_start {
+            break;
+        }
+        let (va, pa, len, _) = runs[run_idx];
+        if pa == 0 || len == 0 || pa.saturating_add(len) <= pa_start {
             continue;
         }
         let run_end = va.saturating_add(len);
-        if va < win_start_va {
-            let left_len = run_end.min(win_start_va) - va;
-            let left_pa_end = pa.saturating_add(left_len);
-            if pa < pa_end && left_pa_end > pa_start {
-                return true;
+        let mut cur_va = va;
+        for &(w_start, w_end) in windows {
+            let win_start_va = l0_base_va + (w_start as u64) * PAGE_SIZE;
+            let win_end_va = l0_base_va + (w_end as u64) * PAGE_SIZE;
+            if win_end_va <= cur_va {
+                continue;
+            }
+            if win_start_va >= run_end {
+                break;
+            }
+            if cur_va < win_start_va {
+                let seg_len = win_start_va - cur_va;
+                let seg_pa = pa.wrapping_add(cur_va - va);
+                if seg_pa < pa_end && seg_pa.saturating_add(seg_len) > pa_start {
+                    return true;
+                }
+            }
+            cur_va = cur_va.max(win_end_va);
+            if cur_va >= run_end {
+                break;
             }
         }
-        if run_end > win_end_va {
-            let right_start = va.max(win_end_va);
-            let right_len = run_end - right_start;
-            let right_pa = pa.wrapping_add(right_start - va);
-            let right_pa_end = right_pa.saturating_add(right_len);
-            if right_pa < pa_end && right_pa_end > pa_start {
+        if cur_va < run_end {
+            let seg_len = run_end - cur_va;
+            let seg_pa = pa.wrapping_add(cur_va - va);
+            if seg_pa < pa_end && seg_pa.saturating_add(seg_len) > pa_start {
                 return true;
             }
         }
@@ -3504,49 +3851,54 @@ struct DirtyL0Plan {
     incremental: Option<IncrementalL0Diff>,
 }
 
-/// Clips `runs` to the L1 page window `[l1_start, l1_end)` inside slot `l0`,
-/// returning `(clipped_runs, min_pa, max_pa)`.
-fn clip_runs_to_l1_window(
+/// Clips `runs` to the union of sorted, disjoint L1 page `windows` inside
+/// slot `l0`, returning `(clipped_runs, min_pa, max_pa)` in ascending VA order.
+fn clip_runs_to_l1_windows(
     runs: &[(u64, u64, u64, u8)],
     l0: usize,
-    l1_start: usize,
-    l1_end: usize,
+    windows: &[(usize, usize)],
 ) -> (Vec<(u64, u64, u64, u8)>, u64, u64) {
     let l0_base_va = (l0 as u64) << 26;
-    let win_start = l0_base_va + (l1_start as u64) * PAGE_SIZE;
-    let win_end = l0_base_va + (l1_end as u64) * PAGE_SIZE;
     let mut out = Vec::new();
     let mut min_pa = u64::MAX;
     let mut max_pa = 0u64;
     for &(va, pa, len, kind) in runs {
         let run_end = va.saturating_add(len);
-        if run_end <= win_start || va >= win_end {
-            continue;
+        for &(w_start, w_end) in windows {
+            let win_start = l0_base_va + (w_start as u64) * PAGE_SIZE;
+            let win_end = l0_base_va + (w_end as u64) * PAGE_SIZE;
+            if run_end <= win_start {
+                break;
+            }
+            if va >= win_end {
+                continue;
+            }
+            let c_start = va.max(win_start);
+            let c_end = run_end.min(win_end);
+            let c_len = c_end.saturating_sub(c_start);
+            if c_len == 0 {
+                continue;
+            }
+            let c_pa = if pa == 0 {
+                0
+            } else {
+                let p = pa.wrapping_add(c_start - va);
+                min_pa = min_pa.min(p);
+                max_pa = max_pa.max(p.saturating_add(c_len));
+                p
+            };
+            out.push((c_start, c_pa, c_len, kind));
         }
-        let c_start = va.max(win_start);
-        let c_end = run_end.min(win_end);
-        let c_len = c_end.saturating_sub(c_start);
-        if c_len == 0 {
-            continue;
-        }
-        let c_pa = if pa == 0 {
-            0
-        } else {
-            let p = pa.wrapping_add(c_start - va);
-            min_pa = min_pa.min(p);
-            max_pa = max_pa.max(p.saturating_add(c_len));
-            p
-        };
-        out.push((c_start, c_pa, c_len, kind));
     }
     (out, min_pa, max_pa)
 }
 
-/// Computes a localized L1 page window `[l1_start, l1_end)` covering every page
-/// whose `(pa, kind)` mapping differs between `old_runs` and `new_runs`.
+/// Computes up to [`MAX_INCREMENTAL_L0_WINDOWS`] (`4`) sorted, disjoint L1
+/// page windows covering every page whose `(pa, kind)` mapping differs
+/// between `old_runs` and `new_runs`.
 ///
-/// Returns `None` to fall back to a full L0 rebuild if the changed span exceeds
-/// half the L2 table (`> 8,192` pages) or runs are not strictly ordered and
+/// Returns `None` to fall back to a full L0 rebuild if total changed pages
+/// exceed `3/4` of L1 (`12,288` pages) or runs are not strictly ordered and
 /// page-aligned within `l0`.
 fn diff_l0_runs(
     l0: usize,
@@ -3597,49 +3949,112 @@ fn diff_l0_runs(
     if !valid_slice(old_mid) || !valid_slice(new_mid) {
         return None;
     }
-    let va_start = match (old_mid.first(), new_mid.first()) {
-        (Some(&(ova, opa, olen, ok)), Some(&(nva, npa, nlen, nk))) => {
-            if ova == nva && opa == npa && ok == nk {
-                ova + olen.min(nlen)
-            } else {
-                ova.min(nva)
-            }
-        }
+    let mut raw_windows: Vec<(usize, usize)> = Vec::new();
+    let mut oi = 0usize;
+    let mut ni = 0usize;
+    let mut va = match (old_mid.first(), new_mid.first()) {
+        (Some(&(ova, ..)), Some(&(nva, ..))) => ova.min(nva),
         (Some(&(ova, ..)), None) => ova,
         (None, Some(&(nva, ..))) => nva,
         (None, None) => return None,
     };
-    let va_end = match (old_mid.last(), new_mid.last()) {
-        (Some(&(ova, opa, olen, ok)), Some(&(nva, npa, nlen, nk))) => {
-            let oend = ova + olen;
-            let nend = nva + nlen;
-            let same_tail_pa = (opa == 0 && npa == 0)
-                || (opa != 0 && npa != 0 && opa.wrapping_add(olen) == npa.wrapping_add(nlen));
-            if oend == nend && ok == nk && same_tail_pa {
-                oend - olen.min(nlen)
+    while oi < old_mid.len() || ni < new_mid.len() {
+        while oi < old_mid.len() && old_mid[oi].0 + old_mid[oi].2 <= va {
+            oi += 1;
+        }
+        while ni < new_mid.len() && new_mid[ni].0 + new_mid[ni].2 <= va {
+            ni += 1;
+        }
+        if oi >= old_mid.len() && ni >= new_mid.len() {
+            break;
+        }
+        let o_covers = oi < old_mid.len() && old_mid[oi].0 <= va;
+        let n_covers = ni < new_mid.len() && new_mid[ni].0 <= va;
+        if !o_covers && !n_covers {
+            va = match (old_mid.get(oi), new_mid.get(ni)) {
+                (Some(&(ova, ..)), Some(&(nva, ..))) => ova.min(nva),
+                (Some(&(ova, ..)), None) => ova,
+                (None, Some(&(nva, ..))) => nva,
+                (None, None) => break,
+            };
+            continue;
+        }
+        let (o_state, o_limit) = if o_covers {
+            let (ova, opa, olen, ok) = old_mid[oi];
+            let cur_pa = if opa == 0 {
+                0
             } else {
-                oend.max(nend)
+                opa.wrapping_add(va - ova)
+            };
+            (Some((cur_pa, ok)), ova + olen)
+        } else {
+            (None, old_mid.get(oi).map_or(l0_end_va, |&(ova, ..)| ova))
+        };
+        let (n_state, n_limit) = if n_covers {
+            let (nva, npa, nlen, nk) = new_mid[ni];
+            let cur_pa = if npa == 0 {
+                0
+            } else {
+                npa.wrapping_add(va - nva)
+            };
+            (Some((cur_pa, nk)), nva + nlen)
+        } else {
+            (None, new_mid.get(ni).map_or(l0_end_va, |&(nva, ..)| nva))
+        };
+        let step_end = o_limit.min(n_limit);
+        if step_end <= va {
+            return None;
+        }
+        if o_state != n_state {
+            let w_start = ((va - l0_base_va) >> 12) as usize;
+            let w_end = ((step_end - l0_base_va) >> 12) as usize;
+            if w_end > L1_ENTRIES || w_start >= w_end {
+                return None;
+            }
+            if let Some(last) = raw_windows.last_mut() {
+                if w_start <= last.1 {
+                    last.1 = last.1.max(w_end);
+                } else {
+                    raw_windows.push((w_start, w_end));
+                }
+            } else {
+                raw_windows.push((w_start, w_end));
             }
         }
-        (Some(&(ova, _, olen, _)), None) => ova + olen,
-        (None, Some(&(nva, _, nlen, _))) => nva + nlen,
-        (None, None) => return None,
-    };
-    if va_start < l0_base_va || va_end > l0_end_va || va_start >= va_end {
+        va = step_end;
+    }
+    if raw_windows.is_empty() {
         return None;
     }
-    let l1_start = ((va_start - l0_base_va) >> 12) as usize;
-    let l1_end = ((va_end - l0_base_va) >> 12) as usize;
-    if l1_end > L1_ENTRIES || l1_end - l1_start > L1_ENTRIES / 2 {
+    // Fold closest gaps down to at most `MAX_INCREMENTAL_L0_WINDOWS` (4)
+    // windows, then verify total covered pages <= `3/4` of L1.
+    while raw_windows.len() > MAX_INCREMENTAL_L0_WINDOWS {
+        let mut best_i = 0usize;
+        let mut best_gap = usize::MAX;
+        for i in 0..raw_windows.len() - 1 {
+            let gap = raw_windows[i + 1].0.saturating_sub(raw_windows[i].1);
+            if gap < best_gap {
+                best_gap = gap;
+                best_i = i;
+            }
+        }
+        raw_windows[best_i].1 = raw_windows[best_i + 1].1;
+        raw_windows.remove(best_i + 1);
+    }
+    let total_pages: usize = raw_windows.iter().map(|&(s, e)| e - s).sum();
+    if total_pages == 0 || total_pages > MAX_INCREMENTAL_L0_PAGES {
         return None;
     }
+    let mut windows = [(0usize, 0usize); MAX_INCREMENTAL_L0_WINDOWS];
+    let window_count = raw_windows.len();
+    windows[..window_count].copy_from_slice(&raw_windows);
     let (old_subruns, old_min_pa, old_max_pa) =
-        clip_runs_to_l1_window(old_mid, l0, l1_start, l1_end);
+        clip_runs_to_l1_windows(old_mid, l0, &windows[..window_count]);
     let (new_subruns, new_min_pa, new_max_pa) =
-        clip_runs_to_l1_window(new_mid, l0, l1_start, l1_end);
+        clip_runs_to_l1_windows(new_mid, l0, &windows[..window_count]);
     Some(IncrementalL0Diff {
-        l1_start,
-        l1_end,
+        windows,
+        window_count,
         old_min_pa,
         old_max_pa,
         new_min_pa,
@@ -3927,39 +4342,59 @@ fn collect_missing_host_slabs(
                     p = next_p;
                     continue;
                 }
-                if let Some(dram_pa) = phys.translate_to_backing_pa(cva) {
-                    let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
-                    if slab_idx != last_slab {
-                        last_slab = slab_idx;
-                        if !host_slabs.contains_slab(slab_idx)
-                            && slab_idx
-                                .checked_mul(HOST_SLAB_BYTES)
-                                .is_some_and(|off| off < backing_size)
+                let mut limit_cva = run_end_cva;
+                if overlay_pos < overlaid_pa.len() {
+                    limit_cva = limit_cva.min(overlaid_pa[overlay_pos].0);
+                }
+                if bl_idx < large_bl_slice.len() {
+                    limit_cva = limit_cva.min(large_bl_slice[bl_idx].0);
+                }
+                let avail_bytes = limit_cva.saturating_sub(cva).max(PAGE_SIZE);
+                let (dram_pa, contig_bytes) = if let Some((pa, contig)) =
+                    phys.translate_contiguous_backing_run(cva, avail_bytes)
+                {
+                    (pa, contig)
+                } else if let Some(pa) = phys.translate_to_backing_pa(cva) {
+                    (pa, PAGE_SIZE)
+                } else {
+                    p += 1;
+                    continue;
+                };
+                let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
+                let in_slab = (dram_pa as usize) % HOST_SLAB_BYTES;
+                let rem_in_slab = (HOST_SLAB_BYTES - in_slab) as u64;
+                let step_bytes = contig_bytes.min(rem_in_slab).min(avail_bytes);
+                let step_pages = ((step_bytes >> 12) as usize).max(1).min(pages - p);
+                if slab_idx != last_slab {
+                    last_slab = slab_idx;
+                    if !host_slabs.contains_slab(slab_idx)
+                        && slab_idx
+                            .checked_mul(HOST_SLAB_BYTES)
+                            .is_some_and(|off| off < backing_size)
+                    {
+                        #[cfg(target_os = "linux")]
                         {
-                            #[cfg(target_os = "linux")]
-                            {
-                                if let Some(cands) = cold_candidates.as_deref_mut() {
-                                    cands.insert(slab_idx);
-                                }
-                                if should_skip_linux_all_hole_slab(
-                                    phys,
-                                    backing_size,
-                                    slab_idx,
-                                    kind_raw,
-                                    avail_mem_bytes,
-                                ) {
-                                    if let Some(skipped) = cold_skipped.as_deref_mut() {
-                                        skipped.insert(slab_idx);
-                                    }
-                                    p += 1;
-                                    continue;
-                                }
+                            if let Some(cands) = cold_candidates.as_deref_mut() {
+                                cands.insert(slab_idx);
                             }
-                            missing.push(slab_idx);
+                            if should_skip_linux_all_hole_slab(
+                                phys,
+                                backing_size,
+                                slab_idx,
+                                kind_raw,
+                                avail_mem_bytes,
+                            ) {
+                                if let Some(skipped) = cold_skipped.as_deref_mut() {
+                                    skipped.insert(slab_idx);
+                                }
+                                p += step_pages;
+                                continue;
+                            }
                         }
+                        missing.push(slab_idx);
                     }
                 }
-                p += 1;
+                p += step_pages;
             }
         }
     }
@@ -4092,9 +4527,18 @@ fn ensure_host_slabs_parallel_in<R: Renderer>(
     if slab_indices.is_empty() || (*checked && !*supported) {
         return;
     }
+    #[cfg(windows)]
+    let max_workers =
+        if renderer.get_capabilities().maximum_gpu_memory > PARALLEL_SLAB_IMPORT_HIGH_VRAM_BYTES {
+            PARALLEL_SLAB_IMPORT_MAX_WORKERS_HIGH_VRAM
+        } else {
+            PARALLEL_SLAB_IMPORT_MAX_WORKERS
+        };
+    #[cfg(not(windows))]
+    let max_workers = PARALLEL_SLAB_IMPORT_MAX_WORKERS;
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(PARALLEL_SLAB_IMPORT_MAX_WORKERS)
+        .min(max_workers)
         .min(slab_indices.len());
     if workers <= 1 || slab_indices.len() < PARALLEL_SLAB_IMPORT_MIN {
         for &slab_idx in slab_indices {
@@ -5492,6 +5936,7 @@ pub(crate) mod tests {
                 min_pa,
                 max_pa,
                 prefix_max_pa: max_pa,
+                pa_bloom: pa_range_bloom(min_pa, max_pa),
                 l0,
             })
             .collect();
@@ -6689,7 +7134,55 @@ pub(crate) mod tests {
         );
         assert!(buf_untouched.is_bda_exposed());
         assert_eq!(table.l2_tables[&l0].overlaid.len(), 2);
+        assert!(
+            table.l2_tables[&l0]
+                .overlaid
+                .is_sorted_by_key(|ov| ov.start_pa)
+        );
 
         table.dispose(&renderer);
+    }
+
+    #[test]
+    fn diff_l0_runs_supports_up_to_four_disjoint_windows_and_three_quarters_cap() {
+        let l0 = 2usize;
+        let base = (l0 as u64) << 26;
+        let kind = AMPERE_GENERIC_KIND;
+        let old_runs = vec![
+            (base, 0x1000_0000, 100 * PAGE_SIZE, kind),
+            (base + 2000 * PAGE_SIZE, 0x2000_0000, 100 * PAGE_SIZE, kind),
+            (base + 6000 * PAGE_SIZE, 0x3000_0000, 100 * PAGE_SIZE, kind),
+            (base + 12000 * PAGE_SIZE, 0x4000_0000, 100 * PAGE_SIZE, kind),
+        ];
+        let new_runs = vec![
+            (base, 0x1000_0000, 50 * PAGE_SIZE, kind),
+            (base + 50 * PAGE_SIZE, 0x1500_0000, 50 * PAGE_SIZE, kind),
+            (base + 2000 * PAGE_SIZE, 0x2000_0000, 80 * PAGE_SIZE, kind),
+            (base + 6000 * PAGE_SIZE, 0x3000_0000, 100 * PAGE_SIZE, kind),
+            (base + 6100 * PAGE_SIZE, 0x3500_0000, 10 * PAGE_SIZE, kind),
+            (base + 12000 * PAGE_SIZE, 0x4500_0000, 100 * PAGE_SIZE, kind),
+        ];
+        let diff = diff_l0_runs(l0, &old_runs, &new_runs).expect("4 disjoint windows");
+        assert_eq!(diff.window_count, 4);
+        assert_eq!(
+            &diff.windows[..diff.window_count],
+            &[(50, 100), (2080, 2100), (6100, 6110), (12000, 12100)]
+        );
+
+        // Up to 3/4 of L1 (12,288 pages) succeeds; > 3/4 falls back to None.
+        let at_cap = vec![(
+            base,
+            0x5000_0000,
+            (MAX_INCREMENTAL_L0_PAGES as u64) * PAGE_SIZE,
+            kind,
+        )];
+        assert!(diff_l0_runs(l0, &[], &at_cap).is_some());
+        let over_cap = vec![(
+            base,
+            0x5000_0000,
+            ((MAX_INCREMENTAL_L0_PAGES + 1) as u64) * PAGE_SIZE,
+            kind,
+        )];
+        assert!(diff_l0_runs(l0, &[], &over_cap).is_none());
     }
 }

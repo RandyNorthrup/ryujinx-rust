@@ -357,7 +357,7 @@ impl NonemptyStages {
 /// [`CachedShaderProgram`] so shader switches skip unchanged stages in one
 /// `u64` compare and apply changed stages from pre-resolved `(BufferDescriptor, u64)`
 /// slices without calling `host_program.ubo_used_sizes()` on every switch.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PrecomputedGpBufBindings {
     /// Bitmasks of graphics stages with non-empty storage/uniform bindings.
     pub nonempty: NonemptyStages,
@@ -373,15 +373,44 @@ pub struct PrecomputedGpBufBindings {
     pub storage_active_slot_mask: [u32; crate::constants::SHADER_STAGES],
     /// Per-stage active uniform buffer slot mask.
     pub uniform_active_slot_mask: [u32; crate::constants::SHADER_STAGES],
+    /// Precomputed per-stage reverse map `slot_idx -> binding_idx` (`u8::MAX` if unused)
+    /// for storage buffer bindings, skipping `rebuild_slot_to_binding()` on switches.
+    pub storage_slot_to_binding: [[u8; 32]; crate::constants::SHADER_STAGES],
+    /// Precomputed per-stage `has_aliased_slots` flag for storage buffer bindings.
+    pub storage_has_aliased_slots: [bool; crate::constants::SHADER_STAGES],
+    /// Precomputed per-stage reverse map `slot_idx -> binding_idx` (`u8::MAX` if unused)
+    /// for uniform buffer bindings, skipping `rebuild_slot_to_binding()` on switches.
+    pub uniform_slot_to_binding: [[u8; 32]; crate::constants::SHADER_STAGES],
+    /// Precomputed per-stage `has_aliased_slots` flag for uniform buffer bindings.
+    pub uniform_has_aliased_slots: [bool; crate::constants::SHADER_STAGES],
     /// Pre-resolved `(BufferDescriptor, sync_limit)` slices per graphics stage.
     pub resolved_uniforms: [Box<[(BufferDescriptor, u64)]>; crate::constants::SHADER_STAGES],
     /// Whether `resolved_uniforms` was built with `ubo_used_sizes = None`.
     pub uses_no_sizes: bool,
 }
 
+impl Default for PrecomputedGpBufBindings {
+    fn default() -> Self {
+        Self {
+            nonempty: NonemptyStages::default(),
+            layout_hash: (0, 0),
+            storage_stage_hashes: [0; crate::constants::SHADER_STAGES],
+            uniform_stage_hashes: [0; crate::constants::SHADER_STAGES],
+            storage_active_slot_mask: [0; crate::constants::SHADER_STAGES],
+            uniform_active_slot_mask: [0; crate::constants::SHADER_STAGES],
+            storage_slot_to_binding: [[u8::MAX; 32]; crate::constants::SHADER_STAGES],
+            storage_has_aliased_slots: [false; crate::constants::SHADER_STAGES],
+            uniform_slot_to_binding: [[u8::MAX; 32]; crate::constants::SHADER_STAGES],
+            uniform_has_aliased_slots: [false; crate::constants::SHADER_STAGES],
+            resolved_uniforms: Default::default(),
+            uses_no_sizes: false,
+        }
+    }
+}
+
 impl PrecomputedGpBufBindings {
-    /// Precomputes stage hashes, active slot masks, and resolved uniform limits
-    /// once at program construction.
+    /// Precomputes stage hashes, active slot masks, slot-to-binding reverse maps,
+    /// and resolved uniform limits once at program construction.
     #[must_use]
     pub fn from_bindings(bindings: &CachedShaderBindings, ubo_used_sizes: Option<&[u32]>) -> Self {
         let nonempty = NonemptyStages::of(bindings);
@@ -389,6 +418,10 @@ impl PrecomputedGpBufBindings {
         let mut uniform_stage_hashes = [0u64; crate::constants::SHADER_STAGES];
         let mut storage_active_slot_mask = [0u32; crate::constants::SHADER_STAGES];
         let mut uniform_active_slot_mask = [0u32; crate::constants::SHADER_STAGES];
+        let mut storage_slot_to_binding = [[u8::MAX; 32]; crate::constants::SHADER_STAGES];
+        let mut storage_has_aliased_slots = [false; crate::constants::SHADER_STAGES];
+        let mut uniform_slot_to_binding = [[u8::MAX; 32]; crate::constants::SHADER_STAGES];
+        let mut uniform_has_aliased_slots = [false; crate::constants::SHADER_STAGES];
         let mut resolved_uniforms: [Box<[(BufferDescriptor, u64)]>;
             crate::constants::SHADER_STAGES] = Default::default();
         let mut whole = (0x243F_6A88_85A3_08D3u64, 0x1319_8A2E_0370_7344u64);
@@ -398,12 +431,21 @@ impl PrecomputedGpBufBindings {
             if !sb.is_empty() {
                 let mut sh = mix_hash64(0x9E37_79B9_7F4A_7C15u64, sb.len() as u64);
                 let mut mask = 0u32;
-                for desc in sb {
+                let s_map = &mut storage_slot_to_binding[stage];
+                let mut s_aliased = false;
+                for (i, desc) in sb.iter().enumerate() {
                     let slot_idx = usize::from(desc.slot);
                     if slot_idx < 32 {
                         mask |= 1u32 << slot_idx;
                     } else {
                         mask = u32::MAX;
+                    }
+                    if !s_aliased {
+                        if slot_idx >= 32 || i >= 254 || s_map[slot_idx] != u8::MAX {
+                            s_aliased = true;
+                        } else {
+                            s_map[slot_idx] = i as u8;
+                        }
                     }
                     sh = mix_hash64(
                         sh,
@@ -415,6 +457,7 @@ impl PrecomputedGpBufBindings {
                 }
                 storage_stage_hashes[stage] = sh;
                 storage_active_slot_mask[stage] = mask;
+                storage_has_aliased_slots[stage] = s_aliased;
             }
             mix_hash128(&mut whole, ((stage as u64) << 56) | (sb.len() as u64));
             mix_hash128(&mut whole, storage_stage_hashes[stage]);
@@ -423,13 +466,22 @@ impl PrecomputedGpBufBindings {
             if !cb.is_empty() {
                 let mut uh = mix_hash64(0xBF58_476D_1CE4_E5B9u64, cb.len() as u64);
                 let mut mask = 0u32;
+                let u_map = &mut uniform_slot_to_binding[stage];
+                let mut u_aliased = false;
                 let mut resolved = Vec::with_capacity(cb.len());
-                for &desc in cb {
+                for (i, &desc) in cb.iter().enumerate() {
                     let slot_idx = usize::from(desc.slot);
                     if slot_idx < 32 {
                         mask |= 1u32 << slot_idx;
                     } else {
                         mask = u32::MAX;
+                    }
+                    if !u_aliased {
+                        if slot_idx >= 32 || i >= 254 || u_map[slot_idx] != u8::MAX {
+                            u_aliased = true;
+                        } else {
+                            u_map[slot_idx] = i as u8;
+                        }
                     }
                     let limit = ubo_used_sizes
                         .and_then(|sizes| {
@@ -452,6 +504,7 @@ impl PrecomputedGpBufBindings {
                 }
                 uniform_stage_hashes[stage] = uh;
                 uniform_active_slot_mask[stage] = mask;
+                uniform_has_aliased_slots[stage] = u_aliased;
                 resolved_uniforms[stage] = resolved.into_boxed_slice();
             }
             mix_hash128(
@@ -469,6 +522,10 @@ impl PrecomputedGpBufBindings {
             uniform_stage_hashes,
             storage_active_slot_mask,
             uniform_active_slot_mask,
+            storage_slot_to_binding,
+            storage_has_aliased_slots,
+            uniform_slot_to_binding,
+            uniform_has_aliased_slots,
             resolved_uniforms,
             uses_no_sizes: ubo_used_sizes.is_none(),
         }

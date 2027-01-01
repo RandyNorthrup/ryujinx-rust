@@ -708,10 +708,10 @@ pub struct StateUpdaterDeps<'a, R: Renderer + 'static> {
 
 /// Associativity of [`StateUpdater::rt_color_cache`] and [`StateUpdater::rt_ds_cache`].
 const RT_LOOKUP_WAYS: usize = 4;
-/// Number of 4-way sets in the per-channel color render-target lookup cache (`256 x 4 = 1024`).
-const RT_COLOR_CACHE_SETS: usize = 256;
-/// Number of 4-way sets in the per-channel depth-stencil lookup cache (`256 x 4 = 1024`).
-const RT_DS_CACHE_SETS: usize = 256;
+/// Number of 4-way sets in the per-channel color render-target lookup cache (`512 x 4 = 2048`).
+const RT_COLOR_CACHE_SETS: usize = 512;
+/// Number of 4-way sets in the per-channel depth-stencil lookup cache (`512 x 4 = 2048`).
+const RT_DS_CACHE_SETS: usize = 512;
 
 /// Heap-allocates a fixed-size boxed array initialized to `None` without
 /// staging a large array on the stack.
@@ -863,9 +863,9 @@ fn is_rt_mapping_unchanged<R: Renderer + 'static>(
 
 /// Number of sets in the render-target pass cache.
 const RT_PASS_CACHE_SETS: usize = 128;
-/// Associativity of [`RtPassCache`]. The tags of a set take up one cache line.
-const RT_PASS_CACHE_WAYS: usize = 16;
-/// Number of render target setups remembered by [`StateUpdater`] (`128 × 16 = 2048`).
+/// Associativity of [`RtPassCache`]. The tags of a set take up two cache lines.
+const RT_PASS_CACHE_WAYS: usize = 32;
+/// Number of render target setups remembered by [`StateUpdater`] (`128 × 32 = 4096`).
 ///
 /// Games go through more of them than those of a single frame: `s2_mkw` updates a few
 /// of its hundreds of light probes and shadow map layers per frame, in turns. Whatever
@@ -1301,7 +1301,7 @@ impl<R: Renderer + 'static> RtPass<R> {
 #[repr(C, align(64))]
 struct RtPassTags([u32; RT_PASS_CACHE_WAYS]);
 
-const _: () = assert!(size_of::<RtPassTags>() == 64, "a single cache line");
+const _: () = assert!(size_of::<RtPassTags>() == 128, "two cache lines");
 
 impl RtPassTags {
     const EMPTY: Self = Self([0; RT_PASS_CACHE_WAYS]);
@@ -1462,9 +1462,9 @@ fn compute_pass_expected_scale<R: Renderer + 'static>(
     }
 }
 
-/// Number of sets in [`StateUpdater::shader_mru`] (`16 * 2 = 32` entries,
+/// Number of sets in [`StateUpdater::shader_mru`] (`128 * 2 = 256` entries,
 /// heap-boxed, 0 B on stack).
-const SHADER_MRU_SETS: usize = 16;
+const SHADER_MRU_SETS: usize = 128;
 
 /// Associativity (ways per set) of [`StateUpdater::shader_mru`].
 const SHADER_MRU_WAYS: usize = 2;
@@ -1478,14 +1478,14 @@ const POOL_STATES_CAPACITY: usize = 16;
 #[inline]
 #[allow(clippy::cast_lossless)]
 const fn shader_mru_set(vs_va: u64, fs_va: u64, spec_gen: u64, mesh_control: u32) -> usize {
-    const { assert!(SHADER_MRU_SETS == 16) };
+    const { assert!(SHADER_MRU_SETS == 128) };
     let mut h = (vs_va >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (fs_va >> 6).wrapping_mul(0xBF58_476D_1CE4_E5B9)
         ^ spec_gen.wrapping_mul(0x94D0_49BB_1331_11EB)
         ^ (mesh_control as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    (h >> 60) as usize
+    (h >> 57) as usize
 }
 
 /// One entry in [`StateUpdater`]'s 32-entry (`16 x 2`) 2-way shader-switch cache.
@@ -1836,9 +1836,11 @@ const VS_FS_DIRECT_SETS: usize = 512;
 /// Associativity of [`ProgramLookupCache::vs_fs_direct_tags`].
 const VS_FS_DIRECT_WAYS: usize = 4;
 
-/// Number of lazily-allocated direct-mapped fast-cache entries for Ampere
-/// Task+Mesh pipelines.
-const MESH_DIRECT_LEN: usize = 256;
+/// Number of lazily-allocated 4-way associative fast-cache sets for Ampere
+/// Task+Mesh pipelines (`64 x 4 = 256` entries).
+const MESH_DIRECT_SETS: usize = 64;
+/// Associativity of [`ProgramLookupCache::mesh_direct`].
+const MESH_DIRECT_WAYS: usize = 4;
 
 /// Number of 4-way associative sets kept for VA-only (generation-independent)
 /// VS+FS lookup fallback (`512 * 4 = 2048` entries), avoiding `ShaderCache`
@@ -2023,9 +2025,9 @@ struct ProgramLookupCache {
     vs_fs_by_va_progs:
         Box<[[Option<(Arc<CachedShaderProgram>, u8)>; VS_FS_BY_VA_WAYS]; VS_FS_BY_VA_SETS]>,
     programs: ProgramSets<ShaderAddresses>,
-    /// Lazily allocated 256-entry direct-mapped fast cache for Ampere Task+Mesh
+    /// Lazily allocated 64-set 4-way (`256`-entry) fast cache for Ampere Task+Mesh
     /// pipelines so Switch 1 titles incur zero allocation overhead.
-    mesh_direct: Option<Box<[MeshDirectEntry; MESH_DIRECT_LEN]>>,
+    mesh_direct: Option<Box<[[MeshDirectEntry; MESH_DIRECT_WAYS]; MESH_DIRECT_SETS]>>,
     /// Lazily allocated 256-set 4-way VA-only fallback for Ampere Task+Mesh
     /// pipelines so Switch 1 titles incur zero allocation overhead.
     mesh_by_va: Option<Box<[[MeshVaEntry; MESH_BY_VA_WAYS]; MESH_BY_VA_SETS]>>,
@@ -2101,7 +2103,11 @@ impl ProgramLookupCache {
         }
         self.programs.clear();
         if let Some(mesh_direct) = &mut self.mesh_direct {
-            mesh_direct.fill(None);
+            for ways in &mut **mesh_direct {
+                for slot in ways {
+                    *slot = None;
+                }
+            }
         }
         if let Some(mesh_programs) = &mut self.mesh_programs {
             mesh_programs.clear();
@@ -2230,13 +2236,44 @@ impl ProgramLookupCache {
     }
 
     #[inline]
-    const fn mesh_direct_slot(key: &crate::shader::AmpereMeshKey, generation: u64) -> usize {
-        const { assert!(MESH_DIRECT_LEN == 256) };
+    const fn mesh_direct_set(key: &crate::shader::AmpereMeshKey, generation: u64) -> usize {
+        const { assert!(MESH_DIRECT_SETS == 64) };
         let h = (key.mesh_va >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (key.frag_va >> 6).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ (key.task_va >> 6).wrapping_mul(0x94D0_49BB_1331_11EB)
             ^ generation.wrapping_mul(0xD6E8_FEB8_6659_FD93);
-        (h >> 56) as usize
+        (h >> 58) as usize
+    }
+
+    #[inline]
+    fn store_mesh_direct(
+        mesh_direct: &mut Option<Box<[[MeshDirectEntry; MESH_DIRECT_WAYS]; MESH_DIRECT_SETS]>>,
+        key: &crate::shader::AmpereMeshKey,
+        generation: u64,
+        program: &Arc<CachedShaderProgram>,
+        ubo_spec_stages: u8,
+    ) {
+        let set = Self::mesh_direct_set(key, generation);
+        let table = mesh_direct
+            .get_or_insert_with(|| boxed_array_with(|| [const { None }; MESH_DIRECT_WAYS]));
+        let ways = &mut table[set];
+        if let Some(way) = (0..MESH_DIRECT_WAYS).find(|&w| {
+            ways[w]
+                .as_ref()
+                .is_some_and(|(known_key, known_gen, existing, existing_ubo)| {
+                    *known_gen == generation
+                        && known_key == key
+                        && Arc::ptr_eq(existing, program)
+                        && *existing_ubo == ubo_spec_stages
+                })
+        }) {
+            if way != 0 {
+                ways[..=way].rotate_right(1);
+            }
+            return;
+        }
+        ways.rotate_right(1);
+        ways[0] = Some((*key, generation, Arc::clone(program), ubo_spec_stages));
     }
 
     #[inline]
@@ -2413,9 +2450,7 @@ impl ProgramLookupCache {
             ways[..=w].rotate_right(1);
         }
         let (_, prog, ubo_spec) = ways[0].as_ref()?;
-        let slot = Self::mesh_direct_slot(key, generation);
-        self.mesh_direct.get_or_insert_with(boxed_none_array)[slot] =
-            Some((*key, generation, Arc::clone(prog), *ubo_spec));
+        Self::store_mesh_direct(&mut self.mesh_direct, key, generation, prog, *ubo_spec);
         Some((prog, *ubo_spec))
     }
 
@@ -2618,26 +2653,32 @@ impl ProgramLookupCache {
         generation: u64,
         buffer_manager: &BufferManager,
     ) -> Option<(&Arc<CachedShaderProgram>, u8, bool)> {
-        let slot = Self::mesh_direct_slot(key, generation);
+        let set = Self::mesh_direct_set(key, generation);
         let mesh_direct = self.mesh_direct.as_mut()?;
-        let hit =
-            mesh_direct[slot]
+        let ways = &mut mesh_direct[set];
+        if let Some(way) = (0..MESH_DIRECT_WAYS).find(|&w| {
+            ways[w]
                 .as_ref()
                 .is_some_and(|(known_key, known_gen, prog, ubo_spec)| {
                     *known_gen == generation
                         && known_key == key
                         && (*ubo_spec == 0 || ubo_masks_match(prog, *ubo_spec, buffer_manager))
-                });
-        if !hit {
-            let hash = ShaderCache::<R>::fast_hash(&(*key, generation));
-            let (prog, ubo_spec) = self
-                .mesh_programs
-                .as_mut()?
-                .find_matching(hash, key, generation, buffer_manager)
-                .map(|(p, u)| (Arc::clone(p), u))?;
-            mesh_direct[slot] = Some((*key, generation, prog, ubo_spec));
+                })
+        }) {
+            if way != 0 {
+                ways[..=way].rotate_right(1);
+            }
+            return ways[0].as_ref().map(|(_, _, p, u)| (p, *u, true));
         }
-        mesh_direct[slot].as_ref().map(|(_, _, p, u)| (p, *u, hit))
+        let hash = ShaderCache::<R>::fast_hash(&(*key, generation));
+        let (prog, ubo_spec) = self
+            .mesh_programs
+            .as_mut()?
+            .find_matching(hash, key, generation, buffer_manager)
+            .map(|(p, u)| (Arc::clone(p), u))?;
+        ways.rotate_right(1);
+        ways[0] = Some((*key, generation, prog, ubo_spec));
+        ways[0].as_ref().map(|(_, _, p, u)| (p, *u, false))
     }
 
     fn insert_mesh<R: Renderer + 'static>(
@@ -2647,9 +2688,13 @@ impl ProgramLookupCache {
         program: &Arc<CachedShaderProgram>,
     ) -> u8 {
         let ubo_spec_stages = extract_ubo_spec_stages(&program.specialization_state);
-        let slot = Self::mesh_direct_slot(key, generation);
-        self.mesh_direct.get_or_insert_with(boxed_none_array)[slot] =
-            Some((*key, generation, Arc::clone(program), ubo_spec_stages));
+        Self::store_mesh_direct(
+            &mut self.mesh_direct,
+            key,
+            generation,
+            program,
+            ubo_spec_stages,
+        );
         self.store_mesh_by_va(key, program, ubo_spec_stages);
         let hash = ShaderCache::<R>::fast_hash(&(*key, generation));
         self.mesh_programs
@@ -3223,10 +3268,15 @@ pub struct StateUpdater<R: Renderer + 'static> {
     prev_rt_count: usize,
     /// The most recent graphics programs.
     program_cache: ProgramLookupCache,
-    /// 32-entry (`16 x 2`) 2-way shader-switch cache holding recently displaced
+    /// 256-entry (`128 x 2`) 2-way shader-switch cache holding recently displaced
     /// programs directly on `StateUpdater` (heap-boxed, O(1) indexed lookup,
     /// zero `Arc::clone`/`Arc::drop` on alternating shader passes).
     shader_mru: Box<[[Option<ShaderMruEntry>; SHADER_MRU_WAYS]; SHADER_MRU_SETS]>,
+    /// Monotonic counter bumped whenever `update_texture_pool_state` changes
+    /// `spec.pool_state()`, guarding `program_cache.pool_state_index` scans.
+    pool_state_gen: u64,
+    /// Last `pool_state_gen` resolved into `program_cache.last_pool_idx`.
+    last_pool_state_gen: u64,
     /// Specialization generation paired with `current_shader` when lookup
     /// caching was active (`None` for TF/dumping or after spec-cache clear).
     current_shader_spec_gen: Option<u64>,
@@ -3325,6 +3375,10 @@ pub struct StateUpdater<R: Renderer + 'static> {
     /// [`Self::update_vertex_attrib_state`] call (`0` when invoked via an
     /// untracked MME JIT window write, which conservatively scans all 32 slots).
     va_dirty_mask: u32,
+    /// Boxed reverse map `vb_slot -> bitmask of vertex_attrib_state[0..32]`
+    /// referencing that VB slot so `mask_diff != 0` visits only affected
+    /// attribute bits instead of scanning all 32 slots.
+    va_by_vb_mask: Box<[u32; TOTAL_VERTEX_BUFFERS]>,
     /// What the host index buffer was last programmed from.
     index_buffer_source: Option<IndexBufferSource>,
     /// 256-set 2-way (512-entry, ~24 KiB) L0 `(gpu_va, index_type)` cache
@@ -3853,7 +3907,9 @@ where
             prev_rt_spec: None,
             prev_rt_count: TOTAL_RENDER_TARGETS,
             program_cache: ProgramLookupCache::new(),
-            shader_mru: Box::new([const { [None, None] }; SHADER_MRU_SETS]),
+            shader_mru: boxed_array_with(|| [const { None }; SHADER_MRU_WAYS]),
+            pool_state_gen: 1,
+            last_pool_state_gen: 0,
             current_shader_spec_gen: None,
             prev_gp_buf_layout_hash: (0, 0),
             prev_gp_buf_rebind_gen: u64::MAX,
@@ -3892,6 +3948,7 @@ where
             last_attrib_format_words: [0; TOTAL_VERTEX_ATTRIBS],
             last_attrib_formats_valid: false,
             va_dirty_mask: u32::MAX,
+            va_by_vb_mask: Box::new([0u32; TOTAL_VERTEX_BUFFERS]),
             index_buffer_source: None,
             ib_l0_cache: boxed_array_with(|| [None, None]),
             ib_l0_cache_gens: (u64::MAX, u64::MAX),
@@ -4093,6 +4150,7 @@ where
         self.vertex_attribs_source = None;
         self.last_attrib_formats_valid = false;
         self.va_dirty_mask = u32::MAX;
+        *self.va_by_vb_mask = [0u32; TOTAL_VERTEX_BUFFERS];
         // The render targets have to be set again, but looking them up would still
         // find the same ones. Games switch channels several times per frame.
         self.rt_passes.bound = None;
@@ -4109,6 +4167,7 @@ where
         // change.
         self.last_spec_state_gen = 0;
         self.last_base_spec_stamp = 0;
+        self.last_pool_state_gen = 0;
         self.rare_shader_regs_dirty = true;
         self.cached_rare_stages_disabled = false;
         self.cached_mesh_control = 0;
@@ -4172,6 +4231,7 @@ where
         }
         self.last_spec_state_gen = 0;
         self.last_base_spec_stamp = 0;
+        self.last_pool_state_gen = 0;
         self.rare_shader_regs_dirty = true;
         self.cached_rare_stages_disabled = false;
         self.cached_mesh_control = 0;
@@ -4200,6 +4260,35 @@ where
             && !self.is_index_range_set(state, first_index, index_count, deps)
         {
             self.update_tracker.force_dirty(INDEX_BUFFER_STATE_INDEX);
+        }
+    }
+
+    #[inline]
+    fn require_index_range_with_gens(
+        &mut self,
+        state: &State,
+        first_index: i32,
+        index_count: i32,
+        deps: &StateUpdaterDeps<'_, R>,
+        remap_gen: u64,
+        buf_cache_gen: u64,
+    ) {
+        if !self.update_tracker.is_dirty(INDEX_BUFFER_STATE_INDEX) {
+            let gpu_va = state
+                .field::<GpuVa>(offset_of!(ThreedClassState, index_buffer_state))
+                .pack();
+            let index_type = read_index_type_raw(state);
+            if !self.is_index_range_set_with_gens(
+                gpu_va,
+                index_type,
+                first_index,
+                index_count,
+                remap_gen,
+                buf_cache_gen,
+                deps.buffer_manager.index_buffer_override_gen(),
+            ) {
+                self.update_tracker.force_dirty(INDEX_BUFFER_STATE_INDEX);
+            }
         }
     }
 
@@ -4463,6 +4552,10 @@ where
             (n & 63) == 0
         };
         let t_update_total = sample_draw.then(std::time::Instant::now);
+        // Hoist `remap_gen` and `cache_gen` once per `StateUpdater::update` so
+        // IB, VB, RT, and SSBO stages avoid redundant atomic loads.
+        let remap_gen = deps.memory_manager.remap_generation();
+        let mut cache_gen = deps.buffer_cache.removal_generation();
 
         if self.is_ampere {
             deps.support_buffer_updater.ensure_root_table_initialized();
@@ -4552,11 +4645,13 @@ where
             if draw_state.index_count != 0
                 && !self.update_tracker.is_dirty(INDEX_BUFFER_STATE_INDEX)
             {
-                self.require_index_range(
+                self.require_index_range_with_gens(
                     state,
                     draw_state.first_index,
                     draw_state.index_count,
                     deps,
+                    remap_gen,
+                    cache_gen,
                 );
             }
         }
@@ -4600,15 +4695,26 @@ where
 
         let prof = ryujinx_common::performance_counter::perf_prof::enabled();
         let t_groups = (prof || sample_draw).then(std::time::Instant::now);
-        self.run_dirty_groups_noted(u64::MAX, state, draw_state, spec, blend_manager, deps);
+        self.run_dirty_groups_noted_with_gens(
+            u64::MAX,
+            state,
+            draw_state,
+            spec,
+            blend_manager,
+            deps,
+            remap_gen,
+            &mut cache_gen,
+        );
         if self.update_tracker.is_dirty(RENDER_TARGET_STATE_INDEX) {
-            self.run_dirty_groups_noted(
+            self.run_dirty_groups_noted_with_gens(
                 1u64 << RENDER_TARGET_STATE_INDEX,
                 state,
                 draw_state,
                 spec,
                 blend_manager,
                 deps,
+                remap_gen,
+                &mut cache_gen,
             );
         }
         if let Some(t0) = t_groups {
@@ -4648,7 +4754,13 @@ where
                     // Shader must be reloaded. vtg_writes_rt_layer should not change.
                     self.program_replaced = program_replaced;
                     self.last_spec_state_gen = 0;
-                    self.update_shader_state(state, draw_state, spec, deps);
+                    self.update_shader_state_with_cache_gen(
+                        state,
+                        draw_state,
+                        spec,
+                        deps,
+                        Some(&mut cache_gen),
+                    );
                 } else if program_replaced {
                     Self::bind_host_program(shader, deps);
                 }
@@ -4664,7 +4776,7 @@ where
             }
         }
 
-        self.commit_bindings(
+        self.commit_bindings_with_gens(
             state,
             draw_state,
             spec,
@@ -4672,6 +4784,8 @@ where
             deps,
             prof,
             sample_draw,
+            remap_gen,
+            cache_gen,
         );
 
         if tf_enable && !self.prev_tf_enable {
@@ -4726,11 +4840,37 @@ where
         blend_manager: &AdvancedBlendManager,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        let remap_gen = deps.memory_manager.remap_generation();
+        let mut cache_gen = deps.buffer_cache.removal_generation();
+        self.run_dirty_groups_noted_with_gens(
+            check_mask,
+            state,
+            draw_state,
+            spec,
+            blend_manager,
+            deps,
+            remap_gen,
+            &mut cache_gen,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_dirty_groups_noted_with_gens(
+        &mut self,
+        check_mask: u64,
+        state: &State,
+        draw_state: &mut DrawState,
+        spec: &mut SpecializationStateUpdater<R>,
+        blend_manager: &AdvancedBlendManager,
+        deps: &mut StateUpdaterDeps<'_, R>,
+        remap_gen: u64,
+        cache_gen: &mut u64,
+    ) {
         let mask = check_mask & STATE_GROUPS_MASK;
         let (_, dirty_mask_ptr) = self.update_tracker.window_pointers();
         // SAFETY: `dirty_mask_ptr` points to `self.update_tracker.dirty_mask`,
         // exclusively owned by `&mut self`; the pointer is not held across
-        // `dispatch_group`.
+        // `dispatch_group_with_gens`.
         let mut dirty = unsafe {
             let bits = *dirty_mask_ptr & mask;
             if bits != 0 {
@@ -4741,7 +4881,16 @@ where
         while dirty != 0 {
             let group_index = dirty.trailing_zeros() as usize;
             dirty &= dirty - 1;
-            self.dispatch_group(group_index, state, draw_state, spec, blend_manager, deps);
+            self.dispatch_group_with_gens(
+                group_index,
+                state,
+                draw_state,
+                spec,
+                blend_manager,
+                deps,
+                remap_gen,
+                cache_gen,
+            );
         }
     }
 
@@ -4760,7 +4909,8 @@ where
 
     /// Runs the update callback registered for `group_index`. This is the C#
     /// callback table, expressed as a match over the registration order.
-    fn dispatch_group(
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_group_with_gens(
         &mut self,
         group_index: usize,
         state: &State,
@@ -4768,6 +4918,8 @@ where
         spec: &mut SpecializationStateUpdater<R>,
         blend_manager: &AdvancedBlendManager,
         deps: &mut StateUpdaterDeps<'_, R>,
+        remap_gen: u64,
+        cache_gen: &mut u64,
     ) {
         let t0 = if diag_groups_enabled() && group_index < STATE_GROUP_COUNT {
             let calls = self.diag_group_calls[group_index];
@@ -4777,7 +4929,9 @@ where
             None
         };
         match group_index {
-            0 => self.update_vertex_buffer_state(state, draw_state, spec, deps),
+            0 => self.update_vertex_buffer_state_with_gens(
+                state, draw_state, spec, deps, remap_gen, cache_gen,
+            ),
             1 => self.update_vertex_attrib_state(state, spec, deps),
             2 => self.update_blend_state(state, spec, blend_manager, deps),
             3 => self.update_face_state(state, deps),
@@ -4794,23 +4948,34 @@ where
             14 => self.update_rt_color_mask(state, deps),
             15 => self.update_rasterizer_state(state, deps),
             16 => self.update_changed_scissor_state(state, deps),
-            17 => Self::update_tf_buffer_state(state, deps),
+            17 => {
+                Self::update_tf_buffer_state(state, deps);
+                *cache_gen = deps.buffer_cache.removal_generation();
+            }
             18 => self.update_user_clip_state(state, deps),
             19 => self.update_alpha_test_state(state, spec, deps),
             20 => Self::update_sampler_pool_state(state, deps),
             21 => self.update_texture_pool_state(state, spec, deps),
             22 => Self::update_point_state(state, spec, deps),
-            23 => self.update_index_buffer_state(state, draw_state, deps),
+            23 => self
+                .update_index_buffer_state_with_gens(state, draw_state, deps, remap_gen, cache_gen),
             24 => self.update_multisample_state(state, spec, deps),
             25 => Self::update_early_z_state(state, spec),
-            26 => self.update_shader_state(state, draw_state, spec, deps),
-            27 => self.update_render_target_state(
+            26 => self.update_shader_state_with_cache_gen(
+                state,
+                draw_state,
+                spec,
+                deps,
+                Some(cache_gen),
+            ),
+            27 => self.update_render_target_state_with_remap(
                 state,
                 spec,
                 blend_manager,
                 deps,
                 RenderTargetUpdateFlags::UPDATE_ALL,
                 None,
+                remap_gen,
             ),
             // The tracker registers exactly STATE_GROUP_COUNT groups, so no
             // other index can be dispatched.
@@ -4831,6 +4996,8 @@ where
     /// Ensures that the bindings are visible to the host GPU. Note: this
     /// actually performs the binding using the host graphics API. Mirrors C#
     /// `StateUpdater.CommitBindings`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn commit_bindings(
         &mut self,
         state: &State,
@@ -4840,6 +5007,34 @@ where
         deps: &mut StateUpdaterDeps<'_, R>,
         prof: bool,
         sample_draw: bool,
+    ) {
+        let remap_gen = deps.memory_manager.remap_generation();
+        let cache_gen = deps.buffer_cache.removal_generation();
+        self.commit_bindings_with_gens(
+            state,
+            draw_state,
+            spec,
+            blend_manager,
+            deps,
+            prof,
+            sample_draw,
+            remap_gen,
+            cache_gen,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_bindings_with_gens(
+        &mut self,
+        state: &State,
+        draw_state: &mut DrawState,
+        spec: &mut SpecializationStateUpdater<R>,
+        blend_manager: &AdvancedBlendManager,
+        deps: &mut StateUpdaterDeps<'_, R>,
+        prof: bool,
+        sample_draw: bool,
+        remap_gen: u64,
+        cache_gen: u64,
     ) {
         if draw_state.shader_compiling {
             // The draw is skipped.
@@ -4853,7 +5048,7 @@ where
             .is_some_and(|s| s.graphics_has_ssbos)
         {
             let t_ssbo = (prof || sample_draw).then(std::time::Instant::now);
-            self.update_storage_buffers(deps);
+            self.update_storage_buffers_with_gens(deps, remap_gen, cache_gen);
             if let Some(t0) = t_ssbo {
                 let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 if prof {
@@ -4915,13 +5110,14 @@ where
             if commit.scale_mismatch {
                 // Binding textures changed scale of the bound render targets,
                 // correct the render target scale and rebind.
-                self.update_render_target_state(
+                self.update_render_target_state_with_remap(
                     state,
                     spec,
                     blend_manager,
                     deps,
                     RenderTargetUpdateFlags::UPDATE_ALL,
                     None,
+                    remap_gen,
                 );
                 if let Some(t0) = t_post {
                     let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -5413,7 +5609,19 @@ where
 
     /// Updates storage buffer bindings. Mirrors C#
     /// `StateUpdater.UpdateStorageBuffers`.
+    #[cfg(test)]
     fn update_storage_buffers(&mut self, deps: &mut StateUpdaterDeps<'_, R>) {
+        let remap_gen = deps.memory_manager.remap_generation();
+        let buf_cache_gen = deps.buffer_cache.removal_generation();
+        self.update_storage_buffers_with_gens(deps, remap_gen, buf_cache_gen);
+    }
+
+    fn update_storage_buffers_with_gens(
+        &mut self,
+        deps: &mut StateUpdaterDeps<'_, R>,
+        remap_gen: u64,
+        buf_cache_gen: u64,
+    ) {
         let Some(shader) = &self.current_shader else {
             return;
         };
@@ -5422,8 +5630,6 @@ where
         }
 
         let uses_cb = shader.graphics_ssbo_uses_cb;
-        let remap_gen = deps.memory_manager.remap_generation();
-        let buf_cache_gen = deps.buffer_cache.removal_generation();
         let root_table_stamp = shader.graphics_ssbo_uses_root_table.then(|| {
             let rt_gen = deps.support_buffer_updater.root_table_generation();
             let hit = self.cached_ssbo_rt_gen == rt_gen
@@ -6698,7 +6904,7 @@ where
     /// Updates current texture pool address and size based on guest GPU
     /// state. Mirrors C# `StateUpdater.UpdateTexturePoolState`.
     fn update_texture_pool_state(
-        &self,
+        &mut self,
         state: &State,
         spec: &mut SpecializationStateUpdater<R>,
         deps: &mut StateUpdaterDeps<'_, R>,
@@ -6711,7 +6917,11 @@ where
             .set_graphics_texture_pool(texture_pool.address.pack(), texture_pool.maximum_id);
         deps.texture_manager.set_graphics_texture_buffer_index(tbi);
 
-        spec.set_pool_state(get_pool_state(state, self.is_ampere));
+        let new_pool = get_pool_state(state, self.is_ampere);
+        if *spec.pool_state() != new_pool {
+            spec.set_pool_state(new_pool);
+            self.pool_state_gen = self.pool_state_gen.wrapping_add(1);
+        }
     }
 
     /// Updates host vertex attributes based on guest GPU state. Mirrors C#
@@ -6734,12 +6944,15 @@ where
         from_vb_mask_change: bool,
     ) {
         const VA_BASE: usize = offset_of!(ThreedClassState, vertex_attrib_state);
+        const VA_MASK_ALL: u32 = (1u32 << TOTAL_VERTEX_ATTRIBS) - 1;
         let vb_enable_mask = self.vb_enable_mask;
-        let mut dirty_va = std::mem::take(&mut self.va_dirty_mask);
-        if !from_vb_mask_change && dirty_va == 0 {
+        let raw_dirty_va = std::mem::take(&mut self.va_dirty_mask);
+        let mut dirty_va = raw_dirty_va & VA_MASK_ALL;
+        if !from_vb_mask_change && raw_dirty_va == 0 {
             // Group 1 was marked dirty via an untracked path (e.g. native MME
-            // JIT register window): conservatively inspect all 32 slots.
-            dirty_va = u32::MAX;
+            // JIT register window): conservatively inspect all host-backed slots
+            // (`0..TOTAL_VERTEX_ATTRIBS`).
+            dirty_va = VA_MASK_ALL;
         }
 
         if self.last_attrib_formats_valid && (self.host_synced & SYNC_VERTEX_ATTRIBS) != 0 {
@@ -6754,60 +6967,59 @@ where
                 let supports_scaled = deps.context.capabilities().supports_scaled_vertex_formats;
                 let mut host_changed = false;
                 let mut formats_changed = false;
-                if mask_diff == 0 && dirty_va != u32::MAX {
-                    // Incremental bitmask fast path: read and update ONLY the
-                    // set bits of `dirty_va` without copying all 32 registers.
-                    let mut m = dirty_va;
-                    while m != 0 {
-                        let i = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let cur = state.field::<VertexAttribState>(VA_BASE + i * 4);
-                        if cur == prev_attribs[i] {
-                            continue;
+                let mut visit_va = dirty_va;
+                if mask_diff != 0 && visit_va != VA_MASK_ALL {
+                    let mut md = mask_diff & ((1u32 << TOTAL_VERTEX_BUFFERS) - 1);
+                    while md != 0 {
+                        let vb = md.trailing_zeros() as usize;
+                        md &= md - 1;
+                        visit_va |= self.va_by_vb_mask[vb];
+                    }
+                }
+                visit_va &= VA_MASK_ALL;
+                let mut m = visit_va;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    let attr_bit = 1u32 << i;
+                    m &= m - 1;
+                    let slot_dirty = (dirty_va & attr_bit) != 0;
+                    let prev = prev_attribs[i];
+                    let cur = if slot_dirty {
+                        state.field::<VertexAttribState>(VA_BASE + i * 4)
+                    } else {
+                        prev
+                    };
+                    let reg_changed = slot_dirty && cur != prev;
+                    if !reg_changed
+                        && (mask_diff == 0
+                            || (mask_diff & (1u32 << cur.unpack_buffer_index())) == 0)
+                    {
+                        continue;
+                    }
+                    if reg_changed {
+                        let old_vb = prev.unpack_buffer_index() as usize;
+                        let new_vb = cur.unpack_buffer_index() as usize;
+                        if old_vb != new_vb {
+                            if old_vb < TOTAL_VERTEX_BUFFERS {
+                                self.va_by_vb_mask[old_vb] &= !attr_bit;
+                            }
+                            if new_vb < TOTAL_VERTEX_BUFFERS {
+                                self.va_by_vb_mask[new_vb] |= attr_bit;
+                            }
                         }
                         prev_attribs[i] = cur;
-                        let desc =
-                            Self::compute_one_vertex_attrib(cur, vb_enable_mask, supports_scaled);
-                        if self.pipeline.vertex_attribs[i] != desc {
-                            self.pipeline.vertex_attribs[i] = desc;
-                            host_changed = true;
-                        }
+                    }
+                    let desc =
+                        Self::compute_one_vertex_attrib(cur, vb_enable_mask, supports_scaled);
+                    if self.pipeline.vertex_attribs[i] != desc {
+                        self.pipeline.vertex_attribs[i] = desc;
+                        host_changed = true;
+                    }
+                    if reg_changed {
                         let fmt = cur.unpack_format();
                         if self.last_attrib_format_words[i] != fmt {
                             self.last_attrib_format_words[i] = fmt;
                             formats_changed = true;
-                        }
-                    }
-                } else {
-                    for i in 0..TOTAL_VERTEX_ATTRIBS {
-                        let slot_dirty = (dirty_va & (1u32 << i)) != 0;
-                        let cur = if slot_dirty {
-                            state.field::<VertexAttribState>(VA_BASE + i * 4)
-                        } else {
-                            prev_attribs[i]
-                        };
-                        let reg_changed = slot_dirty && cur != prev_attribs[i];
-                        if !reg_changed
-                            && (mask_diff == 0
-                                || (mask_diff & (1u32 << cur.unpack_buffer_index())) == 0)
-                        {
-                            continue;
-                        }
-                        if reg_changed {
-                            prev_attribs[i] = cur;
-                        }
-                        let desc =
-                            Self::compute_one_vertex_attrib(cur, vb_enable_mask, supports_scaled);
-                        if self.pipeline.vertex_attribs[i] != desc {
-                            self.pipeline.vertex_attribs[i] = desc;
-                            host_changed = true;
-                        }
-                        if reg_changed {
-                            let fmt = cur.unpack_format();
-                            if self.last_attrib_format_words[i] != fmt {
-                                self.last_attrib_format_words[i] = fmt;
-                                formats_changed = true;
-                            }
                         }
                     }
                 }
@@ -6832,6 +7044,14 @@ where
             return;
         }
         self.vertex_attribs_source = source;
+        let mut by_vb = [0u32; TOTAL_VERTEX_BUFFERS];
+        for (i, &attr) in attrib_state[..TOTAL_VERTEX_ATTRIBS].iter().enumerate() {
+            let vb = attr.unpack_buffer_index() as usize;
+            if vb < TOTAL_VERTEX_BUFFERS {
+                by_vb[vb] |= 1u32 << i;
+            }
+        }
+        *self.va_by_vb_mask = by_vb;
 
         let supports_scaled = deps.context.capabilities().supports_scaled_vertex_formats;
         let vertex_attribs =
@@ -7024,11 +7244,13 @@ where
 
     /// Updates host index buffer binding based on guest GPU state. Mirrors C#
     /// `StateUpdater.UpdateIndexBufferState`.
-    fn update_index_buffer_state(
+    fn update_index_buffer_state_with_gens(
         &mut self,
         state: &State,
         draw_state: &DrawState,
         deps: &mut StateUpdaterDeps<'_, R>,
+        remap_gen: u64,
+        cache_gen_slot: &mut u64,
     ) {
         if draw_state.index_count == 0 {
             return;
@@ -7037,8 +7259,7 @@ where
             .field::<GpuVa>(offset_of!(ThreedClassState, index_buffer_state))
             .pack();
         let index_type = read_index_type_raw(state);
-        let remap_gen = deps.memory_manager.remap_generation();
-        let cache_gen = deps.buffer_cache.removal_generation();
+        let cache_gen = *cache_gen_slot;
         let ib_override_gen = deps.buffer_manager.index_buffer_override_gen();
         // The registers may have been written without selecting another index buffer, or
         // only changed what does not matter, such as the end address.
@@ -7201,6 +7422,7 @@ where
                 let multi_hint = deps
                     .buffer_manager
                     .current_ib_multi_slab_hint(ib_epoch, post_cache_gen);
+                *cache_gen_slot = post_cache_gen;
                 self.index_buffer_source = Some(IndexBufferSource::new(
                     gpu_va,
                     draw_state.first_index,
@@ -7217,6 +7439,7 @@ where
             }
 
             let cache_gen = deps.buffer_cache.removal_generation();
+            *cache_gen_slot = cache_gen;
             let ib_l0_inv_gen = deps.buffer_manager.ib_l0_invalidation_gen();
             let l0_gens = (ib_epoch, ib_l0_inv_gen);
             if self.ib_l0_cache_gens == l0_gens {
@@ -7268,6 +7491,7 @@ where
                             }
                         }
                         if let Some((valid_gen, covered_size)) = hit_valid {
+                            *cache_gen_slot = valid_gen;
                             let multi_hint = deps
                                 .buffer_manager
                                 .current_ib_multi_slab_hint(ib_epoch, valid_gen);
@@ -7349,6 +7573,7 @@ where
             }
         }
 
+        *cache_gen_slot = post_cache_gen;
         let multi_hint = deps
             .buffer_manager
             .current_ib_multi_slab_hint(ib_epoch, post_cache_gen);
@@ -7368,20 +7593,22 @@ where
 
     /// Updates host vertex buffer bindings based on guest GPU state. Mirrors
     /// C# `StateUpdater.UpdateVertexBufferState`.
-    fn update_vertex_buffer_state(
+    #[allow(clippy::too_many_arguments)]
+    fn update_vertex_buffer_state_with_gens(
         &mut self,
         state: &State,
         draw_state: &mut DrawState,
         spec: &mut SpecializationStateUpdater<R>,
         deps: &mut StateUpdaterDeps<'_, R>,
+        remap_gen: u64,
+        cache_gen_slot: &mut u64,
     ) {
         const VB_STATE: usize = offset_of!(ThreedClassState, vertex_buffer_state);
         let index_type_raw = read_index_type_raw(state);
 
         let first_vertex = state.field::<u32>(offset_of!(ThreedClassState, first_vertex));
         let first_instance = state.field::<u32>(offset_of!(ThreedClassState, first_instance));
-        let remap_gen = deps.memory_manager.remap_generation();
-        let buf_cache_gen = deps.buffer_cache.removal_generation();
+        let buf_cache_gen = *cache_gen_slot;
         let same_registers = self.vb_synced_reg_gen == self.vb_reg_gen;
         let window = VbWindow::of_draw(index_type_raw, first_vertex, first_instance, draw_state);
         let vb_epoch = deps
@@ -7941,6 +8168,7 @@ where
             self.diag_vb.slots += u64::from(current_enabled_mask.count_ones());
         }
 
+        *cache_gen_slot = cur_buf_cache_gen;
         self.enabled_vb_mask = current_enabled_mask;
         self.vb_all_slots_buf_gen = if cur_buf_cache_gen == buf_cache_gen {
             cur_buf_cache_gen
@@ -8518,12 +8746,34 @@ where
         update_flags: RenderTargetUpdateFlags,
         single_use: Option<usize>,
     ) {
+        let remap_gen = deps.memory_manager.remap_generation();
+        self.update_render_target_state_with_remap(
+            state,
+            spec,
+            blend_manager,
+            deps,
+            update_flags,
+            single_use,
+            remap_gen,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_render_target_state_with_remap(
+        &mut self,
+        state: &State,
+        spec: &mut SpecializationStateUpdater<R>,
+        blend_manager: &AdvancedBlendManager,
+        deps: &mut StateUpdaterDeps<'_, R>,
+        update_flags: RenderTargetUpdateFlags,
+        single_use: Option<usize>,
+        remap_gen: u64,
+    ) {
         let is_full_draw_pass =
             update_flags == RenderTargetUpdateFlags::UPDATE_ALL && single_use.is_none();
         let diag_start = (is_full_draw_pass && diag_groups_enabled()).then(std::time::Instant::now);
         let res_scale = deps.context.effective_res_scale();
         let frame = deps.context.frame_number();
-        let remap_gen = deps.memory_manager.remap_generation();
         let invalidate_gen = global_texture_invalidate_gen();
         let known_registers = self.rt_registers.take();
 
@@ -9519,6 +9769,17 @@ where
         spec: &mut SpecializationStateUpdater<R>,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        self.update_shader_state_with_cache_gen(state, draw_state, spec, deps, None);
+    }
+
+    fn update_shader_state_with_cache_gen(
+        &mut self,
+        state: &State,
+        draw_state: &mut DrawState,
+        spec: &mut SpecializationStateUpdater<R>,
+        deps: &mut StateUpdaterDeps<'_, R>,
+        cache_gen: Option<&mut u64>,
+    ) {
         type ShaderStateRegs = super::state_structs::ShaderState;
 
         draw_state.shader_compiling = false;
@@ -9785,20 +10046,25 @@ where
                 Some(self.last_base_spec_gen)
             } else {
                 let cur_pool_state = *spec.pool_state();
-                let pool_idx =
-                    if let Some(idx) = self.program_cache.pool_state_index(cur_pool_state) {
-                        idx
-                    } else {
-                        self.program_cache.clear_spec_caches();
-                        self.clear_shader_mru();
-                        self.current_shader_spec_gen = None;
-                        if diag_sh {
-                            self.diag_shader.clear_spec += 1;
-                        }
-                        self.program_cache
-                            .pool_state_index(cur_pool_state)
-                            .expect("slot 0 available after clear_spec_caches")
-                    };
+                let pool_idx = if self.last_pool_state_gen == self.pool_state_gen
+                    && self.program_cache.matches_last_pool_state(cur_pool_state)
+                {
+                    self.program_cache.last_pool_idx
+                } else if let Some(idx) = self.program_cache.pool_state_index(cur_pool_state) {
+                    self.last_pool_state_gen = self.pool_state_gen;
+                    idx
+                } else {
+                    self.program_cache.clear_spec_caches();
+                    self.clear_shader_mru();
+                    self.current_shader_spec_gen = None;
+                    if diag_sh {
+                        self.diag_shader.clear_spec += 1;
+                    }
+                    self.last_pool_state_gen = self.pool_state_gen;
+                    self.program_cache
+                        .pool_state_index(cur_pool_state)
+                        .expect("slot 0 available after clear_spec_caches")
+                };
                 self.program_cache.last_pool_idx = pool_idx;
                 let stamp = self.base_spec_stamp(spec.graphics_state(), is_mesh, pool_idx);
                 let generation = self.program_cache.generation_for_base::<R>(
@@ -10033,6 +10299,7 @@ where
                         mesh_key,
                         spec_gen,
                         use_lookup_cache,
+                        cache_gen,
                     ) else {
                         if let Some(t) = t_lk {
                             self.diag_shader.lookup_ns +=
@@ -10267,6 +10534,7 @@ where
         mesh_key: Option<crate::shader::AmpereMeshKey>,
         spec_gen: Option<u64>,
         use_lookup_cache: bool,
+        cache_gen: Option<&mut u64>,
     ) -> Option<(Arc<CachedShaderProgram>, u8)> {
         let capabilities = deps.context.capabilities();
 
@@ -10323,6 +10591,9 @@ where
             self.update_pipeline_info(state, spec, deps);
             deps.buffer_manager
                 .resolve_all_pending_gp_ubos(deps.buffer_cache, deps.memory_manager);
+            if let Some(cg) = cache_gen {
+                *cg = deps.buffer_cache.removal_generation();
+            }
 
             let buffer_manager: &BufferManager = deps.buffer_manager;
             let cb_use_mask = |is_compute: bool, stage: usize| {
@@ -10330,18 +10601,64 @@ where
             };
 
             if let Some(key) = mesh_key {
-                deps.shader_cache.get_ampere_mesh_shader(
-                    capabilities,
-                    spec.pool_state(),
-                    spec.graphics_state(),
-                    key,
-                    sampler_pool_maximum_id,
-                    Some(self.pipeline),
-                    buffer_manager,
-                    deps.memory_manager,
-                    &cb_use_mask,
-                    deps.support_buffer_updater.root_table_snapshot(),
-                )
+                if use_lookup_cache
+                    && (AsyncShaderConditions {
+                        enabled: deps.context.config().enable_async_shader_compile
+                            && deps.context.config().skip_draw_while_compiling
+                            && !sync_shaders_forced()
+                            && capabilities.api == TargetApi::Vulkan,
+                        frame_number: deps.context.frame_number(),
+                        transform_feedback: transform_feedback_descriptors.is_some(),
+                        rasterizer_discard: self.pipeline.rasterizer_discard,
+                        vtg_to_compute: false,
+                        indexed_or_indirect: true,
+                        vertex_count: draw_state.draw_vertex_count,
+                        samples: self.pipeline.samples_count,
+                        frame_dump: crate::frame_dump::is_active(),
+                    })
+                    .allow_async()
+                {
+                    let spec_key =
+                        GraphicsSpecKey::new_mesh(capabilities, spec.graphics_state(), |_, s| {
+                            buffer_manager.get_graphics_uniform_buffer_use_mask(s)
+                        });
+                    let gs = deps.shader_cache.try_get_ampere_mesh_shader_async(
+                        capabilities,
+                        spec.pool_state(),
+                        spec.graphics_state(),
+                        key,
+                        ShaderCache::<R>::fast_hash(&spec_key),
+                        sampler_pool_maximum_id,
+                        Some(self.pipeline),
+                        buffer_manager,
+                        deps.memory_manager,
+                        &cb_use_mask,
+                        deps.support_buffer_updater.root_table_snapshot(),
+                    );
+                    let Some(gs) = gs else {
+                        draw_state.shader_compiling = true;
+                        self.current_shader = None;
+                        self.current_shader_spec_gen = None;
+                        self.current_shader_ubo_spec_stages = 0;
+                        self.last_spec_state_gen = 0;
+                        self.update_tracker.force_dirty(SHADER_STATE_INDEX);
+                        return None;
+                    };
+                    gs
+                } else {
+                    deps.shader_cache.get_ampere_mesh_shader(
+                        capabilities,
+                        spec.pool_state(),
+                        spec.graphics_state(),
+                        key,
+                        sampler_pool_maximum_id,
+                        Some(self.pipeline),
+                        buffer_manager,
+                        deps.memory_manager,
+                        &cb_use_mask,
+                        deps.support_buffer_updater.root_table_snapshot(),
+                    )
+                }
             } else if use_lookup_cache
                 && (AsyncShaderConditions {
                     enabled: deps.context.config().enable_async_shader_compile
@@ -15597,6 +15914,27 @@ mod tests {
     }
 
     #[test]
+    fn vertex_attrib_high_slot_16_plus_never_panics_on_incremental_update() {
+        const ATTRIB0: usize = offset_of!(ThreedClassState, vertex_attrib_state);
+        const VERTEX_ATTRIB_INDEX: usize = 1;
+
+        let mut fx = make_fx();
+        fx.updater.vb_enable_mask = 1;
+        wr(&mut fx.state, ATTRIB0, 0x3a40_0000);
+        run_group(&mut fx, VERTEX_ATTRIB_INDEX);
+        assert_eq!(fx.updater.pipeline_state().vertex_attribs[0].offset, 0);
+
+        // Writing slot 16 (and triggering an untracked full-group dirty path)
+        // must stay bounded to `0..TOTAL_VERTEX_ATTRIBS` (16) without panicking.
+        wr(&mut fx.state, ATTRIB0 + 16 * 4, 0x3a40_0000 | (8 << 7));
+        fx.updater.va_dirty_mask = 1u32 << 16;
+        run_group(&mut fx, VERTEX_ATTRIB_INDEX);
+        fx.updater.va_dirty_mask = 0;
+        run_group(&mut fx, VERTEX_ATTRIB_INDEX);
+        assert_eq!(fx.updater.pipeline_state().vertex_attribs[0].offset, 0);
+    }
+
+    #[test]
     fn vertex_buffer_update_end_address_below_start_matches_csharp_wrapping() {
         let mut fx = make_fx();
         const VB0: usize = offset_of!(ThreedClassState, vertex_buffer_state);
@@ -16675,7 +17013,7 @@ mod tests {
     #[test]
     fn least_recently_used_render_target_setup_is_replaced() {
         let mut fx = make_fx();
-        for chunk in 0..4u64 {
+        for chunk in 0..8u64 {
             fx.mm
                 .map(0, 0x10_0000 + chunk * 0x10_0000, 0x10_0000, PteKind::Pitch);
         }
@@ -16693,7 +17031,7 @@ mod tests {
 
         // Find a set that more targets map to than it has ways.
         let mut sets = vec![Vec::new(); RT_PASS_CACHE_SETS];
-        for index in 0..4096 {
+        for index in 0..8192 {
             key.colors[0].address = u64::from(small_target_address(index));
             sets[RtPassCache::<MockRenderer>::set_of(key.fast_hash())].push(index);
         }
@@ -16797,14 +17135,18 @@ mod tests {
         }
 
         let mut tags = RtPassTags::EMPTY;
-        assert_eq!(tags.ways_with(0), 0xFFFF);
+        assert_eq!(tags.ways_with(0), u32::MAX);
         assert_eq!(tags.ways_with(7), 0);
         tags.0[0] = 7;
         tags.0[5] = 9;
         tags.0[15] = 7;
-        assert_eq!(tags.ways_with(7), 1 | (1 << 15));
+        tags.0[31] = 7;
+        assert_eq!(tags.ways_with(7), 1 | (1 << 15) | (1 << 31));
         assert_eq!(tags.ways_with(9), 1 << 5);
-        assert_eq!(tags.ways_with(0), 0x7FDE);
+        assert_eq!(
+            tags.ways_with(0),
+            !(1u32 | (1 << 5) | (1 << 15) | (1 << 31))
+        );
     }
 
     #[test]
@@ -20886,8 +21228,8 @@ mod tests {
         // 1) Geometry constants (Wave 21.78: IB_L0_CACHE_SETS == 256, heap-boxed).
         const { assert!(IB_L0_CACHE_SETS == 256) };
         const { assert!(RT_PASS_CACHE_SETS == 128) };
-        const { assert!(RT_COLOR_CACHE_SETS == 256) };
-        const { assert!(RT_DS_CACHE_SETS == 256) };
+        const { assert!(RT_COLOR_CACHE_SETS == 512) };
+        const { assert!(RT_DS_CACHE_SETS == 512) };
         const { assert!(RT_LOOKUP_WAYS == 4) };
         const { assert!(CBUF_BACKING_TLB_LEN == 256) };
         const { assert!(CBUF_MULTI_PAGE_SPAN_LEN == 256) };

@@ -311,24 +311,65 @@ impl BurstPbCleanCache {
         }
     }
 
+    /// Records a freshly verified `PbCleanEntry` at MRU way `0`. When
+    /// `gens_clean && self.validated && self.remap_gen == entry.remap_gen`,
+    /// updates `pages` and `non_strict_mask` in lockstep so the caller avoids
+    /// setting `pb_gens_dirty = true` and re-running 8-way validation.
     #[inline]
-    fn record(&mut self, entry: PbCleanEntry) {
+    fn record_in_place(&mut self, entry: PbCleanEntry, gens_clean: bool) -> bool {
         if entry.host_page_ptr == 0 {
-            return;
+            return false;
         }
+        let non_strict_bit = u16::from(entry.buf_slot != PB_STRICT_CLEAN_SLOT);
+        let keep_valid = gens_clean && self.validated && self.remap_gen == entry.remap_gen;
         if self.entries[0].va_page == entry.va_page {
             self.entries[0] = entry;
+            if keep_valid {
+                self.pages[0] = (entry.va_page, entry.host_page_ptr);
+                self.non_strict_mask = (self.non_strict_mask & !1u16) | non_strict_bit;
+            }
         } else if let Some(pos) = self.entries[1..]
             .iter()
             .position(|e| e.va_page == entry.va_page)
         {
-            self.entries[..=pos + 1].rotate_right(1);
+            let idx = pos + 1;
+            self.entries[..=idx].rotate_right(1);
             self.entries[0] = entry;
+            if keep_valid {
+                self.pages[..=idx].rotate_right(1);
+                self.pages[0] = (entry.va_page, entry.host_page_ptr);
+                let low_mask = (1u16 << idx) - 1;
+                let high_mask = !((1u16 << (idx + 1)) - 1);
+                self.non_strict_mask = (self.non_strict_mask & high_mask)
+                    | ((self.non_strict_mask & low_mask) << 1)
+                    | non_strict_bit;
+            }
         } else {
             self.entries.rotate_right(1);
             self.entries[0] = entry;
+            if keep_valid {
+                self.pages.rotate_right(1);
+                self.pages[0] = (entry.va_page, entry.host_page_ptr);
+                let mask_all = (1u16 << BURST_PB_CLEAN_PAGES) - 1;
+                self.non_strict_mask = ((self.non_strict_mask << 1) & mask_all) | non_strict_bit;
+            }
         }
-        self.validated = false;
+        if !keep_valid {
+            self.validated = false;
+        }
+        keep_valid
+    }
+
+    /// Returns `true` when `pb_gens_dirty` must be set after an operation that
+    /// may have created/modified buffers or textures: stays `false` on clean
+    /// draws and inline HLEs when all cached pages are strictly clean
+    /// (`non_strict_mask == 0`) and structural generations did not advance.
+    #[inline]
+    const fn needs_dirty_after_op(&self, cur_buf_struct_gen: u64, cur_tex_gen: u64) -> bool {
+        self.non_strict_mask != 0
+            || !self.validated
+            || cur_buf_struct_gen != self.buf_struct_gen
+            || cur_tex_gen != self.tex_gen
     }
 
     #[inline]
@@ -1434,14 +1475,34 @@ where
         fast_deps: &mut D,
     ) -> [(u64, usize); BURST_PB_CLEAN_PAGES] {
         let cur_flush_gen = self.cb_updater.active_page_flush_gen();
-        if !*pb_gens_dirty && cache.validated && *last_pb_flush_gen == cur_flush_gen {
+        if cache.validated {
             let has_pending_dirty = self.cb_updater.has_pending_dirty();
             let fast_dirty_ok = !has_pending_dirty
                 || (!self.cb_updater.has_staged_data()
                     && self.cb_updater.pending_dirty_len() <= PENDING_DIRTY_SLOTS);
             if fast_dirty_ok {
-                let (mm, _, _, _) = fast_deps.get();
-                if mm.remap_generation() == cache.remap_gen {
+                let gens_ok = if !*pb_gens_dirty && *last_pb_flush_gen == cur_flush_gen {
+                    let (mm, _, _, _) = fast_deps.get();
+                    mm.remap_generation() == cache.remap_gen
+                } else if cache.non_strict_mask == 0 {
+                    if let Some((mm, bc, cur_tex_gen)) = fast_deps.fast_cache_gens() {
+                        if mm.remap_generation() == cache.remap_gen
+                            && bc.structure_generation() == cache.buf_struct_gen
+                            && cur_tex_gen == cache.tex_gen
+                        {
+                            *pb_gens_dirty = false;
+                            *last_pb_flush_gen = cur_flush_gen;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if gens_ok {
                     if !has_pending_dirty {
                         return cache.pages;
                     }
@@ -3364,12 +3425,18 @@ where
         let (regs_ptr, shadow_ptr, _) = self.state.window_pointers();
         let track_shadow = mode != SetMmeShadowRamControlMode::MethodPassthrough;
         let words_len = words.len();
+        const _: () = assert!(
+            UNIFORM_BUFFER_UPDATE_DATA_END_METHOD - UNIFORM_BUFFER_UPDATE_DATA_METHOD == 16
+        );
         let mut ubo_pkts = 0u64;
         let mut hle_upd_cnt = 0u64;
         let mut hle_cbu_cnt = 0u64;
         let mut ub_offset_dirty = false;
-        let mut deferred_immd_method = 0usize;
-        let mut deferred_immd_val = 0i32;
+        // Deferred register/shadow writeback for `UNIFORM_BUFFER_UPDATE_DATA`
+        // (`0x8e4..0x8f4`, 16 registers) across the entire non-Replay run,
+        // flushed once to `regs_ptr` and `shadow_ptr` on run exit.
+        let mut deferred_data_mask: u16 = 0;
+        let mut deferred_data_vals = [0i32; 16];
         // Run-local physical dirty bounds `[run_dirty_min, run_dirty_max)` on
         // the current `active_page`, merged into `cb_updater.pending_dirty`
         // once on 4 KiB page switch or run exit instead of per packet.
@@ -3393,6 +3460,101 @@ where
                     break;
                 }
                 let method = header.method_address() as usize;
+                if method == UNIFORM_BUFFER_STATE_METHOD && header.sec_op() == SecOp::IncMethod {
+                    let count = header.method_count() as usize;
+                    if count < 4
+                        || method + count > UNIFORM_BUFFER_UPDATE_DATA_END_METHOD
+                        || index + 1 + count > words_len
+                    {
+                        break;
+                    }
+                    let sz = *words.get_unchecked(index + 1);
+                    let hi = *words.get_unchecked(index + 2);
+                    let lo = *words.get_unchecked(index + 3);
+                    let off = *words.get_unchecked(index + 4);
+                    let new_base = (u64::from(hi as u32) << 32) | u64::from(lo as u32);
+                    if count == 4 {
+                        *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD) = sz;
+                        *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 1) = hi;
+                        *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 2) = lo;
+                        if track_shadow {
+                            *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD) = sz;
+                            *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 1) = hi;
+                            *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 2) = lo;
+                        }
+                        ub_base = new_base;
+                        ub_offset = off;
+                        ub_offset_dirty = true;
+                        index += 5;
+                        continue;
+                    }
+                    let tail = words.get_unchecked(index + 5..index + 1 + count);
+                    let len = tail.len();
+                    let gpu_va = new_base + u64::from(off as u32);
+                    let byte_size = (len as u64) * 4;
+                    if len == 0
+                        || len > 64
+                        || (gpu_va & 3) != 0
+                        || (gpu_va ^ gpu_va.wrapping_add(byte_size - 1)) >= 0x1000
+                    {
+                        break;
+                    }
+                    let va_page = gpu_va & !0xFFF;
+                    if !active_page.is_valid_for(va_page, buf_removal_gen) {
+                        if run_dirty_min < run_dirty_max {
+                            self.cb_updater.record_active_dirty_span(
+                                run_dirty_min,
+                                run_dirty_max,
+                                &mut buf_removal_gen,
+                                bc,
+                                active_page,
+                            );
+                            run_dirty_min = u64::MAX;
+                            run_dirty_max = 0;
+                        }
+                        let Some(hp) = self.cb_updater.resolve_active_hot_page(
+                            va_page,
+                            remap_gen,
+                            tex_gen,
+                            buf_removal_gen,
+                        ) else {
+                            break;
+                        };
+                        *active_page = hp;
+                    }
+                    *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD) = sz;
+                    *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 1) = hi;
+                    *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 2) = lo;
+                    if track_shadow {
+                        *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD) = sz;
+                        *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 1) = hi;
+                        *shadow_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 2) = lo;
+                    }
+                    ub_base = new_base;
+                    let page_off = (gpu_va & 0xFFF) as usize;
+                    if self
+                        .cb_updater
+                        .write_bulk_active(active_page, page_off, tail, diag_ubo)
+                    {
+                        let pa = active_page.pa_page() | (page_off as u64);
+                        let end = pa + byte_size;
+                        if pa < run_dirty_min {
+                            run_dirty_min = pa;
+                        }
+                        if end > run_dirty_max {
+                            run_dirty_max = end;
+                        }
+                    }
+                    for (i, &w) in tail.iter().enumerate() {
+                        deferred_data_vals[i] = w;
+                        deferred_data_mask |= 1u16 << i;
+                    }
+                    ub_offset = off.wrapping_add((len as i32) * 4);
+                    ub_offset_dirty = true;
+                    index += 1 + count;
+                    ubo_pkts += 1;
+                    continue;
+                }
                 if method == UNIFORM_BUFFER_STATE_METHOD + 3 {
                     let sec_op = header.sec_op();
                     if !matches!(sec_op, SecOp::OneInc | SecOp::IncMethod) {
@@ -3457,26 +3619,13 @@ where
                         }
                     }
                     let written = (len as i32) * 4;
-                    if deferred_immd_method != 0 {
-                        *regs_ptr.add(deferred_immd_method) = deferred_immd_val;
-                        if track_shadow {
-                            *shadow_ptr.add(deferred_immd_method) = deferred_immd_val;
-                        }
-                        deferred_immd_method = 0;
-                    }
                     if sec_op == SecOp::OneInc {
-                        let last = *tail.get_unchecked(tail.len() - 1);
-                        *regs_ptr.add(UNIFORM_BUFFER_UPDATE_DATA_METHOD) = last;
-                        if track_shadow {
-                            *shadow_ptr.add(UNIFORM_BUFFER_UPDATE_DATA_METHOD) = last;
-                        }
+                        deferred_data_vals[0] = *tail.get_unchecked(tail.len() - 1);
+                        deferred_data_mask |= 1u16;
                     } else {
                         for (i, &w) in tail.iter().enumerate() {
-                            let m = UNIFORM_BUFFER_UPDATE_DATA_METHOD + i;
-                            *regs_ptr.add(m) = w;
-                            if track_shadow {
-                                *shadow_ptr.add(m) = w;
-                            }
+                            deferred_data_vals[i] = w;
+                            deferred_data_mask |= 1u16 << i;
                         }
                     }
                     ub_offset = off.wrapping_add(written);
@@ -3489,6 +3638,7 @@ where
                     .contains(&method)
                 {
                     let sec_op = header.sec_op();
+                    let slot = method - UNIFORM_BUFFER_UPDATE_DATA_METHOD;
                     if sec_op == SecOp::ImmdDataMethod {
                         let val = header.immd_data();
                         let gpu_va = ub_base + u64::from(ub_offset as u32);
@@ -3534,14 +3684,8 @@ where
                                 run_dirty_max = end;
                             }
                         }
-                        if deferred_immd_method != method && deferred_immd_method != 0 {
-                            *regs_ptr.add(deferred_immd_method) = deferred_immd_val;
-                            if track_shadow {
-                                *shadow_ptr.add(deferred_immd_method) = deferred_immd_val;
-                            }
-                        }
-                        deferred_immd_method = method;
-                        deferred_immd_val = val;
+                        deferred_data_vals[slot] = val;
+                        deferred_data_mask |= 1u16 << slot;
                         ub_offset = ub_offset.wrapping_add(4);
                         ub_offset_dirty = true;
                         index += 1;
@@ -3610,42 +3754,23 @@ where
                         }
                     }
                     let written = (len as i32) * 4;
-                    if deferred_immd_method != 0 {
-                        *regs_ptr.add(deferred_immd_method) = deferred_immd_val;
-                        if track_shadow {
-                            *shadow_ptr.add(deferred_immd_method) = deferred_immd_val;
-                        }
-                        deferred_immd_method = 0;
-                    }
                     match sec_op {
                         SecOp::NonIncMethod => {
-                            let last = *tail.get_unchecked(count - 1);
-                            *regs_ptr.add(method) = last;
-                            if track_shadow {
-                                *shadow_ptr.add(method) = last;
-                            }
+                            deferred_data_vals[slot] = *tail.get_unchecked(count - 1);
+                            deferred_data_mask |= 1u16 << slot;
                         }
                         SecOp::OneInc => {
-                            let first = *tail.get_unchecked(0);
-                            *regs_ptr.add(method) = first;
-                            if track_shadow {
-                                *shadow_ptr.add(method) = first;
-                            }
+                            deferred_data_vals[slot] = *tail.get_unchecked(0);
+                            deferred_data_mask |= 1u16 << slot;
                             if count > 1 {
-                                let last = *tail.get_unchecked(count - 1);
-                                *regs_ptr.add(method + 1) = last;
-                                if track_shadow {
-                                    *shadow_ptr.add(method + 1) = last;
-                                }
+                                deferred_data_vals[slot + 1] = *tail.get_unchecked(count - 1);
+                                deferred_data_mask |= 1u16 << (slot + 1);
                             }
                         }
                         SecOp::IncMethod => {
                             for (i, &w) in tail.iter().enumerate() {
-                                let m = method + i;
-                                *regs_ptr.add(m) = w;
-                                if track_shadow {
-                                    *shadow_ptr.add(m) = w;
-                                }
+                                deferred_data_vals[slot + i] = w;
+                                deferred_data_mask |= 1u16 << (slot + i);
                             }
                         }
                         _ => unreachable!(),
@@ -3717,10 +3842,15 @@ where
                 }
                 break;
             }
-            if deferred_immd_method != 0 {
-                *regs_ptr.add(deferred_immd_method) = deferred_immd_val;
+            let mut dm = deferred_data_mask;
+            while dm != 0 {
+                let slot = dm.trailing_zeros() as usize;
+                dm &= dm - 1;
+                let m = UNIFORM_BUFFER_UPDATE_DATA_METHOD + slot;
+                let v = deferred_data_vals[slot];
+                *regs_ptr.add(m) = v;
                 if track_shadow {
-                    *shadow_ptr.add(deferred_immd_method) = deferred_immd_val;
+                    *shadow_ptr.add(m) = v;
                 }
             }
             if ub_offset_dirty {
@@ -3888,7 +4018,10 @@ where
                 .contains(&next_m)
                 || (next_m == UNIFORM_BUFFER_STATE_METHOD + 3
                     && matches!(next_hdr.sec_op(), SecOp::OneInc | SecOp::IncMethod)
-                    && next_hdr.method_count() >= 2));
+                    && next_hdr.method_count() >= 2)
+                || (next_m == UNIFORM_BUFFER_STATE_METHOD
+                    && next_hdr.sec_op() == SecOp::IncMethod
+                    && next_hdr.method_count() >= 5));
         if !next_is_ubo_pkt {
             return;
         }
@@ -4496,22 +4629,25 @@ where
         // `packed_ptr` point to disjoint allocations; `index` is bounds-checked against `words_len`.
         unsafe {
             while index < words_len {
-                let header = CompressedMethod {
-                    method: *words.get_unchecked(index) as u32,
-                };
+                let raw_word = *words.get_unchecked(index) as u32;
+                if raw_word == 0 {
+                    index += 1;
+                    continue;
+                }
+                let header = CompressedMethod { method: raw_word };
                 if header.method_subchannel() != 0 {
                     break;
                 }
                 let method = header.method_address() as usize;
-                if !(SHADOW_TRACKED_START_METHOD..ENGINE_METHOD_END).contains(&method) {
-                    break;
-                }
-                match header.sec_op() {
-                    SecOp::ImmdDataMethod => {
-                        let packed = *packed_ptr.add(method);
-                        if (packed as u8) == 0 {
-                            break;
-                        }
+                if header.sec_op() == SecOp::ImmdDataMethod {
+                    if !(ENGINE_METHOD_START..ENGINE_METHOD_END).contains(&method) {
+                        break;
+                    }
+                    let packed = *packed_ptr.add(method);
+                    if (packed as u8) == 0 {
+                        break;
+                    }
+                    if method >= SHADOW_TRACKED_START_METHOD {
                         write_plain_slot::<TRACK_SHADOW>(
                             regs_ptr,
                             shadow_ptr,
@@ -4521,9 +4657,26 @@ where
                             header.immd_data(),
                             (packed >> 8) as u8,
                         );
-                        index += 1;
-                        pkts += 1;
+                    } else {
+                        // Writes below `SHADOW_TRACKED_START_METHOD` never touch shadow RAM.
+                        write_plain_slot::<false>(
+                            regs_ptr,
+                            shadow_ptr,
+                            &mut dirty,
+                            &mut local_va,
+                            method,
+                            header.immd_data(),
+                            (packed >> 8) as u8,
+                        );
                     }
+                    index += 1;
+                    pkts += 1;
+                    continue;
+                }
+                if !(SHADOW_TRACKED_START_METHOD..ENGINE_METHOD_END).contains(&method) {
+                    break;
+                }
+                match header.sec_op() {
                     SecOp::IncMethod => {
                         let count = header.method_count() as usize;
                         if index + 1 + count > words_len {
@@ -5333,7 +5486,6 @@ where
 
             let entry_start_idx = index;
             if let Some(split) = pending_split.take() {
-                pb_gens_dirty = true;
                 if let PendingSplit::RestArgs {
                     hle_fn: MacroHleFunctionName::DrawElementsIndirect,
                     macro_index,
@@ -5527,6 +5679,16 @@ where
                             self.perform_deferred_draws(&mut deps);
                             ran_draw = true;
                         }
+                        if (ran_draw || ran_mme_fallback)
+                            && last_pb_clean.needs_dirty_after_op(
+                                deps.buffer_cache.structure_generation(),
+                                deps.texture_cache.generation(),
+                            )
+                        {
+                            pb_gens_dirty = true;
+                        }
+                    } else {
+                        pb_gens_dirty = true;
                     }
                     if ran_mme_fallback
                         || (ran_draw
@@ -5666,7 +5828,23 @@ where
                             if self.has_deferred_draws() {
                                 self.perform_deferred_draws(&mut deps);
                             }
+                            if last_pb_clean.needs_dirty_after_op(
+                                deps.buffer_cache.structure_generation(),
+                                deps.texture_cache.generation(),
+                            ) {
+                                pb_gens_dirty = true;
+                            }
+                        } else {
+                            pb_gens_dirty = true;
                         }
+                    } else if !pb_gens_dirty
+                        && (!last_pb_clean.validated
+                            || last_pb_clean.non_strict_mask != 0
+                            || fast_deps.fast_cache_gens().is_none_or(|(_, bc, tg)| {
+                                last_pb_clean.needs_dirty_after_op(bc.structure_generation(), tg)
+                            }))
+                    {
+                        pb_gens_dirty = true;
                     }
                     if sample {
                         let sampled_ns = hle_t0.map_or(0, |t| {
@@ -6231,7 +6409,6 @@ where
                                 let shared = fc.mme2_shared_mut();
                                 active_ubo_page = ActiveHotUboPage::EMPTY;
                                 active_ubo_gens.0 = u64::MAX;
-                                pb_gens_dirty = true;
                                 let ok = crate::engine::mme::macro_hle::try_execute_inline_sub0_hle(
                                     hle_fn,
                                     FifoWord::new(arg0_va, arg0),
@@ -6242,6 +6419,16 @@ where
                                     shadow_mode,
                                     &mut local_dirty,
                                 );
+                                if !pb_gens_dirty
+                                    && (!last_pb_clean.validated
+                                        || last_pb_clean.non_strict_mask != 0
+                                        || fast_deps.fast_cache_gens().is_none_or(|(_, bc, tg)| {
+                                            last_pb_clean
+                                                .needs_dirty_after_op(bc.structure_generation(), tg)
+                                        }))
+                                {
+                                    pb_gens_dirty = true;
+                                }
                                 deferred_draws = self.has_deferred_draws();
                                 can_inline_macros = allow_inline_macros && !deferred_draws;
                                 ok
@@ -6275,7 +6462,6 @@ where
                         let mme_t0 = diag.then(std::time::Instant::now);
                         active_ubo_page = ActiveHotUboPage::EMPTY;
                         active_ubo_gens.0 = u64::MAX;
-                        pb_gens_dirty = true;
                         let handled = fast_deps.execute_non_hle_macro(
                             self,
                             fc,
@@ -6291,6 +6477,16 @@ where
                                 if let Some(mut deps) = fast_deps.full() {
                                     self.perform_deferred_draws(&mut deps);
                                 }
+                            }
+                            if !pb_gens_dirty
+                                && (!last_pb_clean.validated
+                                    || last_pb_clean.non_strict_mask != 0
+                                    || fast_deps.fast_cache_gens().is_none_or(|(_, bc, tg)| {
+                                        last_pb_clean
+                                            .needs_dirty_after_op(bc.structure_generation(), tg)
+                                    }))
+                            {
+                                pb_gens_dirty = true;
                             }
                             if let Some(t) = mme_t0 {
                                 let elapsed =
@@ -6328,7 +6524,6 @@ where
                                 let mut matched_fn = MacroHleFunctionName::None;
                                 active_ubo_page = ActiveHotUboPage::EMPTY;
                                 active_ubo_gens.0 = u64::MAX;
-                                pb_gens_dirty = true;
                                 let _ = fc.execute_pending_hle_slice_with_mme2(
                                             macro_index,
                                             rest_va,
@@ -6370,6 +6565,20 @@ where
                                             },
                                         );
                                 if ran {
+                                    if !pb_gens_dirty
+                                        && (!last_pb_clean.validated
+                                            || last_pb_clean.non_strict_mask != 0
+                                            || fast_deps.fast_cache_gens().is_none_or(
+                                                |(_, bc, tg)| {
+                                                    last_pb_clean.needs_dirty_after_op(
+                                                        bc.structure_generation(),
+                                                        tg,
+                                                    )
+                                                },
+                                            ))
+                                    {
+                                        pb_gens_dirty = true;
+                                    }
                                     deferred_draws = self.has_deferred_draws();
                                     can_inline_macros = allow_inline_macros && !deferred_draws;
                                     if sample {
@@ -6405,14 +6614,19 @@ where
                 // (`SHADOW_TRACKED_START_METHOD..ENGINE_METHOD_END` is always inside
                 // the engine burst window).
                 if shadow_mode != SetMmeShadowRamControlMode::MethodReplay
-                    && method >= SHADOW_TRACKED_START_METHOD
+                    && (method >= SHADOW_TRACKED_START_METHOD
+                        || (header.sec_op() == SecOp::ImmdDataMethod
+                            && method >= ENGINE_METHOD_START))
                 {
                     let is_ubo_run_start = (UNIFORM_BUFFER_UPDATE_DATA_METHOD
                         ..UNIFORM_BUFFER_UPDATE_DATA_END_METHOD)
                         .contains(&method)
                         || (method == UNIFORM_BUFFER_STATE_METHOD + 3
                             && matches!(header.sec_op(), SecOp::OneInc | SecOp::IncMethod)
-                            && header.method_count() >= 2);
+                            && header.method_count() >= 2)
+                        || (method == UNIFORM_BUFFER_STATE_METHOD
+                            && header.sec_op() == SecOp::IncMethod
+                            && header.method_count() >= 5);
                     if is_ubo_run_start {
                         let run_reg_t0 = (diag && {
                             let n = reg_sample;
@@ -6571,7 +6785,12 @@ where
                                                 core::mem::take(&mut local_dirty),
                                             );
                                             self.perform_deferred_draws(&mut deps);
-                                            pb_gens_dirty = true;
+                                            if last_pb_clean.needs_dirty_after_op(
+                                                deps.buffer_cache.structure_generation(),
+                                                deps.texture_cache.generation(),
+                                            ) {
+                                                pb_gens_dirty = true;
+                                            }
                                             deferred_draws = self.has_deferred_draws();
                                             can_inline_macros =
                                                 allow_inline_macros && !deferred_draws;
@@ -6717,7 +6936,12 @@ where
                                             core::mem::take(&mut local_dirty),
                                         );
                                         self.perform_deferred_draws(&mut deps);
-                                        pb_gens_dirty = true;
+                                        if last_pb_clean.needs_dirty_after_op(
+                                            deps.buffer_cache.structure_generation(),
+                                            deps.texture_cache.generation(),
+                                        ) {
+                                            pb_gens_dirty = true;
+                                        }
                                         deferred_draws = self.has_deferred_draws();
                                         can_inline_macros = allow_inline_macros && !deferred_draws;
                                     }
@@ -6967,7 +7191,6 @@ where
                                     }
                                 }
                             } else {
-                                pb_gens_dirty = true;
                                 let Some(mut deps) = fast_deps.full() else {
                                     break_reason = sub0_diag::REASON_OTHER;
                                     break;
@@ -7017,6 +7240,12 @@ where
                                         fifo_class.as_deref_mut(),
                                         &mut deps,
                                     );
+                                }
+                                if last_pb_clean.needs_dirty_after_op(
+                                    deps.buffer_cache.structure_generation(),
+                                    deps.texture_cache.generation(),
+                                ) {
+                                    pb_gens_dirty = true;
                                 }
                                 deferred_draws = self.has_deferred_draws();
                                 can_inline_macros =
@@ -7348,7 +7577,6 @@ where
                         }
                         true
                     } else {
-                        pb_gens_dirty = true;
                         let Some(mut deps) = fast_deps.full() else {
                             break_reason = sub0_diag::REASON_OTHER;
                             break;
@@ -7396,6 +7624,12 @@ where
                                     &mut deps,
                                 );
                             }
+                        }
+                        if last_pb_clean.needs_dirty_after_op(
+                            deps.buffer_cache.structure_generation(),
+                            deps.texture_cache.generation(),
+                        ) {
+                            pb_gens_dirty = true;
                         }
                         deferred_draws = self.has_deferred_draws();
                         can_inline_macros =
@@ -7745,8 +7979,9 @@ where
                                     whole_page,
                                 }) => {
                                     if let Some(entry) = whole_page {
-                                        last_pb_clean.record(entry);
-                                        pb_gens_dirty = true;
+                                        if !last_pb_clean.record_in_place(entry, !pb_gens_dirty) {
+                                            pb_gens_dirty = true;
+                                        }
                                     }
                                     feed_ref.commit_advance_sub0_lazy(pa, host);
                                     true
@@ -7759,8 +7994,9 @@ where
                                     page1_whole,
                                 }) => {
                                     if let Some(entry) = page1_whole {
-                                        last_pb_clean.record(entry);
-                                        pb_gens_dirty = true;
+                                        if !last_pb_clean.record_in_place(entry, !pb_gens_dirty) {
+                                            pb_gens_dirty = true;
+                                        }
                                     }
                                     feed_ref
                                         .commit_advance_sub0_lazy_two_page(pa0, host0, pa1, host1);
@@ -7772,8 +8008,9 @@ where
                                     last_page_whole,
                                 }) => {
                                     if let Some(entry) = last_page_whole {
-                                        last_pb_clean.record(entry);
-                                        pb_gens_dirty = true;
+                                        if !last_pb_clean.record_in_place(entry, !pb_gens_dirty) {
+                                            pb_gens_dirty = true;
+                                        }
                                     }
                                     feed_ref.commit_advance_sub0_lazy_multi_page(
                                         &multi_hosts[..usize::from(page_count)],
@@ -7875,8 +8112,9 @@ where
                                     whole_page,
                                 }) => {
                                     if let Some(entry) = whole_page {
-                                        last_pb_clean.record(entry);
-                                        pb_gens_dirty = true;
+                                        if !last_pb_clean.record_in_place(entry, !pb_gens_dirty) {
+                                            pb_gens_dirty = true;
+                                        }
                                     }
                                     feed_ref.commit_advance_sub0_lazy(pa, host);
                                     true
@@ -7889,8 +8127,9 @@ where
                                     page1_whole,
                                 }) => {
                                     if let Some(entry) = page1_whole {
-                                        last_pb_clean.record(entry);
-                                        pb_gens_dirty = true;
+                                        if !last_pb_clean.record_in_place(entry, !pb_gens_dirty) {
+                                            pb_gens_dirty = true;
+                                        }
                                     }
                                     feed_ref
                                         .commit_advance_sub0_lazy_two_page(pa0, host0, pa1, host1);
@@ -7902,8 +8141,9 @@ where
                                     last_page_whole,
                                 }) => {
                                     if let Some(entry) = last_page_whole {
-                                        last_pb_clean.record(entry);
-                                        pb_gens_dirty = true;
+                                        if !last_pb_clean.record_in_place(entry, !pb_gens_dirty) {
+                                            pb_gens_dirty = true;
+                                        }
                                     }
                                     feed_ref.commit_advance_sub0_lazy_multi_page(
                                         &multi_hosts[..usize::from(page_count)],
