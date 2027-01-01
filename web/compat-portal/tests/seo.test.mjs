@@ -361,7 +361,7 @@ test("llms.txt follows the llmstxt.org layout with live numbers", async () => {
     assert.ok(body.includes(`${stats.tested_games} of ${stats.total_games.toLocaleString("en-US")} catalog titles`));
     for (const url of [
         "https://github.com/RandyNorthrup/switchemu", "https://git.switchemu.dev/RandyNorthrup/switchemu",
-        "https://discord.gg/UJwzDaa5aY", "https://www.bestpractices.dev/projects/18269", `${ORIGIN}/openapi.json`,
+        "https://discord.gg/UJwzDaa5aY", "https://www.bestpractices.dev/projects/19156", `${ORIGIN}/openapi.json`,
         `${ORIGIN}/llms-full.txt`,
     ]) {
         assert.ok(body.includes(`(${url})`), url);

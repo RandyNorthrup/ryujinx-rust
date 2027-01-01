@@ -18,7 +18,7 @@ export const LINKS = {
     wiki: "https://github.com/RandyNorthrup/switchemu/wiki",
     forgejo: "https://git.switchemu.dev/RandyNorthrup/switchemu",
     discord: "https://discord.gg/UJwzDaa5aY",
-    openssf: "https://www.bestpractices.dev/projects/18269",
+    openssf: "https://www.bestpractices.dev/projects/19156",
     license: "https://github.com/RandyNorthrup/switchemu/blob/main/LICENSE",
 } as const;
 

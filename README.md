@@ -14,14 +14,14 @@
   <a href="https://compat.switchemu.dev"><img src="https://img.shields.io/badge/Compat_DB-25%2C394_Catalog_%7C_119_Tested-00E676?style=for-the-badge" alt="Live Compatibility Portal" /></a>
   <a href="https://discord.gg/UJwzDaa5aY"><img src="https://img.shields.io/badge/Discord-Join_Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="SwitchEmu Discord Community" /></a>
   <a href="https://github.com/RandyNorthrup/switchemu/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-1f6feb?style=for-the-badge" alt="MIT License" /></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.85+" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.91%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.91+" /></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/RandyNorthrup/switchemu/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RandyNorthrup/switchemu/ci.yml?branch=main&style=flat-square&logo=githubactions&label=CI" alt="CI Status" /></a>
   <a href="https://github.com/RandyNorthrup/switchemu/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/RandyNorthrup/switchemu/codeql.yml?branch=main&style=flat-square&logo=github&label=CodeQL" alt="CodeQL" /></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/RandyNorthrup/switchemu"><img src="https://api.scorecard.dev/projects/github.com/RandyNorthrup/switchemu/badge" alt="OpenSSF Scorecard" /></a>
-  <a href="https://www.bestpractices.dev/projects/18269"><img src="https://www.bestpractices.dev/projects/18269/badge" alt="OpenSSF Best Practices" /></a>
+  <a href="https://www.bestpractices.dev/projects/19156"><img src="https://www.bestpractices.dev/projects/19156/badge" alt="OpenSSF Best Practices" /></a>
   <a href="https://git.switchemu.dev/RandyNorthrup/switchemu"><img src="https://img.shields.io/badge/Self--Hosted_Mirror-git.switchemu.dev-FF3B5C?style=flat-square&logo=forgejo" alt="Forgejo Mirror" /></a>
 </p>
 
