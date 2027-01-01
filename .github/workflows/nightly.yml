@@ -66,13 +66,23 @@ jobs:
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
         run: |
           set -euo pipefail
-          # Always resolve from the trusted checked-out `main` HEAD rather than
-          # `github.event.workflow_run.head_sha` so untrusted PR commits can
-          # never flow into downstream build checkouts.
-          TARGET_SHA="$(git rev-parse HEAD)"
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ -n "$WORKFLOW_RUN_SHA" ]; then
+            if ! [[ "$WORKFLOW_RUN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid workflow_run head_sha: $WORKFLOW_RUN_SHA"
+              exit 1
+            fi
+            # Prove the triggering CI commit is an ancestor of trusted `main`
+            # so untrusted commits can never be promoted while still releasing
+            # the exact commit that passed CI even if newer commits land on main.
+            git merge-base --is-ancestor "${WORKFLOW_RUN_SHA}^{commit}" HEAD
+            TARGET_SHA="$(git rev-parse "${WORKFLOW_RUN_SHA}^{commit}")"
+          else
+            TARGET_SHA="$(git rev-parse HEAD)"
+          fi
           SHORT_SHA="$(git rev-parse --short=9 "$TARGET_SHA")"
           BUILD_DATE="$(date -u +%Y-%m-%d)"
           TAG="nightly-${BUILD_DATE}-${SHORT_SHA}"
