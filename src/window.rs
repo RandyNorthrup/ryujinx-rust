@@ -47,10 +47,32 @@ fn load_winit_window_icon() -> Option<Icon> {
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
+/// Maximum compressed size accepted for untrusted game cover art (4 MiB).
+const MAX_SPLASH_ARTWORK_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum decoded dimension accepted for untrusted game cover art (2048 px).
+const MAX_SPLASH_ARTWORK_DIMENSION: u32 = 2048;
+/// Maximum memory allocation allowed while decoding untrusted cover art (16 MiB).
+const MAX_SPLASH_ARTWORK_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Decodes `bytes` (JPEG/PNG) into an RGBA8 `(width, height, pixels)` tuple
-/// resized to `max_dim x max_dim` for crisp boot loading splash artwork.
+/// resized to `target_dim x target_dim` for crisp boot loading splash artwork.
+///
+/// Enforces strict input-size, dimension, and decoder-allocation limits before
+/// decoding so malformed or decompression-bomb `icon_*.dat` payloads from
+/// untrusted ROMs cannot exhaust host memory.
 fn decode_splash_artwork(bytes: &[u8], target_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
-    let img = image::load_from_memory(bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_SPLASH_ARTWORK_INPUT_BYTES || target_dim == 0 {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SPLASH_ARTWORK_DIMENSION);
+    limits.max_image_height = Some(MAX_SPLASH_ARTWORK_DIMENSION);
+    limits.max_alloc = Some(MAX_SPLASH_ARTWORK_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let resized = img
         .resize_exact(
             target_dim,
@@ -1447,5 +1469,48 @@ mod tests {
         assert_eq!(decoded.dimensions(), (4, 4));
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_splash_artwork_bounds_dimensions_and_rejects_bombs() {
+        fn ieee_crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        // Valid embedded icon decodes and resizes cleanly.
+        let (w, h, rgba) =
+            super::decode_splash_artwork(super::BRAND_LOGO_PNG, 64).expect("valid icon decodes");
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        // Input payload exceeding MAX_SPLASH_ARTWORK_INPUT_BYTES is rejected immediately.
+        let oversized = vec![0u8; super::MAX_SPLASH_ARTWORK_INPUT_BYTES + 1];
+        assert!(super::decode_splash_artwork(&oversized, 64).is_none());
+
+        // Minimal PNG header advertising a 10000x10000 decompression bomb must
+        // fail the pre-decode dimension/allocation limit check cleanly.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&ihdr);
+        let crc = ieee_crc32(&bomb[12..]);
+        bomb.extend_from_slice(&crc.to_be_bytes());
+        assert!(
+            super::decode_splash_artwork(&bomb, 64).is_none(),
+            "oversized PNG dimensions must be rejected before decoding"
+        );
     }
 }

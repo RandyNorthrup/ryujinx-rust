@@ -562,7 +562,9 @@ jobs:
           cp target/release/switchemu stage/SwitchEmu.app/Contents/MacOS/switchemu
           cp assets/packaging/macos/Info.plist stage/SwitchEmu.app/Contents/Info.plist
           cp assets/branding/SwitchEmu.icns stage/SwitchEmu.app/Contents/Resources/SwitchEmu.icns
-          ln -s SwitchEmu.app/Contents/MacOS/switchemu stage/switchemu
+          # Copy as a regular file (never a symlink/hardlink) so the in-app
+          # updater's strict tar extractor accepts the archive cleanly.
+          cp target/release/switchemu stage/switchemu
           cp target/release/switchemu-shader-tools LICENSE stage/
           cat <<'EOF' > stage/README-macos.txt
           SwitchEmu macOS Nightly Pre-Release
@@ -577,6 +579,10 @@ jobs:
           EOF
           ARCHIVE="switchemu-macos-${ARCH}.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C stage .
+          if tar -tzvf "dist/${ARCHIVE}" | grep -qE '^[lh]'; then
+            echo "::error::macOS nightly archive contains disallowed symlink/hardlink entries"
+            exit 1
+          fi
           (cd dist && shasum -a 256 "${ARCHIVE}" > "SHA256SUMS-macos-${ARCH}.txt")
           cat "dist/SHA256SUMS-macos-${ARCH}.txt"
       - name: Attest macOS nightly provenance

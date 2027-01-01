@@ -9,8 +9,30 @@ on:
 permissions: {}
 
 jobs:
+  # Verify that the release commit belongs to protected `origin/main` before
+  # any release binary is built or Authenticode-signed.
+  verify-release-provenance:
+    name: Verify Release Provenance (origin/main ancestry)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Verify release commit is reachable from protected main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" "refs/remotes/origin/main"; then
+            echo "::error::Release ref ${GITHUB_REF} (${GITHUB_SHA}) is not an ancestor of protected origin/main"
+            exit 1
+          fi
+          echo "Verified ${GITHUB_REF} (${GITHUB_SHA}) is an ancestor of origin/main"
+
   build-linux:
     name: Build Linux x86_64 Release & SBOM
+    needs: [verify-release-provenance]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -108,6 +130,7 @@ jobs:
   # Rust cache with read-only permissions and zero signing secrets.
   build-windows:
     name: Build Windows x86_64 Release (unsigned)
+    needs: [verify-release-provenance]
     runs-on: windows-latest
     permissions:
       contents: read
@@ -202,7 +225,7 @@ jobs:
   # SHA-pinned actions and strict inline signature verification.
   sign-windows:
     name: Sign Windows x86_64 Release (Azure Artifact Signing)
-    needs: [build-windows]
+    needs: [verify-release-provenance, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     timeout-minutes: 15
@@ -365,6 +388,7 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch }}) Release (MoltenVK)
+    needs: [verify-release-provenance]
     strategy:
       fail-fast: false
       matrix:
@@ -452,7 +476,9 @@ jobs:
           cp target/release/switchemu stage/SwitchEmu.app/Contents/MacOS/switchemu
           cp assets/packaging/macos/Info.plist stage/SwitchEmu.app/Contents/Info.plist
           cp assets/branding/SwitchEmu.icns stage/SwitchEmu.app/Contents/Resources/SwitchEmu.icns
-          ln -s SwitchEmu.app/Contents/MacOS/switchemu stage/switchemu
+          # Copy as a regular file (never a symlink/hardlink) so the in-app
+          # updater's strict tar extractor accepts the archive cleanly.
+          cp target/release/switchemu stage/switchemu
           cp target/release/switchemu-shader-tools LICENSE stage/
           cat <<'EOF' > stage/README-macos.txt
           SwitchEmu macOS Release
@@ -467,6 +493,10 @@ jobs:
           EOF
           ARCHIVE="switchemu-macos-${ARCH}.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C stage .
+          if tar -tzvf "dist/${ARCHIVE}" | grep -qE '^[lh]'; then
+            echo "::error::macOS archive contains disallowed symlink/hardlink entries"
+            exit 1
+          fi
           (cd dist && shasum -a 256 "${ARCHIVE}" > "SHA256SUMS-macos-${ARCH}.txt")
           cat "dist/SHA256SUMS-macos-${ARCH}.txt"
       - name: Attest macOS ${{ matrix.arch }} build provenance (Sigstore / GitHub Artifact Attestations)
