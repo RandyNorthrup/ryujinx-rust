@@ -3,7 +3,7 @@
 
 //! Unified save-data manager backed directly by Horizon's [`SaveDataStore`]
 //! (`bis/user/save/<save_data_id:016x>/{0,1,ExtraData0,ExtraData1}`), with
-//! universal `.zip`/directory import (Ryujinx, JKSV, Checkpoint, `EdiZon`,
+//! universal `.zip`/directory import (JKSV, Checkpoint, `EdiZon`,
 //! Yuzu/Eden/Citron/Sudachi, BAI-Gaming, `GBAtemp`), conflict-safe backup/restore,
 //! and save-structure inspection for cheat-engine correlation.
 
@@ -43,8 +43,6 @@ const IGNORED_IMPORT_NAMES: &[&str] = &[
 /// Supported sibling Switch emulators for one-click save, key, and firmware sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalEmulatorKind {
-    /// Upstream C# Ryujinx / Ryubing (`%APPDATA%\Ryujinx`).
-    Ryujinx,
     /// Eden (`%APPDATA%\eden`).
     Eden,
     /// Yuzu (`%APPDATA%\yuzu`).
@@ -60,7 +58,6 @@ impl ExternalEmulatorKind {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Ryujinx => "Ryujinx / Ryubing",
             Self::Eden => "Eden",
             Self::Yuzu => "Yuzu",
             Self::Citron => "Citron",
@@ -70,16 +67,11 @@ impl ExternalEmulatorKind {
 
     const fn folder_name(self) -> &'static str {
         match self {
-            Self::Ryujinx => "Ryujinx",
             Self::Eden => "eden",
             Self::Yuzu => "yuzu",
             Self::Citron => "citron",
             Self::Sudachi => "sudachi",
         }
-    }
-
-    const fn uses_nand_layout(self) -> bool {
-        !matches!(self, Self::Ryujinx)
     }
 }
 
@@ -135,28 +127,16 @@ impl ExternalEmulatorInstall {
         Self::save_root_for(self.kind, &self.root_dir)
     }
 
-    fn keys_dir_for(kind: ExternalEmulatorKind, root: &Path) -> PathBuf {
-        if kind.uses_nand_layout() {
-            root.join("keys")
-        } else {
-            root.join("system")
-        }
+    fn keys_dir_for(_kind: ExternalEmulatorKind, root: &Path) -> PathBuf {
+        root.join("keys")
     }
 
-    fn firmware_dir_for(kind: ExternalEmulatorKind, root: &Path) -> PathBuf {
-        if kind.uses_nand_layout() {
-            root.join("nand/system/Contents/registered")
-        } else {
-            root.join("bis/system/Contents/registered")
-        }
+    fn firmware_dir_for(_kind: ExternalEmulatorKind, root: &Path) -> PathBuf {
+        root.join("nand/system/Contents/registered")
     }
 
-    fn save_root_for(kind: ExternalEmulatorKind, root: &Path) -> PathBuf {
-        if kind.uses_nand_layout() {
-            root.join("nand/user/save")
-        } else {
-            root.join("bis/user/save")
-        }
+    fn save_root_for(_kind: ExternalEmulatorKind, root: &Path) -> PathBuf {
+        root.join("nand/user/save")
     }
 }
 
@@ -255,8 +235,8 @@ pub const fn base_application_id(title_id: u64) -> u64 {
     title_id & !0xF
 }
 
-/// Auto-detects sibling Switch emulators (Ryubing/Ryujinx, Eden, Yuzu, Citron,
-/// Sudachi) installed in standard OS user-data directories, excluding `current_data_dir`.
+/// Auto-detects sibling Switch emulators (Eden, Yuzu, Citron, Sudachi)
+/// installed in standard OS user-data directories, excluding `current_data_dir`.
 #[must_use]
 pub fn detect_external_emulators(current_data_dir: &Path) -> Vec<ExternalEmulatorInstall> {
     let mut bases = Vec::new();
@@ -282,7 +262,6 @@ pub fn detect_external_emulators(current_data_dir: &Path) -> Vec<ExternalEmulato
     let current_canon = std::fs::canonicalize(current_data_dir).ok();
     let mut found = Vec::new();
     for kind in [
-        ExternalEmulatorKind::Ryujinx,
         ExternalEmulatorKind::Eden,
         ExternalEmulatorKind::Yuzu,
         ExternalEmulatorKind::Citron,
@@ -574,7 +553,7 @@ fn is_ignored_import_entry(name: &str) -> bool {
 }
 
 /// Descends through wrapper directories (e.g. `JKSV/<Game>/<Slot>/`,
-/// `<TID16>/`, Ryujinx `<slot>/0/` with `ExtraData0`) to find the actual save
+/// `<TID16>/`, `<slot>/0/` with `ExtraData0`) to find the actual save
 /// payload root directory. Returns `(payload_root, wrappers_unwrapped)`.
 fn unwrap_save_payload_root(root: &Path, title_id: u64) -> (PathBuf, usize) {
     let mut cur = root.to_path_buf();
@@ -583,7 +562,7 @@ fn unwrap_save_payload_root(root: &Path, title_id: u64) -> (PathBuf, usize) {
     let base_lower = format!("{:016x}", base_application_id(title_id));
 
     for _ in 0..8 {
-        // Ryujinx SaveDataStore slot layout: `ExtraData0` + `0/`
+        // Indexed SaveDataStore slot layout: `ExtraData0` + `0/`
         if cur.join("ExtraData0").is_file() && cur.join("0").is_dir() {
             cur = cur.join("0");
             unwrapped += 1;
@@ -637,8 +616,8 @@ fn unwrap_save_payload_root(root: &Path, title_id: u64) -> (PathBuf, usize) {
 /// preserving valid `ExtraData0`/`ExtraData1` metadata and creating an automatic
 /// pre-import backup if existing save files are present.
 ///
-/// Automatically handles Ryujinx (`ExtraData0`+`0/`), JKSV, Checkpoint, `EdiZon`,
-/// BAI-Gaming, `GBAtemp`, Yuzu/Eden/Citron/Sudachi, and flat save archive layouts.
+/// Automatically handles indexed `ExtraData0`+`0/` slots, JKSV, Checkpoint,
+/// `EdiZon`, BAI-Gaming, `GBAtemp`, Yuzu/Eden/Citron/Sudachi, and flat archive layouts.
 ///
 /// # Errors
 ///
@@ -839,24 +818,12 @@ pub fn import_keys_and_firmware(
 }
 
 /// Finds a title's save directory inside an external emulator installation
-/// (supports both Ryujinx `SaveDataStore` `ExtraData0` slots AND Yuzu/Eden/Citron/Sudachi
-/// `nand/user/save/0000000000000000/<user_uid>/<tid>` layouts).
+/// (`nand/user/save/0000000000000000/<user_uid>/<tid>` and flat `<tid>` layouts).
 #[must_use]
 pub fn find_external_title_save(ext: &ExternalEmulatorInstall, title_id: u64) -> Option<PathBuf> {
     let root = ext.save_root();
     if !root.is_dir() {
         return None;
-    }
-
-    // Ryujinx / Ryubing indexed `SaveDataStore` layout (`bis/user/save/<save_id>/{0,ExtraData0}`).
-    if matches!(ext.kind, ExternalEmulatorKind::Ryujinx) {
-        let ext_store = SaveDataStore::new(ext.root_dir.clone());
-        if let Some(info) = find_best_save_info(&ext_store, title_id, false) {
-            let committed = root.join(format!("{:016x}", info.save_data_id)).join("0");
-            if committed.is_dir() {
-                return Some(committed);
-            }
-        }
     }
 
     let tid_lower = format!("{title_id:016x}");
@@ -1095,7 +1062,7 @@ mod tests {
     #[test]
     fn save_zip_backup_delete_and_restore_round_trip_in_real_save_store() {
         let dir =
-            std::env::temp_dir().join(format!("ryujinx_save_mgr_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("switchemu_save_mgr_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tid = 0x0100_0000_0001_0000_u64;
 
@@ -1174,10 +1141,10 @@ mod tests {
     #[test]
     fn external_eden_yuzu_save_discovery_and_import_into_save_store() {
         let base =
-            std::env::temp_dir().join(format!("ryujinx_ext_sync_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("switchemu_ext_sync_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ext_root = base.join("eden");
-        let our_root = base.join("ryujinx_rust");
+        let our_root = base.join("switchemu");
         let tid = 0x0100_F2C0_115B_6000_u64;
 
         let eden_save = ext_root.join(format!(

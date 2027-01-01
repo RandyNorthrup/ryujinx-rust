@@ -10,8 +10,9 @@ name: Nightly Pre-Release & Branch Sync
 #   2. Fast-forwards the `nightly` branch to the verified `main` commit SHA.
 #   3. Builds Linux x86_64, Windows x86_64, and macOS (arm64 & x86_64) archives
 #      with SPDX 2.3 SBOM, SHA-256 checksums, and Sigstore build attestations.
-#   4. Updates the rolling `nightly` GitHub Pre-Release (`prerelease: true`,
-#      `make_latest: false`) without displacing the stable `Latest` release.
+#   4. Publishes an immutable dated `nightly-YYYY-MM-DD-<shortsha>` GitHub
+#      Pre-Release (`--prerelease`, `--latest=false`) via two-step draft ->
+#      upload -> publish so GitHub Immutable Releases succeeds atomically.
 
 on:
   workflow_run:
@@ -23,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: "Rebuild nightly even if the nightly tag already matches main"
+        description: "Rebuild nightly even if a release for this commit already exists"
         required: false
         default: true
         type: boolean
@@ -47,6 +48,7 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
       short_sha: ${{ steps.resolve.outputs.short_sha }}
       date: ${{ steps.resolve.outputs.date }}
+      tag: ${{ steps.resolve.outputs.tag }}
       should_build: ${{ steps.resolve.outputs.should_build }}
     steps:
       - name: Checkout repository
@@ -70,25 +72,27 @@ jobs:
           fi
           SHORT_SHA="$(git rev-parse --short=9 "$TARGET_SHA")"
           BUILD_DATE="$(date -u +%Y-%m-%d)"
+          TAG="nightly-${BUILD_DATE}-${SHORT_SHA}"
 
-          EXISTING_TAG_SHA="$(git ls-remote origin refs/tags/nightly | awk '{print $1}' || true)"
+          EXISTING_BRANCH_SHA="$(git ls-remote origin refs/heads/nightly | awk '{print $1}' || true)"
           SHOULD_BUILD="true"
-          if [ "$EVENT_NAME" = "schedule" ] && [ "$EXISTING_TAG_SHA" = "$TARGET_SHA" ]; then
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$EXISTING_BRANCH_SHA" = "$TARGET_SHA" ]; then
             SHOULD_BUILD="false"
-            echo "nightly tag already matches main ($SHORT_SHA); skipping scheduled rebuild."
+            echo "nightly branch already matches main ($SHORT_SHA); skipping scheduled rebuild."
           fi
           if [ "$FORCE_REBUILD" = "true" ]; then
             SHOULD_BUILD="true"
           fi
 
-          # Always keep the `nightly` branch fast-forwarded to the verified `main` commit.
+          # Keep the `nightly` branch fast-forwarded to the verified `main` commit.
           git push origin "${TARGET_SHA}:refs/heads/nightly"
-          echo "Synced nightly branch -> ${TARGET_SHA} (${SHORT_SHA})"
+          echo "Synced nightly branch -> ${TARGET_SHA} (${SHORT_SHA}, tag=${TAG})"
 
           {
             echo "sha=${TARGET_SHA}"
             echo "short_sha=${SHORT_SHA}"
             echo "date=${BUILD_DATE}"
+            echo "tag=${TAG}"
             echo "should_build=${SHOULD_BUILD}"
           } >> "$GITHUB_OUTPUT"
 
@@ -123,15 +127,20 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "thin"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
         run: |
-          cargo build --release --locked -p ryujinx --bin ryujinx-rust
-          cargo build --release --locked -p ryujinx-shader-tools --bin ryujinx-shader-tools
+          cargo build --release --locked -p ryujinx --bin switchemu
+          cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools
       - name: Package Linux nightly archive & SPDX 2.3 SBOM
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          NIGHTLY_TAG: ${{ needs.sync-nightly-branch.outputs.tag }}
         run: |
           mkdir -p dist
-          tar -czf dist/ryujinx-rust-linux-x86_64.tar.gz \
-            -C target/release ryujinx-rust ryujinx-shader-tools
+          ./target/release/switchemu --version
+          ./target/release/switchemu-shader-tools --version
+          tar -czf dist/switchemu-linux-x86_64.tar.gz \
+            -C target/release switchemu switchemu-shader-tools
           python3 - <<'PY'
-          import datetime, json, tomllib
+          import datetime, json, os, tomllib
           from pathlib import Path
 
           lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
@@ -148,38 +157,40 @@ jobs:
                   entry["checksums"] = [{"algorithm": "SHA256", "checksumValue": p["checksum"]}]
               pkgs.append(entry)
 
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["NIGHTLY_TAG"]
           doc = {
               "spdxVersion": "SPDX-2.3",
               "dataLicense": "CC0-1.0",
               "SPDXID": "SPDXRef-DOCUMENT",
-              "name": "ryujinx-rust-nightly",
-              "documentNamespace": "https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly/spdx",
+              "name": "switchemu-nightly",
+              "documentNamespace": f"https://github.com/{repo}/releases/tag/{tag}/spdx",
               "creationInfo": {
                   "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                  "creators": ["Tool: ryujinx-rust-nightly-workflow"],
+                  "creators": ["Tool: switchemu-nightly-workflow"],
               },
               "packages": pkgs,
           }
-          Path("dist/ryujinx-rust.spdx.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+          Path("dist/switchemu.spdx.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
           PY
-          (cd dist && sha256sum ryujinx-rust-linux-x86_64.tar.gz ryujinx-rust.spdx.json > SHA256SUMS-linux.txt)
+          (cd dist && sha256sum switchemu-linux-x86_64.tar.gz switchemu.spdx.json > SHA256SUMS-linux.txt)
           cat dist/SHA256SUMS-linux.txt
       - name: Attest Linux nightly provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "dist/ryujinx-rust-linux-x86_64.tar.gz"
+          subject-path: "dist/switchemu-linux-x86_64.tar.gz"
       - name: Attest SPDX SBOM
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
-          subject-path: "dist/ryujinx-rust-linux-x86_64.tar.gz"
-          sbom-path: "dist/ryujinx-rust.spdx.json"
+          subject-path: "dist/switchemu-linux-x86_64.tar.gz"
+          sbom-path: "dist/switchemu.spdx.json"
       - name: Upload Linux nightly artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux
           path: |
-            dist/ryujinx-rust-linux-x86_64.tar.gz
-            dist/ryujinx-rust.spdx.json
+            dist/switchemu-linux-x86_64.tar.gz
+            dist/switchemu.spdx.json
             dist/SHA256SUMS-linux.txt
           retention-days: 7
 
@@ -237,9 +248,9 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --release --locked -p ryujinx --bin ryujinx-rust
+          cargo build --release --locked -p ryujinx --bin switchemu
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked -p ryujinx-shader-tools --bin ryujinx-shader-tools
+          cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package self-contained Windows ZIP & verify standalone launch
         shell: pwsh
@@ -248,7 +259,7 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'win-stage'
           New-Item -ItemType Directory -Force -Path $stage, 'dist' | Out-Null
 
-          Copy-Item 'target\release\ryujinx-rust.exe', 'target\release\ryujinx-shader-tools.exe', 'LICENSE' -Destination $stage
+          Copy-Item 'target\release\switchemu.exe', 'target\release\switchemu-shader-tools.exe', 'LICENSE' -Destination $stage
           Get-ChildItem (Join-Path $env:FFMPEG_ROOT_DIR 'bin') -Filter '*.dll' | Copy-Item -Destination $stage
           $ffmpegLic = Join-Path $env:FFMPEG_ROOT_DIR 'LICENSE.txt'
           if (Test-Path $ffmpegLic) {
@@ -256,34 +267,42 @@ jobs:
           }
           Get-ChildItem $env:VCPKG_BIN_DIR -Filter '*.dll' | Where-Object { $_.Name -notlike 'pkgconf*' } | Copy-Item -Destination $stage
 
+          # Smoke-test staged binaries with vcpkg/FFmpeg stripped from PATH.
+          # Capture stdout so PowerShell waits synchronously for the Windows GUI-subsystem binary.
           $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notlike '*vcpkg*') -and ($_ -notlike '*ffmpeg*') }) -join ';'
           $oldPath = $env:PATH
           $env:PATH = $cleanPath
           try {
-            & (Join-Path $stage 'ryujinx-rust.exe') --version
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & (Join-Path $stage 'ryujinx-shader-tools.exe') --version
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $emuVer = (& (Join-Path $stage 'switchemu.exe') --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $emuVer.StartsWith('switchemu ')) {
+              throw "Unexpected switchemu.exe --version output: '$emuVer' (exit $LASTEXITCODE)"
+            }
+            Write-Host $emuVer
+            $toolsVer = (& (Join-Path $stage 'switchemu-shader-tools.exe') --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $toolsVer.StartsWith('switchemu-shader-tools ')) {
+              throw "Unexpected switchemu-shader-tools.exe --version output: '$toolsVer' (exit $LASTEXITCODE)"
+            }
+            Write-Host $toolsVer
           } finally {
             $env:PATH = $oldPath
           }
 
-          $zipPath = Join-Path (Resolve-Path 'dist').Path 'ryujinx-rust-windows-x86_64.zip'
+          $zipPath = Join-Path (Resolve-Path 'dist').Path 'switchemu-windows-x86_64.zip'
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -Force
 
           $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
-          "$hash  ryujinx-rust-windows-x86_64.zip" | Set-Content -Path 'dist\SHA256SUMS-windows.txt' -Encoding ascii
+          "$hash  switchemu-windows-x86_64.zip" | Set-Content -Path 'dist\SHA256SUMS-windows.txt' -Encoding ascii
           Get-Content 'dist\SHA256SUMS-windows.txt'
       - name: Attest Windows nightly provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "dist/ryujinx-rust-windows-x86_64.zip"
+          subject-path: "dist/switchemu-windows-x86_64.zip"
       - name: Upload Windows nightly artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-windows
           path: |
-            dist/ryujinx-rust-windows-x86_64.zip
+            dist/switchemu-windows-x86_64.zip
             dist/SHA256SUMS-windows.txt
           retention-days: 7
 
@@ -360,22 +379,24 @@ jobs:
       - name: Install toolchain (from rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: macos-${{ matrix.arch }}
       - name: Build macOS nightly binaries (remapped paths)
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/build"
           CARGO_PROFILE_RELEASE_LTO: "thin"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
         run: |
-          cargo build --release --locked -p ryujinx --bin ryujinx-rust
-          cargo build --release --locked -p ryujinx-shader-tools --bin ryujinx-shader-tools
+          cargo build --release --locked -p ryujinx --bin switchemu
+          cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools
       - name: Smoke-test and package macOS nightly archive
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          ./target/release/ryujinx-rust --version
-          ./target/release/ryujinx-shader-tools --version
+          ./target/release/switchemu --version
+          ./target/release/switchemu-shader-tools --version
           mkdir -p dist stage
-          cp target/release/ryujinx-rust target/release/ryujinx-shader-tools LICENSE stage/
+          cp target/release/switchemu target/release/switchemu-shader-tools LICENSE stage/
           cat <<'EOF' > stage/README-macos.txt
           SwitchEmu macOS Nightly Pre-Release
           ===================================
@@ -385,27 +406,27 @@ jobs:
           Then launch with MoltenVK and FFmpeg 8 libraries on the search path:
             export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix ffmpeg@8)/lib:$(brew --prefix)/lib:$(brew --prefix)/opt/molten-vk/lib"
             export VK_ICD_FILENAMES="$(brew --prefix)/etc/vulkan/icd.d/MoltenVK_icd.json"
-            ./ryujinx-rust
+            ./switchemu
           EOF
-          ARCHIVE="ryujinx-rust-macos-${ARCH}.tar.gz"
+          ARCHIVE="switchemu-macos-${ARCH}.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C stage .
           (cd dist && shasum -a 256 "${ARCHIVE}" > "SHA256SUMS-macos-${ARCH}.txt")
           cat "dist/SHA256SUMS-macos-${ARCH}.txt"
       - name: Attest macOS nightly provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "dist/ryujinx-rust-macos-${{ matrix.arch }}.tar.gz"
+          subject-path: "dist/switchemu-macos-${{ matrix.arch }}.tar.gz"
       - name: Upload macOS nightly artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-macos-${{ matrix.arch }}
           path: |
-            dist/ryujinx-rust-macos-${{ matrix.arch }}.tar.gz
+            dist/switchemu-macos-${{ matrix.arch }}.tar.gz
             dist/SHA256SUMS-macos-${{ matrix.arch }}.txt
           retention-days: 7
 
   publish-nightly:
-    name: Publish Rolling Nightly Pre-Release
+    name: Publish Immutable Nightly Pre-Release
     needs: [sync-nightly-branch, build-linux, build-windows, build-macos]
     if: >-
       always() &&
@@ -418,24 +439,24 @@ jobs:
       contents: write
     steps:
       - name: Download Linux nightly artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-linux
           path: dist
       - name: Download Windows nightly artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-windows
           path: dist
       - name: Download macOS arm64 nightly artifacts (if built)
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-macos-arm64
           path: dist
       - name: Download macOS x86_64 nightly artifacts (if built)
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-macos-x86_64
           path: dist
@@ -445,48 +466,60 @@ jobs:
           cat SHA256SUMS-*.txt | tr -d '\r' | sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Move rolling nightly tag to verified main commit
+      - name: Publish immutable dated Nightly Pre-Release (draft -> upload -> publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TARGET_SHA: ${{ needs.sync-nightly-branch.outputs.sha }}
+          SHORT_SHA: ${{ needs.sync-nightly-branch.outputs.short_sha }}
+          DATE_TAG: ${{ needs.sync-nightly-branch.outputs.date }}
+          TAG: ${{ needs.sync-nightly-branch.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Update or create refs/tags/nightly so the rolling pre-release always points
-          # to the exact verified `main` / `nightly` branch commit.
-          if gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" >/dev/null 2>&1; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
-              -f sha="$TARGET_SHA" -F force=true >/dev/null
-          else
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-              -f ref="refs/tags/nightly" -f sha="$TARGET_SHA" >/dev/null
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Immutable nightly release $TAG already exists; skipping duplicate publish."
+            exit 0
           fi
-      - name: Publish rolling nightly GitHub Pre-Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        with:
-          tag_name: nightly
-          target_commitish: ${{ needs.sync-nightly-branch.outputs.sha }}
-          name: "SwitchEmu Nightly (${{ needs.sync-nightly-branch.outputs.date }} · ${{ needs.sync-nightly-branch.outputs.short_sha }})"
-          prerelease: true
-          make_latest: false
-          body: |
-            > **Nightly Pre-Release** — Automated rolling build from [`main`](https://github.com/${{ github.repository }}/tree/main) (synced to the [`nightly`](https://github.com/${{ github.repository }}/tree/nightly) branch at commit `${{ needs.sync-nightly-branch.outputs.sha }}`).
-            >
-            > Nightly builds let you test the latest Switch 1 & Switch 2 optimizations and fixes before the next stable tagged release (`v*.*.*`) is cut. For stable builds, see the [Latest Stable Release](https://github.com/${{ github.repository }}/releases/latest).
 
-            ### Included Archives
-            - **Linux (`x86_64`)**: `ryujinx-rust-linux-x86_64.tar.gz`
-            - **Windows (`x86_64`)**: `ryujinx-rust-windows-x86_64.zip` (self-contained with FFmpeg 8.1 LGPL & Opus/Zstd DLLs)
-            - **macOS (`arm64` & `x86_64`, MoltenVK)**: `ryujinx-rust-macos-arm64.tar.gz`, `ryujinx-rust-macos-x86_64.tar.gz` (experimental; requires `brew install ffmpeg@8 opus zstd molten-vk`)
-            - **Supply-Chain Integrity**: `ryujinx-rust.spdx.json` (SPDX 2.3 SBOM) + `SHA256SUMS.txt` + Sigstore Build Provenance Attestations
-
-            ### Verify Your Download
-            ```bash
-            sha256sum -c SHA256SUMS.txt
-            gh attestation verify ryujinx-rust-windows-x86_64.zip --owner RandyNorthrup
-            ```
-
-            Built automatically after passing CI on `main`. Report issues or upload diagnostic dumps (`--upload-dump`) via [GitHub Issues](https://github.com/${{ github.repository }}/issues/new/choose).
-          files: |
-            dist/ryujinx-rust-*
-            dist/ryujinx-rust.spdx.json
+          ASSETS=(
+            dist/switchemu-linux-x86_64.tar.gz
+            dist/switchemu-windows-x86_64.zip
+            dist/switchemu.spdx.json
             dist/SHA256SUMS.txt
+          )
+          for mac in dist/switchemu-macos-arm64.tar.gz dist/switchemu-macos-x86_64.tar.gz; do
+            if [ -f "$mac" ]; then
+              ASSETS+=("$mac")
+            fi
+          done
+
+          cat > /tmp/nightly-notes.md <<EOF
+          > **Nightly Pre-Release (\`${TAG}\`)** — Automated rolling build from [\`main\`](https://github.com/${REPO}/tree/main) (synced to the [\`nightly\`](https://github.com/${REPO}/tree/nightly) branch at commit \`${TARGET_SHA}\`).
+          >
+          > Nightly builds let you test the latest Switch 1 & Switch 2 optimizations and fixes before the next stable tagged release (\`v*.*.*\`) is cut. For stable builds, see the [Latest Stable Release](https://github.com/${REPO}/releases/latest).
+
+          ### Included Archives
+          - **Windows (\`x86_64\`)**: \`switchemu-windows-x86_64.zip\` (self-contained direct-to-GUI & CLI bundle with FFmpeg 8.1 LGPL & Opus/Zstd DLLs)
+          - **Linux (\`x86_64\`)**: \`switchemu-linux-x86_64.tar.gz\`
+          - **macOS (\`arm64\` & \`x86_64\`, MoltenVK)**: \`switchemu-macos-arm64.tar.gz\`, \`switchemu-macos-x86_64.tar.gz\` (requires \`brew install ffmpeg@8 opus zstd molten-vk\`)
+          - **Supply-Chain Integrity**: \`switchemu.spdx.json\` (SPDX 2.3 SBOM) + \`SHA256SUMS.txt\` + Sigstore Build Provenance Attestations
+
+          ### Verify Your Download
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          gh attestation verify switchemu-windows-x86_64.zip --owner RandyNorthrup
+          \`\`\`
+
+          Built automatically after passing CI on \`main\`. Report issues or upload diagnostic dumps (\`--upload-dump\`) via [GitHub Issues](https://github.com/${REPO}/issues/new/choose).
+          EOF
+
+          gh release create "$TAG" \
+            --target "$TARGET_SHA" \
+            --draft \
+            --prerelease \
+            --title "SwitchEmu Nightly (${DATE_TAG} · ${SHORT_SHA})" \
+            --notes-file /tmp/nightly-notes.md \
+            "${ASSETS[@]}"
+          gh release edit "$TAG" --draft=false --prerelease --latest=false
+          echo "Published immutable nightly pre-release $TAG."

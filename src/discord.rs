@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Official Ryujinx Discord Rich Presence Application ID.
+/// `SwitchEmu` Discord Rich Presence Application ID.
 const DISCORD_APP_ID: &str = "1017987181202849802";
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -72,12 +72,12 @@ pub fn build_activity_payload(
                     "start": start_epoch_secs,
                 },
                 "assets": {
-                    "large_image": "ryujinx",
-                    "large_text": "Ryujinx (Rust Edition)",
+                    "large_image": "switchemu",
+                    "large_text": "SwitchEmu",
                 }
             }
         },
-        "nonce": format!("ryu-{pid}-{start_epoch_secs}"),
+        "nonce": format!("switchemu-{pid}-{start_epoch_secs}"),
     })
     .to_string()
 }
@@ -91,7 +91,7 @@ pub fn build_clear_payload(pid: u32) -> String {
             "pid": pid,
             "activity": serde_json::Value::Null,
         },
-        "nonce": format!("ryu-clear-{pid}"),
+        "nonce": format!("switchemu-clear-{pid}"),
     })
     .to_string()
 }
@@ -121,7 +121,7 @@ impl DiscordRpcGuard {
         }
         let (tx, rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
-            .name("Ryujinx.DiscordRpc".to_owned())
+            .name("SwitchEmu.DiscordRpc".to_owned())
             .spawn(move || {
                 run_discord_rpc(&rx, &title_name, &backend, res_scale, docked);
             })

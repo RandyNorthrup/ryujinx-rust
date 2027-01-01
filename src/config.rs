@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Randy Northrup
 
-//! Persistent emulator configuration (`Config.json`) with C# Ryujinx
-//! compatibility and firmware/key installation utilities.
+//! Persistent `SwitchEmu` configuration (`Config.json`) and
+//! firmware/key/mod/cheat installation utilities.
 
 #![deny(unsafe_code)]
 
@@ -107,14 +107,11 @@ pub const fn sanitize_auto_target_fps(fps: u32) -> u32 {
 }
 
 /// Persistent top-level configuration serialized to `<data_dir>/Config.json`.
-///
-/// Field names match upstream C# Ryujinx `Config.json` (`snake_case`) so an
-/// existing Ryujinx configuration file migrates automatically on load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct EmulatorConfig {
-    /// Configuration schema version (upstream Ryujinx uses 58+).
+    /// Configuration schema version.
     pub version: u32,
     /// Directories scanned for Switch ROMs (`.nsp`, `.xci`, `.nsz`, `.nro`, `.nso`).
     pub game_dirs: Vec<PathBuf>,
@@ -370,7 +367,7 @@ impl Default for EmulatorConfig {
             check_updates_on_startup: true,
             dark_theme: true,
             library_grid_view: false,
-            active_profile: "RyuPlayer".to_owned(),
+            active_profile: "Player 1".to_owned(),
             log_level: "info".to_owned(),
             ldn_passphrase: String::new(),
             favorites: Vec::new(),
@@ -703,7 +700,7 @@ fn default_game_dirs() -> Vec<PathBuf> {
 }
 
 impl EmulatorConfig {
-    /// Resolves the Ryujinx base data directory from CLI flags and OS conventions.
+    /// Resolves the `SwitchEmu` base data directory from CLI flags and OS conventions.
     #[must_use]
     pub fn resolve_data_dir(custom: Option<&Path>, portable: bool) -> (PathBuf, LaunchMode) {
         if let Some(dir) = custom {
@@ -722,18 +719,18 @@ impl EmulatorConfig {
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("Ryujinx");
+            .join("SwitchEmu");
         #[cfg(not(windows))]
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("Ryujinx");
+            .join("SwitchEmu");
         (base, LaunchMode::UserProfile)
     }
 
     /// Initializes the global [`AppDataManager`] and loads `<data_dir>/Config.json`
-    /// (creating defaults if missing, and tolerating unknown legacy C# fields).
+    /// (creating defaults if missing, and tolerating older schema fields).
     ///
     /// # Errors
     ///
@@ -748,7 +745,7 @@ impl EmulatorConfig {
             let raw = std::fs::read_to_string(&cfg_path)
                 .with_context(|| format!("read {}", cfg_path.display()))?;
             if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
-                // Support upstream C# custom resolution scale (`res_scale == -1`, `res_scale_custom`).
+                // Support legacy custom resolution scale (`res_scale == -1`, `res_scale_custom`).
                 if parsed.res_scale <= 0.0 {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                         if let Some(custom) = val
@@ -772,10 +769,9 @@ impl EmulatorConfig {
                 parsed.dram_size_gib = sanitize_dram_size_gib(parsed.dram_size_gib);
                 return Ok(parsed);
             }
-            // Fall back to tolerant field-by-field migration from upstream C#
-            // Ryujinx `Config.json` without overwriting the user's file.
+            // Fall back to tolerant field-by-field migration without overwriting the file.
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                tracing::info!("migrating upstream C# Ryujinx Config.json fields in-memory");
+                tracing::info!("migrating legacy Config.json fields in-memory");
                 return Ok(Self::migrate_from_value(&val));
             }
             tracing::warn!("Config.json is not valid JSON; using defaults without overwriting");
@@ -786,9 +782,9 @@ impl EmulatorConfig {
         Ok(cfg)
     }
 
-    /// Best-effort field-by-field migration from an upstream C# Ryujinx
-    /// `Config.json` where enum variants or types may differ (`"OpenGL"`,
-    /// `"SDL2"`, numeric `vsync_mode`, etc.).
+    /// Best-effort field-by-field migration from a legacy `Config.json`
+    /// where enum variants or types may differ (`"OpenGL"`, numeric
+    /// `vsync_mode`, etc.).
     #[must_use]
     pub fn migrate_from_value(val: &serde_json::Value) -> Self {
         let mut cfg = Self::default();
@@ -1379,18 +1375,18 @@ mod tests {
     use super::{EmulatorConfig, GameConfigOverride, sanitize_res_scale};
 
     #[test]
-    fn config_json_round_trip_and_csharp_migration() {
-        let dir = std::env::temp_dir().join(format!("ryujinx_cfg_test_{}", std::process::id()));
+    fn config_json_round_trip_and_legacy_migration() {
+        let dir = std::env::temp_dir().join(format!("switchemu_cfg_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Simulate a partial C# Ryujinx Config.json with extra legacy keys.
+        // Simulate a partial legacy Config.json with unknown extra keys.
         let legacy = r#"{
             "version": 58,
             "docked_mode": false,
             "res_scale": 2,
             "audio_volume": 0.75,
-            "unknown_csharp_field": "ignored"
+            "unknown_legacy_field": "ignored"
         }"#;
         std::fs::write(dir.join("Config.json"), legacy).unwrap();
 
@@ -1402,12 +1398,12 @@ mod tests {
         assert_eq!(cfg.system_time_zone, "UTC"); // defaulted cleanly
         assert!(cfg.enable_async_shader_compile);
 
-        // Upstream C# custom scale (`res_scale == -1` + `res_scale_custom`).
-        let csharp_custom = r#"{
+        // Legacy custom scale (`res_scale == -1` + `res_scale_custom`).
+        let legacy_custom = r#"{
             "res_scale": -1,
             "res_scale_custom": 1.5
         }"#;
-        std::fs::write(dir.join("Config.json"), csharp_custom).unwrap();
+        std::fs::write(dir.join("Config.json"), legacy_custom).unwrap();
         let cfg2 =
             EmulatorConfig::load_or_create(&dir, LaunchMode::Custom).expect("load custom scale");
         assert!((cfg2.res_scale - 1.5).abs() < 1e-5);
@@ -1419,7 +1415,7 @@ mod tests {
     #[test]
     fn per_game_config_override_round_trip_and_layering() {
         let dir =
-            std::env::temp_dir().join(format!("ryujinx_game_cfg_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("switchemu_game_cfg_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1477,7 +1473,7 @@ mod tests {
     fn install_mod_zip_extracts_files_and_blocks_path_traversal() {
         use std::io::Write;
 
-        let dir = std::env::temp_dir().join(format!("ryujinx_mod_zip_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("switchemu_mod_zip_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let zip_path = dir.join("60fps_mod.zip");
@@ -1510,7 +1506,7 @@ mod tests {
 
     #[test]
     fn install_cheat_archive_zip_handles_switch2_switch1_and_pchtxt() {
-        let dir = std::env::temp_dir().join(format!("ryujinx_cheat_zip_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("switchemu_cheat_zip_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let zip_path = dir.join("switchemu_cheats.zip");

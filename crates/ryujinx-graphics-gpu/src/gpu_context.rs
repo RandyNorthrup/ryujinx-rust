@@ -1734,6 +1734,7 @@ impl<R: Renderer> GpuContext<R> {
                 // syncpoints and texture-triggered strict syncs) so the next
                 // unrelated non-strict sync never steals a token.
                 crate::memory::buffer::note_readback_submitted();
+                crate::image::texture::note_linear_readback_submitted();
             }
             self.renderer.create_sync(current_sync, effective_strict);
             // Ahead of the post-actions: `Buffer::armed_sync` relies on them seeing a

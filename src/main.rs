@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Randy Northrup
 
-//! Ryujinx -- Nintendo Switch emulator written in Rust.
+//! `SwitchEmu` — Open-Source Nintendo Switch & Switch 2 emulator written in Rust.
 //!
-//! This is the main entry point for the Ryujinx emulator application.
+//! Main entry point for the `SwitchEmu` desktop GUI and CLI application.
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![deny(warnings)]
 #![deny(clippy::all)]
 #![deny(clippy::pedantic)]

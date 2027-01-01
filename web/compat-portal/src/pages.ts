@@ -32,7 +32,6 @@ import {
     gameMdUrl,
     gameUrl,
     LEGAL_NOTE,
-    LINEAGE,
     LINKS,
     STAR_ICON,
     ORIGIN,
@@ -55,13 +54,12 @@ export function softwareNode(version: string): Record<string, unknown> {
         "@type": "SoftwareApplication",
         "@id": APP_ID,
         name: "SwitchEmu",
-        alternateName: "ryujinx-rust",
         description:
             "Open-source Nintendo Switch and Nintendo Switch 2 emulator written in Rust, with an AArch64 JIT and Vulkan and OpenGL renderers.",
         url: LINKS.site,
         applicationCategory: "GameApplication",
-        operatingSystem: "Windows 10, Windows 11, Linux",
-        processorRequirements: "x86_64",
+        operatingSystem: "Windows 10, Windows 11, Linux, macOS",
+        processorRequirements: "x86_64, arm64",
         softwareVersion: version,
         license: "https://spdx.org/licenses/MIT.html",
         isAccessibleForFree: true,
@@ -193,9 +191,8 @@ ${s.body}
     <footer class="footer">
         <div class="container footer-inner">
             <div>
-                <strong>SwitchEmu (ryujinx-rust)</strong>, MIT licensed.
+                <strong>SwitchEmu</strong>, MIT licensed.
                 <a href="${LINKS.releases}">Download</a> ·
-                <a href="${LINKS.nightly}">Nightly</a> ·
                 <a href="${LINKS.wiki}">Wiki</a> ·
                 <a href="${LINKS.discord}">Discord</a> ·
                 <a href="${LINKS.forgejo}">Forgejo mirror</a> ·
@@ -768,11 +765,7 @@ export function buildFaq(stats: PortalStats, range: FpsRange): { q: string; a: s
     return [
         {
             q: "What is SwitchEmu?",
-            a: `SwitchEmu (ryujinx-rust) is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on Windows and Linux PCs. ${LEGAL_NOTE}`,
-        },
-        {
-            q: "Is SwitchEmu a port of Ryujinx?",
-            a: `Partly. ${LINEAGE}`,
+            a: `SwitchEmu is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on Windows, Linux, and macOS (MoltenVK). ${LEGAL_NOTE}`,
         },
         {
             q: "Does SwitchEmu support Nintendo Switch 2 games?",
@@ -851,7 +844,6 @@ function homeJsonLd(stats: PortalStats, faq: { q: string; a: string }[]): unknow
                     "Nintendo Switch emulator compatibility",
                     "Nintendo Switch 2 emulator compatibility",
                     "SwitchEmu",
-                    "ryujinx-rust",
                 ],
                 variableMeasured: [
                     "Compatibility tier",

@@ -2897,11 +2897,18 @@ mod tests {
     }
 
     fn make_fx() -> Fx {
-        let ctx = Arc::new(GpuContext::new(
-            MockRenderer,
-            GraphicsConfig::default(),
-            DirtyHacks::default(),
-        ));
+        make_fx_with_config(GraphicsConfig::default())
+    }
+
+    fn make_fx_async_skip_draw() -> Fx {
+        make_fx_with_config(GraphicsConfig {
+            skip_draw_while_compiling: true,
+            ..GraphicsConfig::default()
+        })
+    }
+
+    fn make_fx_with_config(config: GraphicsConfig) -> Fx {
+        let ctx = Arc::new(GpuContext::new(MockRenderer, config, DirtyHacks::default()));
         ctx.set_gpu_thread();
 
         let (buffer_renderer, phys, buffer_ctx) = make_test_deps(0x100000);
@@ -3307,7 +3314,7 @@ mod tests {
 
     #[test]
     fn draws_are_skipped_while_their_shader_is_compiling() {
-        let mut fx = make_fx();
+        let mut fx = make_fx_async_skip_draw();
         enable_rendering(&mut fx.state);
         set_background_shader(&mut fx);
 
@@ -3340,7 +3347,7 @@ mod tests {
 
     #[test]
     fn small_draws_are_never_skipped() {
-        let mut fx = make_fx();
+        let mut fx = make_fx_async_skip_draw();
         enable_rendering(&mut fx.state);
         set_background_shader(&mut fx);
 
@@ -3366,7 +3373,7 @@ mod tests {
 
     #[test]
     fn indirect_draws_are_skipped_while_their_shader_is_compiling() {
-        let mut fx = make_fx();
+        let mut fx = make_fx_async_skip_draw();
         enable_rendering(&mut fx.state);
         set_background_shader(&mut fx);
         fx.mm

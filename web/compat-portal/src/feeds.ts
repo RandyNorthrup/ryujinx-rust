@@ -19,7 +19,6 @@ import {
     gameMdUrl,
     gameUrl,
     LEGAL_NOTE,
-    LINEAGE,
     LINKS,
     ORIGIN,
     TIER_ORDER,
@@ -128,7 +127,7 @@ export function renderGameSitemap(rows: SitemapRow[]): string {
 // ---------------------------------------------------------------------------------------------
 
 const SUMMARY =
-    "SwitchEmu (repository name: ryujinx-rust) is a free, open-source emulator for Nintendo Switch and Nintendo Switch 2 (Tegra T239, Ampere GPU) software, written in Rust and released under the MIT license. It runs on Windows and Linux with Vulkan or OpenGL.";
+    "SwitchEmu is a free, open-source emulator for Nintendo Switch and Nintendo Switch 2 (Tegra T239, Ampere GPU) software, written in Rust and released under the MIT license. It runs on Windows, Linux, and macOS (MoltenVK) with Vulkan or OpenGL.";
 
 function statsTable(stats: PortalStats): string[] {
     const s1 = stats.by_console.switch1 ?? {};
@@ -166,8 +165,7 @@ const LINK_SECTION = [
     "## Project",
     "",
     `- [GitHub repository](${LINKS.github}): source code, issues, and discussions`,
-    `- [Releases](${LINKS.releases}): stable Windows and Linux x86_64 builds with checksums and build attestations`,
-    `- [Nightly pre-releases](${LINKS.nightly}): rolling builds synced from main (nightly branch) for Windows, Linux, and experimental macOS (MoltenVK)`,
+    `- [Releases](${LINKS.releases}): Windows and Linux x86_64 builds with checksums and build attestations`,
     `- [Wiki](${LINKS.wiki}): setup, controls, graphics tuning, and troubleshooting`,
     `- [Forgejo mirror](${LINKS.forgejo}): self-hosted copy of the repository`,
     `- [Website](${LINKS.site}): project overview`,
@@ -200,7 +198,6 @@ export function renderLlms(stats: PortalStats, tested: GameRow[]): string {
         "",
         "- Rust workspace with an AArch64/AArch32 JIT, a Vulkan renderer (with graphics pipeline library support), an OpenGL renderer, a desktop GUI, and a controller-first Big Picture mode",
         "- Reads NSP, XCI, NSZ, and NRO files for Switch 1 and NUP packages for Switch 2",
-        `- ${LINEAGE}`,
         `- ${LEGAL_NOTE}`,
         "",
         ...statusSection(stats),
@@ -239,7 +236,7 @@ const REQUIREMENTS = [
     "You also need prod.keys and system firmware dumped from your own console.",
 ];
 
-/** Flag names and meanings follow `ryujinx-rust --help` (src/cli.rs). */
+/** Flag names and meanings follow `switchemu --help` (src/cli.rs). */
 const CLI: [string, string][] = [
     ["[ROM]", "Path to a .nsp, .xci, .nsz, .nup, .nro, or .nso file. Without it, the desktop GUI opens"],
     ["--big-picture", "Start in the controller-first Big Picture interface"],
@@ -279,8 +276,6 @@ export function renderLlmsFull(stats: PortalStats, tested: GameRow[]): string {
         "",
         `Short version: ${ORIGIN}/llms.txt`,
         "",
-        LINEAGE,
-        "",
         ...statusSection(stats),
         "",
         "## Tier definitions",
@@ -293,7 +288,7 @@ export function renderLlmsFull(stats: PortalStats, tested: GameRow[]): string {
         "",
         "## Command-line flags",
         "",
-        "The executable is `ryujinx-rust`. Run it with `--help` for the complete list.",
+        "The executable is `switchemu`. Run it with `--help` for the complete list.",
         "",
         "| Flag | Purpose |",
         "|---|---|",

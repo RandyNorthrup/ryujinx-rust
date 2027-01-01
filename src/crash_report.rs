@@ -40,13 +40,13 @@ use crate::emulator::LibraryEntry;
 pub const DISCORD_INVITE_URL: &str = "https://discord.gg/UJwzDaa5aY";
 
 /// Primary GitHub repository URL.
-pub const GITHUB_REPO_URL: &str = "https://github.com/RandyNorthrup/ryujinx-rust";
+pub const GITHUB_REPO_URL: &str = "https://github.com/RandyNorthrup/switchemu";
 
 /// Primary GitHub Issues tracker URL.
-pub const GITHUB_ISSUES_URL: &str = "https://github.com/RandyNorthrup/ryujinx-rust/issues";
+pub const GITHUB_ISSUES_URL: &str = "https://github.com/RandyNorthrup/switchemu/issues";
 
 /// Documentation Wiki homepage URL.
-pub const WIKI_URL: &str = "https://github.com/RandyNorthrup/ryujinx-rust/wiki";
+pub const WIKI_URL: &str = "https://github.com/RandyNorthrup/switchemu/wiki";
 
 /// Self-hosted Forgejo mirror URL.
 pub const WEBSITE_URL: &str = "https://switchemu.dev";

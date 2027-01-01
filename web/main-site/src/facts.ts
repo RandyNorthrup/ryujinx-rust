@@ -8,6 +8,7 @@ export const SITE_ORIGIN = "https://switchemu.dev";
 
 export const LINKS = {
     ...COMPAT_LINKS,
+    nightly: `${COMPAT_LINKS.releases}?q=nightly&expanded=true`,
     compat: `${COMPAT_ORIGIN}/`,
     gettingStarted: `${COMPAT_LINKS.wiki}/Getting-Started`,
     controls: `${COMPAT_LINKS.wiki}/User-Guide-and-Controls`,
@@ -25,7 +26,7 @@ export const DISCOVERY_LINK = [
 
 export const TITLE = "SwitchEmu: Open-Source Nintendo Switch & Switch 2 Emulator";
 export const DESCRIPTION =
-    "SwitchEmu is a free, MIT-licensed Nintendo Switch and Switch 2 emulator written in Rust for Windows and Linux. Download it, check your games, and read the setup guide.";
+    "SwitchEmu is a free, MIT-licensed Nintendo Switch and Switch 2 emulator written in Rust for Windows, Linux, and macOS (MoltenVK). Download stable or nightly builds, check your games, and read the setup guide.";
 
 export const SOCIAL_IMAGE = {
     url: `${SITE_ORIGIN}/social-preview.jpg`,
@@ -79,7 +80,7 @@ export const FEATURES: { title: string; text: string }[] = [
     },
     {
         title: "Bring your saves",
-        text: "Import saves, keys, and firmware from an existing Ryujinx, Yuzu, Eden, Citron, or Sudachi install.",
+        text: "Import saves, keys, and firmware from an existing Eden, Yuzu, Citron, or Sudachi install.",
     },
     {
         title: "Reports without your personal data",
@@ -87,13 +88,13 @@ export const FEATURES: { title: string; text: string }[] = [
     },
     {
         title: "Builds you can verify",
-        text: "Every stable and nightly build has SHA-256 checksums, an SPDX software bill of materials, and GitHub build attestations.",
+        text: "Every release has SHA-256 checksums, an SPDX software bill of materials, and GitHub build attestations.",
     },
 ];
 
 export const REQUIREMENTS: [string, string, string][] = [
-    ["System", "Windows 10 or 11 (64-bit), Linux x86_64 (glibc 2.31+), or macOS 15+ (experimental nightly via MoltenVK)", "Windows 11 or Ubuntu 24.04"],
-    ["CPU", "x86_64 with 4 threads", "8 threads or more with AVX2"],
-    ["GPU", "Vulkan 1.2 or OpenGL 4.6", "Vulkan 1.3 with VK_EXT_graphics_pipeline_library"],
+    ["System", "Windows 10/11 (64-bit), Linux x86_64 (glibc 2.31+), or macOS 13+ (Nightly via MoltenVK)", "Windows 11, Ubuntu 24.04, or macOS 15 (Apple Silicon / Intel)"],
+    ["CPU", "x86_64 or arm64 (macOS) with 4 threads", "8 threads or more (AVX2 on x86_64)"],
+    ["GPU", "Vulkan 1.2 (MoltenVK on macOS) or OpenGL 4.6", "Vulkan 1.3 with VK_EXT_graphics_pipeline_library"],
     ["Memory", "8 GB", "16 GB, especially for Switch 2 titles"],
 ];

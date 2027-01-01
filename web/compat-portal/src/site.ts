@@ -12,16 +12,14 @@ export const STAR_ICON =
 
 export const LINKS = {
     site: "https://switchemu.dev/",
-    github: "https://github.com/RandyNorthrup/ryujinx-rust",
-    releases: "https://github.com/RandyNorthrup/ryujinx-rust/releases",
-    nightly: "https://github.com/RandyNorthrup/ryujinx-rust/releases/tag/nightly",
-    nightlyBranch: "https://github.com/RandyNorthrup/ryujinx-rust/tree/nightly",
-    issues: "https://github.com/RandyNorthrup/ryujinx-rust/issues/new/choose",
-    wiki: "https://github.com/RandyNorthrup/ryujinx-rust/wiki",
-    forgejo: "https://git.switchemu.dev/RandyNorthrup/ryujinx-rust",
+    github: "https://github.com/RandyNorthrup/switchemu",
+    releases: "https://github.com/RandyNorthrup/switchemu/releases",
+    issues: "https://github.com/RandyNorthrup/switchemu/issues/new/choose",
+    wiki: "https://github.com/RandyNorthrup/switchemu/wiki",
+    forgejo: "https://git.switchemu.dev/RandyNorthrup/switchemu",
     discord: "https://discord.gg/UJwzDaa5aY",
     openssf: "https://www.bestpractices.dev/projects/18269",
-    license: "https://github.com/RandyNorthrup/ryujinx-rust/blob/main/LICENSE",
+    license: "https://github.com/RandyNorthrup/switchemu/blob/main/LICENSE",
 } as const;
 
 export const SOCIAL_IMAGE = {
@@ -87,10 +85,6 @@ export function nameWithConsole(name: string, key: string): string {
     const suffix = `(${consoleShort(key)})`;
     return name.toLowerCase().endsWith(suffix.toLowerCase()) ? name : `${name} ${suffix}`;
 }
-
-/** Where the code comes from. Matches LICENSE, FAITHFULNESS_AUDIT.md, and the notes in the source files. */
-export const LINEAGE =
-    "The Switch 1 core is a Rust port of Ryujinx, the MIT-licensed emulator written in C#, which was also the reference for testing and debugging. Switch 2 support, native 4K mode, Big Picture mode, and the cheat engine are clean-room work added on top: they were not ported from Ryujinx. The Switch 2 GPU code follows public NVIDIA documentation and the MIT-licensed Mesa drivers.";
 
 export const LEGAL_NOTE =
     "SwitchEmu ships no Nintendo code, firmware, keys, or games. You need keys, firmware, and titles dumped from your own console.";

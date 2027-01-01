@@ -770,7 +770,7 @@ impl PreparedSession {
                     opts.rom_path
                         .file_stem()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("Ryujinx")
+                        .unwrap_or("SwitchEmu")
                         .to_owned()
                 },
                 |t| t.name.clone(),
@@ -1351,7 +1351,7 @@ impl PreparedSession {
     /// Returns an error if the OS refuses to spawn the emulation thread.
     pub fn spawn(self, input_sampler: InputSampler) -> Result<std::thread::JoinHandle<RunReport>> {
         std::thread::Builder::new()
-            .name("Ryujinx.Emulation".to_owned())
+            .name("SwitchEmu.Emulation".to_owned())
             .spawn(move || self.run_blocking(input_sampler))
             .context("spawn emulation thread")
     }

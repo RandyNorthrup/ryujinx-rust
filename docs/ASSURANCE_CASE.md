@@ -1,6 +1,6 @@
 # Security Assurance Case & Threat Model
 
-This document provides the **security assurance case** and **security review record** for **SwitchEmu (`ryujinx-rust`)**, explaining the project's threat model, trust boundaries, security design claims, mitigations, and verifiable evidence.
+This document provides the **security assurance case** and **security review record** for **SwitchEmu**, explaining the project's threat model, trust boundaries, security design claims, mitigations, and verifiable evidence.
 
 ## 1. Threat Model & Trust Boundaries
 
@@ -49,7 +49,7 @@ flowchart LR
 ### Claim 4: Supply-Chain Integrity & Automated Assurance
 - **Dependency Control**: [`deny.toml`](../deny.toml) enforces allowed OSI-approved licenses, bans wildcard versions, restricts sources strictly to `crates.io`, and checks RustSec advisories (`cargo deny check bans licenses sources advisories` passes with 0 advisories and 0 unmaintained crates after replacing `chrono` with pure-Rust `utc_time.rs`); [`Cargo.lock`](../Cargo.lock) pins exact dependency hashes; [`.github/dependabot.yml`](../.github/dependabot.yml) monitors both `cargo` and `github-actions` updates weekly.
 - **Workflow Hardening**: All GitHub Actions workflows enforce least-privilege `permissions:` blocks and pin third-party actions to full 40-character immutable commit SHAs.
-- **Release Provenance & Cryptographic Tag Signing**: Tagged SemVer releases (`v0.4.0+`) are SSH-signed (`git tag -s`) and built via [`.github/workflows/release.yml`](../.github/workflows/release.yml), and rolling `nightly` pre-releases synced from CI-green `main` are built via [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml). Both channels publish `SHA256SUMS.txt`, **SPDX 2.3 SBOM** (`ryujinx-rust.spdx.json`), and Sigstore/GitHub Artifact Build Provenance + SBOM Attestations (`actions/attest-build-provenance`, `actions/attest-sbom`). The in-app updater (`src/updater.rs`) ignores `prerelease: true` payloads so stable installs never silently switch to nightly builds.
+- **Release Provenance & Cryptographic Tag Signing**: Tagged SemVer releases (`v0.4.0+`) are SSH-signed (`git tag -s`) and built via [`.github/workflows/release.yml`](../.github/workflows/release.yml), publishing `SHA256SUMS.txt`, **SPDX 2.3 SBOM** (`switchemu.spdx.json`), and Sigstore/GitHub Artifact Build Provenance + SBOM Attestations (`actions/attest-build-provenance`, `actions/attest-sbom`).
 - **Continuous Security Auditing**: GitHub CodeQL (`+security-extended,security-and-quality` across Rust, Python, and Actions), OpenSSF Scorecard (`ossf/scorecard-action`), `cargo-deny`, and dynamic ASan/coverage analysis run continuously on `main` and pull requests.
 
 ## 3. Security Review Log

@@ -239,7 +239,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "ryujinx-rust"
+name = "switchemu"
 path = "src/main.rs"
 
 [dependencies]
@@ -302,8 +302,9 @@ harness = false
 [profile.release]
 lto = "thin"
 
-# ryujinx-graphics-gpu has ~2,000 unit tests across large modules; opt-level = 0
-# avoids >25 min LLVM codegen timeouts in CI / cargo-llvm-cov while keeping other
-# crates (notably ryujinx-graphics-gal) at [profile.test] opt-level = 1.
+# `.cargo/config.toml` sets `[profile.test] opt-level = 1` so timing-sensitive
+# tests in `ryujinx-graphics-gal` run fast, but optimizing the ~2,000 tests in
+# `ryujinx-graphics-gpu` under LLVM coverage instrumentation exceeds the CI job
+# budget without aiding test correctness.
 [profile.test.package.ryujinx-graphics-gpu]
 opt-level = 0

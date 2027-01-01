@@ -961,6 +961,7 @@ struct BdaSyncKey {
     frame_bucket: u64,
     divergence_gen: u64,
     bda_evict_gen: u64,
+    hole_slab_dirty_gen: u64,
 }
 
 impl BdaSyncKey {
@@ -979,6 +980,7 @@ impl BdaSyncKey {
             frame_bucket: deps.context.frame_number() >> 6,
             divergence_gen: crate::memory::buffer::global_gpu_divergence_gen(),
             bda_evict_gen: deps.support_buffer_updater.bda_evict_generation(),
+            hole_slab_dirty_gen: crate::memory::bda_page_table::linux_hole_slab_dirty_gen(),
         }
     }
 }
@@ -9949,13 +9951,17 @@ where
             } else if use_lookup_cache
                 && (AsyncShaderConditions {
                     enabled: deps.context.config().enable_async_shader_compile
+                        && deps.context.config().skip_draw_while_compiling
                         && !sync_shaders_forced()
                         && capabilities.api == TargetApi::Vulkan,
                     frame_number: deps.context.frame_number(),
                     transform_feedback: transform_feedback_descriptors.is_some(),
                     rasterizer_discard: self.pipeline.rasterizer_discard,
                     vtg_to_compute: ShaderCache::<R>::may_convert_vtg_to_compute(capabilities),
-                    indexed_or_indirect: draw_state.draw_indexed || draw_state.draw_indirect,
+                    indexed_or_indirect: draw_state.draw_indirect
+                        || (draw_state.draw_indexed
+                            && (draw_state.index_count <= 0
+                                || draw_state.index_count > MAX_SYNC_SHADER_VERTICES)),
                     vertex_count: draw_state.draw_vertex_count,
                     samples: self.pipeline.samples_count,
                     frame_dump: crate::frame_dump::is_active(),
@@ -13323,14 +13329,22 @@ mod tests {
     }
 
     fn make_fx() -> Fx {
-        let ctx = Arc::new(GpuContext::new(
-            MockRenderer,
-            GraphicsConfig::default(),
-            DirtyHacks::default(),
-        ));
+        make_fx_with_config(GraphicsConfig::default())
+    }
+
+    fn make_fx_with_config(config: GraphicsConfig) -> Fx {
+        let ctx = Arc::new(GpuContext::new(MockRenderer, config, DirtyHacks::default()));
         let (buffer_renderer, phys, buffer_ctx) = make_test_deps(0x100000);
         let bc = BufferCache::new(buffer_renderer, Arc::clone(&phys), buffer_ctx);
         make_fx_with(ctx, Arc::new(MockRenderer), phys, bc)
+    }
+
+    fn make_fx_async_skip_draw() -> Fx {
+        let config = GraphicsConfig {
+            skip_draw_while_compiling: true,
+            ..GraphicsConfig::default()
+        };
+        make_fx_with_config(config)
     }
 
     /// Like [`make_fx`], for any renderer.
@@ -16470,12 +16484,26 @@ mod tests {
     }
 
     #[test]
-    fn first_frames_wait_for_their_shaders() {
+    fn default_async_config_does_not_skip_cold_indexed_draws() {
         let mut fx = make_fx();
+        set_guest_shader(&mut fx);
+        for _ in 0..SYNC_SHADER_FRAMES {
+            fx.ctx.advance_frame();
+        }
+        fx.draw.index_count = 36;
+        update_shader(&mut fx);
+        assert!(!fx.draw.shader_compiling);
+        assert!(fx.updater.current_shader.is_some());
+    }
+
+    #[test]
+    fn first_frames_wait_for_their_shaders() {
+        let mut fx = make_fx_async_skip_draw();
         set_guest_shader(&mut fx);
         for _ in 1..SYNC_SHADER_FRAMES {
             fx.ctx.advance_frame();
         }
+        fx.draw.index_count = 36;
         update_shader(&mut fx);
         assert!(!fx.draw.shader_compiling);
         assert!(fx.updater.current_shader.is_some());
@@ -16483,11 +16511,12 @@ mod tests {
 
     #[test]
     fn shader_stays_dirty_until_it_was_compiled_in_the_background() {
-        let mut fx = make_fx();
+        let mut fx = make_fx_async_skip_draw();
         set_guest_shader(&mut fx);
         for _ in 0..SYNC_SHADER_FRAMES {
             fx.ctx.advance_frame();
         }
+        fx.draw.index_count = 36;
 
         update_shader(&mut fx);
         assert!(fx.draw.shader_compiling);
@@ -16529,13 +16558,26 @@ mod tests {
 
     #[test]
     fn small_draws_wait_for_their_shaders() {
-        let mut fx = make_fx();
+        let mut fx = make_fx_async_skip_draw();
         set_guest_shader(&mut fx);
         for _ in 0..SYNC_SHADER_FRAMES {
             fx.ctx.advance_frame();
         }
         fx.draw.draw_vertex_count = MAX_SYNC_SHADER_VERTICES;
         run_group(&mut fx, SHADER_STATE_INDEX);
+        assert!(!fx.draw.shader_compiling);
+        assert!(fx.updater.current_shader.is_some());
+    }
+
+    #[test]
+    fn small_indexed_draws_wait_for_their_shaders_even_with_skip_draw() {
+        let mut fx = make_fx_async_skip_draw();
+        set_guest_shader(&mut fx);
+        for _ in 0..SYNC_SHADER_FRAMES {
+            fx.ctx.advance_frame();
+        }
+        fx.draw.index_count = MAX_SYNC_SHADER_VERTICES;
+        update_shader(&mut fx);
         assert!(!fx.draw.shader_compiling);
         assert!(fx.updater.current_shader.is_some());
     }
