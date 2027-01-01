@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::{Mutex, MutexGuard};
@@ -364,10 +364,69 @@ enum CompositeSource {
     Prologue,
 }
 
+/// Inline stack capacity for [`CompositePlan`] before spilling to heap.
+const INLINE_COMPOSITE_PARTS: usize = 16;
+
+/// Stack-backed composite plan holding up to [`INLINE_COMPOSITE_PARTS`] segments
+/// inline and spilling to a `Vec` only when a composite has more than 16 parts.
+struct CompositePlan {
+    inline: [(usize, usize, CompositeSource); INLINE_COMPOSITE_PARTS],
+    len: usize,
+    overflow: Option<Vec<(usize, usize, CompositeSource)>>,
+}
+
+impl CompositePlan {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline: [(0, 0, CompositeSource::Shadow); INLINE_COMPOSITE_PARTS],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize, CompositeSource)] {
+        self.overflow.as_deref().unwrap_or(&self.inline[..self.len])
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [(usize, usize, CompositeSource)] {
+        self.overflow
+            .as_deref_mut()
+            .unwrap_or(&mut self.inline[..self.len])
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut (usize, usize, CompositeSource)> {
+        self.as_mut_slice().last_mut()
+    }
+
+    #[inline]
+    fn push(&mut self, part: (usize, usize, CompositeSource)) {
+        if let Some(v) = self.overflow.as_mut() {
+            v.push(part);
+        } else if self.len < INLINE_COMPOSITE_PARTS {
+            self.inline[self.len] = part;
+            self.len += 1;
+        } else {
+            let mut v = Vec::with_capacity(INLINE_COMPOSITE_PARTS * 2);
+            v.extend_from_slice(&self.inline);
+            v.push(part);
+            self.overflow = Some(v);
+        }
+    }
+}
+
 /// Append `[start, stop)` to `plan`, as part of the last entry if both are one piece of
 /// the same source.
 fn push_composite_part(
-    plan: &mut Vec<(usize, usize, CompositeSource)>,
+    plan: &mut CompositePlan,
     start: usize,
     stop: usize,
     source: CompositeSource,
@@ -1066,6 +1125,16 @@ pub struct VulkanBuffer {
     /// True once shaders, copies or fills may have written to this buffer, so that it is
     /// more than a uniform buffer the guest updates inline.
     is_gpu_target: bool,
+    /// Lock-free flag set once this buffer has been bound as a
+    /// `UNIFORM_TEXEL_BUFFER` / `STORAGE_TEXEL_BUFFER`; outside a render pass,
+    /// updates go straight to the canonical buffer and render-pass boundaries
+    /// drain queued mirrors instead of carrying them into the next pass.
+    used_as_texel_buffer: AtomicBool,
+    /// Lock-free flag set once this buffer has been bound as a read-only storage
+    /// buffer (`SSBO`); outside a render pass, updates go straight to the
+    /// canonical buffer and render-pass boundaries drain queued mirrors to avoid
+    /// `per_cb_mirror` + `mirrored_storage` composite churn.
+    used_as_readonly_ssbo: AtomicBool,
     /// Present when the memory is not mapped, so the CPU only reaches it through
     /// GPU copies.
     host_shadow: Option<HostShadow>,
@@ -1584,6 +1653,8 @@ impl VulkanBuffer {
             sparse_alias_ranges: Vec::new(),
             bda_exposed: false,
             is_gpu_target: false,
+            used_as_texel_buffer: AtomicBool::new(false),
+            used_as_readonly_ssbo: AtomicBool::new(false),
             host_shadow,
             vram_bytes,
         })
@@ -1660,6 +1731,8 @@ impl VulkanBuffer {
             sparse_alias_ranges: Vec::new(),
             bda_exposed: false,
             is_gpu_target: false,
+            used_as_texel_buffer: AtomicBool::new(false),
+            used_as_readonly_ssbo: AtomicBool::new(false),
             host_shadow: None,
             vram_bytes: 0,
         })
@@ -1744,9 +1817,43 @@ impl VulkanBuffer {
             sparse_alias_ranges: Vec::new(),
             bda_exposed: false,
             is_gpu_target: false,
+            used_as_texel_buffer: AtomicBool::new(false),
+            used_as_readonly_ssbo: AtomicBool::new(false),
             host_shadow: None,
             vram_bytes: 0,
         })
+    }
+
+    /// Lock-free marker noting that this buffer has been bound as a texel buffer.
+    #[inline]
+    pub(crate) fn mark_used_as_texel_buffer(&self) {
+        if !self.used_as_texel_buffer.load(AtomicOrdering::Relaxed) {
+            self.used_as_texel_buffer
+                .store(true, AtomicOrdering::Release);
+        }
+    }
+
+    /// Whether this buffer has been bound as a texel buffer.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_used_as_texel_buffer(&self) -> bool {
+        self.used_as_texel_buffer.load(AtomicOrdering::Acquire)
+    }
+
+    /// Lock-free marker noting that this buffer has been bound as a read-only `SSBO`.
+    #[inline]
+    pub(crate) fn mark_used_as_readonly_ssbo(&self) {
+        if !self.used_as_readonly_ssbo.load(AtomicOrdering::Relaxed) {
+            self.used_as_readonly_ssbo
+                .store(true, AtomicOrdering::Release);
+        }
+    }
+
+    /// Whether this buffer has been bound as a read-only `SSBO`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_used_as_readonly_ssbo(&self) -> bool {
+        self.used_as_readonly_ssbo.load(AtomicOrdering::Acquire)
     }
 
     /// True when this buffer is a sparse virtual buffer (`vkQueueBindSparse`)
@@ -2291,7 +2398,7 @@ impl VulkanBuffer {
         start: usize,
         end: usize,
         mapped_bytes: &mut usize,
-        plan: &mut Vec<(usize, usize, CompositeSource)>,
+        plan: &mut CompositePlan,
     ) -> Option<()> {
         let unmapped = self.is_unmapped_vram();
         let mut pos = start;
@@ -2365,7 +2472,7 @@ impl VulkanBuffer {
         }
         self.sync_shadow_pages(raw);
         self.sync_sub_uploads(sub_id, raw.write_gen);
-        let mut plan = Vec::new();
+        let mut plan = CompositePlan::new();
         if self.is_unmapped_vram() && self.shadowed(raw.write_gen, offset, len).is_some() {
             // The shadow already includes every queued CPU write, and bytes the GPU
             // may have written are stale in it.
@@ -2399,7 +2506,7 @@ impl VulkanBuffer {
             };
             pos = stop;
         }
-        if !is_composite_affordable(self.is_host_cached, &plan) {
+        if !is_composite_affordable(self.is_host_cached, plan.as_slice()) {
             return None;
         }
 
@@ -2411,7 +2518,7 @@ impl VulkanBuffer {
         let (stg_buf, stg_off, dst_ptr) = rec.try_alloc_staging_readonly(device, len)?;
         let staging_is_cached = device.host_buffers_are_cached();
         let mut uses_prologue = false;
-        for (start, stop, source) in plan {
+        for &(start, stop, source) in plan.as_slice() {
             let dst_off = start - offset;
             let part_len = stop - start;
             // SAFETY: `dst_off + part_len <= len`, which the new staging slice covers.
@@ -3460,11 +3567,119 @@ impl<'a> SpanBuf<'a> {
     }
 }
 
+/// Number of buffer table slots covered by lock-free generation-tagged usage
+/// flags (`(generation << 2) | flags`) so canonical-hit `SSBO`/texel bindings
+/// never take `BufferRegistry::buffers`.
+const LOCKFREE_USAGE_SLOTS: usize = 16_384;
+
+/// Lock-free usage flag bit for texel buffer bindings.
+const USAGE_FLAG_TEXEL_BUFFER: u64 = 1 << 0;
+
+/// Lock-free usage flag bit for read-only `SSBO` bindings.
+const USAGE_FLAG_READONLY_SSBO: u64 = 1 << 1;
+
+/// Generation-tagged lock-free per-slot usage flags `(u64::from(gen) << 2) | flags`.
+struct LockfreeUsageTable {
+    entries: Box<[AtomicU64]>,
+}
+
+impl Default for LockfreeUsageTable {
+    fn default() -> Self {
+        Self {
+            entries: (0..LOCKFREE_USAGE_SLOTS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+}
+
+impl LockfreeUsageTable {
+    #[inline]
+    fn init_handle(&self, handle: BufferHandle) {
+        let raw = handle.as_raw();
+        if let Some(entry) = usize::try_from(raw & 0xFFFF_FFFF)
+            .ok()
+            .and_then(|slot_idx| self.entries.get(slot_idx))
+        {
+            entry.store((raw >> 32) << 2, AtomicOrdering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_handle(&self, handle: BufferHandle) {
+        let raw = handle.as_raw();
+        if let Some(entry) = usize::try_from(raw & 0xFFFF_FFFF)
+            .ok()
+            .and_then(|slot_idx| self.entries.get(slot_idx))
+        {
+            entry.store(0, AtomicOrdering::Release);
+        }
+    }
+
+    fn clear_all(&self) {
+        for entry in &self.entries {
+            entry.store(0, AtomicOrdering::Release);
+        }
+    }
+
+    /// Sets `flag` lock-free if `handle` fits in the fast table; returns `true`
+    /// if handled without locking `BufferRegistry::buffers`.
+    #[inline]
+    fn try_set_flag(&self, handle: BufferHandle, flag: u64) -> bool {
+        let raw = handle.as_raw();
+        if raw == 0 {
+            return true;
+        }
+        let Ok(slot_idx) = usize::try_from(raw & 0xFFFF_FFFF) else {
+            return false;
+        };
+        let Some(entry) = self.entries.get(slot_idx) else {
+            return false;
+        };
+        let expected_gen = raw >> 32;
+        let mut cur = entry.load(AtomicOrdering::Acquire);
+        loop {
+            if (cur >> 2) != expected_gen || (cur & flag) != 0 {
+                return true;
+            }
+            match entry.compare_exchange_weak(
+                cur,
+                cur | flag,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    #[inline]
+    fn has_any_flag(&self, handle: BufferHandle, mask: u64) -> bool {
+        let raw = handle.as_raw();
+        if raw == 0 {
+            return false;
+        }
+        let Ok(slot_idx) = usize::try_from(raw & 0xFFFF_FFFF) else {
+            return false;
+        };
+        let expected_gen = raw >> 32;
+        self.entries.get(slot_idx).is_some_and(|entry| {
+            let v = entry.load(AtomicOrdering::Acquire);
+            (v >> 2) == expected_gen && (v & mask) != 0
+        })
+    }
+}
+
 /// Maps opaque GAL [`BufferHandle`]s to live [`VulkanBuffer`]s. Owned by the
 /// renderer; handles encode `(generation << 32) | slot_idx` (`0` is [`BufferHandle::NULL`]).
 #[derive(Default)]
 pub struct BufferRegistry {
     buffers: Mutex<BufferTable>,
+    /// Lock-free generation-tagged `used_as_texel_buffer` / `used_as_readonly_ssbo`
+    /// flags updated on every binding even when `canonical_bufs` skips the lock.
+    lockfree_usage: LockfreeUsageTable,
     /// Weak reference to the owning device so `get_data` / `set_data` / `fill` /
     /// `copy` coordinate with batched command-buffer execution without forming
     /// an `Arc` cycle or taking a lock on every buffer write.
@@ -3549,7 +3764,60 @@ impl BufferRegistry {
             access | BufferAccess::STREAM
         };
         let buffer = VulkanBuffer::new(device, size, access)?;
-        Ok(self.buffers.lock().insert(buffer))
+        let handle = self.buffers.lock().insert(buffer);
+        self.lockfree_usage.init_handle(handle);
+        Ok(handle)
+    }
+
+    /// Attempts to mark `handle` as a texel buffer lock-free; returns `false`
+    /// only if its slot index exceeds [`LOCKFREE_USAGE_SLOTS`].
+    #[inline]
+    pub(crate) fn try_mark_used_as_texel_buffer_lockfree(&self, handle: BufferHandle) -> bool {
+        self.lockfree_usage
+            .try_set_flag(handle, USAGE_FLAG_TEXEL_BUFFER)
+    }
+
+    /// Lock-free mark noting `handle` has been bound as a texel buffer (must not
+    /// be called while the caller already holds [`BufferRegistryGuard`]).
+    #[inline]
+    pub(crate) fn mark_used_as_texel_buffer(&self, handle: BufferHandle) {
+        if !self.try_mark_used_as_texel_buffer_lockfree(handle) {
+            let buffers = self.buffers.lock();
+            if let Some(buf) = buffers.get(handle) {
+                buf.mark_used_as_texel_buffer();
+            }
+        }
+    }
+
+    /// Attempts to mark `handle` as a read-only `SSBO` lock-free; returns `false`
+    /// only if its slot index exceeds [`LOCKFREE_USAGE_SLOTS`].
+    #[inline]
+    pub(crate) fn try_mark_used_as_readonly_ssbo_lockfree(&self, handle: BufferHandle) -> bool {
+        self.lockfree_usage
+            .try_set_flag(handle, USAGE_FLAG_READONLY_SSBO)
+    }
+
+    /// Lock-free mark noting `handle` has been bound as a read-only `SSBO` (must
+    /// not be called while the caller already holds [`BufferRegistryGuard`]).
+    #[inline]
+    pub(crate) fn mark_used_as_readonly_ssbo(&self, handle: BufferHandle) {
+        if !self.try_mark_used_as_readonly_ssbo_lockfree(handle) {
+            let buffers = self.buffers.lock();
+            if let Some(buf) = buffers.get(handle) {
+                buf.mark_used_as_readonly_ssbo();
+            }
+        }
+    }
+
+    /// Whether `handle` / `buf` has been bound as a texel buffer or read-only `SSBO`,
+    /// disallowing carried mirrors across render-pass boundaries.
+    #[inline]
+    fn disallows_carried_mirror(&self, handle: BufferHandle, buf: &VulkanBuffer) -> bool {
+        buf.is_used_as_texel_buffer()
+            || buf.is_used_as_readonly_ssbo()
+            || self
+                .lockfree_usage
+                .has_any_flag(handle, USAGE_FLAG_TEXEL_BUFFER | USAGE_FLAG_READONLY_SSBO)
     }
 
     /// Creates a zero-copy virtual sparse buffer aliasing `storages` via `vkQueueBindSparse`.
@@ -3626,6 +3894,7 @@ impl BufferRegistry {
         let sparse_handle = {
             let mut buffers = self.buffers.lock();
             let sparse_handle = buffers.insert(buffer);
+            self.lockfree_usage.init_handle(sparse_handle);
             let cur_epoch = device.mirror_epoch_fast();
             for &(_, backing_handle, backing_off, len) in backings_arc.iter() {
                 if let Some(backing) = buffers.get_mut(backing_handle) {
@@ -3667,10 +3936,14 @@ impl BufferRegistry {
         host_ptr: usize,
         size: usize,
     ) -> BufferHandle {
-        VulkanBuffer::from_host_memory(device, host_ptr, size)
-            .map_or(BufferHandle::NULL, |buffer| {
-                self.buffers.lock().insert(buffer)
-            })
+        VulkanBuffer::from_host_memory(device, host_ptr, size).map_or(
+            BufferHandle::NULL,
+            |buffer| {
+                let handle = self.buffers.lock().insert(buffer);
+                self.lockfree_usage.init_handle(handle);
+                handle
+            },
+        )
     }
 
     /// Returns `(mapped_ptr_addr, size, is_host_coherent)` for a persistently
@@ -4045,7 +4318,7 @@ impl BufferRegistry {
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         let diag = diag_rpe_bcp_enabled();
         let retired = device.retired_submission_id_fast();
-        let (vk_buf, exposure, diag_range, diag_bda_only) = {
+        let (vk_buf, exposure, no_carry, skip_carried_mirror, diag_range, diag_bda_only) = {
             let mut buffers = self.buffers.lock();
             let Some(buffer) = buffers.get_mut(handle) else {
                 return true;
@@ -4070,20 +4343,33 @@ impl BufferRegistry {
             }
             let vk_buf = buffer.handle();
             let bda_exposed = buffer.bda_exposed;
+            let no_carry = self.disallows_carried_mirror(handle, buffer);
+            let skip_carried_mirror = no_carry && !device.in_render_pass_fast();
             drop(buffers);
             let exposure = if bda_exposed {
                 MirrorExposure::Raw
             } else {
                 MirrorExposure::Bindings
             };
-            (vk_buf, exposure, diag_range, diag_bda_only)
+            (
+                vk_buf,
+                exposure,
+                no_carry,
+                skip_carried_mirror,
+                diag_range,
+                diag_bda_only,
+            )
         };
 
         // Read ahead of the uploads, so that raw writes racing with them count as newer.
         let raw_gen = device.bda_write_gen_fast();
-        let mirrored = device
-            .recorder()
-            .try_alloc_mirror_uploads(device, vk_buf, spans, exposure);
+        let mirrored = if skip_carried_mirror {
+            None
+        } else {
+            device
+                .recorder()
+                .try_alloc_mirror_uploads(device, vk_buf, spans, exposure, no_carry)
+        };
         let is_mirrored = mirrored.is_some();
         if let Some((sub_id, mirrors, cur_epoch)) = mirrored {
             if diag {
@@ -4347,10 +4633,15 @@ impl BufferRegistry {
                     bda_active_sub
                 };
                 let eff_sub = max_sub.max(eff_bda_sub);
+                let no_carry = self.disallows_carried_mirror(handle, buffer);
+                let disallow_carried_mirror =
+                    no_carry && dev.is_some_and(|d| !d.in_render_pass_fast());
                 let mirror_code = if len > 1_048_576 {
                     1u8
                 } else if sparse_aliased {
                     3u8
+                } else if disallow_carried_mirror {
+                    5u8
                 } else {
                     0u8
                 };
@@ -4379,6 +4670,7 @@ impl BufferRegistry {
                             current_sub,
                             covered_in_current,
                             exposure,
+                            no_carry,
                         )
                     {
                         inline_mirror_exposure = Some(exposure);
@@ -4462,10 +4754,15 @@ impl BufferRegistry {
                     } else {
                         bda_active_sub
                     };
+                    let no_carry = self.disallows_carried_mirror(handle, buffer);
+                    let disallow_carried_mirror =
+                        no_carry && dev.is_some_and(|d| !d.in_render_pass_fast());
                     let mirror_code = if len > 1_048_576 {
                         1u8
                     } else if sparse_aliased {
                         3u8
+                    } else if disallow_carried_mirror {
+                        5u8
                     } else {
                         0u8
                     };
@@ -4490,6 +4787,7 @@ impl BufferRegistry {
                                 current_sub,
                                 false,
                                 exposure,
+                                no_carry,
                             )
                         {
                             if diag_sd {
@@ -4654,19 +4952,23 @@ impl BufferRegistry {
                                 {
                                     hoisted_ok = true;
                                 } else if can_mirror {
-                                    newly_exposed = buffer.bda_exposed
-                                        && matches!(exposure, MirrorExposure::Bindings);
-                                    mirrored_ok = Self::try_mirror_upload_locked(
-                                        device,
-                                        buffer,
-                                        raw,
-                                        offset,
-                                        slice,
-                                        polled,
-                                        current_sub,
-                                        covered_in_current,
-                                        exposure,
-                                    );
+                                    let no_carry = self.disallows_carried_mirror(handle, buffer);
+                                    if !no_carry || device.in_render_pass_fast() {
+                                        newly_exposed = buffer.bda_exposed
+                                            && matches!(exposure, MirrorExposure::Bindings);
+                                        mirrored_ok = Self::try_mirror_upload_locked(
+                                            device,
+                                            buffer,
+                                            raw,
+                                            offset,
+                                            slice,
+                                            polled,
+                                            current_sub,
+                                            covered_in_current,
+                                            exposure,
+                                            no_carry,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4844,6 +5146,7 @@ impl BufferRegistry {
         current_sub: u64,
         covered_in_current: bool,
         exposure: MirrorExposure,
+        no_carry: bool,
     ) -> bool {
         let raw_gen = device.bda_write_gen_fast();
         let mirror = device.recorder().try_alloc_mirror_upload(
@@ -4852,6 +5155,7 @@ impl BufferRegistry {
             offset as u64,
             data,
             exposure,
+            no_carry,
         );
         let Some((sub_id, stg_buf, stg_off, _stg_ptr, cur_epoch)) = mirror else {
             return false;
@@ -6492,6 +6796,7 @@ impl BufferRegistry {
         let removed = {
             let mut buffers = self.buffers.lock();
             let removed = buffers.remove(handle);
+            self.lockfree_usage.clear_handle(handle);
             if let Some(backings) = removed.as_ref().and_then(|b| b.sparse_backings.as_ref()) {
                 for &(_, backing_handle, _, _) in backings.iter() {
                     if let Some(backing) = buffers.get_mut(backing_handle) {
@@ -6618,6 +6923,7 @@ impl BufferRegistry {
         let _gate = self.readback_gate.write();
         device.readback_ring().lock().forget_all_buffers();
         let mut buffers = self.buffers.lock();
+        self.lockfree_usage.clear_all();
         for mut buffer in buffers.drain_all() {
             device.destroy_cached_buffer_views_for_buffer(buffer.buffer);
             if buffer.vram_bytes > 0 {
@@ -6987,6 +7293,22 @@ impl BufferRegistryGuard<'_> {
         Some((vk_buf, buf_size, is_sparse))
     }
 
+    /// Mark a buffer as used as a texel buffer using the already-held table lock.
+    #[inline]
+    pub(crate) fn mark_used_as_texel_buffer(&self, handle: BufferHandle) {
+        if let Some(buf) = self.guard.get(handle) {
+            buf.mark_used_as_texel_buffer();
+        }
+    }
+
+    /// Mark a buffer as used as a read-only `SSBO` using the already-held table lock.
+    #[inline]
+    pub(crate) fn mark_used_as_readonly_ssbo(&self, handle: BufferHandle) {
+        if let Some(buf) = self.guard.get(handle) {
+            buf.mark_used_as_readonly_ssbo();
+        }
+    }
+
     /// Mark the entire buffer referenced by `handle` as used by `sub_id`.
     pub(crate) fn mark_whole_used(&mut self, handle: BufferHandle, sub_id: u64) {
         if handle != BufferHandle::NULL {
@@ -7253,12 +7575,12 @@ mod tests {
 
     #[test]
     fn composite_parts_only_join_if_their_source_continues() {
-        use super::{CompositeSource, push_composite_part};
+        use super::{CompositePlan, CompositeSource, INLINE_COMPOSITE_PARTS, push_composite_part};
         use ash::vk::Handle;
 
         let mirror =
             |buf: u64, off: u64| CompositeSource::Mirror(ash::vk::Buffer::from_raw(buf), off);
-        let mut plan = Vec::new();
+        let mut plan = CompositePlan::new();
         push_composite_part(&mut plan, 0, 64, mirror(1, 512));
         push_composite_part(&mut plan, 64, 128, mirror(1, 576));
         // Other staging bytes, and another staging buffer.
@@ -7267,10 +7589,33 @@ mod tests {
         push_composite_part(&mut plan, 256, 300, CompositeSource::Prologue);
         push_composite_part(&mut plan, 300, 400, CompositeSource::Prologue);
         push_composite_part(&mut plan, 400, 500, CompositeSource::Shadow);
-        let joined: Vec<_> = plan.iter().map(|&(start, stop, _)| (start, stop)).collect();
+        assert!(plan.overflow.is_none());
+        let joined: Vec<_> = plan
+            .as_slice()
+            .iter()
+            .map(|&(start, stop, _)| (start, stop))
+            .collect();
         assert_eq!(
             joined,
             [(0, 128), (128, 192), (192, 256), (256, 400), (400, 500)]
+        );
+
+        // Exceeding `INLINE_COMPOSITE_PARTS` spills seamlessly to `Vec`.
+        let mut big = CompositePlan::new();
+        for i in 0..(INLINE_COMPOSITE_PARTS + 4) {
+            let src = if i % 2 == 0 {
+                CompositeSource::Shadow
+            } else {
+                CompositeSource::Prologue
+            };
+            push_composite_part(&mut big, i * 16, (i + 1) * 16, src);
+        }
+        assert!(big.overflow.is_some());
+        assert_eq!(big.as_slice().len(), INLINE_COMPOSITE_PARTS + 4);
+        assert_eq!(big.as_slice()[0].0, 0);
+        assert_eq!(
+            big.as_slice()[INLINE_COMPOSITE_PARTS + 3].1,
+            (INLINE_COMPOSITE_PARTS + 4) * 16
         );
     }
 
@@ -8910,6 +9255,82 @@ mod tests {
             assert!(!ov3);
             assert!(!any_after);
         }
+
+        registry.clear(&device);
+    }
+
+    #[test]
+    fn texel_and_readonly_ssbo_buffers_disallow_carried_mirrors_outside_render_pass() {
+        use crate::cb_pool::MirrorExposure;
+        use std::sync::Arc;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let registry = BufferRegistry::default();
+        registry.attach_device(&device);
+
+        let texel_h = registry.create(&device, 4096).expect("texel buffer");
+        let ssbo_h = registry.create(&device, 4096).expect("readonly ssbo");
+        let ubo_h = registry.create(&device, 4096).expect("ubo");
+
+        registry.mark_used_as_texel_buffer(texel_h);
+        registry.mark_used_as_readonly_ssbo(ssbo_h);
+
+        let _ = device.recorder().ensure_recording(&device).expect("record");
+        let sub = device.current_submission_id_fast();
+        // Mark all three ranges in use by the active submission (outside a render pass).
+        for h in [texel_h, ssbo_h, ubo_h] {
+            let _ = registry.vk_buffer_marked(h, sub);
+        }
+        assert!(!device.in_render_pass_fast());
+
+        // Outside a render pass: texel and read-only SSBO updates MUST NOT queue
+        // carried mirrors (they write straight to canonical), while plain UBOs may.
+        registry.set_data(texel_h, 0, &[0x11; 256]);
+        assert!(
+            !device.has_deferred_mirrors_fast(),
+            "texel buffer update outside render pass must not carry a staging mirror"
+        );
+        registry.set_data(ssbo_h, 0, &[0x22; 256]);
+        assert!(
+            !device.has_deferred_mirrors_fast(),
+            "read-only SSBO update outside render pass must not carry a staging mirror"
+        );
+        registry.set_data(ubo_h, 0, &[0x33; 256]);
+        assert!(
+            device.has_deferred_mirrors_fast(),
+            "plain UBO update outside render pass may still carry a staging mirror"
+        );
+
+        // Drain the plain UBO mirror, then verify a mid-pass `no_carry` mirror
+        // drains immediately at `end_render_pass_keep_mirrors`.
+        device.end_render_pass_reason(0);
+        assert!(!device.has_deferred_mirrors_fast());
+        let ssbo_vk = registry.vk_buffer(ssbo_h).expect("ssbo vk");
+        {
+            let mut rec = device.recorder();
+            let _ = rec.ensure_recording(&device).expect("record");
+            assert!(
+                rec.try_alloc_mirror_upload(
+                    &device,
+                    ssbo_vk,
+                    0,
+                    &[0x44; 64],
+                    MirrorExposure::Bindings,
+                    true,
+                )
+                .is_some()
+            );
+            assert!(device.has_deferred_mirrors_fast());
+            rec.end_render_pass_keep_mirrors(&device, 0);
+        }
+        assert!(
+            !device.has_deferred_mirrors_fast(),
+            "end_render_pass_keep_mirrors must drain queued no-carry mirrors immediately"
+        );
 
         registry.clear(&device);
     }

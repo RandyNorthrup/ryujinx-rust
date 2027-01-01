@@ -260,7 +260,7 @@ fn dump_pre_compile_to_dir(
 }
 
 #[inline]
-fn maybe_dump_pre_compile(
+pub(crate) fn maybe_dump_pre_compile(
     kind: &str,
     program_id: u64,
     flags: vk::PipelineCreateFlags,
@@ -2055,6 +2055,10 @@ pub struct PipelineCacheStore {
     /// so subsequent draws skip immediately instead of triggering repeated
     /// driver compilation stalls.
     failed_graphics: HashSet<GraphicsPipelineKey>,
+    /// Compute pipeline keys that failed compilation on the host driver (e.g.
+    /// `MoltenVK` MSL translation ICEs), cached so subsequent dispatches skip
+    /// immediately instead of crashing or re-invoking the compiler.
+    failed_compute: HashSet<ComputePipelineKey>,
     compute: HashMap<ComputePipelineKey, vk::Pipeline>,
     /// Parsed compute SPIR-V `LocalSize` `(x, y, z)` per `program_id`, used to
     /// validate `VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT`
@@ -2115,6 +2119,7 @@ impl Default for PipelineCacheStore {
             graphics_gpl_fast_handles: HashSet::new(),
             graphics_hit_counts: HashMap::new(),
             failed_graphics: HashSet::new(),
+            failed_compute: HashSet::new(),
             compute: HashMap::new(),
             compute_local_sizes: HashMap::new(),
             compute_full_subgroups_caps: FullSubgroupsSupport::Unknown,
@@ -3552,6 +3557,20 @@ impl PipelineCacheStore {
         let t0 = Instant::now();
         let _fg_pso = device.begin_foreground_pso_compile();
         let _fg_local = self.fg_tracker.begin();
+        maybe_dump_pre_compile(
+            "compute",
+            key.program_id,
+            vk::PipelineCreateFlags::empty(),
+            &[vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main")],
+            || {
+                format!(
+                    "uses_subgroups={uses_subgroups}\nsubgroup_size={subgroup_size:?}\nmax_subgroups={max_subgroups:?}\nlocal_size={local_size:?}\nrequire_full_subgroups={require_full_subgroups}"
+                )
+            },
+        );
         let driver_cache = device.driver_cache();
         let created = compile_compute_with_subgroup_fallback(
             key.program_id,
@@ -3597,6 +3616,48 @@ impl PipelineCacheStore {
         Ok(pipeline)
     }
 
+    /// Returns whether a compute `VkPipeline` for `key` previously failed
+    /// compilation on the host driver and was cached as non-compilable.
+    #[must_use]
+    pub fn contains_failed_compute(&self, key: ComputePipelineKey) -> bool {
+        self.failed_compute.contains(&key)
+    }
+
+    /// Get or compile a compute `VkPipeline` matching `key`, returning
+    /// `Ok(None)` when compilation fails with a non-fatal driver error (such as
+    /// `MoltenVK` MSL translation ICEs) and caching `key` in `failed_compute` so
+    /// subsequent dispatches skip immediately.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`VulkanError`] if the driver reports `VK_ERROR_DEVICE_LOST`.
+    pub fn get_or_create_compute_optional(
+        &mut self,
+        device: &VulkanDevice,
+        key: ComputePipelineKey,
+        module: vk::ShaderModule,
+        uses_subgroups: bool,
+    ) -> Result<Option<vk::Pipeline>, VulkanError> {
+        if let Some(&pipe) = self.compute.get(&key) {
+            return Ok(Some(pipe));
+        }
+        if self.failed_compute.contains(&key) {
+            return Ok(None);
+        }
+        match self.get_or_create_compute(device, key, module, uses_subgroups) {
+            Ok(pipe) => Ok(Some(pipe)),
+            Err(e) if is_device_lost_error(&e) => Err(e),
+            Err(e) => {
+                self.failed_compute.insert(key);
+                tracing::error!(
+                    program_id = key.program_id,
+                    "compute pipeline creation failed ({e}); skipping subsequent dispatches for this pipeline key"
+                );
+                Ok(None)
+            }
+        }
+    }
+
     /// Returns whether a compute `VkPipeline` for `key` is already cached.
     #[must_use]
     pub fn contains_compute(&self, key: ComputePipelineKey) -> bool {
@@ -3638,6 +3699,7 @@ impl PipelineCacheStore {
         let _write = self.lto_guard.write();
         self.evicted_programs.lock().insert(program_id);
         self.failed_graphics.retain(|k| k.program_id != program_id);
+        self.failed_compute.retain(|k| k.program_id != program_id);
         let mut retired = std::mem::take(&mut self.retired_replaced);
         {
             let mut ready = self.ready_lto.lock();
@@ -3743,6 +3805,8 @@ impl PipelineCacheStore {
         self.graphics_gpl_fast.clear();
         self.graphics_gpl_fast_handles.clear();
         self.graphics_hit_counts.clear();
+        self.failed_graphics.clear();
+        self.failed_compute.clear();
         self.compute_local_sizes.clear();
         self.failed_pre_rast.lock().clear();
         self.failed_frag_shader.lock().clear();
@@ -3771,6 +3835,16 @@ impl PipelineCacheStore {
         // The device is idle, but a prewarmer may be stuck in a compile. The device is leaked
         // then, along with the pipelines.
         driver_cache.drain_pending_pipeline_destroys(false);
+    }
+}
+
+/// Returns `true` when `err` (or any wrapped `VulkanError::Step` source) is
+/// `VK_ERROR_DEVICE_LOST`.
+fn is_device_lost_error(err: &VulkanError) -> bool {
+    match err {
+        VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST) => true,
+        VulkanError::Step { source, .. } => is_device_lost_error(source),
+        _ => false,
     }
 }
 
@@ -6613,5 +6687,48 @@ mod tests {
             });
         assert_eq!(res, Err(vk::Result::ERROR_INITIALIZATION_FAILED));
         assert_eq!(attempts, vec![(None, false)]);
+    }
+
+    #[test]
+    fn failed_compute_caches_failed_keys_and_clears_on_evict_program() {
+        use super::{ComputePipelineKey, PipelineCacheStore, is_device_lost_error};
+        use crate::VulkanError;
+        use ash::vk::Handle as _;
+
+        let mut store = PipelineCacheStore::default();
+        let key_a = ComputePipelineKey {
+            program_id: 7001,
+            pipeline_layout: vk::PipelineLayout::from_raw(0x1111),
+        };
+        let key_b = ComputePipelineKey {
+            program_id: 7002,
+            pipeline_layout: vk::PipelineLayout::from_raw(0x2222),
+        };
+
+        assert!(!store.contains_failed_compute(key_a));
+        assert!(!store.contains_failed_compute(key_b));
+
+        store.failed_compute.insert(key_a);
+        store.failed_compute.insert(key_b);
+        assert!(store.contains_failed_compute(key_a));
+        assert!(store.contains_failed_compute(key_b));
+
+        // Evicting program 7001 removes only its failed key and leaves 7002 cached.
+        let retired = store.evict_program(7001);
+        assert_eq!(retired.len(), 0);
+        assert!(!store.contains_failed_compute(key_a));
+        assert!(store.contains_failed_compute(key_b));
+
+        // Device-lost errors (direct or wrapped in `Step`) must still propagate.
+        assert!(is_device_lost_error(&VulkanError::Vk(
+            vk::Result::ERROR_DEVICE_LOST
+        )));
+        assert!(is_device_lost_error(&VulkanError::Step {
+            step: "create cached compute pipeline".into(),
+            source: Box::new(VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST)),
+        }));
+        assert!(!is_device_lost_error(&VulkanError::Vk(
+            vk::Result::ERROR_INITIALIZATION_FAILED
+        )));
     }
 }

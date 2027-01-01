@@ -60,6 +60,9 @@ pub struct VulkanProgram {
     /// True if any stage may write through such a pointer, which no descriptor or
     /// buffer binding reveals.
     writes_bda: bool,
+    /// Per-workgroup byte stride if any compute stage accesses
+    /// `SupportBuffer::shared_mem_scratch_addr` (member 9 of Set 0 Binding 0).
+    shared_mem_scratch_stride_bytes: u64,
     /// True if any stage declares SPIR-V subgroup capabilities (`GroupNonUniform*`)
     /// or `Subgroup*` built-ins, requiring compute `required_subgroup_size = 32`
     /// on variable-width subgroup architectures (e.g. Intel Xe-LP).
@@ -273,6 +276,115 @@ fn spirv_writes_bda(words: &[u32]) -> bool {
         pos += wc;
     }
     false
+}
+
+/// Scan a BDA-enabled compute SPIR-V module for accesses to
+/// `SupportBuffer::shared_mem_scratch_addr` (Set 0 Binding 0, struct member 9),
+/// returning the per-workgroup byte stride emitted by `emit_shared_mem_bda_base`
+/// (or `1` as a non-zero sentinel if the stride constant is not recognized, and
+/// `0` when the shader does not access `shared_mem_scratch_addr`).
+fn spirv_shared_mem_scratch_stride(words: &[u32]) -> u64 {
+    const OP_TYPE_INT: u32 = 21;
+    const OP_CONSTANT: u32 = 43;
+    const OP_FUNCTION: u32 = 54;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_DECORATE: u32 = 71;
+    const OP_IMUL: u32 = 132;
+    const DECORATION_BINDING: u32 = 33;
+    const DECORATION_DESCRIPTOR_SET: u32 = 34;
+    const SHARED_MEM_SCRATCH_FIELD: u32 = 9;
+
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return 0;
+    }
+    let mut set0_ids: HashSet<u32> = HashSet::new();
+    let mut bind0_ids: HashSet<u32> = HashSet::new();
+    let mut int32_types: HashSet<u32> = HashSet::new();
+    let mut int64_types: HashSet<u32> = HashSet::new();
+    let mut const9_ids: HashSet<u32> = HashSet::new();
+    let mut u64_consts: HashMap<u32, u64> = HashMap::new();
+    let mut uses_scratch = false;
+    let mut detected_stride: u64 = 0;
+    let mut insts_since_scratch_load: u32 = u32::MAX;
+    let mut in_functions = false;
+
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words[pos];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        if wc == 0 || pos + wc > words.len() {
+            break;
+        }
+        let inst = &words[pos..pos + wc];
+        match op {
+            OP_DECORATE if wc >= 4 => {
+                let target = inst[1];
+                let deco = inst[2];
+                let val = inst[3];
+                if deco == DECORATION_DESCRIPTOR_SET && val == 0 {
+                    set0_ids.insert(target);
+                } else if deco == DECORATION_BINDING && val == 0 {
+                    bind0_ids.insert(target);
+                }
+            }
+            OP_TYPE_INT if wc >= 4 => {
+                if inst[2] == 32 {
+                    int32_types.insert(inst[1]);
+                } else if inst[2] == 64 {
+                    int64_types.insert(inst[1]);
+                }
+            }
+            OP_CONSTANT if wc >= 4 => {
+                let ty = inst[1];
+                let id = inst[2];
+                if int32_types.contains(&ty) && inst[3] == SHARED_MEM_SCRATCH_FIELD {
+                    const9_ids.insert(id);
+                } else if wc >= 5 && int64_types.contains(&ty) {
+                    let val = u64::from(inst[3]) | (u64::from(inst[4]) << 32);
+                    u64_consts.insert(id, val);
+                }
+            }
+            OP_FUNCTION => {
+                in_functions = true;
+                insts_since_scratch_load = u32::MAX;
+            }
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN
+                if in_functions
+                    && wc >= 5
+                    && set0_ids.contains(&inst[3])
+                    && bind0_ids.contains(&inst[3])
+                    && const9_ids.contains(&inst[4]) =>
+            {
+                uses_scratch = true;
+                insts_since_scratch_load = 0;
+            }
+            OP_IMUL if in_functions && insts_since_scratch_load <= 40 && wc >= 5 => {
+                for &operand in &inst[3..5] {
+                    if let Some(&val) = u64_consts.get(&operand)
+                        && (16..=256 * 1024).contains(&val)
+                        && val % 16 == 0
+                    {
+                        detected_stride = detected_stride.max(val);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if in_functions && insts_since_scratch_load < u32::MAX {
+            insts_since_scratch_load = insts_since_scratch_load.saturating_add(1);
+        }
+        pos += wc;
+    }
+
+    if !uses_scratch {
+        0
+    } else if detected_stride > 0 {
+        detected_stride
+    } else {
+        1
+    }
 }
 
 /// Scan SPIR-V capability and decoration headers for subgroup capabilities
@@ -736,6 +848,7 @@ impl VulkanProgram {
         let mut ubo_used_sizes = [0u32; MAX_TRACKED_UBO_BINDINGS];
         let mut uses_bda = false;
         let mut writes_bda = false;
+        let mut shared_mem_scratch_stride_bytes = 0u64;
         let mut uses_subgroups = false;
         let mut uses_viewport_index = false;
         let mut uses_transform_feedback = false;
@@ -758,6 +871,10 @@ impl VulkanProgram {
             if spirv_uses_bda(&words) {
                 uses_bda = true;
                 writes_bda |= spirv_writes_bda(&words);
+                if shader.stage == ShaderStage::Compute {
+                    shared_mem_scratch_stride_bytes = shared_mem_scratch_stride_bytes
+                        .max(spirv_shared_mem_scratch_stride(&words));
+                }
             }
             uses_subgroups |= spirv_uses_subgroups(&words);
             uses_viewport_index |= spirv_uses_viewport_index(&words);
@@ -814,6 +931,7 @@ impl VulkanProgram {
             ubo_used_sizes: Arc::new(ubo_used_sizes),
             uses_bda,
             writes_bda,
+            shared_mem_scratch_stride_bytes,
             uses_subgroups,
             uses_viewport_index,
             vertex_input_mask,
@@ -930,6 +1048,10 @@ impl Program for VulkanProgram {
 
     fn ubo_used_sizes(&self) -> Option<&[u32]> {
         Some(&self.ubo_used_sizes[..])
+    }
+
+    fn shared_mem_scratch_stride_bytes(&self) -> u64 {
+        self.shared_mem_scratch_stride_bytes
     }
 
     fn prewarm_compute_pipeline(&self) {
@@ -1585,6 +1707,40 @@ mod tests {
         assert!(!spirv_uses_viewport_index(&decorated(9)));
         assert!(spirv_uses_viewport_index(&decorated(10)));
         assert!(spirv_uses_viewport_index(&decorated(5253)));
+    }
+
+    #[test]
+    fn spirv_shared_mem_scratch_stride_detects_support_buffer_field_9_and_stride() {
+        use super::spirv_shared_mem_scratch_stride;
+        const fn op(code: u32, wc: u32) -> u32 {
+            (wc << 16) | code
+        }
+        let mut words = vec![0x0723_0203, 0x0001_0300, 0, 100, 0];
+        // OpDecorate %10 DescriptorSet 0; OpDecorate %10 Binding 0
+        words.extend_from_slice(&[op(71, 4), 10, 34, 0]);
+        words.extend_from_slice(&[op(71, 4), 10, 33, 0]);
+        // %1 = OpTypeInt 32 1; %2 = OpTypeInt 64 0
+        words.extend_from_slice(&[op(21, 4), 1, 32, 1]);
+        words.extend_from_slice(&[op(21, 4), 2, 64, 0]);
+        // %3 = OpConstant %1 9; %4 = OpConstant %2 49152
+        words.extend_from_slice(&[op(43, 4), 1, 3, 9]);
+        words.extend_from_slice(&[op(43, 5), 2, 4, 49152, 0]);
+        // OpFunction
+        words.extend_from_slice(&[op(54, 5), 5, 6, 0, 7]);
+        // %20 = OpAccessChain %8 %10 %3 (support_buffer[9])
+        words.extend_from_slice(&[op(65, 5), 8, 20, 10, 3]);
+        // %21 = OpIMul %2 %22 %4 (wg_idx * 49152)
+        words.extend_from_slice(&[op(132, 5), 2, 21, 22, 4]);
+        assert_eq!(spirv_shared_mem_scratch_stride(&words), 49152);
+
+        // Without field-9 access (e.g. field 8 bda_page_table_addr), returns 0.
+        let mut words_field8 = words.clone();
+        let idx = words_field8
+            .windows(4)
+            .position(|w| w == [op(43, 4), 1, 3, 9])
+            .unwrap();
+        words_field8[idx + 3] = 8;
+        assert_eq!(spirv_shared_mem_scratch_stride(&words_field8), 0);
     }
 
     #[test]

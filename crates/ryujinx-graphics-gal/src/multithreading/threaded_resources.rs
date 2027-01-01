@@ -51,6 +51,14 @@ impl<R: BackendRenderer + 'static> DispatchTarget<R> {
     }
 
     #[inline]
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Stream(s) => s.thread().is_closed(),
+            Self::Thread(t) => t.is_closed(),
+        }
+    }
+
+    #[inline]
     fn run<F>(&self, command: F)
     where
         F: FnOnce(&mut R) + Send + 'static,
@@ -525,6 +533,10 @@ impl<R: BackendRenderer + 'static> Program for ThreadedProgram<R> {
         self.inner().ubo_used_sizes()
     }
 
+    fn shared_mem_scratch_stride_bytes(&self) -> u64 {
+        self.inner().shared_mem_scratch_stride_bytes()
+    }
+
     fn prewarm_compute_pipeline(&self) {
         if self.target.direct_reads_safe() {
             self.inner().prewarm_compute_pipeline();
@@ -561,8 +573,10 @@ pub(crate) type CounterSlotPool<R> = Arc<ArrayQueue<AsyncCounterSlot<R>>>;
 /// Lock-free recycle pool for whole `Arc<ThreadedCounterEvent<R>>` handles on
 /// thread-safe backends.
 ///
-/// Each [`ThreadedCounterEvent`] holds only a [`Weak`] reference back to this
-/// pool so recycled handles never form an `Arc` reference cycle.
+/// `ThreadedRenderer::stop_render_thread` drains this queue on shutdown and
+/// [`CounterEvent::recycle`] refuses to re-enqueue after the render
+/// thread closes, so holding `Option<CounterEventPool<R>>` directly avoids
+/// per-recycle `Weak::upgrade` CAS loops with zero reference cycles.
 pub(crate) type CounterEventPool<R> = Arc<ArrayQueue<Arc<ThreadedCounterEvent<R>>>>;
 
 /// A render-thread-backed counter-event proxy.
@@ -571,13 +585,13 @@ pub struct ThreadedCounterEvent<R: BackendRenderer + 'static> {
     invalid: AtomicBool,
     target: DispatchTarget<R>,
     slot_pool: Option<CounterSlotPool<R>>,
-    event_pool: Option<Weak<ArrayQueue<Arc<Self>>>>,
+    event_pool: Option<CounterEventPool<R>>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
     /// Wrap a backend counter event + the render thread.
     #[must_use]
-    pub fn new(inner: Arc<R::CounterEvent>, thread: Arc<RenderThread<R>>) -> Self {
+    pub fn new(inner: R::CounterEvent, thread: Arc<RenderThread<R>>) -> Self {
         let invalid = inner.invalid();
         let slot = Arc::new(OnceLock::new());
         let _ = slot.set(inner);
@@ -610,7 +624,8 @@ impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
     /// Wrap an asynchronously-populated counter slot sharing the renderer's
     /// batched command stream, slot pool, and whole-`Arc` event recycle pool.
     #[must_use]
-    pub(crate) const fn from_slot_pooled(
+    #[allow(clippy::needless_pass_by_value)]
+    pub(crate) fn from_slot_pooled(
         slot: AsyncCounterSlot<R>,
         stream: Arc<BatchStream<R>>,
         slot_pool: Option<CounterSlotPool<R>>,
@@ -621,7 +636,7 @@ impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
             invalid: AtomicBool::new(false),
             target: DispatchTarget::Stream(stream),
             slot_pool,
-            event_pool: Some(event_pool),
+            event_pool: event_pool.upgrade(),
         }
     }
 
@@ -644,7 +659,7 @@ impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
     ///
     /// Panics if used after drop or before the render thread has created it.
     #[must_use]
-    pub fn inner(&self) -> &Arc<R::CounterEvent> {
+    pub fn inner(&self) -> &R::CounterEvent {
         self.slot()
             .get()
             .expect("ThreadedCounterEvent not yet materialized on render thread")
@@ -688,7 +703,7 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
         }
         let slot = Arc::clone(self.slot());
         self.target
-            .invoke_tagged(3, move |_| slot.get().is_some_and(|ev| ev.invalid()))
+            .invoke_tagged(3, move |_| slot.get().is_some_and(CounterEvent::invalid))
     }
 
     fn set_invalid(&self, value: bool) {
@@ -718,7 +733,8 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
         }
         let slot = Arc::clone(self.slot());
         self.target.invoke_tagged(3, move |_| {
-            slot.get().is_some_and(|ev| ev.reserve_for_host_access())
+            slot.get()
+                .is_some_and(CounterEvent::reserve_for_host_access)
         })
     }
 
@@ -747,11 +763,11 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
             // Lock-free fast path on thread-safe backends (Vulkan): if the
             // render thread hasn't recorded the query yet, the GPU certainly
             // hasn't finished it, so `None` avoids any stall or round-trip.
-            return self.slot().get().and_then(|ev| ev.poll_result());
+            return self.slot().get().and_then(CounterEvent::poll_result);
         }
         let slot = Arc::clone(self.slot());
         self.target
-            .invoke_tagged(3, move |_| slot.get().and_then(|ev| ev.poll_result()))
+            .invoke_tagged(3, move |_| slot.get().and_then(CounterEvent::poll_result))
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -759,14 +775,14 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
     }
 
     fn recycle(mut self: Arc<Self>) {
-        if !self.target.direct_reads_safe() {
+        if !self.target.direct_reads_safe() || self.target.is_closed() {
             return;
         }
         let pool = Arc::get_mut(&mut self).and_then(|ev| {
             let cell = ev.slot.as_mut().and_then(Arc::get_mut)?;
             let _ = cell.take();
             ev.invalid.store(false, Ordering::Relaxed);
-            ev.event_pool.as_ref().and_then(Weak::upgrade)
+            ev.event_pool.as_ref().map(Arc::clone)
         });
         if let Some(pool) = pool {
             let _ = pool.push(self);
@@ -1439,10 +1455,10 @@ mod tests {
                 Arc::clone(&rt),
             );
             let cnt = ThreadedCounterEvent::new(
-                Arc::new(DropTracker {
+                DropTracker {
                     log: Arc::clone(&log),
                     kind: "counter",
-                }),
+                },
                 Arc::clone(&rt),
             );
             let img = ThreadedImageArray::new(

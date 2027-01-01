@@ -451,6 +451,7 @@ impl<R: Renderer> AutoDeleteCache<R> {
     ) {
         let very_low_vram = maximum_gpu_memory > 0 && maximum_gpu_memory <= VERY_LOW_VRAM_BYTES;
         let low_vram = maximum_gpu_memory > 0 && maximum_gpu_memory <= 6 * GIB;
+        let mid_vram = maximum_gpu_memory > 6 * GIB && maximum_gpu_memory <= 12 * GIB;
         let (scale_factor, min_cap, max_cap, count_cap) = match mode {
             VramUsageMode::Conservative => (
                 if very_low_vram {
@@ -471,12 +472,16 @@ impl<R: Renderer> AutoDeleteCache<R> {
                 if very_low_vram { 512 } else { 768 },
             ),
             // Up to 4.5 GiB, more than what `Conservative` gets makes render targets spill
-            // into system memory.
+            // into system memory. On 6–12 GiB cards (e.g. 8 GiB / 11 GiB 1080 Ti), cap to
+            // `min(25% VRAM, 2560 MiB)` with a `2048` count cap so transient RTs drain
+            // proactively before VRAM pressure spikes, while leaving `<= 6 GiB` unchanged.
             VramUsageMode::Balanced => (
                 if very_low_vram {
                     1.0_f32 / 6.0_f32
                 } else if low_vram {
                     0.30_f32
+                } else if mid_vram {
+                    0.25_f32
                 } else {
                     0.40_f32
                 },
@@ -489,12 +494,27 @@ impl<R: Renderer> AutoDeleteCache<R> {
                     512 * 1024 * 1024
                 } else if low_vram {
                     1280 * 1024 * 1024
+                } else if mid_vram {
+                    2_560 * 1024 * 1024
                 } else {
                     4 * GIB
                 },
-                if very_low_vram { 512 } else { 1536 },
+                if very_low_vram {
+                    512
+                } else if low_vram {
+                    1536
+                } else if mid_vram {
+                    2048
+                } else {
+                    3072
+                },
             ),
-            VramUsageMode::Aggressive => (0.60_f32, MIN_TEXTURE_SIZE_CAPACITY, 6 * GIB, 2048),
+            VramUsageMode::Aggressive => (
+                0.60_f32,
+                MIN_TEXTURE_SIZE_CAPACITY,
+                6 * GIB,
+                if low_vram { 2048 } else { 3584 },
+            ),
             VramUsageMode::HighEnd => (0.75_f32, GIB, 12 * GIB, 4096),
         };
         let cpu_cap = if cpu_memory_size > 0 {
@@ -717,6 +737,68 @@ impl<R: Renderer> AutoDeleteCache<R> {
             }
         } else {
             self.add_with_frame(texture, cur_frame, min_idle_frames)
+        }
+    }
+
+    /// Add `texture` to the cache WITHOUT overwriting its `last_used_frame`,
+    /// preserving its true idle age for TIC-slot overwrites.
+    pub fn add_with_frame_preserving_age(
+        &mut self,
+        texture: &Arc<Texture<R>>,
+        cur_frame: u64,
+        min_idle_frames: u64,
+    ) -> Option<Arc<Texture<R>>> {
+        let accounted = texture.cache_accounting_size();
+        texture.set_cached_accounting_size(accounted);
+        self.total_size = self.total_size.saturating_add(accounted);
+
+        texture.increment_reference_count();
+        let node = self.textures.push_back(Arc::clone(texture));
+        texture.set_cache_node(Some(node));
+
+        if self.textures.len() > self.max_capacity {
+            let hard_capacity = self.max_capacity.saturating_mul(HARD_CAPACITY_MULTIPLIER);
+            let required_idle = if self.textures.len() > hard_capacity {
+                0
+            } else {
+                min_idle_frames.max(COUNT_PRESSURE_IDLE_FRAMES)
+            };
+            let evicted = self.evict_one_eligible(cur_frame, required_idle);
+            if evicted.is_some() {
+                return evicted;
+            }
+        }
+        if self.total_size > self.max_cache_memory_usage
+            && self.textures.len() >= MIN_COUNT_FOR_DELETION
+        {
+            return self.evict_one_eligible(cur_frame, min_idle_frames);
+        }
+        None
+    }
+
+    /// Like [`Self::lift_with_frame`], but preserves `texture.last_used_frame()`
+    /// instead of stamping `cur_frame` and leaves cold already-cached entries in
+    /// their existing LRU position so overwritten TIC textures stay cold and
+    /// evict immediately.
+    pub fn lift_with_frame_preserving_age(
+        &mut self,
+        texture: &Arc<Texture<R>>,
+        cur_frame: u64,
+        min_idle_frames: u64,
+    ) -> Option<Arc<Texture<R>>> {
+        if let Some(node) = texture.cache_node() {
+            if cur_frame.saturating_sub(texture.last_used_frame()) < min_idle_frames {
+                self.textures.move_to_back(node);
+            }
+            if self.total_size > self.max_cache_memory_usage
+                && self.textures.len() >= MIN_COUNT_FOR_DELETION
+            {
+                self.evict_one_eligible(cur_frame, min_idle_frames)
+            } else {
+                None
+            }
+        } else {
+            self.add_with_frame_preserving_age(texture, cur_frame, min_idle_frames)
         }
     }
 
@@ -1183,10 +1265,15 @@ mod tests {
         assert_eq!(budget(2700, Balanced), (450, 512));
         assert_eq!(budget(2048, Balanced), (384, 512));
 
-        // 4.5 GiB is the last size that this applies to.
+        // 4.5 GiB is the last size that this applies to; <= 6 GiB stays unchanged.
         assert_eq!(budget(4608, Balanced), (512, 512));
         assert_eq!(budget(4609, Balanced), (1280, 1536));
-        assert_eq!(budget(8192, Balanced), (3276, 1536));
+        assert_eq!(budget(6144, Balanced), (1280, 1536));
+        // 6-12 GiB cards cap Balanced AutoDeleteCache to `min(25% VRAM, 2560 MiB)` / `2048` count.
+        assert_eq!(budget(8192, Balanced), (2048, 2048));
+        assert_eq!(budget(11264, Balanced), (2560, 2048));
+        assert_eq!(budget(12288, Balanced), (2560, 2048));
+        assert_eq!(budget(16384, Balanced), (4096, 3072));
 
         // The modes that are meant to use more VRAM still do.
         assert_eq!(budget(4096, Aggressive), (2457, 2048));

@@ -1422,6 +1422,29 @@ impl ComputePrewarmer {
         let info = vk::ShaderModuleCreateInfo::default().code(&words);
         // SAFETY: valid create info; destroyed below.
         let module = unsafe { self.device.create_shader_module(&info, None) }.ok()?;
+        if crate::pipeline_cache::pre_compile_dump_enabled() {
+            crate::pipeline_cache::record_pre_compile_shader_module(module, &words);
+            let dump_flags = if only_look_up {
+                vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+            } else {
+                vk::PipelineCreateFlags::empty()
+            };
+            crate::pipeline_cache::maybe_dump_pre_compile(
+                "compute_prewarm",
+                job.key.program_id,
+                dump_flags,
+                &[vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main")],
+                || {
+                    format!(
+                        "only_look_up={only_look_up}\nsubgroup_size={:?}\nrequire_full_subgroups={}",
+                        job.subgroup_size, job.require_full_subgroups
+                    )
+                },
+            );
+        }
         let create = |cache, flags| {
             create_compute_pipeline_with_flags(
                 &self.device,
@@ -1448,6 +1471,7 @@ impl ComputePrewarmer {
         };
         // Pipelines do not refer to their module once created (Vulkan spec 10.1), and
         // dropping it right away frees the driver's copy of the SPIR-V.
+        crate::pipeline_cache::forget_pre_compile_shader_module(module);
         // SAFETY: `module` is not used anymore.
         unsafe { self.device.destroy_shader_module(module, None) };
         pipeline

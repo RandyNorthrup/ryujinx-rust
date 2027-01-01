@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use ryujinx_audio::integration::HardwareDeviceDriver;
 use ryujinx_graphics_gal::{ScreenCaptureImageInfo, Window as GalWindow};
-use ryujinx_graphics_vulkan::VulkanWindow;
+use ryujinx_graphics_vulkan::{LoadingSplashConfig, VulkanWindow};
 use ryujinx_horizon::services::am::{OperationMode, SharedApplet};
 use ryujinx_horizon::services::amiibo::{AmiiboTag, SharedAmiiboBridge};
 use ryujinx_horizon::services::display::{CompositorControl, SharedDisplay};
@@ -45,6 +45,43 @@ fn load_winit_window_icon() -> Option<Icon> {
     let img = image::load_from_memory(BRAND_LOGO_PNG).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+/// Maximum compressed size accepted for untrusted game cover art (4 MiB).
+const MAX_SPLASH_ARTWORK_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum decoded dimension accepted for untrusted game cover art (2048 px).
+const MAX_SPLASH_ARTWORK_DIMENSION: u32 = 2048;
+/// Maximum memory allocation allowed while decoding untrusted cover art (16 MiB).
+const MAX_SPLASH_ARTWORK_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Decodes `bytes` (JPEG/PNG) into an RGBA8 `(width, height, pixels)` tuple
+/// resized to `target_dim x target_dim` for crisp boot loading splash artwork.
+///
+/// Enforces strict input-size, dimension, and decoder-allocation limits before
+/// decoding so malformed or decompression-bomb `icon_*.dat` payloads from
+/// untrusted ROMs cannot exhaust host memory.
+fn decode_splash_artwork(bytes: &[u8], target_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() > MAX_SPLASH_ARTWORK_INPUT_BYTES || target_dim == 0 {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SPLASH_ARTWORK_DIMENSION);
+    limits.max_image_height = Some(MAX_SPLASH_ARTWORK_DIMENSION);
+    limits.max_alloc = Some(MAX_SPLASH_ARTWORK_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let resized = img
+        .resize_exact(
+            target_dim,
+            target_dim,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgba8();
+    let (w, h) = resized.dimensions();
+    Some((w, h, resized.into_raw()))
 }
 
 use crate::config::EmulatorConfig;
@@ -116,6 +153,9 @@ pub fn run_windowed(
 struct WindowRunner {
     title_id: u64,
     title_name: String,
+    display_version: String,
+    is_switch2: bool,
+    icon_jpeg: Option<Vec<u8>>,
     backend_name: String,
     docked: bool,
     res_scale: f32,
@@ -175,6 +215,9 @@ impl WindowRunner {
         Self {
             title_id: session.title_id,
             title_name: session.title_name.clone(),
+            display_version: session.display_version.clone(),
+            is_switch2: session.is_switch2,
+            icon_jpeg: session.icon_jpeg.clone(),
             backend_name: session.backend_name.clone(),
             docked: session.docked,
             res_scale: session.res_scale,
@@ -215,6 +258,23 @@ impl WindowRunner {
             last_frame_count: 0,
             last_fps: 0.0,
             final_report: None,
+        }
+    }
+
+    fn build_loading_splash_config(&self) -> LoadingSplashConfig {
+        let game_icon_rgba = self
+            .icon_jpeg
+            .as_deref()
+            .and_then(|bytes| decode_splash_artwork(bytes, 184));
+        let brand_logo_rgba = decode_splash_artwork(BRAND_LOGO_PNG, 34);
+        LoadingSplashConfig {
+            title_name: self.title_name.clone(),
+            display_version: self.display_version.clone(),
+            title_id: self.title_id,
+            is_switch2: self.is_switch2,
+            backend_label: self.backend_name.to_ascii_uppercase(),
+            game_icon_rgba,
+            brand_logo_rgba,
         }
     }
 
@@ -408,6 +468,9 @@ impl WindowRunner {
             Ok(session) => {
                 self.title_id = session.title_id;
                 self.title_name.clone_from(&session.title_name);
+                self.display_version.clone_from(&session.display_version);
+                self.is_switch2 = session.is_switch2;
+                self.icon_jpeg.clone_from(&session.icon_jpeg);
                 self.backend_name.clone_from(&session.backend_name);
                 self.docked = session.docked;
                 self.res_scale = session.res_scale;
@@ -445,6 +508,9 @@ impl WindowRunner {
                         };
                         if let Err(err) = res {
                             tracing::warn!(error = %err, "failed to re-attach Vulkan surface on restart");
+                        } else {
+                            vw.configure_loading_splash(self.build_loading_splash_config());
+                            vw.present_loading_splash_if_active();
                         }
                     }
                 }
@@ -552,6 +618,25 @@ impl WindowRunner {
 
     fn refresh_title(&self, frames: u64) {
         if let Some(ref win) = self.window {
+            if let Some(ref vw) = self.vulkan_window {
+                if vw.loading_splash_active() {
+                    let (compiled, compiling, _) = vw.pipeline_stats();
+                    let status = if compiling > 0 {
+                        format!(
+                            "Loading (compiling shaders: {compiled} ready, +{compiling} active)..."
+                        )
+                    } else if compiled > 0 {
+                        format!("Loading ({compiled} shaders ready)...")
+                    } else {
+                        "Loading game & caches...".to_owned()
+                    };
+                    win.set_title(&format!(
+                        "SwitchEmu - {} | {status} | {} [F11:Full]",
+                        self.title_name, self.backend_name
+                    ));
+                    return;
+                }
+            }
             let ms = if self.last_fps > 0.1 {
                 1000.0 / self.last_fps
             } else {
@@ -691,6 +776,13 @@ impl ApplicationHandler for WindowRunner {
             .with_title(format!("SwitchEmu - {}", self.title_name))
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             .with_window_icon(load_winit_window_icon());
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, "SwitchEmu", "SwitchEmu");
+            attrs = WindowAttributesExtX11::with_name(attrs, "SwitchEmu", "SwitchEmu");
+        }
         if self.start_fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -722,6 +814,9 @@ impl ApplicationHandler for WindowRunner {
                 };
                 if let Err(err) = res {
                     tracing::warn!(error = %err, "could not attach native Vulkan surface; staying headless");
+                } else {
+                    vw.configure_loading_splash(self.build_loading_splash_config());
+                    vw.present_loading_splash_if_active();
                 }
             }
         }
@@ -989,6 +1084,9 @@ impl ApplicationHandler for WindowRunner {
         let poll_interval = input_poll_interval(&self.compositor_control);
         if let Some(polled_at) = due_input_poll(self.last_tick, now, poll_interval) {
             self.last_tick = polled_at;
+            if let Some(ref vw) = self.vulkan_window {
+                vw.present_loading_splash_if_active();
+            }
             if self.input_recorder.is_recording() {
                 let mut hid = self.hid_state.lock();
                 hid.tick_input();
@@ -1371,5 +1469,48 @@ mod tests {
         assert_eq!(decoded.dimensions(), (4, 4));
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_splash_artwork_bounds_dimensions_and_rejects_bombs() {
+        fn ieee_crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        // Valid embedded icon decodes and resizes cleanly.
+        let (w, h, rgba) =
+            super::decode_splash_artwork(super::BRAND_LOGO_PNG, 64).expect("valid icon decodes");
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        // Input payload exceeding MAX_SPLASH_ARTWORK_INPUT_BYTES is rejected immediately.
+        let oversized = vec![0u8; super::MAX_SPLASH_ARTWORK_INPUT_BYTES + 1];
+        assert!(super::decode_splash_artwork(&oversized, 64).is_none());
+
+        // Minimal PNG header advertising a 10000x10000 decompression bomb must
+        // fail the pre-decode dimension/allocation limit check cleanly.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&ihdr);
+        let crc = ieee_crc32(&bomb[12..]);
+        bomb.extend_from_slice(&crc.to_be_bytes());
+        assert!(
+            super::decode_splash_artwork(&bomb, 64).is_none(),
+            "oversized PNG dimensions must be rejected before decoding"
+        );
     }
 }

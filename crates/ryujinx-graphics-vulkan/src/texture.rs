@@ -1642,56 +1642,10 @@ impl VulkanTexture {
             usage,
             intel_force_pin_r11g11b10(),
         );
-        let initial_layout = if PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE {
-            if pin_general {
-                vk::ImageLayout::GENERAL
-            } else {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            }
-        } else {
-            vk::ImageLayout::GENERAL
-        };
-        if initial_layout == vk::ImageLayout::GENERAL {
-            let _ = device.transition_image_to_general(
-                image,
-                vk::ImageLayout::UNDEFINED,
-                aspect,
-                levels,
-                layers,
-            );
-        } else {
-            let range = vk::ImageSubresourceRange::default()
-                .aspect_mask(aspect)
-                .base_mip_level(0)
-                .level_count(levels.max(1))
-                .base_array_layer(0)
-                .layer_count(layers.max(1));
-            let (dst_stage, dst_access) = layout_stage_and_access(initial_layout, aspect, false);
-            let barrier = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(initial_layout)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .subresource_range(range)
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(dst_access);
-            let dev = device.device();
-            let _ = device.record_batched(|cmd| {
-                // SAFETY: `cmd` is recording outside a render pass; `image` is live.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        dst_stage,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[barrier],
-                    );
-                }
-            });
-        }
+        // Start newly created sparse textures in `UNDEFINED` (same lazy
+        // transition invariant as non-sparse textures) so mid-frame sparse
+        // allocation never splits an open render pass or records an eager
+        // barrier before first upload/use.
         Ok(Self {
             device,
             backing: Some(backing),
@@ -1716,7 +1670,12 @@ impl VulkanTexture {
             gal_format: info.format,
             requested_samples: 1,
             samples: vk::SampleCountFlags::TYPE_1,
-            layout: ImageLayoutCell::new_with_backing(initial_layout, levels, layers, pin_general),
+            layout: ImageLayoutCell::new_with_backing(
+                vk::ImageLayout::UNDEFINED,
+                levels,
+                layers,
+                pin_general,
+            ),
             buffers: None,
             aspect,
             texel_format: vk::Format::UNDEFINED,
@@ -2361,20 +2320,78 @@ impl VulkanTexture {
         self.texel_format
     }
 
-    /// Return a live buffer-view tuple `(view, handle, offset, range)`, clearing
-    /// any cached `VkBufferView` whose owning buffer has already been retired so
-    /// a destroyed handle can never leak into bindings or bindless arrays.
+    /// Return a live buffer-view tuple `(view, handle, offset, range)`.
+    ///
+    /// If a cached `VkBufferView` is no longer live, distinguishes between a
+    /// deleted owning buffer (clearing the slot so a destroyed handle never
+    /// leaks) and cold LRU eviction from `BufferViewCache` (re-creating and
+    /// re-caching the view transparently while the owning buffer stays alive).
     fn live_buffer_view_locked(
         &self,
     ) -> (vk::BufferView, ryujinx_graphics_gal::BufferHandle, u64, u64) {
-        let mut guard = self.buffer_view.lock().expect("buffer-view lock");
-        if guard.5 && guard.0 != vk::BufferView::null() && !self.device.is_buffer_view_live(guard.0)
-        {
+        let evicted = {
+            let mut guard = self.buffer_view.lock().expect("buffer-view lock");
+            if !guard.5
+                || guard.0 == vk::BufferView::null()
+                || self.device.is_buffer_view_live(guard.0)
+            {
+                return (guard.0, guard.4, guard.2, guard.3);
+            }
+            let info = (guard.1, guard.2, guard.3, guard.4);
             guard.0 = vk::BufferView::null();
             guard.4 = ryujinx_graphics_gal::BufferHandle::NULL;
             guard.5 = false;
+            info
+        };
+        let (old_vk_buf, offset, range, handle) = evicted;
+        let fallback = (
+            vk::BufferView::null(),
+            ryujinx_graphics_gal::BufferHandle::NULL,
+            offset,
+            range,
+        );
+        if self.texel_format == vk::Format::UNDEFINED
+            || handle == ryujinx_graphics_gal::BufferHandle::NULL
+        {
+            return fallback;
         }
-        (guard.0, guard.4, guard.2, guard.3)
+        let Some(registry) = self.buffers.as_ref() else {
+            return fallback;
+        };
+        let Some((vk_buf, buf_size)) = registry.vk_buffer_and_size(handle) else {
+            return fallback;
+        };
+        let buf_size_u64 = u64::try_from(buf_size).unwrap_or(u64::MAX);
+        if vk_buf != old_vk_buf || offset.saturating_add(range) > buf_size_u64 {
+            return fallback;
+        }
+        let Ok((new_view, is_cached)) =
+            self.device
+                .get_or_create_cached_buffer_view(vk_buf, self.texel_format, offset, range)
+        else {
+            return fallback;
+        };
+        let (result, drop_unused, unpin_unused) = {
+            let mut guard = self.buffer_view.lock().expect("buffer-view lock");
+            if guard.0 == vk::BufferView::null() {
+                guard.0 = new_view;
+                guard.1 = vk_buf;
+                guard.2 = offset;
+                guard.3 = range;
+                guard.4 = handle;
+                guard.5 = is_cached;
+                ((new_view, handle, offset, range), false, false)
+            } else {
+                ((guard.0, guard.4, guard.2, guard.3), !is_cached, is_cached)
+            }
+        };
+        if drop_unused {
+            self.device
+                .defer_drop(crate::cb_pool::DeferredResource::BufferView(new_view), 0);
+        } else if unpin_unused {
+            self.device.release_cached_buffer_view(new_view);
+        }
+        result
     }
 
     /// The current texel `VkBufferView` of a buffer texture, or `null` if not a
@@ -3340,35 +3357,321 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         // Backing resources are deferred-freed in `Drop`.
     }
 
+    #[allow(clippy::too_many_lines)]
     fn copy_to(&self, dest: &Self, first_layer: i32, first_level: i32) {
+        if self.image == vk::Image::null() || dest.image == vk::Image::null() {
+            return;
+        }
         let dst_first_lvl = u32::try_from(first_level).unwrap_or(0);
         let dst_first_lyr = u32::try_from(first_layer).unwrap_or(0);
         let avail_dst_lvls = dest.levels.saturating_sub(dst_first_lvl).max(1);
         let level_count = self.levels.min(avail_dst_lvls).max(1);
+
+        let (sbw, sbh, sbpb) = vk_format_block_info(self.vk_format);
+        let (dbw, dbh, dbpb) = vk_format_block_info(dest.vk_format);
+
+        // MSAA pack/unpack, mismatched aspects (depth <-> color via staging
+        // buffer), or self-copies (which may alias subresources) use the
+        // per-slice path.
+        if self.samples != dest.samples || self.aspect != dest.aspect || self.image == dest.image {
+            for lvl in 0..level_count {
+                let dst_lvl = dst_first_lvl.saturating_add(lvl);
+                let src_slices = if self.is_3d_image {
+                    (self.depth >> lvl).max(1)
+                } else {
+                    self.layers.max(1)
+                };
+                let dst_total_slices = if dest.is_3d_image {
+                    (dest.depth >> dst_lvl).max(1)
+                } else {
+                    dest.layers.max(1)
+                };
+                let dst_avail = dst_total_slices.saturating_sub(dst_first_lyr).max(1);
+                let slice_count = src_slices.min(dst_avail).max(1);
+                for slice in 0..slice_count {
+                    self.copy_to_layer(
+                        dest,
+                        i32::try_from(slice).unwrap_or(0),
+                        i32::try_from(dst_first_lyr.saturating_add(slice)).unwrap_or(0),
+                        i32::try_from(lvl).unwrap_or(0),
+                        i32::try_from(dst_lvl).unwrap_or(0),
+                    );
+                }
+            }
+            return;
+        }
+        if sbpb != dbpb {
+            return;
+        }
+
+        let mut regions: Vec<vk::ImageCopy> =
+            Vec::with_capacity(usize::try_from(level_count).unwrap_or(1));
+        let mut src_min_lvl = u32::MAX;
+        let mut src_max_lvl = 0u32;
+        let mut dst_min_lvl = u32::MAX;
+        let mut dst_max_lvl = 0u32;
+        let mut src_min_lyr = u32::MAX;
+        let mut src_max_lyr = 0u32;
+        let mut dst_min_lyr = u32::MAX;
+        let mut dst_max_lyr = 0u32;
+
         for lvl in 0..level_count {
-            let dst_lvl = dst_first_lvl.saturating_add(lvl);
+            let s_lvl = lvl.min(self.levels.saturating_sub(1));
+            let d_lvl = dst_first_lvl
+                .saturating_add(lvl)
+                .min(dest.levels.saturating_sub(1));
+            let sw = (self.width >> s_lvl).max(1);
+            let sh = (self.height >> s_lvl).max(1);
+            let dw = (dest.width >> d_lvl).max(1);
+            let dh = (dest.height >> d_lvl).max(1);
+            let max_src_width = dw.div_ceil(dbw).saturating_mul(sbw);
+            let max_src_height = dh.div_ceil(dbh).saturating_mul(sbh);
+            let width = sw.min(max_src_width);
+            let height = sh.min(max_src_height);
+            if width == 0 || height == 0 {
+                continue;
+            }
             let src_slices = if self.is_3d_image {
-                (self.depth >> lvl).max(1)
+                (self.depth >> s_lvl).max(1)
             } else {
                 self.layers.max(1)
             };
             let dst_total_slices = if dest.is_3d_image {
-                (dest.depth >> dst_lvl).max(1)
+                (dest.depth >> d_lvl).max(1)
             } else {
                 dest.layers.max(1)
             };
             let dst_avail = dst_total_slices.saturating_sub(dst_first_lyr).max(1);
             let slice_count = src_slices.min(dst_avail).max(1);
-            for slice in 0..slice_count {
-                self.copy_to_layer(
-                    dest,
-                    i32::try_from(slice).unwrap_or(0),
-                    i32::try_from(dst_first_lyr.saturating_add(slice)).unwrap_or(0),
-                    i32::try_from(lvl).unwrap_or(0),
-                    i32::try_from(dst_lvl).unwrap_or(0),
+            let src_mip = self.base_level + s_lvl;
+            let dst_mip = dest.base_level + d_lvl;
+            src_min_lvl = src_min_lvl.min(src_mip);
+            src_max_lvl = src_max_lvl.max(src_mip + 1);
+            dst_min_lvl = dst_min_lvl.min(dst_mip);
+            dst_max_lvl = dst_max_lvl.max(dst_mip + 1);
+
+            if !self.is_3d_image
+                && !dest.is_3d_image
+                && dst_first_lyr.saturating_add(slice_count) <= dest.layers.max(1)
+            {
+                let (s_arr, _) = self.resolve_slice_layer_z(0, s_lvl);
+                let (d_arr, _) =
+                    dest.resolve_slice_layer_z(i32::try_from(dst_first_lyr).unwrap_or(0), d_lvl);
+                src_min_lyr = src_min_lyr.min(s_arr);
+                src_max_lyr = src_max_lyr.max(s_arr + slice_count);
+                dst_min_lyr = dst_min_lyr.min(d_arr);
+                dst_max_lyr = dst_max_lyr.max(d_arr + slice_count);
+                regions.push(
+                    vk::ImageCopy::default()
+                        .src_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(self.aspect)
+                                .mip_level(src_mip)
+                                .base_array_layer(s_arr)
+                                .layer_count(slice_count),
+                        )
+                        .src_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                        .dst_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(dest.aspect)
+                                .mip_level(dst_mip)
+                                .base_array_layer(d_arr)
+                                .layer_count(slice_count),
+                        )
+                        .dst_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                        .extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        }),
                 );
+            } else if self.is_3d_image
+                && dest.is_3d_image
+                && self.base_layer == 0
+                && dest.base_layer == 0
+                && dst_first_lyr.saturating_add(slice_count) <= dst_total_slices
+            {
+                let (_, s_z) = self.resolve_slice_layer_z(0, s_lvl);
+                let (_, d_z) =
+                    dest.resolve_slice_layer_z(i32::try_from(dst_first_lyr).unwrap_or(0), d_lvl);
+                src_min_lyr = 0;
+                src_max_lyr = src_max_lyr.max(1);
+                dst_min_lyr = 0;
+                dst_max_lyr = dst_max_lyr.max(1);
+                regions.push(
+                    vk::ImageCopy::default()
+                        .src_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(self.aspect)
+                                .mip_level(src_mip)
+                                .base_array_layer(0)
+                                .layer_count(1),
+                        )
+                        .src_offset(vk::Offset3D { x: 0, y: 0, z: s_z })
+                        .dst_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(dest.aspect)
+                                .mip_level(dst_mip)
+                                .base_array_layer(0)
+                                .layer_count(1),
+                        )
+                        .dst_offset(vk::Offset3D { x: 0, y: 0, z: d_z })
+                        .extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: slice_count,
+                        }),
+                );
+            } else {
+                for slice in 0..slice_count {
+                    let (s_arr, s_z) =
+                        self.resolve_slice_layer_z(i32::try_from(slice).unwrap_or(0), s_lvl);
+                    let (d_arr, d_z) = dest.resolve_slice_layer_z(
+                        i32::try_from(dst_first_lyr.saturating_add(slice)).unwrap_or(0),
+                        d_lvl,
+                    );
+                    src_min_lyr = src_min_lyr.min(s_arr);
+                    src_max_lyr = src_max_lyr.max(s_arr + 1);
+                    dst_min_lyr = dst_min_lyr.min(d_arr);
+                    dst_max_lyr = dst_max_lyr.max(d_arr + 1);
+                    regions.push(
+                        vk::ImageCopy::default()
+                            .src_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(self.aspect)
+                                    .mip_level(src_mip)
+                                    .base_array_layer(s_arr)
+                                    .layer_count(1),
+                            )
+                            .src_offset(vk::Offset3D { x: 0, y: 0, z: s_z })
+                            .dst_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(dest.aspect)
+                                    .mip_level(dst_mip)
+                                    .base_array_layer(d_arr)
+                                    .layer_count(1),
+                            )
+                            .dst_offset(vk::Offset3D { x: 0, y: 0, z: d_z })
+                            .extent(vk::Extent3D {
+                                width,
+                                height,
+                                depth: 1,
+                            }),
+                    );
+                }
             }
         }
+        if regions.is_empty() {
+            return;
+        }
+
+        let _stamps = (UseStamp(self), UseStamp(dest));
+        let src_uniform = self
+            .ensure_initialized_for_partial_op_mode(PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE)
+            .expect("init copy_to src");
+        let dst_uniform = dest
+            .ensure_initialized_for_partial_op_mode(PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE)
+            .expect("init copy_to dst");
+
+        let src_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(self.aspect)
+            .base_mip_level(src_min_lvl)
+            .level_count(src_max_lvl - src_min_lvl)
+            .base_array_layer(src_min_lyr)
+            .layer_count(src_max_lyr - src_min_lyr);
+        let dst_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(dest.aspect)
+            .base_mip_level(dst_min_lvl)
+            .level_count(dst_max_lvl - dst_min_lvl)
+            .base_array_layer(dst_min_lyr)
+            .layer_count(dst_max_lyr - dst_min_lyr);
+
+        let pre_stages = crate::device::image_access_stages(self.aspect | dest.aspect);
+        let (post_dst_stage_s, post_dst_acc_s) =
+            layout_stage_and_access(src_uniform, self.aspect, false);
+        let (post_dst_stage_d, post_dst_acc_d) =
+            layout_stage_and_access(dst_uniform, dest.aspect, false);
+
+        let pre_barriers = [
+            vk::ImageMemoryBarrier::default()
+                .old_layout(src_uniform)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(self.image)
+                .subresource_range(src_range)
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(dst_uniform)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(dest.image)
+                .subresource_range(dst_range)
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+        ];
+        let post_barriers = [
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(src_uniform)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(self.image)
+                .subresource_range(src_range)
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(post_dst_acc_s),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(dst_uniform)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(dest.image)
+                .subresource_range(dst_range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(post_dst_acc_d),
+        ];
+        if ryujinx_common::performance_counter::perf_prof::enabled() {
+            ryujinx_common::performance_counter::perf_prof::record_vk_img_transfer();
+        }
+        let dev = self.device.device();
+        self.device
+            .record_batched(|cmd| {
+                // SAFETY: `cmd` is recording outside a render pass; both images are
+                // distinct and live, and all regions lie within their subresources.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cmd,
+                        pre_stages,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &pre_barriers,
+                    );
+                    dev.cmd_copy_image(
+                        cmd,
+                        self.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dest.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &regions,
+                    );
+                    dev.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        post_dst_stage_s | post_dst_stage_d,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &post_barriers,
+                    );
+                }
+            })
+            .expect("VulkanTexture::copy_to");
+        self.layout.set(src_uniform);
+        dest.layout.set(dst_uniform);
     }
 
     fn copy_to_layer(
@@ -4689,6 +4992,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let Some((vk_buffer, buf_size)) = registry.vk_buffer_and_size(buffer.handle) else {
             return;
         };
+        registry.mark_used_as_texel_buffer(buffer.handle);
         let raw_offset = u64::try_from(buffer.offset).unwrap_or(0);
         let align = self.device.min_texel_buffer_offset_alignment().max(1);
         let offset = raw_offset & !(align - 1);
@@ -4737,8 +5041,12 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                 drop(slot);
                 (prev.0, prev.5)
             };
-            if old != vk::BufferView::null() && !old_cached && old != view {
-                self.device.defer_drop(DeferredResource::BufferView(old), 0);
+            if old != vk::BufferView::null() {
+                if old_cached {
+                    self.device.release_cached_buffer_view(old);
+                } else if old != view {
+                    self.device.defer_drop(DeferredResource::BufferView(old), 0);
+                }
             }
         }
     }
@@ -4747,9 +5055,13 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
 impl Drop for VulkanTexture {
     fn drop(&mut self) {
         let (view, _, _, _, _, is_cached) = *self.buffer_view.get_mut().expect("buffer-view lock");
-        if view != vk::BufferView::null() && !is_cached {
-            self.device
-                .defer_drop(DeferredResource::BufferView(view), 0);
+        if view != vk::BufferView::null() {
+            if is_cached {
+                self.device.release_cached_buffer_view(view);
+            } else {
+                self.device
+                    .defer_drop(DeferredResource::BufferView(view), 0);
+            }
         }
         // Views cached on the image outlive this texture; only overflow views
         // created past `MAX_CACHED_VIEWS` are owned here.

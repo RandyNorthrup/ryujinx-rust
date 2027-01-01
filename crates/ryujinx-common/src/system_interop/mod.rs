@@ -945,6 +945,10 @@ pub fn total_physical_memory_bytes() -> u64 {
 /// by other processes, OS caches, `zram`, and unswappable GPU-driver pinned
 /// DMA allocations that do not appear in process `VmRSS`.
 #[must_use]
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    allow(clippy::missing_const_for_fn)
+)]
 pub fn available_physical_memory_bytes() -> u64 {
     #[cfg(windows)]
     {
@@ -988,14 +992,13 @@ pub fn available_physical_memory_bytes() -> u64 {
     {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
             for line in meminfo.lines() {
-                if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    if let Some(kib) = rest
+                if let Some(rest) = line.strip_prefix("MemAvailable:")
+                    && let Some(kib) = rest
                         .split_whitespace()
                         .next()
                         .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        return kib.saturating_mul(1024);
-                    }
+                {
+                    return kib.saturating_mul(1024);
                 }
             }
         }

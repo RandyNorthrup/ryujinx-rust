@@ -636,6 +636,10 @@ pub struct GpuContext<R: Renderer> {
     has_syncpoint_actions: AtomicBool,
     /// Whether a sync is pending.
     pending_sync: AtomicBool,
+    /// Lock-free mirror set when a buffer with prior guest readback history is
+    /// modified by GPU work so engines can eagerly fire
+    /// [`Self::create_host_sync_if_needed`] right after dispatch/copy completion.
+    pending_readback_sync: AtomicBool,
 
     // -- Deferred actions --
     /// Queue of actions to run on the render thread.
@@ -781,6 +785,7 @@ impl<R: Renderer> GpuContext<R> {
             syncpoint_actions: Mutex::new((Vec::new(), Vec::new())),
             has_syncpoint_actions: AtomicBool::new(false),
             pending_sync: AtomicBool::new(false),
+            pending_readback_sync: AtomicBool::new(false),
             deferred_actions: Mutex::new(VecDeque::new()),
             physical_memory_registry: RwLock::new(HashMap::new()),
             first_timestamp,
@@ -1588,6 +1593,27 @@ impl<R: Renderer> GpuContext<R> {
         self.pending_sync.load(Ordering::Acquire)
     }
 
+    /// Marks that a GPU write targeted a buffer with guest readback history so
+    /// the active engine eagerly fires a host sync on dispatch/copy completion.
+    #[inline]
+    pub fn set_pending_readback_sync(&self) {
+        self.pending_readback_sync.store(true, Ordering::Release);
+    }
+
+    /// Lock-free check for whether a readback-tracked buffer write awaits an
+    /// eager host sync.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_readback_sync(&self) -> bool {
+        self.pending_readback_sync.load(Ordering::Acquire)
+    }
+
+    /// Clears the eager readback host-sync flag.
+    #[inline]
+    pub fn clear_pending_readback_sync(&self) {
+        self.pending_readback_sync.store(false, Ordering::Release);
+    }
+
     /// Lock-free check for whether any buffer migrations are waiting for
     /// cleanup on the next host sync.
     #[inline]
@@ -1664,6 +1690,9 @@ impl<R: Renderer> GpuContext<R> {
         // below run, and clearing the flag afterwards would strand it. Guarded
         // with an Acquire load so the overwhelmingly common `!pending_sync` path
         // avoids an unconditional `LOCK XCHG` on every semaphore release.
+        if self.pending_readback_sync.load(Ordering::Acquire) {
+            self.pending_readback_sync.store(false, Ordering::Release);
+        }
         let pending = self.pending_sync.load(Ordering::Acquire)
             && self.pending_sync.swap(false, Ordering::AcqRel);
         let has_syncpoint_actions = syncpoint && self.has_syncpoint_actions.load(Ordering::Acquire);
@@ -3236,5 +3265,27 @@ pub(crate) mod tests {
 
         // Repeated calls to `ensure_shader_cache_initialized` after cancel return immediately.
         caches.ensure_shader_cache_initialized(ctx.shader_cache_cancel());
+    }
+
+    #[test]
+    fn pending_readback_sync_lifecycle_and_clear_on_host_sync() {
+        let ctx = make_ctx();
+        assert!(!ctx.has_pending_readback_sync());
+
+        ctx.set_pending_readback_sync();
+        assert!(ctx.has_pending_readback_sync());
+
+        ctx.clear_pending_readback_sync();
+        assert!(!ctx.has_pending_readback_sync());
+
+        ctx.set_pending_readback_sync();
+        assert!(ctx.has_pending_readback_sync());
+        ctx.create_host_sync_if_needed(HostSyncFlags::NONE);
+        assert!(!ctx.has_pending_readback_sync());
+
+        ctx.set_pending_readback_sync();
+        ctx.create_host_sync_if_needed(HostSyncFlags::FORCE);
+        assert!(!ctx.has_pending_readback_sync());
+        assert_eq!(ctx.sync_number(), 1);
     }
 }

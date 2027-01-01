@@ -20,21 +20,21 @@ use super::flush_batched_reprotects;
 use super::region_handle::{RegionHandle, SharedRegionSignal, SubPageHandler};
 
 /// Capacity of the lock-free faulted-page ring on [`MultiRegionHandle`].
-pub const FAULT_PAGE_RING_CAP: usize = 4;
+pub const FAULT_PAGE_RING_CAP: usize = 16;
 
 /// Sentinel page index stored in [`FaultPageRing`] when a child handle is
 /// detached or its page index exceeds `u32::MAX - 1`, forcing a full re-arm.
 const FAULT_RING_OVERFLOW_PAGE: u32 = u32::MAX;
 
-/// Wait-free 4-entry faulted-page ring paired with `fault_disarm_gen` so
-/// callers can fold `1..=4` isolated CPU-fault disarms into an incremental
+/// Wait-free 16-entry faulted-page ring paired with `fault_disarm_gen` so
+/// callers can fold `1..=16` isolated CPU-fault disarms into an incremental
 /// re-arm instead of walking every modified span.
 pub struct FaultPageRing {
     /// Monotonic count of completed fault-disarms (`fault_disarm_gen`).
     disarm_gen: AtomicU64,
     /// Monotonic slot reservation cursor claimed before publishing a slot.
     claim_seq: AtomicU64,
-    /// 4-entry lock-free ring packing `((tag_nonzero: u32) << 32) | (page_idx: u32)`.
+    /// 16-entry lock-free ring packing `((tag_nonzero: u32) << 32) | (page_idx: u32)`.
     slots: [AtomicU64; FAULT_PAGE_RING_CAP],
 }
 
@@ -73,10 +73,10 @@ impl FaultPageRing {
         self.disarm_gen.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Lock-free read of the `0..=4` faulted page indices recorded since
+    /// Lock-free read of the `0..=16` faulted page indices recorded since
     /// `saved_gen`.
     ///
-    /// Returns `Some(([pages], count, cur_gen))` when `0..=4` fault disarms
+    /// Returns `Some(([pages], count, cur_gen))` when `0..=16` fault disarms
     /// occurred with no overflow, no detached handles, and no in-flight writer;
     /// returns `None` otherwise (caller falls back to a full re-arm).
     #[inline]
@@ -117,7 +117,7 @@ impl FaultPageRing {
     }
 
     /// Cheap lock-free check for whether `saved_gen` is still within the
-    /// unoverflowed 4-entry window (`delta <= 4` and no in-flight writer).
+    /// unoverflowed 16-entry window (`delta <= 16` and no in-flight writer).
     #[inline]
     pub(super) fn can_fold_since(&self, saved_gen: u64) -> bool {
         let cur_gen = self.disarm_gen.load(Ordering::Acquire);
@@ -137,7 +137,7 @@ impl FaultPageRing {
 /// so [`MultiRegionHandle::arm_action_spans_batched`] performs zero per-page
 /// `Arc::clone` RMWs and 1 `armed_words` `fetch_or` per 64-page word.
 pub struct ParentPreActionTracking {
-    /// Wait-free 4-entry faulted-page ring + monotonic counter incremented
+    /// Wait-free 16-entry faulted-page ring + monotonic counter incremented
     /// under a child's `pre_action` lock when a CPU fault / host access
     /// consumes an armed `pre_action` (or a child handle is detached).
     pub(super) fault_ring: FaultPageRing,
@@ -652,10 +652,10 @@ impl MultiRegionHandle {
         self.dirty_bitmap.dirty_gen()
     }
 
-    /// Reads the `0..=4` child page indices whose `pre_action` was consumed by
+    /// Reads the `0..=16` child page indices whose `pre_action` was consumed by
     /// a CPU fault or host access since `saved_gen`.
     ///
-    /// Returns `Some((pages, count, cur_gen))` when `0..=4` faults occurred
+    /// Returns `Some((pages, count, cur_gen))` when `0..=16` faults occurred
     /// without overflow, handle detachment, or an in-flight writer; returns
     /// `None` when the caller must fall back to a full re-arm walk.
     #[inline]
@@ -668,7 +668,7 @@ impl MultiRegionHandle {
     }
 
     /// Lock-free check for whether `saved_gen` is still within the unoverflowed
-    /// 4-entry fault ring window (`delta <= 4`).
+    /// 16-entry fault ring window (`delta <= 16`).
     #[inline]
     #[must_use]
     pub fn can_fold_faults_since(&self, saved_gen: u64) -> bool {
@@ -1512,6 +1512,16 @@ impl MultiRegionHandle {
         true
     }
 
+    /// Lock-free check for whether any child handle in this region is currently
+    /// volatile (`volatile_words` has any non-zero bit).
+    #[inline]
+    #[must_use]
+    pub fn has_any_volatile(&self) -> bool {
+        self.volatile_words
+            .iter()
+            .any(|w| w.load(Ordering::Acquire) != 0)
+    }
+
     /// Lock-free O(1) check for whether every page overlapping `[address,
     /// address + size)` has its bit clear in `self.dirty_bitmap` (guaranteeing
     /// neither dirty nor volatile, without taking locks or updating sequence
@@ -1556,6 +1566,59 @@ impl MultiRegionHandle {
             }
         }
         true
+    }
+
+    /// Lock-free O(1) scan returning the start address of the first dirty page
+    /// (`dirty_bitmap` bit set) overlapping `[address, address + size)`, or
+    /// `None` when every covered page is clean.
+    #[inline]
+    #[must_use]
+    pub fn first_dirty_page_fast(&self, address: u64, size: u64) -> Option<u64> {
+        if size == 0 {
+            return None;
+        }
+        let clamped_start = address.max(self.address);
+        let clamped_end = address
+            .saturating_add(size)
+            .min(self.address.saturating_add(self.size));
+        if clamped_start >= clamped_end {
+            return None;
+        }
+        let (start, last) = self.handle_range(clamped_start, clamped_end - clamped_start);
+        if start == last {
+            let w = start >> 6;
+            let bit = 1u64 << (start & 63);
+            #[allow(clippy::cast_sign_loss)]
+            if (self.dirty_bitmap.read_word(w) as u64 & bit) != 0 {
+                return Some(
+                    self.address
+                        .saturating_add((start as u64) * self.granularity),
+                );
+            }
+            return None;
+        }
+        let start_word = start >> 6;
+        let end_word = last >> 6;
+        for w in start_word..=end_word {
+            let low = if w == start_word {
+                u64::MAX << (start & 63)
+            } else {
+                u64::MAX
+            };
+            let high = if w == end_word {
+                u64::MAX >> (63 - (last & 63))
+            } else {
+                u64::MAX
+            };
+            let mask = low & high;
+            #[allow(clippy::cast_sign_loss)]
+            let dirty_bits = self.dirty_bitmap.read_word(w) as u64 & mask;
+            if dirty_bits != 0 {
+                let idx = (w << 6) + dirty_bits.trailing_zeros() as usize;
+                return Some(self.address.saturating_add((idx as u64) * self.granularity));
+            }
+        }
+        None
     }
 
     /// Lock-free O(1) check for whether every dirty bit currently set in
@@ -5300,56 +5363,88 @@ mod tests {
     }
 
     #[test]
-    fn fault_page_ring_tracks_up_to_four_disarms_and_overflows_on_fifth() {
+    fn fault_page_ring_tracks_up_to_sixteen_disarms_and_overflows_on_seventeenth() {
+        const { assert!(FAULT_PAGE_RING_CAP == 16) };
         let tracking = make_tracking();
         let base = 0x20_0000_u64;
         let multi =
-            tracking.begin_granular_tracking(base, 0x8000, None, 0x1000, 0, RegionFlags::NONE);
+            tracking.begin_granular_tracking(base, 0x2_0000, None, 0x1000, 0, RegionFlags::NONE);
         multi.query_modified(&|_, _| {});
 
         let action: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
-        multi.arm_action_spans(&[(base, 0x8000)], &action);
+        multi.arm_action_spans(&[(base, 0x2_0000)], &action);
         let gen0 = multi.fault_disarm_gen();
         assert!(multi.can_fold_faults_since(gen0));
         assert_eq!(
             multi.take_faulted_pages_since(gen0),
-            Some(([0; 4], 0, gen0))
+            Some(([0; FAULT_PAGE_RING_CAP], 0, gen0))
         );
 
-        // Up to 4 isolated read faults stay foldable and report exact page indices.
-        for (expected_count, &page) in [1_usize, 5, 2, 7].iter().enumerate() {
+        // Up to 16 isolated read faults stay foldable and report exact page indices.
+        let fault_seq = [
+            1_usize, 5, 2, 7, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 31,
+        ];
+        for (expected_count, &page) in fault_seq.iter().enumerate() {
             let addr = base + (page as u64) * 0x1000;
             let _ = tracking.virtual_memory_event(addr, 1, false, false, None, true);
             let count = expected_count + 1;
             assert!(multi.can_fold_faults_since(gen0));
             let (pages, len, cur_gen) = multi
                 .take_faulted_pages_since(gen0)
-                .expect("1..=4 faults must fold without overflowing");
+                .expect("1..=16 faults must fold without overflowing");
             assert_eq!(len, count);
             assert_eq!(cur_gen, gen0 + count as u64);
             assert_eq!(pages[expected_count], page);
         }
 
-        let (pages4, len4, gen4) = multi.take_faulted_pages_since(gen0).expect("4 faults");
-        assert_eq!(len4, 4);
-        assert_eq!(pages4, [1, 5, 2, 7]);
-        assert_eq!(gen4, gen0 + 4);
+        let (pages16, len16, gen16) = multi.take_faulted_pages_since(gen0).expect("16 faults");
+        assert_eq!(len16, 16);
+        assert_eq!(pages16, fault_seq);
+        assert_eq!(gen16, gen0 + 16);
 
-        // 5th fault overflows the 4-entry ring relative to `gen0`, while remaining
-        // foldable relative to `gen4`.
+        // 17th fault overflows the 16-entry ring relative to `gen0`, while remaining
+        // foldable relative to `gen16`.
         let _ = tracking.virtual_memory_event(base + 3 * 0x1000, 1, false, false, None, true);
         assert!(!multi.can_fold_faults_since(gen0));
         assert_eq!(multi.take_faulted_pages_since(gen0), None);
-        assert!(multi.can_fold_faults_since(gen4));
-        let (pages1, len1, gen5) = multi
-            .take_faulted_pages_since(gen4)
-            .expect("single fault since gen4 must fold");
+        assert!(multi.can_fold_faults_since(gen16));
+        let (pages1, len1, gen17) = multi
+            .take_faulted_pages_since(gen16)
+            .expect("single fault since gen16 must fold");
         assert_eq!(len1, 1);
         assert_eq!(pages1[0], 3);
-        assert_eq!(gen5, gen4 + 1);
+        assert_eq!(gen17, gen16 + 1);
         assert_eq!(
-            multi.take_faulted_pages_since(gen5),
-            Some(([0; 4], 0, gen5))
+            multi.take_faulted_pages_since(gen17),
+            Some(([0; FAULT_PAGE_RING_CAP], 0, gen17))
+        );
+    }
+
+    #[test]
+    fn first_dirty_page_fast_returns_exact_first_dirty_page_across_words() {
+        let tracking = make_tracking();
+        let base = 0x40_0000_u64;
+        // 128 pages = 2 dirty_bitmap words (512 KiB).
+        let multi =
+            tracking.begin_granular_tracking(base, 0x8_0000, None, 0x1000, 0, RegionFlags::NONE);
+        multi.query_modified(&|_, _| {});
+        assert_eq!(multi.first_dirty_page_fast(base, 0x8_0000), None);
+
+        // Dirty page 70 (second 64-bit word) and page 95.
+        multi.force_dirty(base + 70 * 0x1000, 0x1000);
+        multi.force_dirty(base + 95 * 0x1000, 0x1000);
+        assert_eq!(
+            multi.first_dirty_page_fast(base, 0x8_0000),
+            Some(base + 70 * 0x1000)
+        );
+        assert_eq!(multi.first_dirty_page_fast(base, 70 * 0x1000), None);
+        assert_eq!(
+            multi.first_dirty_page_fast(base + 71 * 0x1000, 30 * 0x1000),
+            Some(base + 95 * 0x1000)
+        );
+        assert_eq!(
+            multi.first_dirty_page_fast(base + 70 * 0x1000 + 0x100, 0x200),
+            Some(base + 70 * 0x1000)
         );
     }
 }

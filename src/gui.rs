@@ -5925,6 +5925,11 @@ pub fn run_gui(
     .window(iced::window::Settings {
         size: iced::Size::new(1280.0, 820.0),
         icon: load_app_window_icon(),
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: String::from("SwitchEmu"),
+            ..iced::window::settings::PlatformSpecific::default()
+        },
         ..iced::window::Settings::default()
     })
     .run()

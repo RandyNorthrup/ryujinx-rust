@@ -70,20 +70,30 @@ const DESC_REF_COMPACT_MIN: usize = 131_072;
 /// Largest buffer update mirrored into staging while no render pass is open.
 const MAX_CARRIED_MIRROR_BYTES: usize = 65_536;
 
-/// Cap on the exponential back-off (`1 << n` command buffers) applied after a
-/// carried mirror had to be drained early for a canonical-buffer consumer.
-const MAX_MIRROR_BACKOFF_SHIFT: u32 = 6;
+/// Cap on the exponential back-off (`1 << n` command buffers, max 2 CBs) applied
+/// after a carried non-BDA `Bindings` mirror had to be drained early for a
+/// canonical-buffer consumer.
+const MAX_MIRROR_BACKOFF_SHIFT: u32 = 1;
 
 /// A readback-bearing strict sync landing on an open render pass is deferred
 /// only while the GPU still has this many submissions to work through.
 const STRICT_DEFER_MIN_IN_FLIGHT: usize = 2;
 
 /// Commands that may follow a deferred strict sync before it is submitted even if
-/// that splits the open render pass.
+/// that splits the open render pass (integrated / tile-based GPUs).
 const STRICT_DEFER_MAX_COMMANDS: u32 = 192;
 
-/// Longest a strict sync stays deferred while commands keep being recorded.
+/// Longest a strict sync stays deferred while commands keep being recorded
+/// (integrated / tile-based GPUs).
 const STRICT_DEFER_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Tighter command budget for deferred non-readback strict syncs on discrete
+/// GPUs so preceding work flushes promptly before readback passes begin.
+const STRICT_DEFER_MAX_COMMANDS_DISCRETE: u32 = 128;
+
+/// Tighter wall-time budget for deferred non-readback strict syncs on discrete
+/// GPUs so preceding work flushes promptly before readback passes begin.
+const STRICT_DEFER_MAX_TIME_DISCRETE: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Longest a strict sync carrying readback snapshots stays deferred while the GPU
 /// is busy (`in_flight >= 2`) and a small open render pass is active: too short
@@ -104,6 +114,11 @@ const READBACK_SUBMIT_MIN_COMMANDS: u32 = 16;
 pub(crate) const READBACK_IDLE_FLUSH_INTERVAL: std::time::Duration =
     std::time::Duration::from_micros(500);
 
+/// Tighter readback idle flush interval while a guest CPU thread is actively
+/// blocked on a sync (`device.waiting_sync_threads_fast() > 0`).
+const READBACK_IDLE_FLUSH_INTERVAL_WAITING: std::time::Duration =
+    std::time::Duration::from_micros(200);
+
 /// Fewest commands an idle render thread submits on its own when the GPU has run
 /// out of work. Anything smaller is cheaper to extend than to submit.
 const IDLE_KICK_MIN_CMDS: u32 = 128;
@@ -116,13 +131,20 @@ const GUEST_STALL_KICK_MIN_CMDS: u32 = 16;
 const GUEST_STALL_KICK_MIN_CMDS_DISCRETE: u32 = 16;
 
 /// Maximum descriptor sets allocated from the cross-frame persistent Set 2/3 pool
-/// chain before retiring its pools cleanly behind the active submission.
-const PERSISTENT_MAX_IMG_SETS: usize = 65_536;
+/// chain on `>= 8 GiB` VRAM GPUs before retiring its pools cleanly behind the
+/// active submission.
+const PERSISTENT_MAX_IMG_SETS: usize = 262_144;
 
-/// Same for the Set 1 pool chain. Storage buffer offsets change far more often than
-/// images, so there are more of these sets: `s2_mkw` keeps using about 30,000 of them, and
-/// running out drops them all at once.
-const PERSISTENT_MAX_SSBO_SETS: usize = 65_536;
+/// Same for the Set 1 pool chain on `>= 8 GiB` VRAM GPUs. Storage buffer offsets
+/// change far more often than images, so a 131K budget absorbs full-frame working
+/// sets without pool churn.
+const PERSISTENT_MAX_SSBO_SETS: usize = 131_072;
+
+/// Mid-tier Set 2/3 persistent descriptor set limit for `~6 GiB` low-VRAM GPUs.
+const PERSISTENT_MAX_IMG_SETS_MID_VRAM: usize = 65_536;
+
+/// Mid-tier Set 1 persistent descriptor set limit for `~6 GiB` low-VRAM GPUs.
+const PERSISTENT_MAX_SSBO_SETS_MID_VRAM: usize = 65_536;
 
 /// Capped Set 2/3 persistent descriptor set limit for `<= 4.5 GiB` discrete GPUs
 /// so VRAM-resident descriptor pools stay lean under tight VRAM pressure.
@@ -132,14 +154,17 @@ const PERSISTENT_MAX_IMG_SETS_LOW_VRAM: usize = 8_192;
 const PERSISTENT_MAX_SSBO_SETS_LOW_VRAM: usize = 16_384;
 
 /// Maximum live descriptor pools retained in a [`PersistentSetCache`] chain
-/// before the oldest quarter is retired.
-const PERSISTENT_MAX_POOLS: usize = 16;
+/// on `>= 8 GiB` VRAM GPUs before the oldest chunk is retired.
+const PERSISTENT_MAX_POOLS: usize = 64;
+
+/// Mid-tier live pool-chain cap for `~6 GiB` low-VRAM GPUs.
+const PERSISTENT_MAX_POOLS_MID_VRAM: usize = 16;
 
 /// Tighter live pool-chain cap for `<= 4.5 GiB` discrete GPUs.
 const PERSISTENT_MAX_POOLS_LOW_VRAM: usize = 8;
 
-/// Descriptor sets per Set 1 (`SSBO`) persistent pool so 16 pools reach the full
-/// [`PERSISTENT_MAX_SSBO_SETS`] (`65_536`) working set without early pool retirement.
+/// Descriptor sets per Set 1 (`SSBO`) persistent pool so 32 pools reach the full
+/// [`PERSISTENT_MAX_SSBO_SETS`] (`131_072`) working set without early pool retirement.
 const PERSISTENT_SSBO_POOL_MAX_SETS: u32 = 4096;
 
 /// Tighter Set 1 (`SSBO`) persistent pool capacity on `<= 4.5 GiB` discrete GPUs
@@ -147,7 +172,7 @@ const PERSISTENT_SSBO_POOL_MAX_SETS: u32 = 4096;
 const PERSISTENT_SSBO_POOL_MAX_SETS_LOW_VRAM: u32 = 2048;
 
 /// Descriptor sets per Set 2/3 (`Images`) persistent pool on non-low-VRAM GPUs
-/// so 16 pools reach the full [`PERSISTENT_MAX_IMG_SETS`] (`65_536`) budget
+/// so 64 pools reach the full [`PERSISTENT_MAX_IMG_SETS`] (`262_144`) budget
 /// without premature cold-set sweeping.
 const PERSISTENT_IMG_POOL_MAX_SETS: u32 = 4096;
 
@@ -218,9 +243,9 @@ use crate::texture::{
     ImageLayoutCell, PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE, VulkanTexture, layout_stage_and_access,
 };
 
-/// Maximum number of concurrent command buffer slots in the pool (matches C#
-/// `CommandBufferPool.MaxCommandBuffers`).
-pub const MAX_COMMAND_BUFFERS: usize = 16;
+/// Maximum number of concurrent command buffer slots in the pool (sized at 32
+/// so deep GPU queues and readback-heavy frames never stall on ring exhaustion).
+pub const MAX_COMMAND_BUFFERS: usize = 32;
 
 /// Auto-flush threshold for commands recorded into one command buffer when no
 /// render pass is open (avoids excessive WDDM submissions and mid-render-pass
@@ -234,6 +259,10 @@ const MAX_COMMANDS_IN_RENDER_PASS: u32 = 4096;
 /// Commands worth submitting early when a hardware GPU has run out of work,
 /// rather than leaving it idle until the frame is presented.
 const EARLY_KICK_MIN_CMDS: u32 = 256;
+
+/// Tighter [`EARLY_KICK_MIN_CMDS`] for discrete GPUs while a guest CPU thread
+/// recently stalled on a GPU sync/readback so pending readbacks flush sooner.
+const EARLY_KICK_STALL_MIN_CMDS: u32 = 128;
 
 /// Shortest time between a submission and an early kick, so that a frame is not
 /// chopped into many small command buffers.
@@ -253,9 +282,12 @@ const EARLY_KICK_MIN_CMDS_INTEGRATED: u32 = 512;
 /// [`EARLY_KICK_MIN_INTERVAL`] of integrated GPUs.
 const EARLY_KICK_MIN_INTERVAL_INTEGRATED: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// Outside a render pass, an early kick keeps the GPU this many submissions ahead
-/// instead of waiting for it to run dry.
-const EARLY_KICK_MAX_QUEUED: usize = 3;
+/// Outside a render pass, an early kick keeps a discrete GPU this many
+/// submissions ahead instead of waiting for it to run dry.
+const EARLY_KICK_MAX_QUEUED: usize = 6;
+
+/// Same cap for integrated GPUs outside a render pass.
+const EARLY_KICK_MAX_QUEUED_INTEGRATED: usize = 3;
 
 /// Longest the readback watcher blocks on the GPU before checking whether it was
 /// asked to stop.
@@ -634,13 +666,17 @@ struct StrictDeferral {
     /// Commands in the command buffer when the sync was deferred.
     cmd_count: u32,
     /// Whether an overdue submission may split the open render pass: `true` for
-    /// strict syncs, `false` for early kicks and non-strict readback deferrals.
+    /// readback or outside-pass strict syncs, `false` for in-pass non-readback
+    /// strict syncs, early kicks, and non-strict readback deferrals.
     allow_mid_pass_split: bool,
     /// True for a lightweight non-strict readback deferral armed by
     /// `create_sync(_, false)` while the active slot awaits a readback, so
     /// trailing work outside an open render pass submits promptly once overdue
     /// rather than waiting for GPU idle.
     is_readback_trailing: bool,
+    /// True for deferred strict syncs (`create_sync(_, true)`), distinguishing
+    /// non-splitting in-pass strict syncs from droppable idle early kicks.
+    is_strict_sync: bool,
 }
 
 impl StrictDeferral {
@@ -1273,15 +1309,16 @@ pub(crate) struct ReadbackRing {
     tags: VecDeque<SnapshotTag>,
     /// Up to [`READBACK_MAX_RETIRED_SLICES`] retired snapshots, oldest first.
     retired_slices: VecDeque<RetiredSlice>,
-    /// FIFO channel to the dedicated `vk-readback-retire` callback thread.
+    /// FIFO channel to the single `vk-readback-retire` callback thread so
+    /// overlapping buffer write-backs always retire in strict submission order.
     retire_tx: Option<std::sync::mpsc::Sender<RetiredReadbackJob>>,
     /// Lazily-spawned FIFO callback worker joined cleanly in [`Self::destroy`].
     retire_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ReadbackRing {
-    /// Give the ring its memory and start the callback worker.
-    fn attach(&mut self, storage: ReadbackStorage) {
+    /// Start the single FIFO retirement callback worker (`vk-readback-retire`).
+    fn start_workers(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel::<RetiredReadbackJob>();
         self.retire_worker = std::thread::Builder::new()
             .name("vk-readback-retire".to_owned())
@@ -1292,6 +1329,11 @@ impl ReadbackRing {
             })
             .ok();
         self.retire_tx = self.retire_worker.as_ref().map(|_| tx);
+    }
+
+    /// Give the ring its memory and start the fast/bulk callback workers.
+    fn attach(&mut self, storage: ReadbackStorage) {
+        self.start_workers();
         self.storage = Some(storage);
     }
 
@@ -1334,38 +1376,70 @@ impl ReadbackRing {
     }
 
     /// Hand out the snapshots of all submissions up to `sub_id`, which the GPU is done
-    /// with, and release their part of the ring.
-    fn retire_through(&mut self, device: &VulkanDevice, signal: &ReadbackWatchSignal, sub_id: u64) {
-        while self
-            .pending_retires
-            .front()
-            .is_some_and(|&(sub, _)| sub <= sub_id)
-        {
-            let Some((copy_sub_id, readback)) = self.pending_retires.pop_front() else {
+    /// with, and release their part of the ring without holding `ring`'s mutex across
+    /// heap allocations, multi-MiB copies, or callback sends.
+    fn retire_through_unlocked(
+        ring: &parking_lot::Mutex<Self>,
+        device: &VulkanDevice,
+        signal: &ReadbackWatchSignal,
+        sub_id: u64,
+    ) {
+        let _serial = signal.retire_serial.lock();
+        loop {
+            let next = {
+                let mut guard = ring.lock();
+                if guard
+                    .pending_retires
+                    .front()
+                    .is_none_or(|&(sub, _)| sub > sub_id)
+                {
+                    None
+                } else if let Some((copy_sub_id, readback)) = guard.pending_retires.pop_front() {
+                    PENDING_READBACK_SNAPSHOTS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                    if let Some(storage) = &guard.storage {
+                        device.invalidate_allocation(
+                            &storage.allocation,
+                            readback.ring_offset as u64,
+                            readback.size as u64,
+                        );
+                        // SAFETY: `_serial` serializes retirements and prevents `destroy`
+                        // from freeing `storage` until this copy finishes; the GPU has
+                        // completed `copy_sub_id`, non-coherent memory was invalidated
+                        // above, and `[ring_offset..ring_offset+size]` stays pinned in
+                        // `live_spans` until `release_front` below.
+                        let src_ptr =
+                            unsafe { storage.mapped_ptr.add(readback.ring_offset) }.cast_const();
+                        Some((copy_sub_id, readback, src_ptr))
+                    } else {
+                        Some((copy_sub_id, readback, std::ptr::null()))
+                    }
+                } else {
+                    None
+                }
+            };
+            let Some((copy_sub_id, readback, src_ptr)) = next else {
                 break;
             };
-            PENDING_READBACK_SNAPSHOTS.fetch_sub(1, std::sync::atomic::Ordering::Release);
-            let Some(storage) = &self.storage else {
+            if src_ptr.is_null() {
                 continue;
-            };
-            device.invalidate_allocation(
-                &storage.allocation,
-                readback.ring_offset as u64,
-                readback.size as u64,
-            );
-            // SAFETY: the GPU finished the submission that wrote the snapshot, including
-            // the barrier that makes it visible to the host, non-coherent memory was
-            // invalidated above, and `[ring_offset..ring_offset+size]` is exclusively
-            // owned until `release_front` below.
+            }
+            // Copy snapshot bytes outside `ring`'s mutex so `gal-render` (`reserve` /
+            // `tag_snapshot`) and guest reads (`find_retired_slice`) never stall behind
+            // multi-MiB heap allocations or memcpy sweeps.
+            // SAFETY: see above — `src_ptr` is valid for `readback.size` bytes and
+            // exclusively owned until `release_front` runs under `ring.lock()`.
             let bytes = std::sync::Arc::<[u8]>::from(unsafe {
-                std::slice::from_raw_parts(
-                    storage.mapped_ptr.add(readback.ring_offset),
-                    readback.size,
-                )
+                std::slice::from_raw_parts(src_ptr, readback.size)
             });
-            self.release_front(readback.ring_offset);
-            self.retain_retired(copy_sub_id, readback.ring_offset, &bytes);
-            self.dispatch_retired(bytes, readback.on_retire);
+            let tx = {
+                let mut guard = ring.lock();
+                guard.release_front(readback.ring_offset);
+                guard.retain_retired(copy_sub_id, readback.ring_offset, &bytes);
+                guard.retire_sender_for(bytes.len())
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send((bytes, readback.on_retire));
+            }
         }
         signal.retire_through(sub_id);
     }
@@ -1464,12 +1538,30 @@ impl ReadbackRing {
         self.retired_slices.clear();
     }
 
-    /// Enqueue a retired snapshot's copied bytes + callback on the dedicated
-    /// FIFO worker thread (never invokes `on_retire` on the calling thread, which
-    /// holds the ring and maybe `CommandRecorder`).
+    /// Clone the FIFO retirement channel sender so retired jobs are sent
+    /// outside the ring lock while strictly preserving submission order.
+    fn retire_sender_for(
+        &self,
+        _size: usize,
+    ) -> Option<std::sync::mpsc::Sender<RetiredReadbackJob>> {
+        self.retire_tx.clone()
+    }
+
+    /// Enqueue a retired snapshot's copied bytes + callback on the FIFO worker
+    /// thread (never invokes `on_retire` on the calling thread).
+    #[cfg(test)]
     fn dispatch_retired(&self, bytes: std::sync::Arc<[u8]>, on_retire: ReadbackRetireCallback) {
-        if let Some(tx) = &self.retire_tx {
+        if let Some(tx) = self.retire_sender_for(bytes.len()) {
             let _ = tx.send((bytes, on_retire));
+        }
+    }
+
+    /// Close the retirement channel and join the callback worker so every
+    /// dispatched callback finishes cleanly.
+    fn join_workers(&mut self) {
+        drop(self.retire_tx.take());
+        if let Some(worker) = self.retire_worker.take() {
+            let _ = worker.join();
         }
     }
 
@@ -1477,12 +1569,7 @@ impl ReadbackRing {
     /// done with it, and the ring's mutex must not be locked: callbacks may wait for a
     /// thread that polls the ring.
     fn destroy(mut self, device: &VulkanDevice) {
-        // Close channel first and join the worker so every retired callback
-        // completes cleanly before tearing down device state.
-        drop(self.retire_tx.take());
-        if let Some(worker) = self.retire_worker.take() {
-            let _ = worker.join();
-        }
+        self.join_workers();
         if let Some(storage) = self.storage.take() {
             device.destroy_buffer_alloc(storage.buffer, storage.allocation);
         }
@@ -1532,10 +1619,7 @@ pub(crate) fn poll_retired_readbacks(
     let cur = unsafe { device.device().get_semaphore_counter_value(sem) }?;
     if cur >= oldest {
         device.set_retired_submission_id_fast(cur);
-        device
-            .readback_ring()
-            .lock()
-            .retire_through(device, signal, cur);
+        ReadbackRing::retire_through_unlocked(device.readback_ring(), device, signal, cur);
     }
     Ok(())
 }
@@ -1545,6 +1629,9 @@ pub(crate) fn poll_retired_readbacks(
 pub(crate) struct ReadbackWatchSignal {
     state: parking_lot::Mutex<ReadbackWatchState>,
     wake: parking_lot::Condvar,
+    /// Serializes [`ReadbackRing::retire_through_unlocked`] and teardown so
+    /// snapshots can be copied out of the ring without holding the ring mutex.
+    retire_serial: parking_lot::Mutex<()>,
 }
 
 struct ReadbackWatchState {
@@ -1563,6 +1650,7 @@ impl ReadbackWatchSignal {
                 stopped: false,
             }),
             wake: parking_lot::Condvar::new(),
+            retire_serial: parking_lot::Mutex::new(()),
         }
     }
 
@@ -2372,21 +2460,29 @@ const PERSISTENT_L1_SLOTS_SSBO: usize = 8192;
 const PERSISTENT_L1_SLOTS_IMG: usize = 8192;
 
 /// Maximum cold cached sets recycled per bounded sweep when approaching capacity.
-const PERSISTENT_COLD_SWEEP_LIMIT: usize = 64;
+const PERSISTENT_COLD_SWEEP_LIMIT: usize = 128;
+
+/// Minimum frame age required before a retired persistent descriptor set may be
+/// swept as cold, protecting active cross-frame sets across intra-frame submit bursts.
+const PERSISTENT_COLD_SWEEP_MIN_FRAME_AGE: u32 = 4;
 
 /// Maximum reset retired pools retained per [`PersistentSetCache`] for zero-create reuse.
 const PERSISTENT_MAX_RECYCLED_POOLS: usize = PERSISTENT_MAX_POOLS / 2;
 
+/// Mid-tier recycled pool cap on `~6 GiB` low-VRAM GPUs.
+const PERSISTENT_MAX_RECYCLED_POOLS_MID_VRAM: usize = PERSISTENT_MAX_POOLS_MID_VRAM / 2;
+
 /// Tighter recycled pool cap on very-low-VRAM (`<= 4.5 GiB`) discrete GPUs.
 const PERSISTENT_MAX_RECYCLED_POOLS_LOW_VRAM: usize = PERSISTENT_MAX_POOLS_LOW_VRAM / 2;
 
-/// One cached persistent descriptor set entry tracking its owning pool generation
-/// and last-used submission id for threshold-gated cold-set recycling.
+/// One cached persistent descriptor set entry tracking its owning pool generation,
+/// last-used submission id, and last-used frame counter for threshold-gated cold-set recycling.
 #[derive(Clone, Copy)]
 struct PersistentSetEntry {
     set: vk::DescriptorSet,
     pool_gen: u64,
     last_used_sub: u64,
+    last_used_frame: u32,
 }
 
 /// Empty sentinel for [`PersistentSetCache::l1`].
@@ -2550,11 +2646,16 @@ struct PersistentSetCache {
     /// Only touched once `l1_stamp_active` is enabled near capacity; deferred stamps
     /// are flushed into `sets` on L1 collision eviction and before `sweep_cold_sets`.
     l1_sub: Box<[u64]>,
+    /// Per-slot deferred last-used frame counter parallel to `l1` (`0` = unstamped).
+    l1_frame: Box<[u32]>,
     /// Power-of-two bitmask (`l1.len() - 1`) for indexing `l1` and `l1_sub`.
     l1_mask: usize,
     /// Enabled once the cache approaches its set or pool-chain cap so L1 hits
     /// record deferred submission stamps in `l1_sub` without probing `sets`.
     l1_stamp_active: bool,
+    /// Whether any `l1_sub` slot was stamped since the last `flush_l1_sub()`,
+    /// letting back-to-back cold sweeps skip redundant 8192-slot scans.
+    l1_sub_dirty: bool,
     sets: PersistentDescSetMap,
     /// Alternate 2nd-slot ping-pong cache so alternating pipelines that trigger
     /// Intel `rebind_same` swap between `set_a <-> set_b` forever with zero
@@ -2587,15 +2688,15 @@ struct PersistentSetCache {
     active_pool: usize,
     /// Next monotonic pool generation assigned when growing `pools`.
     next_pool_gen: u64,
-    /// 4-entry ring of `(layout, retired)` pairs for which a cold-set sweep
-    /// found zero matching sets, preventing repeated full scans on alternating
+    /// 4-entry ring of `(layout, retired, cur_frame)` tuples for which a cold-set
+    /// sweep found zero matching sets, preventing repeated full scans on alternating
     /// layouts at capacity.
-    cold_sweep_missed_layouts: [(vk::DescriptorSetLayout, u64); 4],
+    cold_sweep_missed_layouts: [(vk::DescriptorSetLayout, u64, u32); 4],
     /// Next write index into `cold_sweep_missed_layouts`.
     cold_sweep_missed_cursor: usize,
-    /// Retired submission id for which a cross-layout cold-set sweep found zero
-    /// cold sets across all layouts.
-    cold_sweep_any_missed_retired: u64,
+    /// `(retired, cur_frame)` pair for which a cross-layout cold-set sweep found
+    /// zero cold sets across all layouts.
+    cold_sweep_any_missed: (u64, u32),
 }
 
 impl PersistentSetCache {
@@ -2610,13 +2711,16 @@ impl PersistentSetCache {
         };
         let l1 = vec![EMPTY_PERSISTENT_L1_ENTRY; l1_slots].into_boxed_slice();
         let l1_sub = vec![0u64; l1_slots].into_boxed_slice();
+        let l1_frame = vec![0u32; l1_slots].into_boxed_slice();
         Self {
             kind,
             max_sets,
             l1,
             l1_sub,
+            l1_frame,
             l1_mask: l1_slots - 1,
             l1_stamp_active: false,
+            l1_sub_dirty: false,
             sets: PersistentDescSetMap::default(),
             sets_alt: PersistentDescSetMap::default(),
             ref_img_views: FastU64KeyMap::default(),
@@ -2631,32 +2735,41 @@ impl PersistentSetCache {
             recycled_pools: Vec::new(),
             active_pool: 0,
             next_pool_gen: 1,
-            cold_sweep_missed_layouts: [(vk::DescriptorSetLayout::null(), 0); 4],
+            cold_sweep_missed_layouts: [(vk::DescriptorSetLayout::null(), 0, 0); 4],
             cold_sweep_missed_cursor: 0,
-            cold_sweep_any_missed_retired: 0,
+            cold_sweep_any_missed: (0, 0),
         }
     }
 
-    /// Effective live pool-chain cap for `is_very_low_vram_discrete`.
+    /// Effective live pool-chain cap for the active VRAM tier (`<= 4.5 GiB`
+    /// very-low discrete, `<= 6 GiB` mid-tier low VRAM, or `>= 8 GiB` high VRAM).
     #[inline]
-    const fn effective_max_pools(is_very_low_vram_discrete: bool) -> usize {
+    const fn effective_max_pools(is_very_low_vram_discrete: bool, is_low_vram: bool) -> usize {
         if is_very_low_vram_discrete {
             PERSISTENT_MAX_POOLS_LOW_VRAM
+        } else if is_low_vram {
+            PERSISTENT_MAX_POOLS_MID_VRAM
         } else {
             PERSISTENT_MAX_POOLS
         }
     }
 
     /// Effective maximum set budget for this persistent pool chain, applying
-    /// tighter caps on `<= 4.5 GiB` discrete GPUs while respecting smaller
-    /// explicit caps.
+    /// tighter caps on `<= 4.5 GiB` discrete and `<= 6 GiB` GPUs while
+    /// respecting smaller explicit caps.
     #[inline]
-    const fn effective_max_sets(&self, is_very_low_vram_discrete: bool) -> usize {
-        let cap = match (self.kind, is_very_low_vram_discrete) {
-            (PersistentSetKind::Ssbos, true) => PERSISTENT_MAX_SSBO_SETS_LOW_VRAM,
-            (PersistentSetKind::Images, true) => PERSISTENT_MAX_IMG_SETS_LOW_VRAM,
-            (PersistentSetKind::Ssbos, false) => PERSISTENT_MAX_SSBO_SETS,
-            (PersistentSetKind::Images, false) => PERSISTENT_MAX_IMG_SETS,
+    const fn effective_max_sets(
+        &self,
+        is_very_low_vram_discrete: bool,
+        is_low_vram: bool,
+    ) -> usize {
+        let cap = match (self.kind, is_very_low_vram_discrete, is_low_vram) {
+            (PersistentSetKind::Ssbos, true, _) => PERSISTENT_MAX_SSBO_SETS_LOW_VRAM,
+            (PersistentSetKind::Images, true, _) => PERSISTENT_MAX_IMG_SETS_LOW_VRAM,
+            (PersistentSetKind::Ssbos, false, true) => PERSISTENT_MAX_SSBO_SETS_MID_VRAM,
+            (PersistentSetKind::Images, false, true) => PERSISTENT_MAX_IMG_SETS_MID_VRAM,
+            (PersistentSetKind::Ssbos, false, false) => PERSISTENT_MAX_SSBO_SETS,
+            (PersistentSetKind::Images, false, false) => PERSISTENT_MAX_IMG_SETS,
         };
         if self.max_sets < cap {
             self.max_sets
@@ -2668,14 +2781,12 @@ impl PersistentSetCache {
     /// Whether another reset retired pool may be kept for reuse without exceeding
     /// the live pool-chain cap (zero extra VRAM budget).
     #[inline]
-    fn can_stash_recycled_pool(&self, is_very_low_vram_discrete: bool) -> bool {
-        let max_pools = if is_very_low_vram_discrete {
-            PERSISTENT_MAX_POOLS_LOW_VRAM
-        } else {
-            PERSISTENT_MAX_POOLS
-        };
+    fn can_stash_recycled_pool(&self, is_very_low_vram_discrete: bool, is_low_vram: bool) -> bool {
+        let max_pools = Self::effective_max_pools(is_very_low_vram_discrete, is_low_vram);
         let max_recycled = if is_very_low_vram_discrete {
             PERSISTENT_MAX_RECYCLED_POOLS_LOW_VRAM
+        } else if is_low_vram {
+            PERSISTENT_MAX_RECYCLED_POOLS_MID_VRAM
         } else {
             PERSISTENT_MAX_RECYCLED_POOLS
         };
@@ -2686,26 +2797,38 @@ impl PersistentSetCache {
     /// Activate deferred L1 timestamp tracking once the cache approaches its set
     /// budget (`>= 75%`) or live pool-chain cap (`pools.len() + 2 >= max_pools`).
     ///
-    /// Stamps every live set in `sets` with `cur_sub_id` and zeroes `l1_sub` so
-    /// no in-flight set used via pure L1 hits can ever be recycled early.
+    /// Stamps every live set in `sets` with `(cur_sub_id, cur_frame)` and zeroes
+    /// `l1_sub`/`l1_frame` so no in-flight or recent-frame set used via pure L1
+    /// hits can ever be recycled early.
     #[inline]
-    fn maybe_activate_l1_stamping(&mut self, cap: usize, max_pools: usize, cur_sub_id: u64) {
+    fn maybe_activate_l1_stamping(
+        &mut self,
+        cap: usize,
+        max_pools: usize,
+        cur_sub_id: u64,
+        cur_frame: u32,
+    ) {
         if self.l1_stamp_active {
             return;
         }
+        let live_sets = self.sets.len() + self.sets_alt.len();
         if self.pools.len().saturating_add(2) >= max_pools
+            || live_sets >= cap.saturating_mul(3) / 4
             || self.allocated_count >= cap.saturating_mul(3) / 4
         {
             self.l1_stamp_active = true;
             for entry in self.sets.values_mut() {
                 entry.last_used_sub = entry.last_used_sub.max(cur_sub_id);
+                entry.last_used_frame = entry.last_used_frame.max(cur_frame);
             }
             self.l1_sub.fill(0);
+            self.l1_frame.fill(0);
+            self.l1_sub_dirty = false;
         }
     }
 
     /// Install `(key, set)` into `self.l1[slot]`, flushing any deferred
-    /// submission stamp of an evicted colliding key back into `sets`.
+    /// submission/frame stamp of an evicted colliding key back into `sets`.
     #[inline]
     fn install_l1(
         &mut self,
@@ -2713,31 +2836,48 @@ impl PersistentSetCache {
         key: DescSetKey,
         set: vk::DescriptorSet,
         cur_sub_id: u64,
+        cur_frame: u32,
     ) {
         if self.l1_stamp_active {
             let (old_key, old_set) = self.l1[slot];
             let old_sub = self.l1_sub[slot];
-            if old_set != vk::DescriptorSet::null() && old_key != key && old_sub != 0 {
+            let old_frame = self.l1_frame[slot];
+            if old_set != vk::DescriptorSet::null()
+                && old_key != key
+                && (old_sub != 0 || old_frame != 0)
+            {
                 if let Some(val) = self.sets.get_mut(&old_key) {
                     val.last_used_sub = val.last_used_sub.max(old_sub);
+                    val.last_used_frame = val.last_used_frame.max(old_frame);
                 }
             }
             self.l1_sub[slot] = cur_sub_id;
+            self.l1_frame[slot] = cur_frame;
+            if cur_sub_id != 0 || cur_frame != 0 {
+                self.l1_sub_dirty = true;
+            }
         }
         self.l1[slot] = (key, set);
     }
 
-    /// Fold all deferred non-zero `l1_sub` timestamps back into `sets` and zero
-    /// `l1_sub` so `sweep_cold_sets` sees exact liveness for every L1-resident set.
+    /// Fold all deferred non-zero `l1_sub`/`l1_frame` timestamps back into `sets`
+    /// and zero them so `sweep_cold_sets` sees exact liveness for every L1-resident set.
     fn flush_l1_sub(&mut self) {
-        for (idx, sub) in self.l1_sub.iter_mut().enumerate() {
-            let s = *sub;
-            if s != 0 {
-                *sub = 0;
+        if !self.l1_sub_dirty {
+            return;
+        }
+        self.l1_sub_dirty = false;
+        for idx in 0..self.l1_sub.len() {
+            let s = self.l1_sub[idx];
+            let f = self.l1_frame[idx];
+            if s != 0 || f != 0 {
+                self.l1_sub[idx] = 0;
+                self.l1_frame[idx] = 0;
                 if let Some(&(key, set)) = self.l1.get(idx) {
                     if set != vk::DescriptorSet::null() {
                         if let Some(val) = self.sets.get_mut(&key) {
                             val.last_used_sub = val.last_used_sub.max(s);
+                            val.last_used_frame = val.last_used_frame.max(f);
                         }
                     }
                 }
@@ -2750,14 +2890,27 @@ impl PersistentSetCache {
     ///
     /// Below the watermark (`!l1_stamp_active`), L1 hits touch neither `l1_sub`
     /// nor `sets`. Above the watermark, L1 hits only record deferred timestamps
-    /// in `l1_sub[slot]` without probing `sets`.
+    /// in `l1_sub[slot]` / `l1_frame[slot]` without probing `sets`.
     #[inline]
-    fn get(&mut self, key: DescSetKey, cur_sub_id: u64) -> Option<vk::DescriptorSet> {
+    fn get(
+        &mut self,
+        key: DescSetKey,
+        cur_sub_id: u64,
+        cur_frame: u32,
+    ) -> Option<vk::DescriptorSet> {
         let slot = persistent_l1_slot(key, self.l1_mask);
         let entry = self.l1[slot];
         if entry.1 != vk::DescriptorSet::null() && entry.0 == key {
-            if self.l1_stamp_active && self.l1_sub[slot] < cur_sub_id {
-                self.l1_sub[slot] = cur_sub_id;
+            if self.l1_stamp_active
+                && (self.l1_sub[slot] < cur_sub_id || self.l1_frame[slot] < cur_frame)
+            {
+                if self.l1_sub[slot] < cur_sub_id {
+                    self.l1_sub[slot] = cur_sub_id;
+                }
+                if self.l1_frame[slot] < cur_frame {
+                    self.l1_frame[slot] = cur_frame;
+                }
+                self.l1_sub_dirty = true;
             }
             return Some(entry.1);
         }
@@ -2765,41 +2918,61 @@ impl PersistentSetCache {
         if val.last_used_sub < cur_sub_id {
             val.last_used_sub = cur_sub_id;
         }
+        if val.last_used_frame < cur_frame {
+            val.last_used_frame = cur_frame;
+        }
         let set = val.set;
         if set != vk::DescriptorSet::null() {
-            self.install_l1(slot, key, set, cur_sub_id);
+            self.install_l1(slot, key, set, cur_sub_id, cur_frame);
         }
         Some(set)
     }
 
     /// Look up the alternate ping-pong descriptor set for `key`, refreshing its
-    /// `last_used_sub` timestamp.
+    /// `last_used_sub` and `last_used_frame` timestamps.
     #[inline]
-    fn get_alt(&mut self, key: DescSetKey, cur_sub_id: u64) -> Option<vk::DescriptorSet> {
+    fn get_alt(
+        &mut self,
+        key: DescSetKey,
+        cur_sub_id: u64,
+        cur_frame: u32,
+    ) -> Option<vk::DescriptorSet> {
         let val = self.sets_alt.get_mut(&key)?;
         if val.last_used_sub != cur_sub_id {
             val.last_used_sub = cur_sub_id;
+        }
+        if val.last_used_frame < cur_frame {
+            val.last_used_frame = cur_frame;
         }
         Some(val.set)
     }
 
     /// Insert a descriptor set into both the backing `HashMap` and L1 front cache.
     #[inline]
-    fn insert(&mut self, key: DescSetKey, set: vk::DescriptorSet, pool_gen: u64, cur_sub_id: u64) {
+    fn insert(
+        &mut self,
+        key: DescSetKey,
+        set: vk::DescriptorSet,
+        pool_gen: u64,
+        cur_sub_id: u64,
+        cur_frame: u32,
+    ) {
         self.sets.insert(
             key,
             PersistentSetEntry {
                 set,
                 pool_gen,
                 last_used_sub: cur_sub_id,
+                last_used_frame: cur_frame,
             },
         );
         let slot = persistent_l1_slot(key, self.l1_mask);
         if set != vk::DescriptorSet::null() {
-            self.install_l1(slot, key, set, cur_sub_id);
+            self.install_l1(slot, key, set, cur_sub_id, cur_frame);
         } else if self.l1[slot].0 == key {
             self.l1[slot] = EMPTY_PERSISTENT_L1_ENTRY;
             self.l1_sub[slot] = 0;
+            self.l1_frame[slot] = 0;
         }
     }
 
@@ -2811,6 +2984,7 @@ impl PersistentSetCache {
         set: vk::DescriptorSet,
         pool_gen: u64,
         cur_sub_id: u64,
+        cur_frame: u32,
     ) {
         self.sets_alt.insert(
             key,
@@ -2818,38 +2992,56 @@ impl PersistentSetCache {
                 set,
                 pool_gen,
                 last_used_sub: cur_sub_id,
+                last_used_frame: cur_frame,
             },
         );
     }
 
+    /// Whether this cache is at capacity based on live cached sets (`sets + sets_alt`)
+    /// or live descriptor pools rather than monotonically growing `allocated_count`.
+    #[inline]
+    fn is_at_cap(&self, max_sets: usize, max_pools: usize) -> bool {
+        let live_sets = self.sets.len() + self.sets_alt.len();
+        live_sets >= max_sets || self.pools.len() >= max_pools
+    }
+
     /// Recycle up to [`PERSISTENT_COLD_SWEEP_LIMIT`] cold sets matching
-    /// `target_layout` (`last_used_sub <= retired.saturating_sub(2)`) into
-    /// `free_sets`, preserving Intel `_alt` safety and unrelated layouts.
+    /// `target_layout` (`last_used_sub <= retired.saturating_sub(2)` AND
+    /// `cur_frame.saturating_sub(last_used_frame) >= 4`) into `free_sets`,
+    /// preserving Intel `_alt` safety and unrelated layouts.
     /// Returns the number of cached entries recycled.
-    fn sweep_cold_sets(&mut self, target_layout: vk::DescriptorSetLayout, retired: u64) -> usize {
-        self.sweep_cold_sets_inner(Some(target_layout), retired)
+    fn sweep_cold_sets(
+        &mut self,
+        target_layout: vk::DescriptorSetLayout,
+        retired: u64,
+        cur_frame: u32,
+    ) -> usize {
+        self.sweep_cold_sets_inner(Some(target_layout), retired, cur_frame)
     }
 
     /// Recycle up to [`PERSISTENT_COLD_SWEEP_LIMIT`] cold sets across *any*
     /// layout into `free_sets` when live pools hit `max_pools` and sweeping
     /// `target_layout` alone found nothing. Returns the number of cached entries
     /// recycled.
-    fn sweep_cold_sets_any_layout(&mut self, retired: u64) -> usize {
-        self.sweep_cold_sets_inner(None, retired)
+    fn sweep_cold_sets_any_layout(&mut self, retired: u64, cur_frame: u32) -> usize {
+        self.sweep_cold_sets_inner(None, retired, cur_frame)
     }
 
     fn sweep_cold_sets_inner(
         &mut self,
         target_layout: Option<vk::DescriptorSetLayout>,
         retired: u64,
+        cur_frame: u32,
     ) -> usize {
         let cold_cutoff = retired.saturating_sub(2);
-        if cold_cutoff == 0 {
+        if cold_cutoff == 0 || cur_frame < PERSISTENT_COLD_SWEEP_MIN_FRAME_AGE {
             return 0;
         }
         let already_missed = match target_layout {
-            Some(layout) => self.cold_sweep_missed_layouts.contains(&(layout, retired)),
-            None => self.cold_sweep_any_missed_retired == retired,
+            Some(layout) => self
+                .cold_sweep_missed_layouts
+                .contains(&(layout, retired, cur_frame)),
+            None => self.cold_sweep_any_missed == (retired, cur_frame),
         };
         if already_missed {
             return 0;
@@ -2863,17 +3055,27 @@ impl PersistentSetCache {
         for (&key, entry) in &self.sets {
             if target_layout.is_some_and(|layout| key.0 != layout)
                 || entry.last_used_sub > cold_cutoff
+                || cur_frame.saturating_sub(entry.last_used_frame)
+                    < PERSISTENT_COLD_SWEEP_MIN_FRAME_AGE
             {
                 continue;
             }
-            let eff_sub = if has_alt {
-                self.sets_alt.get(&key).map_or(entry.last_used_sub, |alt| {
-                    entry.last_used_sub.max(alt.last_used_sub)
-                })
+            let (eff_sub, eff_frame) = if has_alt {
+                self.sets_alt.get(&key).map_or(
+                    (entry.last_used_sub, entry.last_used_frame),
+                    |alt| {
+                        (
+                            entry.last_used_sub.max(alt.last_used_sub),
+                            entry.last_used_frame.max(alt.last_used_frame),
+                        )
+                    },
+                )
             } else {
-                entry.last_used_sub
+                (entry.last_used_sub, entry.last_used_frame)
             };
-            if eff_sub > cold_cutoff {
+            if eff_sub > cold_cutoff
+                || cur_frame.saturating_sub(eff_frame) < PERSISTENT_COLD_SWEEP_MIN_FRAME_AGE
+            {
                 continue;
             }
             if very_cold_cutoff > 0 && eff_sub <= very_cold_cutoff {
@@ -2889,12 +3091,12 @@ impl PersistentSetCache {
             match target_layout {
                 Some(layout) => {
                     self.cold_sweep_missed_layouts[self.cold_sweep_missed_cursor] =
-                        (layout, retired);
+                        (layout, retired, cur_frame);
                     self.cold_sweep_missed_cursor =
                         (self.cold_sweep_missed_cursor + 1) % self.cold_sweep_missed_layouts.len();
                 }
                 None => {
-                    self.cold_sweep_any_missed_retired = retired;
+                    self.cold_sweep_any_missed = (retired, cur_frame);
                 }
             }
             return 0;
@@ -2916,6 +3118,7 @@ impl PersistentSetCache {
             if self.l1[slot].0 == key {
                 self.l1[slot] = EMPTY_PERSISTENT_L1_ENTRY;
                 self.l1_sub[slot] = 0;
+                self.l1_frame[slot] = 0;
             }
             if let Some(entry) = self.sets.remove(&key) {
                 self.free_sets.entry(key.0).or_default().push_front((
@@ -2956,7 +3159,9 @@ impl PersistentSetCache {
     fn clear(&mut self) -> Vec<(vk::DescriptorPool, u8)> {
         self.l1.fill(EMPTY_PERSISTENT_L1_ENTRY);
         self.l1_sub.fill(0);
+        self.l1_frame.fill(0);
         self.l1_stamp_active = false;
+        self.l1_sub_dirty = false;
         self.sets.clear();
         self.sets_alt.clear();
         self.ref_img_views.clear();
@@ -2967,33 +3172,35 @@ impl PersistentSetCache {
         self.allocated_count = 0;
         self.free_sets.clear();
         self.active_pool = 0;
-        self.cold_sweep_missed_layouts = [(vk::DescriptorSetLayout::null(), 0); 4];
+        self.cold_sweep_missed_layouts = [(vk::DescriptorSetLayout::null(), 0, 0); 4];
         self.cold_sweep_missed_cursor = 0;
-        self.cold_sweep_any_missed_retired = 0;
+        self.cold_sweep_any_missed = (0, 0);
         std::mem::take(&mut self.pools)
             .into_iter()
             .map(|p| (p.pool, p.weight_class))
             .collect()
     }
 
-    /// Retire only the oldest quarter of live pools (preserving 75% of warm recent sets),
+    /// Retire only the oldest eighth of live pools (preserving 87.5% of warm recent sets),
     /// or all pools when only one pool exists. Returns the retired `(pool, weight_class)` pairs.
     fn retire_oldest_chunk(&mut self) -> Vec<(vk::DescriptorPool, u8)> {
         if self.pools.len() <= 1 {
             return self.clear();
         }
-        let retire_count = (self.pools.len() / 4).max(1);
+        let retire_count = (self.pools.len() / 8).max(1);
         let retired: Vec<PersistentPool> = self.pools.drain(..retire_count).collect();
         let cutoff_gen = retired.last().map_or(0, |p| p.pool_gen);
         let retired_allocated: usize = retired.iter().map(|p| p.allocated).sum();
         self.allocated_count = self.allocated_count.saturating_sub(retired_allocated);
         self.active_pool = self.active_pool.saturating_sub(retire_count);
-        self.cold_sweep_missed_layouts = [(vk::DescriptorSetLayout::null(), 0); 4];
+        self.cold_sweep_missed_layouts = [(vk::DescriptorSetLayout::null(), 0, 0); 4];
         self.cold_sweep_missed_cursor = 0;
-        self.cold_sweep_any_missed_retired = 0;
+        self.cold_sweep_any_missed = (0, 0);
         self.flush_l1_sub();
         self.l1.fill(EMPTY_PERSISTENT_L1_ENTRY);
         self.l1_sub.fill(0);
+        self.l1_frame.fill(0);
+        self.l1_sub_dirty = false;
         self.sets.retain(|_, entry| entry.pool_gen > cutoff_gen);
         self.sets_alt.retain(|_, entry| entry.pool_gen > cutoff_gen);
         self.free_sets.retain(|_, queue| {
@@ -4202,6 +4409,10 @@ static DESC_ALLOC_SET1: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static DESC_ALLOC_SET2: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DESC_ALLOC_SET3: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DESC_ALLOC_SET4P: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_ALLOC_PERS_NEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_ALLOC_PERS_RECYCLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DESC_ALLOC_PER_CB_MIRROR: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static DESC_PERS_RETIRE_SSBO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DESC_PERS_RETIRE_IMG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DESC_EXTRA_EVICT_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4315,6 +4526,15 @@ pub(crate) fn record_desc_alloc_set(set_idx: usize) {
     ctr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Record a non-persistent per-CB descriptor set allocation (e.g. Set 1/2/3
+/// containing a transient staging mirror or non-push Set 0).
+#[inline]
+pub(crate) fn record_desc_alloc_per_cb_mirror() {
+    if desc_diag_enabled() {
+        DESC_ALLOC_PER_CB_MIRROR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Count a pool created for [`PersistentExtraSet`]s.
 #[inline]
 fn note_extra_pool_created() {
@@ -4335,14 +4555,17 @@ pub(crate) fn dump_desc_diag_stats() {
     let s2 = DESC_ALLOC_SET2.swap(0, std::sync::atomic::Ordering::Relaxed);
     let s3 = DESC_ALLOC_SET3.swap(0, std::sync::atomic::Ordering::Relaxed);
     let s4 = DESC_ALLOC_SET4P.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let pn = DESC_ALLOC_PERS_NEW.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let pr = DESC_ALLOC_PERS_RECYCLE.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let pcm = DESC_ALLOC_PER_CB_MIRROR.swap(0, std::sync::atomic::Ordering::Relaxed);
     let pr_ssbo = DESC_PERS_RETIRE_SSBO.swap(0, std::sync::atomic::Ordering::Relaxed);
     let pr_img = DESC_PERS_RETIRE_IMG.swap(0, std::sync::atomic::Ordering::Relaxed);
     let ee = DESC_EXTRA_EVICT_HANDLE.swap(0, std::sync::atomic::Ordering::Relaxed);
     let ep = DESC_EXTRA_POOLS.swap(0, std::sync::atomic::Ordering::Relaxed);
     let rb_drop = RB_RING_DROPPED.swap(0, std::sync::atomic::Ordering::Relaxed);
-    if s0 + s1 + s2 + s3 + s4 + pr_ssbo + pr_img + ee + ep + rb_drop > 0 {
+    if s0 + s1 + s2 + s3 + s4 + pn + pr + pcm + pr_ssbo + pr_img + ee + ep + rb_drop > 0 {
         eprintln!(
-            "[diag-desc] alloc=[s0={s0} s1={s1} s2={s2} s3={s3} s4+={s4}] pers_retire=[s1={pr_ssbo} s2/3={pr_img}] extra_evict={ee} extra_pools={ep} rb_ring_dropped={rb_drop}"
+            "[diag-desc] alloc=[s0={s0} s1={s1} s2={s2} s3={s3} s4+={s4}] bucket=[pers_new={pn} pers_recycle={pr} per_cb_mirror={pcm}] pers_retire=[s1={pr_ssbo} s2/3={pr_img}] extra_evict={ee} extra_pools={ep} rb_ring_dropped={rb_drop}"
         );
     }
 }
@@ -4437,6 +4660,9 @@ pub struct CommandRecorder {
     bound_compute_push0: PushedSet0,
     /// Monotonic counter assigned to each command buffer submission (starts at 1).
     current_submission_id: u64,
+    /// Mirror of `VulkanDevice::frame_number()` synced on present / allocation
+    /// for frame-aged persistent descriptor cold sweeps.
+    current_frame: u32,
     /// Highest submission id whose fence has been confirmed signaled and retired.
     retired_submission_id: u64,
     /// Monotonic counter incremented every time the active command buffer flushes,
@@ -4538,7 +4764,15 @@ pub struct CommandRecorder {
     mirror_carry: bool,
     /// Whether `deferred_mirror_copies` holds entries kept past a render pass.
     mirrors_carried: bool,
-    /// Recent early-drain count driving the exponential back-off.
+    /// Whether `deferred_mirror_copies` currently holds any BDA-exposed (`Raw` or
+    /// `RawAfterInvalidate`) mirror, so BDA reason-5 drains do not disable
+    /// `mirror_carry` for non-BDA `Bindings` uploads.
+    raw_mirrors_queued: bool,
+    /// Whether `deferred_mirror_copies` holds any entry targeting a texel buffer
+    /// or read-only `SSBO` that must drain at the next render-pass boundary
+    /// instead of being carried into subsequent passes.
+    non_carry_mirrors_queued: bool,
+    /// Recent early-drain count driving the capped back-off for non-BDA conflicts.
     mirror_conflicts: u32,
     /// Command buffers left before `mirror_carry` is tried again.
     mirror_carry_backoff: u32,
@@ -4595,6 +4829,9 @@ pub struct CommandRecorder {
     rp_shader_writes: bool,
     /// Whether transform feedback wrote buffers in the open render pass.
     rp_transform_feedback: bool,
+    /// Whether any graphics shader storage write or transform-feedback write
+    /// has been recorded into the active command buffer since the last flush.
+    cb_gfx_buffer_writes: bool,
     /// Whether graphics shader writes were recorded since the last full barrier
     /// outside a render pass (subpass dependencies do not cover vertex fetch,
     /// index, indirect, or uniform reads of those writes).
@@ -4728,7 +4965,7 @@ impl CommandRecorder {
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(u32::try_from(MAX_COMMAND_BUFFERS * 2).unwrap_or(32));
+            .command_buffer_count(u32::try_from(MAX_COMMAND_BUFFERS * 2).unwrap_or(64));
         // SAFETY: pool was created above on this device.
         let cmds = match unsafe { device.allocate_command_buffers(&alloc_info) } {
             Ok(cmds) => cmds,
@@ -4782,7 +5019,7 @@ impl CommandRecorder {
         let ts_query_pool = if ryujinx_common::performance_counter::perf_prof::enabled() {
             let qp_info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(u32::try_from(MAX_COMMAND_BUFFERS * 2).unwrap_or(32));
+                .query_count(u32::try_from(MAX_COMMAND_BUFFERS * 2).unwrap_or(64));
             // SAFETY: valid query pool create info; destroyed in `destroy`.
             unsafe { device.create_query_pool(&qp_info, None) }.unwrap_or(vk::QueryPool::null())
         } else {
@@ -4825,6 +5062,7 @@ impl CommandRecorder {
             last_vk_compute_sets: [vk::DescriptorSet::null(); 8],
             bound_compute_push0: PushedSet0::new(),
             current_submission_id: 1,
+            current_frame: 0,
             retired_submission_id: 0,
             cb_generation: 1,
             syncs: HashMap::new(),
@@ -4859,6 +5097,8 @@ impl CommandRecorder {
             deferred_mirror_copies: Vec::new(),
             mirror_carry: true,
             mirrors_carried: false,
+            raw_mirrors_queued: false,
+            non_carry_mirrors_queued: false,
             mirror_conflicts: 0,
             mirror_carry_backoff: 0,
             persistent_ssbo_sets: PersistentSetCache::new(PersistentSetKind::Ssbos),
@@ -4881,6 +5121,7 @@ impl CommandRecorder {
             pending_full_barrier_in_pass: false,
             rp_shader_writes: false,
             rp_transform_feedback: false,
+            cb_gfx_buffer_writes: false,
             gfx_shader_writes_unsynced: false,
             full_barrier_after_pass: false,
             pending_full_gfx_barrier: false,
@@ -6194,9 +6435,12 @@ impl CommandRecorder {
             .oldest_pending()
             .is_some_and(|oldest| oldest <= finished_sub)
         {
-            self.readback_ring
-                .lock()
-                .retire_through(device, &self.readback_watch, finished_sub);
+            ReadbackRing::retire_through_unlocked(
+                &self.readback_ring,
+                device,
+                &self.readback_watch,
+                finished_sub,
+            );
         }
         // SAFETY: fence is signaled and not referenced by any submit.
         unsafe { dev.reset_fences(&[slot.fence]) }?;
@@ -6245,7 +6489,8 @@ impl CommandRecorder {
     fn reclaim_retired_persistent_pools(&mut self, device: &VulkanDevice) {
         let dev = device.device();
         let retired_sub = self.known_retired_submission(device);
-        let is_low_vram = device.is_very_low_vram_discrete();
+        let is_very_low_vram = device.is_very_low_vram_discrete();
+        let is_low_vram = device.is_low_vram_device();
         let mut i = 0;
         while i < self.persistent_retired_pools.len() {
             if self.persistent_retired_pools[i].0 <= retired_sub {
@@ -6256,7 +6501,7 @@ impl CommandRecorder {
                 if let Some((kind, weight_class)) = recycle_info {
                     if self
                         .persistent_sets(kind)
-                        .can_stash_recycled_pool(is_low_vram)
+                        .can_stash_recycled_pool(is_very_low_vram, is_low_vram)
                     {
                         // SAFETY: all submissions up to `retired_sub` have completed on GPU.
                         if unsafe {
@@ -6286,6 +6531,7 @@ impl CommandRecorder {
     /// `pending_dr_post_barrier`) into a single union `(src_stages, dst_stages,
     /// src_access, dst_access, flushed_buf_batch, flushed_full_gfx)` so adjacent
     /// barriers with zero intervening GPU work coalesce into one `vkCmdPipelineBarrier`.
+    #[allow(clippy::too_many_lines)]
     fn take_pending_post_barriers(
         &mut self,
         include_dr_inter_pass: bool,
@@ -6357,6 +6603,10 @@ impl CommandRecorder {
         };
         if include_dr_inter_pass && self.pending_dr_post_barrier {
             self.pending_dr_post_barrier = false;
+            // The DR inter-pass barrier covers ALL_GRAPHICS | COMPUTE | TRANSFER
+            // writes -> ALL_GRAPHICS | COMPUTE | TRANSFER | DRAW_INDIRECT
+            // reads+writes, ordering every prior graphics shader write.
+            self.clear_unsynced_graphics_writes();
             let dr = dr_inter_pass_memory_barrier(transform_feedback_supported);
             src_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
                 | vk::PipelineStageFlags::COMPUTE_SHADER
@@ -6364,10 +6614,14 @@ impl CommandRecorder {
             if transform_feedback_supported {
                 src_stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
             }
-            dst_stages |=
-                vk::PipelineStageFlags::ALL_GRAPHICS | vk::PipelineStageFlags::DRAW_INDIRECT;
+            dst_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::TRANSFER
+                | vk::PipelineStageFlags::DRAW_INDIRECT;
             src_access |= dr.src_access_mask;
-            dst_access |= dr.dst_access_mask;
+            dst_access |= dr.dst_access_mask
+                | vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::TRANSFER_WRITE;
         }
         (
             src_stages,
@@ -7455,6 +7709,7 @@ impl CommandRecorder {
                 let mut src = stages | vk::PipelineStageFlags::COMPUTE_SHADER;
                 if self.pending_dr_post_barrier {
                     self.pending_dr_post_barrier = false;
+                    self.clear_unsynced_graphics_writes();
                     src |= vk::PipelineStageFlags::ALL_GRAPHICS;
                 }
                 (
@@ -7720,11 +7975,13 @@ impl CommandRecorder {
     pub const fn note_graphics_shader_writes(&mut self) {
         self.rp_shader_writes = true;
         self.gfx_shader_writes_unsynced = true;
+        self.cb_gfx_buffer_writes = true;
     }
 
     /// Record that the draw just recorded wrote buffers through transform feedback.
     pub(crate) const fn note_transform_feedback_writes(&mut self) {
         self.rp_transform_feedback = true;
+        self.cb_gfx_buffer_writes = true;
     }
 
     /// Whether the open render pass recorded any transform-feedback writes.
@@ -7965,7 +8222,10 @@ impl CommandRecorder {
                 device.device().cmd_pipeline_barrier(
                     cmd,
                     src_stages,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::ALL_GRAPHICS
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::DRAW_INDIRECT,
                     vk::DependencyFlags::empty(),
                     &[barrier],
                     &[],
@@ -8560,10 +8820,17 @@ impl CommandRecorder {
     pub fn end_render_pass_reason(&mut self, device: &VulkanDevice, reason: u8) {
         let had_open_rp = self.active_render_pass.is_some();
         self.close_render_pass(device, reason);
-        if !had_open_rp && reason == 5 && self.mirrors_carried && self.mirror_carry {
-            // Something needed the canonical buffer after mirrors were carried
-            // past an earlier pass: stop carrying mirrors in this command buffer
-            // and retry later with exponential back-off.
+        let is_bda_drain = self.raw_mirrors_queued
+            || device.has_bda_deferred_mirrors_fast()
+            || device.ubo_inline_mirror_gen() != 0;
+        if !had_open_rp && reason == 5 && self.mirrors_carried && self.mirror_carry && !is_bda_drain
+        {
+            // Something needed the canonical buffer for a non-BDA `Bindings`
+            // consumer after mirrors were carried past an earlier pass: stop
+            // carrying mirrors in this command buffer and retry soon with a
+            // short capped back-off. BDA drains (`MirrorExposure::Raw` /
+            // `RawAfterInvalidate`) never disable `mirror_carry` so non-BDA
+            // `Bindings` uploads keep using fast staging mirrors.
             self.mirror_carry = false;
             self.mirror_conflicts = (self.mirror_conflicts + 1).min(MAX_MIRROR_BACKOFF_SHIFT);
             self.mirror_carry_backoff = 1u32 << self.mirror_conflicts;
@@ -8584,7 +8851,7 @@ impl CommandRecorder {
     /// buffer drains them through [`Self::end_render_pass_reason`].
     pub fn end_render_pass_keep_mirrors(&mut self, device: &VulkanDevice, reason: u8) {
         self.close_render_pass(device, reason);
-        if self.mirror_carry {
+        if self.mirror_carry && !self.non_carry_mirrors_queued {
             self.mirrors_carried |= !self.deferred_mirror_copies.is_empty();
         } else {
             self.drain_deferred_mirrors(device);
@@ -8669,6 +8936,8 @@ impl CommandRecorder {
     /// batch and start a new mirror epoch. Must run outside a render pass.
     fn drain_deferred_mirrors(&mut self, device: &VulkanDevice) {
         self.mirrors_carried = false;
+        self.raw_mirrors_queued = false;
+        self.non_carry_mirrors_queued = false;
         if self.deferred_mirror_copies.is_empty() {
             return;
         }
@@ -8744,6 +9013,7 @@ impl CommandRecorder {
         dst_offset: u64,
         data: &[u8],
         exposure: MirrorExposure,
+        no_carry: bool,
     ) -> Option<(u64, vk::Buffer, u64, *const u8, u64)> {
         if self.active_slot.is_none() || data.is_empty() || data.len() > self.max_mirror_len() {
             return None;
@@ -8769,7 +9039,7 @@ impl CommandRecorder {
                 stg_off,
             },
         ));
-        self.note_mirrors_queued(device, exposure);
+        self.note_mirrors_queued(device, exposure, no_carry);
         Some((
             self.current_submission_id,
             stg_buf,
@@ -8791,6 +9061,7 @@ impl CommandRecorder {
         dst: vk::Buffer,
         spans: &[(usize, &[u8])],
         exposure: MirrorExposure,
+        no_carry: bool,
     ) -> Option<(u64, Vec<MirrorSlice>, u64)> {
         let max_len = self.max_mirror_len();
         if self.active_slot.is_none() || spans.iter().any(|(_, data)| data.len() > max_len) {
@@ -8799,7 +9070,7 @@ impl CommandRecorder {
         let mirrors = self.alloc_staging_spans(device, spans)?;
         self.deferred_mirror_copies
             .extend(mirrors.iter().map(|&mirror| (dst, mirror)));
-        self.note_mirrors_queued(device, exposure);
+        self.note_mirrors_queued(device, exposure, no_carry);
         Some((
             self.current_submission_id,
             mirrors,
@@ -8819,13 +9090,25 @@ impl CommandRecorder {
     }
 
     /// Note that mirrors of a buffer with `exposure` were just queued.
-    fn note_mirrors_queued(&mut self, device: &VulkanDevice, exposure: MirrorExposure) {
+    fn note_mirrors_queued(
+        &mut self,
+        device: &VulkanDevice,
+        exposure: MirrorExposure,
+        no_carry: bool,
+    ) {
         self.mirrors_carried |= self.active_render_pass.is_none();
+        self.non_carry_mirrors_queued |= no_carry;
         device.set_has_deferred_mirrors(true);
         match exposure {
             MirrorExposure::Bindings => {}
-            MirrorExposure::Raw => device.set_has_bda_deferred_mirrors(true),
-            MirrorExposure::RawAfterInvalidate => device.note_ubo_inline_mirror(),
+            MirrorExposure::Raw => {
+                self.raw_mirrors_queued = true;
+                device.set_has_bda_deferred_mirrors(true);
+            }
+            MirrorExposure::RawAfterInvalidate => {
+                self.raw_mirrors_queued = true;
+                device.note_ubo_inline_mirror();
+            }
         }
     }
 
@@ -9067,6 +9350,13 @@ impl CommandRecorder {
         Ok((idx, cmd))
     }
 
+    /// Update the cached present/frame counter used for frame-aged persistent
+    /// descriptor cold sweeps.
+    #[inline]
+    pub(crate) const fn set_frame_number(&mut self, frame: u32) {
+        self.current_frame = frame;
+    }
+
     /// Record one logical command/draw against the active slot and flush
     /// asynchronously if the command count threshold is reached.
     ///
@@ -9075,6 +9365,60 @@ impl CommandRecorder {
     /// Returns [`VulkanError`] if an auto-flush fails.
     pub fn note_command(&mut self, device: &VulkanDevice) -> Result<(), VulkanError> {
         self.note_command_inner(device, 0, true)
+    }
+
+    /// Fast path for [`Self::note_command`] when an active render pass is
+    /// already guaranteed (called from `try_execute_draw_fast`).
+    ///
+    /// Increments `cmd_count` and marks `barrier_dirty`, returning immediately
+    /// when `(count & 31) != 0 && count < MAX_COMMANDS_IN_RENDER_PASS && self.strict_flush_pending.is_none()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if an auto-flush fails.
+    #[inline]
+    pub fn note_draw_in_pass_fast(&mut self, device: &VulkanDevice) -> Result<(), VulkanError> {
+        self.barrier_dirty.mark_dirty();
+        self.last_cmd_was_readback_copy = false;
+        let Some(idx) = self.active_slot else {
+            return Ok(());
+        };
+        let count = self.slots[idx].cmd_count + 1;
+        self.slots[idx].cmd_count = count;
+        if (count & 31) != 0
+            && count < MAX_COMMANDS_IN_RENDER_PASS
+            && self.strict_flush_pending.is_none()
+        {
+            if count == self.guest_stall_kick_min_cmds() {
+                self.update_idle_kick_eligible(device);
+            }
+            return Ok(());
+        }
+        let uab_reserved = self.slots[idx].uab_reserved_descriptors;
+        let uab_over_cap = uab_reserved >= 65_536
+            && uab_reserved
+                >= (device.max_uab_descriptors_in_all_pools().saturating_mul(3) / 4).max(65_536);
+        if count.trailing_zeros() >= 5
+            && has_pending_readback_snapshots()
+            && device.timeline_semaphore() == vk::Semaphore::null()
+        {
+            let _ = self.reclaim(device, false);
+        }
+        let should_flush = device.urgent_sync_sub_fast() >= self.current_submission_id
+            || self.strict_flush_pending.is_some_and(|sync| {
+                sync.allow_mid_pass_split
+                    && (count.saturating_sub(sync.cmd_count) >= sync.max_cmds
+                        || (count.trailing_zeros() >= 3 && sync.since.elapsed() >= sync.max_time))
+            })
+            || count >= MAX_COMMANDS_IN_RENDER_PASS
+            || uab_over_cap
+            || self.early_kick(device, count);
+        if should_flush {
+            self.flush(device)?;
+        } else if count == self.guest_stall_kick_min_cmds() {
+            self.update_idle_kick_eligible(device);
+        }
+        Ok(())
     }
 
     /// Record one compute dispatch with work weight `weight` against the active
@@ -9131,7 +9475,8 @@ impl CommandRecorder {
             (!in_rp && cap_outside)
                 || device.urgent_sync_sub_fast() >= self.current_submission_id
                 || self.strict_flush_pending.is_some_and(|sync| {
-                    (sync.allow_mid_pass_split || (sync.is_readback_trailing && !in_rp))
+                    (sync.allow_mid_pass_split
+                        || (!in_rp && (sync.is_readback_trailing || sync.is_strict_sync)))
                         && (count.saturating_sub(sync.cmd_count) >= sync.max_cmds
                             || (count.trailing_zeros() >= 3
                                 && sync.since.elapsed() >= sync.max_time))
@@ -9142,7 +9487,7 @@ impl CommandRecorder {
                     && device.waiting_sync_threads_fast() > 0
                     && (self
                         .strict_flush_pending
-                        .is_some_and(|sync| sync.allow_mid_pass_split)
+                        .is_some_and(|sync| sync.allow_mid_pass_split || sync.is_strict_sync)
                         || self.active_slot_awaits_readback()
                         || (count.trailing_zeros() >= 4
                             && self.early_kick_enabled(device)
@@ -10139,7 +10484,8 @@ impl CommandRecorder {
         key: (vk::DescriptorSetLayout, u64, u64),
     ) -> Option<vk::DescriptorSet> {
         let cur_sub = self.current_submission_id;
-        self.persistent_sets_mut(kind).get(key, cur_sub)
+        let cur_frame = self.current_frame;
+        self.persistent_sets_mut(kind).get(key, cur_sub, cur_frame)
     }
 
     /// Insert a populated Set 1/2/3 descriptor set into the cross-frame cache.
@@ -10152,8 +10498,9 @@ impl CommandRecorder {
         pool_gen: u64,
     ) {
         let cur_sub = self.current_submission_id;
+        let cur_frame = self.current_frame;
         self.persistent_sets_mut(kind)
-            .insert(key, set, pool_gen, cur_sub);
+            .insert(key, set, pool_gen, cur_sub, cur_frame);
     }
 
     /// Look up the alternate ping-pong slot for a cross-frame Set 1/2/3 set.
@@ -10165,7 +10512,9 @@ impl CommandRecorder {
         key: (vk::DescriptorSetLayout, u64, u64),
     ) -> Option<vk::DescriptorSet> {
         let cur_sub = self.current_submission_id;
-        self.persistent_sets_mut(kind).get_alt(key, cur_sub)
+        let cur_frame = self.current_frame;
+        self.persistent_sets_mut(kind)
+            .get_alt(key, cur_sub, cur_frame)
     }
 
     /// Insert a populated alternate ping-pong Set 1/2/3 descriptor set.
@@ -10178,8 +10527,9 @@ impl CommandRecorder {
         pool_gen: u64,
     ) {
         let cur_sub = self.current_submission_id;
+        let cur_frame = self.current_frame;
         self.persistent_sets_mut(kind)
-            .insert_alt(key, set, pool_gen, cur_sub);
+            .insert_alt(key, set, pool_gen, cur_sub, cur_frame);
     }
 
     /// Take a descriptor set for the cross-frame persistent cache of `kind`, preferring
@@ -10198,30 +10548,53 @@ impl CommandRecorder {
         required_counts: &[(vk::DescriptorType, u32)],
     ) -> Result<(vk::DescriptorSet, u64), VulkanError> {
         let cur_sub = self.current_submission_id;
+        let cur_frame = device.frame_number();
+        self.current_frame = cur_frame;
         let retired = self.known_retired_submission(device);
-        let is_low_vram = device.is_very_low_vram_discrete();
-        let max_pools = PersistentSetCache::effective_max_pools(is_low_vram);
+        let is_very_low_vram = device.is_very_low_vram_discrete();
+        let is_low_vram = device.is_low_vram_device();
+        let max_pools = PersistentSetCache::effective_max_pools(is_very_low_vram, is_low_vram);
         let required_mask = required_descriptor_type_mask(kind, required_counts);
         let cache = self.persistent_sets_mut(kind);
-        let max_sets = cache.effective_max_sets(is_low_vram);
-        cache.maybe_activate_l1_stamping(max_sets, max_pools, cur_sub);
+        let max_sets = cache.effective_max_sets(is_very_low_vram, is_low_vram);
+        cache.maybe_activate_l1_stamping(max_sets, max_pools, cur_sub, cur_frame);
         if let Some(allocated) = cache.take_free_set(layout, retired) {
+            if desc_diag_enabled() {
+                DESC_ALLOC_PERS_RECYCLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(allocated);
         }
-        let at_cap = cache.allocated_count >= max_sets || cache.pools.len() >= max_pools;
+        let at_cap = cache.is_at_cap(max_sets, max_pools);
         if at_cap {
-            if cache.sweep_cold_sets(layout, retired) > 0 {
+            if cache.sweep_cold_sets(layout, retired, cur_frame) > 0 {
                 if let Some(allocated) = cache.take_free_set(layout, retired) {
+                    if desc_diag_enabled() {
+                        DESC_ALLOC_PERS_RECYCLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     return Ok(allocated);
                 }
-            } else if cache.pools.len() >= max_pools {
-                let _ = cache.sweep_cold_sets_any_layout(retired);
+            } else {
+                let _ = cache.sweep_cold_sets_any_layout(retired, cur_frame);
             }
         }
-        while (self.persistent_sets(kind).allocated_count >= max_sets
-            || self.persistent_sets(kind).pools.len() > max_pools)
-            && !self.persistent_sets(kind).pools.is_empty()
-        {
+        // Only retire a chunk when live cached sets hit `max_sets` (with no
+        // sweepable cold sets) or when live pools cannot satisfy this allocation
+        // without exceeding `max_pools`. When `allocated_count >= max_sets` is
+        // inflated solely by evicted/cold sets waiting in `free_sets`, existing
+        // pools or remaining pool headroom serve the allocation without evicting
+        // warm pools.
+        loop {
+            let cache = self.persistent_sets(kind);
+            if cache.pools.is_empty() {
+                break;
+            }
+            let live_sets = cache.sets.len() + cache.sets_alt.len();
+            let over_live_sets = live_sets >= max_sets;
+            let over_pools = cache.pools.len() > max_pools
+                || (cache.pools.len() >= max_pools && !cache.has_candidate_pool(required_mask));
+            if !over_live_sets && !over_pools {
+                break;
+            }
             self.retire_persistent_chunk(kind);
         }
         if !self.persistent_retired_pools.is_empty()
@@ -10235,8 +10608,19 @@ impl CommandRecorder {
             min_descriptors,
             required_counts,
         )?;
+        // If every candidate pool returned `OUT_OF_POOL_MEMORY` inside `allocate`
+        // and pushed a new pool past `max_pools`, retire the oldest chunk now
+        // while keeping the newest pool that owns `allocated`.
+        while self.persistent_sets(kind).pools.len() > max_pools
+            && self.persistent_sets(kind).pools.len() > 1
+        {
+            self.retire_persistent_chunk(kind);
+        }
         self.persistent_sets_mut(kind)
-            .maybe_activate_l1_stamping(max_sets, max_pools, cur_sub);
+            .maybe_activate_l1_stamping(max_sets, max_pools, cur_sub, cur_frame);
+        if desc_diag_enabled() {
+            DESC_ALLOC_PERS_NEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(allocated)
     }
 
@@ -10605,7 +10989,7 @@ impl CommandRecorder {
             return Ok(None);
         };
         self.end_render_pass_reason(device, 9);
-        self.flush_pending_post_barriers(device, false);
+        self.flush_pending_post_barriers(device, true);
 
         let dev = device.device();
         let cmd = self.slots[idx].cmd;
@@ -10729,6 +11113,7 @@ impl CommandRecorder {
             self.slots[idx].in_use = false;
             self.active_slot = None;
             self.last_cmd_was_readback_copy = false;
+            self.cb_gfx_buffer_writes = false;
             self.update_idle_kick_eligible(device);
             return Err(err.into());
         }
@@ -10754,6 +11139,7 @@ impl CommandRecorder {
         self.slots[idx].in_flight = true;
         self.active_slot = None;
         self.last_cmd_was_readback_copy = false;
+        self.cb_gfx_buffer_writes = false;
         self.update_idle_kick_eligible(device);
         self.bound_graphics_pipeline = None;
         self.bound_graphics_layout = vk::PipelineLayout::null();
@@ -10900,21 +11286,45 @@ impl CommandRecorder {
         }
     }
 
+    /// Non-readback strict-sync deferral limits `(max_cmds, max_time)`.
+    /// Discrete GPUs use tighter limits (`128` cmds / `2ms`) so preceding work
+    /// flushes promptly before readback passes begin; integrated / tile-based
+    /// GPUs keep the wider window (`192` cmds / `4ms`).
+    fn strict_defer_limits(&mut self, device: &VulkanDevice) -> (u32, std::time::Duration) {
+        if self.early_kick_enabled(device) && !self.early_kick_integrated {
+            (
+                STRICT_DEFER_MAX_COMMANDS_DISCRETE,
+                STRICT_DEFER_MAX_TIME_DISCRETE,
+            )
+        } else {
+            (STRICT_DEFER_MAX_COMMANDS, STRICT_DEFER_MAX_TIME)
+        }
+    }
+
     /// Hand the open command buffer, now `count` commands long, to a hardware GPU
     /// that ran out of work or, outside a render pass, is about to. Returns whether
     /// to submit it right away. A discrete GPU that did run out gets it sooner than one
-    /// that is still busy. An open render pass is never split: the kick is armed
-    /// for the next draw or dispatch that leaves it. A queued clear is left alone so
-    /// it can still fuse.
+    /// that is still busy. An open render pass is never split mid-pass: the kick is
+    /// armed for the next draw or dispatch that leaves it. A queued clear is left
+    /// alone so it can still fuse.
     fn early_kick(&mut self, device: &VulkanDevice, count: u32) -> bool {
-        if count < EARLY_KICK_IDLE_MIN_CMDS
+        if count < EARLY_KICK_STALL_MIN_CMDS
             || count.trailing_zeros() < 5
             || self.pending_clear.is_some()
             || !self.early_kick_enabled(device)
         {
             return false;
         }
-        let (min_cmds, min_interval) = early_kick_limits(self.early_kick_integrated);
+        let stall_recent = !self.early_kick_integrated && device.had_recent_guest_readback_stall();
+        if !stall_recent && count < EARLY_KICK_IDLE_MIN_CMDS {
+            return false;
+        }
+        let (base_min_cmds, min_interval) = early_kick_limits(self.early_kick_integrated);
+        let min_cmds = if stall_recent {
+            EARLY_KICK_STALL_MIN_CMDS
+        } else {
+            base_min_cmds
+        };
         let elapsed = self.last_flush_instant.elapsed();
         if count < min_cmds || elapsed < min_interval {
             return !self.early_kick_integrated
@@ -10923,19 +11333,26 @@ impl CommandRecorder {
                 && self.gpu_is_idle(device);
         }
         if self.active_render_pass.is_none() {
-            return self.queued.len() < EARLY_KICK_MAX_QUEUED || self.gpu_is_idle(device);
+            let max_queued = if self.early_kick_integrated {
+                EARLY_KICK_MAX_QUEUED_INTEGRATED
+            } else {
+                EARLY_KICK_MAX_QUEUED
+            };
+            return self.queued.len() < max_queued || self.gpu_is_idle(device);
         }
         if self.strict_flush_pending.is_none()
             && count.trailing_zeros() >= 6
             && self.gpu_is_idle(device)
         {
+            let (max_cmds, max_time) = self.strict_defer_limits(device);
             self.strict_flush_pending = Some(StrictDeferral {
                 since: std::time::Instant::now(),
-                max_time: STRICT_DEFER_MAX_TIME,
-                max_cmds: STRICT_DEFER_MAX_COMMANDS,
+                max_time,
+                max_cmds,
                 cmd_count: count,
                 allow_mid_pass_split: false,
                 is_readback_trailing: false,
+                is_strict_sync: false,
             });
             device.set_strict_flush_pending(true);
         }
@@ -10961,13 +11378,17 @@ impl CommandRecorder {
     /// non-strict syncs.
     ///
     /// Strict syncs carrying pending readbacks always submit immediately when
-    /// outside a render pass, when any guest thread is waiting on a sync, when
-    /// fewer than [`STRICT_DEFER_MIN_IN_FLIGHT`] submissions are in flight, or
-    /// when `cmd_count >= READBACK_SUBMIT_MIN_COMMANDS`. Only inside an open
-    /// render pass on a busy GPU (`in_flight >= 2`) with a small command buffer
-    /// (`cmd_count < 16`) and zero waiting guest threads may they coalesce under
-    /// tight bounds ([`READBACK_DEFER_MAX_COMMANDS`] / [`READBACK_DEFER_MAX_TIME`]),
-    /// tightening any earlier deferral deadline without ever pushing it back.
+    /// outside a render pass, on an idle GPU, when any guest thread is waiting
+    /// on a sync, when fewer than [`STRICT_DEFER_MIN_IN_FLIGHT`] submissions are
+    /// in flight, or when `cmd_count >= READBACK_SUBMIT_MIN_COMMANDS`. Only inside
+    /// an open render pass on a busy GPU (`in_flight >= 2`) with a small command
+    /// buffer (`cmd_count < 16`) and zero waiting guest threads may they coalesce
+    /// under tight bounds ([`READBACK_DEFER_MAX_COMMANDS`] /
+    /// [`READBACK_DEFER_MAX_TIME`]). Non-readback strict syncs flush immediately
+    /// outside a render pass when a guest thread waits, and use tighter bounds on
+    /// discrete GPUs (`128` cmds / `2ms`) than on integrated GPUs (`192` cmds /
+    /// `4ms`).
+    #[allow(clippy::too_many_lines)]
     fn try_defer_strict_flush(&mut self, device: &VulkanDevice) -> bool {
         let Some(idx) = self.active_slot else {
             return false;
@@ -10978,15 +11399,15 @@ impl CommandRecorder {
         if self.reclaim(device, false).is_err() {
             return false;
         }
-        if self.gpu_is_idle(device) {
-            return false;
-        }
+        let gpu_idle = self.gpu_is_idle(device);
         let in_flight = self.queued.len();
         let cmd_count = self.slots[idx].cmd_count;
         let in_pass = self.active_render_pass.is_some();
+        let waiting = device.waiting_sync_threads_fast() > 0;
         if self.active_slot_awaits_readback() {
-            if !in_pass
-                || device.waiting_sync_threads_fast() > 0
+            if gpu_idle
+                || !in_pass
+                || waiting
                 || in_flight < STRICT_DEFER_MIN_IN_FLIGHT
                 || cmd_count >= READBACK_SUBMIT_MIN_COMMANDS
             {
@@ -10995,9 +11416,10 @@ impl CommandRecorder {
             if let Some(sync) = self
                 .strict_flush_pending
                 .as_mut()
-                .filter(|sync| sync.allow_mid_pass_split)
+                .filter(|sync| sync.allow_mid_pass_split || sync.is_strict_sync)
             {
                 let elapsed = sync.since.elapsed();
+                sync.allow_mid_pass_split = true;
                 sync.tighten_for_readback(cmd_count, elapsed);
                 return !sync.is_overdue(cmd_count, elapsed);
             }
@@ -11008,34 +11430,69 @@ impl CommandRecorder {
                 cmd_count,
                 allow_mid_pass_split: true,
                 is_readback_trailing: false,
+                is_strict_sync: true,
             });
             device.set_strict_flush_pending(true);
             return true;
         }
-        if !in_pass && device.waiting_sync_threads_fast() > 0 {
+        if !in_pass && waiting {
             return false;
         }
-        // Any non-readback strict sync on a non-idle GPU with at least one
-        // in-flight submission stays deferred (both inside and outside a render
-        // pass) until overdue, GPU idle, or a guest thread waits on it.
-        if in_flight < 1 {
+        // Back-to-back outside-pass non-readback compute strict syncs on a
+        // recently-flushed idle GPU (no waiting guest thread, tiny CB < 16 cmds,
+        // within 250 us of the last submit) coalesce under a tight 150 us / 16-cmd
+        // window; GPFIFO idle (`flush_deferred_readback_or_strict`) and `wait_sync`
+        // still flush immediately so polled results never stall.
+        if gpu_idle || in_flight < 1 {
+            if !in_pass
+                && cmd_count < READBACK_SUBMIT_MIN_COMMANDS
+                && self.last_flush_instant.elapsed() < READBACK_TRAILING_DEFER_MAX_TIME
+            {
+                if let Some(sync) = self
+                    .strict_flush_pending
+                    .filter(|sync| sync.allow_mid_pass_split || sync.is_strict_sync)
+                {
+                    return !sync.is_overdue(cmd_count, sync.since.elapsed());
+                }
+                self.strict_flush_pending = Some(StrictDeferral {
+                    since: std::time::Instant::now(),
+                    max_time: READBACK_DEFER_MAX_TIME,
+                    max_cmds: READBACK_DEFER_MAX_COMMANDS,
+                    cmd_count,
+                    allow_mid_pass_split: true,
+                    is_readback_trailing: false,
+                    is_strict_sync: true,
+                });
+                device.set_strict_flush_pending(true);
+                return true;
+            }
             return false;
         }
         if let Some(sync) = self
             .strict_flush_pending
-            .filter(|sync| sync.allow_mid_pass_split)
+            .filter(|sync| sync.allow_mid_pass_split || sync.is_strict_sync)
         {
-            // Later syncs in the same deferral window do not extend the first.
-            return !sync.is_overdue(cmd_count, sync.since.elapsed());
+            // Non-readback strict syncs inside an open render pass wait cleanly
+            // for natural pass end / idle / `urgent_sync_sub_fast` / pass cap
+            // instead of splitting the pass mid-pass; outside a pass, later
+            // syncs in the same deferral window do not extend the first.
+            return (in_pass && !sync.allow_mid_pass_split)
+                || !sync.is_overdue(cmd_count, sync.since.elapsed());
         }
         // An armed early kick has no deadline, so the sync takes its place.
+        // Non-readback strict syncs inside an open render pass set
+        // `allow_mid_pass_split: false` so 4K render passes flush cleanly at
+        // natural pass end, 300 us idle, `urgent_sync_sub_fast`, or
+        // `MAX_COMMANDS_IN_RENDER_PASS` instead of shattering mid-pass.
+        let (max_cmds, max_time) = self.strict_defer_limits(device);
         self.strict_flush_pending = Some(StrictDeferral {
             since: std::time::Instant::now(),
-            max_time: STRICT_DEFER_MAX_TIME,
-            max_cmds: STRICT_DEFER_MAX_COMMANDS,
+            max_time,
+            max_cmds,
             cmd_count,
-            allow_mid_pass_split: true,
+            allow_mid_pass_split: !in_pass,
             is_readback_trailing: false,
+            is_strict_sync: true,
         });
         device.set_strict_flush_pending(true);
         true
@@ -11125,11 +11582,10 @@ impl CommandRecorder {
                     {
                         return;
                     }
-                } else if sync.is_readback_trailing {
-                    // Starting a new render pass (whether leaving an existing
-                    // pass or entering one from outside) submits the already-
-                    // synced readback CB first so the readback is never buried
-                    // behind a brand-new graphics pass on the GPU queue.
+                } else if sync.is_strict_sync || sync.is_readback_trailing {
+                    // Non-splitting in-pass strict syncs flush cleanly at natural
+                    // pass end; readback-trailing syncs flush before a new pass so
+                    // readbacks are never buried behind a new graphics pass.
                 } else if !self.gpu_is_idle(device) {
                     // The GPU got other work since the kick was armed.
                     self.clear_strict_deferral(device);
@@ -11175,8 +11631,27 @@ impl CommandRecorder {
         };
         let submit = if sync.allow_mid_pass_split {
             let cmd_count = self.slots[idx].cmd_count;
-            self.active_slot_awaits_readback()
-                || (self.active_render_pass.is_none() && device.waiting_sync_threads_fast() > 0)
+            let has_readbacks = self.active_slot_awaits_readback();
+            let waiting =
+                self.active_render_pass.is_none() && device.waiting_sync_threads_fast() > 0;
+            let overdue = sync.is_overdue(cmd_count, sync.since.elapsed());
+            // Keep a tight outside-pass non-readback compute coalesce window
+            // (`max_cmds <= READBACK_DEFER_MAX_COMMANDS`) open until overdue or
+            // a guest thread waits, even if the GPU already finished the prior CB.
+            let tight_compute_coalesce = !has_readbacks
+                && self.active_render_pass.is_none()
+                && sync.max_cmds <= READBACK_DEFER_MAX_COMMANDS;
+            has_readbacks
+                || waiting
+                || overdue
+                || (!tight_compute_coalesce && self.gpu_is_idle(device))
+        } else if sync.is_strict_sync {
+            let cmd_count = self.slots[idx].cmd_count;
+            let waiting =
+                self.active_render_pass.is_none() && device.waiting_sync_threads_fast() > 0;
+            self.active_render_pass.is_some()
+                || self.active_slot_awaits_readback()
+                || waiting
                 || sync.is_overdue(cmd_count, sync.since.elapsed())
                 || self.gpu_is_idle(device)
         } else if sync.is_readback_trailing {
@@ -11188,7 +11663,7 @@ impl CommandRecorder {
         };
         if submit {
             let _ = self.flush(device);
-        } else if !sync.allow_mid_pass_split && !sync.is_readback_trailing {
+        } else if !sync.allow_mid_pass_split && !sync.is_strict_sync && !sync.is_readback_trailing {
             self.clear_strict_deferral(device);
         }
     }
@@ -11212,7 +11687,7 @@ impl CommandRecorder {
         }
         if self
             .strict_flush_pending
-            .is_some_and(|sync| sync.allow_mid_pass_split)
+            .is_some_and(|sync| sync.allow_mid_pass_split || sync.is_strict_sync)
             || self.active_slot_awaits_readback()
         {
             let _ = self.flush(device);
@@ -11285,7 +11760,7 @@ impl CommandRecorder {
         let has_readbacks = self.active_slot_awaits_readback();
         let has_urgent_sync = device.urgent_sync_sub_fast() >= self.current_submission_id;
         let has_deferred_strict = self.strict_flush_pending.is_some_and(|sync| {
-            sync.allow_mid_pass_split
+            (sync.allow_mid_pass_split || sync.is_strict_sync)
                 && (!in_pass
                     || gpu_idle
                     || has_readbacks
@@ -11302,19 +11777,31 @@ impl CommandRecorder {
         let has_idle_work = !in_pass
             && self.pending_clear.is_none()
             && self.slots[idx].cmd_count >= IDLE_KICK_MIN_CMDS;
+        let waiting = device.waiting_sync_threads_fast() > 0;
+        let readback_idle_interval = if waiting {
+            READBACK_IDLE_FLUSH_INTERVAL_WAITING
+        } else {
+            READBACK_IDLE_FLUSH_INTERVAL
+        };
+        let overdue_readback_trailing_waiter = self.strict_flush_pending.is_some_and(|sync| {
+            sync.is_readback_trailing
+                && sync.is_overdue(self.slots[idx].cmd_count, sync.since.elapsed())
+        }) && waiting
+            && self.last_flush_instant.elapsed() >= readback_idle_interval;
         let submit = if has_readbacks {
             gpu_idle
-                || (!in_pass && device.waiting_sync_threads_fast() > 0)
-                || self.last_flush_instant.elapsed() >= READBACK_IDLE_FLUSH_INTERVAL
+                || (!in_pass && waiting)
+                || overdue_readback_trailing_waiter
+                || self.last_flush_instant.elapsed() >= readback_idle_interval
         } else {
             gpu_idle && has_idle_work
         };
         if submit {
             let _ = self.flush(device);
         } else if !gpu_idle
-            && !self
-                .strict_flush_pending
-                .is_some_and(|sync| sync.is_readback_trailing || sync.allow_mid_pass_split)
+            && !self.strict_flush_pending.is_some_and(|sync| {
+                sync.is_readback_trailing || sync.allow_mid_pass_split || sync.is_strict_sync
+            })
         {
             self.clear_strict_deferral(device);
         }
@@ -11343,9 +11830,9 @@ impl CommandRecorder {
             self.current_submission_id.saturating_sub(1)
         } else if let Some(idx) = self.active_slot {
             if !strict && self.active_slot_awaits_readback() {
-                let arm_readback_deferral = self
-                    .strict_flush_pending
-                    .is_none_or(|sync| !sync.allow_mid_pass_split && !sync.is_readback_trailing);
+                let arm_readback_deferral = self.strict_flush_pending.is_none_or(|sync| {
+                    !sync.allow_mid_pass_split && !sync.is_strict_sync && !sync.is_readback_trailing
+                });
                 if arm_readback_deferral {
                     let cmd_count = self.slots[idx].cmd_count;
                     self.strict_flush_pending = Some(StrictDeferral {
@@ -11355,6 +11842,7 @@ impl CommandRecorder {
                         cmd_count,
                         allow_mid_pass_split: false,
                         is_readback_trailing: true,
+                        is_strict_sync: false,
                     });
                     device.set_strict_flush_pending(true);
                 }
@@ -11619,7 +12107,9 @@ impl CommandRecorder {
         self.readback_recorded_at
             .get_or_insert_with(|| (cmd_count, std::time::Instant::now()));
         let deferred = self.strict_flush_pending.as_mut();
-        if let Some(sync) = deferred.filter(|sync| sync.allow_mid_pass_split) {
+        if let Some(sync) = deferred.filter(|sync| sync.allow_mid_pass_split || sync.is_strict_sync)
+        {
+            sync.allow_mid_pass_split = true;
             sync.tighten_for_readback(cmd_count, sync.since.elapsed());
         }
     }
@@ -11664,15 +12154,20 @@ impl CommandRecorder {
             .buffer(ring_buf)
             .offset(first)
             .size(end - first);
+        let src_stage = if self.cb_gfx_buffer_writes {
+            vk::PipelineStageFlags::ALL_GRAPHICS
+                | vk::PipelineStageFlags::COMPUTE_SHADER
+                | vk::PipelineStageFlags::TRANSFER
+        } else {
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER
+        };
         // SAFETY: `cmd` is recording outside any render pass.
         unsafe {
             device.checkpoint(cmd, CheckpointKind::Copy, 0);
             if pre_barrier {
                 dev.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::ALL_GRAPHICS
-                        | vk::PipelineStageFlags::COMPUTE_SHADER
-                        | vk::PipelineStageFlags::TRANSFER,
+                    src_stage,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[before],
@@ -11876,7 +12371,10 @@ impl CommandRecorder {
         device.set_active_slot_has_readbacks(false);
         self.readback_recorded_at = None;
         self.drop_queued_readbacks();
-        let ring = std::mem::take(&mut *self.readback_ring.lock());
+        let ring = {
+            let _serial = self.readback_watch.retire_serial.lock();
+            std::mem::take(&mut *self.readback_ring.lock())
+        };
         ring.destroy(device);
         if let Some(chunk) = self.active_staging.take() {
             chunk.destroy(device);
@@ -13119,9 +13617,11 @@ mod tests {
             rec.end_render_pass(&device);
         }
 
-        // 2. Prior-pass `gfx_shader_writes_unsynced` persists into the next open
-        //    pass and MUST arm `open_pass_has_self_hazard()` even before any draw
-        //    in the new pass writes storage.
+        // 2. Prior-pass `gfx_shader_writes_unsynced` is cleared by the dynamic-
+        //    rendering inter-pass barrier (which already orders ALL_GRAPHICS |
+        //    COMPUTE | TRANSFER writes -> reads+writes), whereas on legacy
+        //    `VkRenderPass` it persists into the next pass and arms
+        //    `open_pass_has_self_hazard()`.
         pipeline.draw(3, 1, 0, 0);
         {
             let mut rec = device.recorder();
@@ -13135,22 +13635,34 @@ mod tests {
         {
             let rec = device.recorder();
             let active = rec.has_active_render_pass();
+            let is_dynamic_rendering = rec
+                .active_render_pass()
+                .is_some_and(|rp| rp.render_pass == vk::RenderPass::null());
             let rp_writes = rec.rp_shader_writes;
             let has_unsynced = rec.has_unsynced_graphics_writes();
             let self_hazard = rec.open_pass_has_self_hazard();
             drop(rec);
             assert!(active);
             assert!(!rp_writes);
-            assert!(has_unsynced);
-            assert!(
-                self_hazard,
-                "prior-pass gfx_shader_writes_unsynced must arm open_pass_has_self_hazard"
-            );
+            if is_dynamic_rendering {
+                assert!(
+                    !has_unsynced,
+                    "DR inter-pass barrier must clear prior-pass gfx_shader_writes_unsynced"
+                );
+                assert!(!self_hazard);
+            } else {
+                assert!(has_unsynced);
+                assert!(
+                    self_hazard,
+                    "legacy render pass must preserve prior-pass gfx_shader_writes_unsynced"
+                );
+            }
         }
 
         // 3. With a pending readback queued during this clean-for-buffers pass
         //    (`!rp_shader_writes && !rp_transform_feedback`), requesting a full
-        //    barrier in-pass and flushing it (dynamic rendering split) MUST drain
+        //    barrier in-pass while an unsynced graphics write hazard is active
+        //    and flushing it (dynamic rendering split) MUST drain
         //    `pending_readback_copies` outside the pass, forget `bound_graphics_push0`,
         //    and deliver the exact snapshot bytes.
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -13167,6 +13679,8 @@ mod tests {
             let mut rec = device.recorder();
             assert!(rec.has_active_render_pass());
             assert_eq!(rec.pending_readback_copies.len(), 1);
+            rec.gfx_shader_writes_unsynced = true;
+            assert!(rec.open_pass_has_self_hazard());
             rec.bound_graphics_push0.valid_mask = 1;
             assert!(rec.bound_graphics_push0.has_any());
             rec.request_full_barrier_in_pass();
@@ -13422,6 +13936,7 @@ mod tests {
             cmd_count: GUEST_STALL_KICK_MIN_CMDS,
             allow_mid_pass_split: true,
             is_readback_trailing: false,
+            is_strict_sync: true,
         });
         rec.flush_deferred_if_outside_render_pass(&device);
         assert_eq!(rec.current_submission_id(), open + 1);
@@ -13469,6 +13984,7 @@ mod tests {
             cmd_count: 100,
             allow_mid_pass_split: true,
             is_readback_trailing: false,
+            is_strict_sync: true,
         };
         let last = 100 + STRICT_DEFER_MAX_COMMANDS - 1;
         let just_in_time = max_time.saturating_sub(Duration::from_nanos(1));
@@ -13523,6 +14039,7 @@ mod tests {
                 cmd_count: rec.active_cmd_count(),
                 allow_mid_pass_split: true,
                 is_readback_trailing: false,
+                is_strict_sync: true,
             });
             device.set_strict_flush_pending(true);
             rec.current_submission_id()
@@ -13561,6 +14078,7 @@ mod tests {
                 cmd_count: rec.active_cmd_count(),
                 allow_mid_pass_split: false,
                 is_readback_trailing: false,
+                is_strict_sync: false,
             });
             device.set_strict_flush_pending(true);
             rec.current_submission_id()
@@ -13574,7 +14092,7 @@ mod tests {
         for _ in 0..STRICT_DEFER_MAX_COMMANDS + 8 {
             pipeline.draw(3, 1, 0, 0);
         }
-        assert!(device.recorder().active_cmd_count() < EARLY_KICK_MIN_CMDS);
+        assert!(device.recorder().active_cmd_count() < super::MAX_COMMANDS_IN_RENDER_PASS);
         assert_eq!(device.current_submission_id_fast(), armed_in);
         assert!(device.recorder().has_active_render_pass());
         assert!(device.strict_flush_pending_fast());
@@ -13784,20 +14302,20 @@ mod tests {
         assert!(!rec.early_kick(&device, EARLY_KICK_MIN_CMDS - 32));
         assert!(rec.early_kick(&device, EARLY_KICK_MIN_CMDS));
 
-        rec.flush(&device).expect("submit");
-        rec.ensure_recording(&device).expect("command buffer");
-        std::thread::sleep(EARLY_KICK_MIN_INTERVAL);
-        assert_eq!(rec.queued.len(), 2);
-        assert!(rec.early_kick(&device, EARLY_KICK_MIN_CMDS));
-
-        rec.flush(&device).expect("submit");
-        rec.ensure_recording(&device).expect("command buffer");
-        std::thread::sleep(EARLY_KICK_MIN_INTERVAL);
-        assert_eq!(rec.queued.len(), 3);
-        assert!(
-            !rec.early_kick(&device, EARLY_KICK_MIN_CMDS),
-            "the GPU has enough queued work"
-        );
+        for expected_queued in 2..=super::EARLY_KICK_MAX_QUEUED {
+            rec.flush(&device).expect("submit");
+            rec.ensure_recording(&device).expect("command buffer");
+            std::thread::sleep(EARLY_KICK_MIN_INTERVAL);
+            assert_eq!(rec.queued.len(), expected_queued);
+            if expected_queued < super::EARLY_KICK_MAX_QUEUED {
+                assert!(rec.early_kick(&device, EARLY_KICK_MIN_CMDS));
+            } else {
+                assert!(
+                    !rec.early_kick(&device, EARLY_KICK_MIN_CMDS),
+                    "the GPU has enough queued work"
+                );
+            }
+        }
         drop(rec);
     }
 
@@ -13868,10 +14386,11 @@ mod tests {
             // and still submits immediately on the next draw.
             pipeline.draw(3, 1, 0, 0);
             let sub_id = device.current_submission_id_fast();
+            let (expected_cmds, expected_time) = device.recorder().strict_defer_limits(&device);
             sync(7);
             let strict = deferral();
-            assert_eq!(strict.max_time, STRICT_DEFER_MAX_TIME);
-            assert_eq!(strict.max_cmds, STRICT_DEFER_MAX_COMMANDS);
+            assert_eq!(strict.max_time, expected_time);
+            assert_eq!(strict.max_cmds, expected_cmds);
             assert_eq!(device.current_submission_id_fast(), sub_id);
             assert!(snapshot(8));
             sync(8);
@@ -13997,6 +14516,7 @@ mod tests {
             cmd_count: rec.active_cmd_count(),
             allow_mid_pass_split: false,
             is_readback_trailing: false,
+            is_strict_sync: false,
         });
         device.set_strict_flush_pending(true);
         rec.flush_deferred_readback_or_strict(&device);
@@ -14553,28 +15073,37 @@ mod tests {
         use super::PersistentSetKind::{Images, Ssbos};
         use super::{PersistentSetCache, PersistentSetKind};
 
-        assert_eq!(PersistentSetCache::new(Ssbos).max_sets, 65_536);
-        assert_eq!(PersistentSetCache::new(Images).max_sets, 65_536);
+        assert_eq!(PersistentSetCache::new(Ssbos).max_sets, 131_072);
+        assert_eq!(PersistentSetCache::new(Images).max_sets, 262_144);
         assert_eq!(
-            PersistentSetCache::new(Ssbos).effective_max_sets(false),
+            PersistentSetCache::new(Ssbos).effective_max_sets(false, false),
+            131_072
+        );
+        assert_eq!(
+            PersistentSetCache::new(Images).effective_max_sets(false, false),
+            262_144
+        );
+        assert_eq!(
+            PersistentSetCache::new(Ssbos).effective_max_sets(false, true),
             65_536
         );
         assert_eq!(
-            PersistentSetCache::new(Images).effective_max_sets(false),
+            PersistentSetCache::new(Images).effective_max_sets(false, true),
             65_536
         );
         assert_eq!(
-            PersistentSetCache::new(Ssbos).effective_max_sets(true),
+            PersistentSetCache::new(Ssbos).effective_max_sets(true, true),
             16_384
         );
         assert_eq!(
-            PersistentSetCache::new(Images).effective_max_sets(true),
+            PersistentSetCache::new(Images).effective_max_sets(true, true),
             8_192
         );
         let mut tiny = PersistentSetCache::new(Ssbos);
         tiny.max_sets = 3;
-        assert_eq!(tiny.effective_max_sets(true), 3);
-        assert_eq!(tiny.effective_max_sets(false), 3);
+        assert_eq!(tiny.effective_max_sets(true, true), 3);
+        assert_eq!(tiny.effective_max_sets(false, true), 3);
+        assert_eq!(tiny.effective_max_sets(false, false), 3);
 
         let Ok(device) = VulkanDevice::new() else {
             eprintln!("skipping: Vulkan unavailable");
@@ -15322,10 +15851,16 @@ mod tests {
             READBACK_TRAILING_DEFER_MAX_CMDS, READBACK_TRAILING_DEFER_MAX_TIME,
             READBACK_TRAILING_FLUSH_CMDS, STRICT_DEFER_MAX_COMMANDS, STRICT_DEFER_MAX_TIME,
         };
-        assert_eq!(PERSISTENT_MAX_POOLS, 16);
+        assert_eq!(super::MAX_COMMAND_BUFFERS, 32);
+        assert_eq!(PERSISTENT_MAX_POOLS, 64);
+        assert_eq!(super::PERSISTENT_MAX_POOLS_MID_VRAM, 16);
         assert_eq!(PERSISTENT_MAX_POOLS_LOW_VRAM, 8);
+        assert_eq!(super::PERSISTENT_COLD_SWEEP_LIMIT, 128);
         assert_eq!(EARLY_KICK_MIN_CMDS, 256);
+        assert_eq!(super::EARLY_KICK_STALL_MIN_CMDS, 128);
         assert_eq!(EARLY_KICK_IDLE_MIN_CMDS, 192);
+        assert_eq!(super::EARLY_KICK_MAX_QUEUED, 6);
+        assert_eq!(super::EARLY_KICK_MAX_QUEUED_INTEGRATED, 3);
         assert_eq!(EARLY_KICK_MIN_INTERVAL, std::time::Duration::from_millis(1));
         assert_eq!(
             EARLY_KICK_IDLE_MIN_INTERVAL,
@@ -15352,6 +15887,11 @@ mod tests {
         assert_eq!(MAX_COMPUTE_WORK_WEIGHT_PER_CB, 4096);
         assert_eq!(STRICT_DEFER_MAX_COMMANDS, 192);
         assert_eq!(STRICT_DEFER_MAX_TIME, std::time::Duration::from_millis(4));
+        assert_eq!(super::STRICT_DEFER_MAX_COMMANDS_DISCRETE, 128);
+        assert_eq!(
+            super::STRICT_DEFER_MAX_TIME_DISCRETE,
+            std::time::Duration::from_millis(2)
+        );
     }
 
     #[test]
@@ -15688,14 +16228,34 @@ mod tests {
             );
 
             // Draining mirrors via `end_render_pass_reason` without carried mirrors
-            // keeps `mirror_carry` enabled; carrying mirrors past a pass end and
-            // later hitting reason 5 outside a pass disables `mirror_carry`.
+            // keeps `mirror_carry` enabled; draining a carried BDA (`Raw`) mirror
+            // via reason 5 also keeps `mirror_carry` enabled for non-BDA `Bindings`
+            // uploads, while a pure non-BDA carried reason-5 conflict disables it
+            // with capped backoff (`<= 2` CBs).
             assert!(rec.is_mirror_carry_enabled());
             rec.end_render_pass_reason(&device, 3);
             assert!(rec.is_mirror_carry_enabled());
+            assert!(
+                rec.try_alloc_mirror_upload(
+                    &device,
+                    buf,
+                    0,
+                    &[0xAB; 64],
+                    super::MirrorExposure::Raw,
+                    false,
+                )
+                .is_some()
+            );
+            rec.end_render_pass_reason(&device, 5);
+            assert!(
+                rec.is_mirror_carry_enabled(),
+                "BDA reason-5 drain must not disable mirror_carry for Bindings uploads"
+            );
+            assert_eq!(rec.mirror_conflicts, 0);
             rec.mirrors_carried = true;
             rec.end_render_pass_reason(&device, 5);
             assert!(!rec.is_mirror_carry_enabled());
+            assert!(rec.mirror_carry_backoff <= 2);
 
             rec.flush_and_wait(&device).expect("drain");
         }
@@ -15867,6 +16427,7 @@ mod tests {
                 cmd_count: EARLY_KICK_MIN_CMDS,
                 allow_mid_pass_split: false,
                 is_readback_trailing: false,
+                is_strict_sync: false,
             });
             device.set_strict_flush_pending(true);
             rec.flush_deferred_if_outside_render_pass(&device);
@@ -15896,6 +16457,7 @@ mod tests {
                 cmd_count: 32,
                 allow_mid_pass_split: false,
                 is_readback_trailing: false,
+                is_strict_sync: false,
             });
             device.set_strict_flush_pending(true);
             let sub_before = rec.current_submission_id();
@@ -18219,8 +18781,18 @@ mod tests {
             rec.persistent_sets(Images).recycled_pools,
             vec![(first_pool, super::DESC_BIT_COMBINED_IMAGE_SAMPLER)]
         );
-        assert!(rec.persistent_sets(Images).can_stash_recycled_pool(true));
-        assert!(rec.persistent_sets(Images).can_stash_recycled_pool(false));
+        assert!(
+            rec.persistent_sets(Images)
+                .can_stash_recycled_pool(true, true)
+        );
+        assert!(
+            rec.persistent_sets(Images)
+                .can_stash_recycled_pool(false, true)
+        );
+        assert!(
+            rec.persistent_sets(Images)
+                .can_stash_recycled_pool(false, false)
+        );
 
         // Re-allocating must pop and reuse `first_pool` without creating a new pool.
         rec.ensure_recording(&device).expect("active cb");
@@ -18273,6 +18845,10 @@ mod tests {
             rec.ensure_recording(&device).expect("cb");
             rec.flush_and_wait(&device).expect("retire");
         }
+        for _ in 0..4 {
+            device.advance_frame_number();
+        }
+        rec.set_frame_number(device.frame_number());
         rec.ensure_recording(&device).expect("active cb");
 
         // Touch hash 7 in the current submission so it stays hot while 0..7 are cold.
@@ -18336,9 +18912,9 @@ mod tests {
 
         // (a) Below both watermarks (3% fill, 1 of 16 pools): `get()` stays pure L1
         // without touching `l1_sub` or probing `sets`.
-        cache.insert(hot_key, hot_set, 1, 1);
-        cache.insert(cold_key, cold_set, 1, 1);
-        cache.insert(evicted_hot_key, evicted_hot_set, 1, 1);
+        cache.insert(hot_key, hot_set, 1, 1, 1);
+        cache.insert(cold_key, cold_set, 1, 1, 1);
+        cache.insert(evicted_hot_key, evicted_hot_set, 1, 1, 1);
         cache.allocated_count = 3;
         cache.pools.push(PersistentPool {
             pool: vk::DescriptorPool::from_raw(1),
@@ -18347,10 +18923,10 @@ mod tests {
             exhausted_type_mask: 0,
             weight_class: 0,
         });
-        cache.maybe_activate_l1_stamping(100, 16, 1);
+        cache.maybe_activate_l1_stamping(100, 16, 1, 1);
         assert!(!cache.l1_stamp_active);
         let hot_slot = persistent_l1_slot(hot_key, cache.l1_mask);
-        assert_eq!(cache.get(hot_key, 20), Some(hot_set));
+        assert_eq!(cache.get(hot_key, 20, 10), Some(hot_set));
         assert_eq!(cache.sets[&hot_key].last_used_sub, 1);
         assert_eq!(cache.l1_sub[hot_slot], 0);
 
@@ -18365,19 +18941,20 @@ mod tests {
                 weight_class: 0,
             });
         }
-        cache.maybe_activate_l1_stamping(100, 8, 1);
+        cache.maybe_activate_l1_stamping(100, 8, 1, 1);
         assert!(cache.l1_stamp_active);
 
-        // L1 hits in submission 20 stamp ONLY `l1_sub[slot]` without probing `sets`.
-        assert_eq!(cache.get(hot_key, 20), Some(hot_set));
+        // L1 hits in submission 20 stamp ONLY `l1_sub[slot]` / `l1_frame[slot]` without probing `sets`.
+        assert_eq!(cache.get(hot_key, 20, 10), Some(hot_set));
         assert_eq!(cache.sets[&hot_key].last_used_sub, 1);
         assert_eq!(cache.l1_sub[hot_slot], 20);
+        assert_eq!(cache.l1_frame[hot_slot], 10);
         // Repeat hit in submission 20 stays pure L1.
-        assert_eq!(cache.get(hot_key, 20), Some(hot_set));
+        assert_eq!(cache.get(hot_key, 20, 10), Some(hot_set));
 
-        // L1 collision eviction flushes `old_sub` of the evicted key into `sets`!
+        // L1 collision eviction flushes `old_sub`/`old_frame` of the evicted key into `sets`!
         let evicted_slot = persistent_l1_slot(evicted_hot_key, cache.l1_mask);
-        assert_eq!(cache.get(evicted_hot_key, 20), Some(evicted_hot_set));
+        assert_eq!(cache.get(evicted_hot_key, 20, 10), Some(evicted_hot_set));
         assert_eq!(cache.sets[&evicted_hot_key].last_used_sub, 1);
         assert_eq!(cache.l1_sub[evicted_slot], 20);
         let colliding_hash = (100u64..100_000u64)
@@ -18385,40 +18962,43 @@ mod tests {
             .expect("colliding L1 hash");
         let colliding_key = (layout, colliding_hash, 0);
         let colliding_set = vk::DescriptorSet::from_raw(0xA004);
-        cache.insert(colliding_key, colliding_set, 1, 20);
+        cache.insert(colliding_key, colliding_set, 1, 20, 10);
         assert_eq!(cache.sets[&evicted_hot_key].last_used_sub, 20);
+        assert_eq!(cache.sets[&evicted_hot_key].last_used_frame, 10);
 
-        // Sweeping at `retired = 18` (`cold_cutoff = 16`) flushes `l1_sub` into
-        // `sets` first, recycling ONLY `cold_key` while protecting `hot_key`,
-        // `evicted_hot_key`, and `colliding_key`.
-        cache.sweep_cold_sets(layout, 18);
+        // Sweeping at `retired = 18`, `cur_frame = 10` (`cold_cutoff = 16`, age `10 - 1 = 9 >= 4`)
+        // flushes `l1_sub` into `sets` first, recycling ONLY `cold_key` while protecting
+        // `hot_key`, `evicted_hot_key`, and `colliding_key`.
+        cache.sweep_cold_sets(layout, 18, 10);
         assert_eq!(cache.sets[&hot_key].last_used_sub, 20);
-        assert_eq!(cache.get(hot_key, 20), Some(hot_set));
-        assert_eq!(cache.get(evicted_hot_key, 20), Some(evicted_hot_set));
-        assert_eq!(cache.get(colliding_key, 20), Some(colliding_set));
-        assert_eq!(cache.get(cold_key, 20), None);
+        assert_eq!(cache.sets[&hot_key].last_used_frame, 10);
+        assert_eq!(cache.get(hot_key, 20, 10), Some(hot_set));
+        assert_eq!(cache.get(evicted_hot_key, 20, 10), Some(evicted_hot_set));
+        assert_eq!(cache.get(colliding_key, 20, 10), Some(colliding_set));
+        assert_eq!(cache.get(cold_key, 20, 10), None);
         assert_eq!(cache.take_free_set(layout, 18), Some((cold_set, 1)));
         assert_eq!(cache.take_free_set(layout, 18), None);
 
-        // Alternating 2 empty layouts at the same `retired` stay cached in the
+        // Alternating 2 empty layouts at the same `(retired, cur_frame)` stay cached in the
         // 4-entry missed-layout ring, and `clear()` resets `l1_stamp_active`.
         let empty_a = vk::DescriptorSetLayout::from_raw(0x2001);
         let empty_b = vk::DescriptorSetLayout::from_raw(0x2002);
-        cache.sweep_cold_sets(empty_a, 18);
-        cache.sweep_cold_sets(empty_b, 18);
-        assert!(cache.cold_sweep_missed_layouts.contains(&(empty_a, 18)));
-        assert!(cache.cold_sweep_missed_layouts.contains(&(empty_b, 18)));
+        cache.sweep_cold_sets(empty_a, 18, 10);
+        cache.sweep_cold_sets(empty_b, 18, 10);
+        assert!(cache.cold_sweep_missed_layouts.contains(&(empty_a, 18, 10)));
+        assert!(cache.cold_sweep_missed_layouts.contains(&(empty_b, 18, 10)));
 
         let _ = cache.clear();
         assert!(!cache.l1_stamp_active);
 
         // Activating via the 75% set watermark (`allocated >= 75% * cap`) also
-        // flips `l1_stamp_active` and stamps existing entries with `cur_sub_id`.
-        cache.insert(hot_key, hot_set, 1, 5);
+        // flips `l1_stamp_active` and stamps existing entries with `(cur_sub_id, cur_frame)`.
+        cache.insert(hot_key, hot_set, 1, 5, 2);
         cache.allocated_count = 75;
-        cache.maybe_activate_l1_stamping(100, 16, 12);
+        cache.maybe_activate_l1_stamping(100, 16, 12, 8);
         assert!(cache.l1_stamp_active);
         assert_eq!(cache.sets[&hot_key].last_used_sub, 12);
+        assert_eq!(cache.sets[&hot_key].last_used_frame, 8);
     }
 
     #[test]
@@ -18437,63 +19017,70 @@ mod tests {
                 vk::DescriptorSet::from_raw(0xB000 + i),
                 1,
                 1,
+                1,
             );
         }
-        // `layout_a`: 40 very-cold (`sub = 5 <= 30 - 16`), 40 warm-cold
-        // (`sub = 25 <= 30 - 2`), and 20 live (`sub = 29 > 30 - 2`).
-        for i in 0..40u64 {
+        // `layout_a`: `half` very-cold (`sub = 5 <= 30 - 16`, `frame = 1`),
+        // `half` warm-cold (`sub = 25 <= 30 - 2`, `frame = 2`), and 20 live
+        // (`sub = 29 > 30 - 2`, `frame = 10`), where
+        // `half < PERSISTENT_COLD_SWEEP_LIMIT < 2 * half`.
+        let half = PERSISTENT_COLD_SWEEP_LIMIT / 2 + 16;
+        for i in 0..half as u64 {
             cache.insert(
-                (layout_a, 100 + i, 0),
+                (layout_a, 1000 + i, 0),
                 vk::DescriptorSet::from_raw(0xC000 + i),
                 1,
                 5,
+                1,
             );
         }
-        for i in 0..40u64 {
+        for i in 0..half as u64 {
             cache.insert(
-                (layout_a, 200 + i, 0),
+                (layout_a, 10_000 + i, 0),
                 vk::DescriptorSet::from_raw(0xD000 + i),
                 1,
                 25,
+                2,
             );
         }
         for i in 0..20u64 {
             cache.insert(
-                (layout_a, 300 + i, 0),
+                (layout_a, 20_000 + i, 0),
                 vk::DescriptorSet::from_raw(0xE000 + i),
                 1,
                 29,
+                10,
             );
         }
 
-        cache.sweep_cold_sets(layout_a, 30);
+        cache.sweep_cold_sets(layout_a, 30, 10);
 
         // Every unrelated `layout_b` entry must survive untouched.
         for i in 0..10u64 {
             assert_eq!(
-                cache.get((layout_b, i, 0), 31),
+                cache.get((layout_b, i, 0), 31, 10),
                 Some(vk::DescriptorSet::from_raw(0xB000 + i))
             );
         }
         // Every live `layout_a` (`sub = 29`) entry must survive untouched.
         for i in 0..20u64 {
             assert_eq!(
-                cache.get((layout_a, 300 + i, 0), 31),
+                cache.get((layout_a, 20_000 + i, 0), 31, 10),
                 Some(vk::DescriptorSet::from_raw(0xE000 + i))
             );
         }
-        // All 40 very-cold (`sub = 5`) entries must be swept before any `sub = 25`
-        // entry, and invalidated in L1 so `get()` never returns a recycled handle.
-        for i in 0..40u64 {
-            assert_eq!(cache.get((layout_a, 100 + i, 0), 31), None);
+        // All `half` very-cold (`sub = 5`) entries must be swept before any
+        // `sub = 25` entry, and invalidated in L1 so `get()` never returns a recycled handle.
+        for i in 0..half as u64 {
+            assert_eq!(cache.get((layout_a, 1000 + i, 0), 31, 10), None);
         }
-        let surviving_warm_cold = (0..40u64)
-            .filter(|&i| cache.get((layout_a, 200 + i, 0), 31).is_some())
+        let surviving_warm_cold = (0..half as u64)
+            .filter(|&i| cache.get((layout_a, 10_000 + i, 0), 31, 10).is_some())
             .count();
         assert_eq!(
             surviving_warm_cold,
-            40 - (PERSISTENT_COLD_SWEEP_LIMIT - 40),
-            "sweep must take all 40 very-cold entries and only the remaining budget from warm-cold"
+            half - (PERSISTENT_COLD_SWEEP_LIMIT - half),
+            "sweep must take all very-cold entries and only the remaining budget from warm-cold"
         );
         // Total swept free sets for `layout_a` equals `PERSISTENT_COLD_SWEEP_LIMIT`,
         // with zero free sets created for `layout_b`.
@@ -18639,8 +19226,21 @@ mod tests {
             assert!(!device.strict_flush_pending_fast());
 
             // (d) Waiting guest sync thread (`waiting_sync_threads_fast() > 0`):
-            // MUST flush immediately even inside an open pass with `in_flight >= 2`.
+            // does NOT shatter an active non-readback render pass, but MUST flush
+            // a readback strict sync immediately even inside an open pass.
             device.note_guest_sync_waiter(1);
+            {
+                let mut rec = device.recorder();
+                assert!(rec.has_active_render_pass());
+                assert!(rec.queued.len() >= 2);
+                let deferred = rec.try_defer_strict_flush(&device);
+                rec.clear_strict_deferral(&device);
+                drop(rec);
+                assert!(
+                    deferred,
+                    "unrelated guest sync waiter must not shatter an active non-readback render pass"
+                );
+            }
             let sub_waiter = device.current_submission_id_fast();
             {
                 let mut rec = device.recorder();
@@ -18700,7 +19300,7 @@ mod tests {
     }
 
     #[test]
-    fn retire_oldest_chunk_retires_quarter_and_preserves_three_quarters() {
+    fn retire_oldest_chunk_retires_eighth_and_preserves_seven_eighths() {
         use super::{PersistentPool, PersistentSetCache, PersistentSetKind};
         use ash::vk::Handle as _;
 
@@ -18722,12 +19322,14 @@ mod tests {
                     vk::DescriptorSet::from_raw(0xA000 + gen_id),
                     gen_id,
                     gen_id,
+                    1,
                 );
                 cache.insert_alt(
                     (layout, gen_id, 0),
                     vk::DescriptorSet::from_raw(0xB000 + gen_id),
                     gen_id,
                     gen_id,
+                    1,
                 );
                 cache.free_sets.entry(layout).or_default().push_back((
                     gen_id,
@@ -18739,32 +19341,32 @@ mod tests {
             (cache, layout)
         };
 
-        // 16 pools -> retires 4 oldest pools (25%), preserves 12 newest (75%).
+        // 16 pools -> retires 2 oldest pools (12.5%), preserves 14 newest (87.5%).
         let (mut c16, layout) = build_cache(16);
         let retired16 = c16.retire_oldest_chunk();
-        assert_eq!(retired16.len(), 4);
-        assert_eq!(c16.pools.len(), 12);
-        assert_eq!(c16.allocated_count, 120);
-        assert_eq!(c16.active_pool, 11);
-        for g in 1..=4u64 {
-            assert_eq!(c16.get((layout, g, 0), 100), None);
-            assert_eq!(c16.get_alt((layout, g, 0), 100), None);
+        assert_eq!(retired16.len(), 2);
+        assert_eq!(c16.pools.len(), 14);
+        assert_eq!(c16.allocated_count, 140);
+        assert_eq!(c16.active_pool, 13);
+        for g in 1..=2u64 {
+            assert_eq!(c16.get((layout, g, 0), 100, 0), None);
+            assert_eq!(c16.get_alt((layout, g, 0), 100, 0), None);
         }
-        for g in 5..=16u64 {
+        for g in 3..=16u64 {
             assert_eq!(
-                c16.get((layout, g, 0), 100),
+                c16.get((layout, g, 0), 100, 0),
                 Some(vk::DescriptorSet::from_raw(0xA000 + g))
             );
             assert_eq!(
-                c16.get_alt((layout, g, 0), 100),
+                c16.get_alt((layout, g, 0), 100, 0),
                 Some(vk::DescriptorSet::from_raw(0xB000 + g))
             );
         }
-        assert_eq!(c16.free_sets[&layout].len(), 12);
+        assert_eq!(c16.free_sets[&layout].len(), 14);
 
-        // 8 -> retires 2 (6 left); 4 -> retires 1 (3 left); 2 -> retires 1 (1 left);
+        // 8 -> retires 1 (7 left); 4 -> retires 1 (3 left); 2 -> retires 1 (1 left);
         // 1 -> clears all (0 left).
-        for (total, expect_retired, expect_left) in [(8, 2, 6), (4, 1, 3), (2, 1, 1), (1, 1, 0)] {
+        for (total, expect_retired, expect_left) in [(8, 1, 7), (4, 1, 3), (2, 1, 1), (1, 1, 0)] {
             let (mut cache, _) = build_cache(total);
             let retired = cache.retire_oldest_chunk();
             assert_eq!(retired.len(), expect_retired, "total={total}");
@@ -18918,23 +19520,66 @@ mod tests {
             vk::DescriptorSet::from_raw(0x5001),
             2,
             30,
+            10,
         );
         cache.insert(
             (layout_cold, 2, 0),
             vk::DescriptorSet::from_raw(0x5002),
             2,
             5,
+            1,
         );
-        assert_eq!(cache.sweep_cold_sets(layout_hot, 30), 0);
-        assert_eq!(cache.sweep_cold_sets_any_layout(30), 1);
+        assert_eq!(cache.sweep_cold_sets(layout_hot, 30, 10), 0);
+        assert_eq!(cache.sweep_cold_sets_any_layout(30, 10), 1);
         assert_eq!(
             cache.take_free_set(layout_cold, 30),
             Some((vk::DescriptorSet::from_raw(0x5002), 2))
         );
         assert_eq!(
-            cache.get((layout_hot, 1, 0), 31),
+            cache.get((layout_hot, 1, 0), 31, 10),
             Some(vk::DescriptorSet::from_raw(0x5001))
         );
+    }
+
+    #[test]
+    fn live_sets_cold_sweep_gating_and_frame_age_requirement() {
+        use super::{PersistentPool, PersistentSetCache, PersistentSetKind};
+        use ash::vk::Handle as _;
+
+        let mut cache = PersistentSetCache::new(PersistentSetKind::Images);
+        let layout = vk::DescriptorSetLayout::from_raw(0x6001);
+        cache.pools.push(PersistentPool {
+            pool: vk::DescriptorPool::from_raw(0x7001),
+            pool_gen: 1,
+            allocated: 20,
+            exhausted_type_mask: 0,
+            weight_class: 0,
+        });
+        // Inflated `allocated_count` (`20 >= max_sets=10`) with only 2 live sets and
+        // 1 pool (`< max_pools=8`) must NOT trigger `is_at_cap`.
+        cache.allocated_count = 20;
+        let k_recent = (layout, 1, 0);
+        let k_old = (layout, 2, 0);
+        cache.insert(k_recent, vk::DescriptorSet::from_raw(0x8001), 1, 5, 7);
+        cache.insert(k_old, vk::DescriptorSet::from_raw(0x8002), 1, 5, 3);
+        assert!(!cache.is_at_cap(10, 8));
+        // Once live sets reach `max_sets` (or pools reach `max_pools`), `is_at_cap` is true.
+        assert!(cache.is_at_cap(2, 8));
+        assert!(cache.is_at_cap(10, 1));
+
+        // At `retired = 30`, `cur_frame = 10`:
+        // - `k_old` has age `10 - 3 = 7 >= 4` and `sub = 5 <= 28` -> swept.
+        // - `k_recent` has `sub = 5 <= 28` BUT age `10 - 7 = 3 < 4` -> preserved!
+        assert_eq!(cache.sweep_cold_sets(layout, 30, 10), 1);
+        assert_eq!(cache.get(k_old, 31, 10), None);
+        assert_eq!(
+            cache.sets.get(&k_recent).map(|e| e.last_used_frame),
+            Some(7)
+        );
+
+        // At `cur_frame = 11`, `k_recent` reaches age `11 - 7 = 4 >= 4` -> swept.
+        assert_eq!(cache.sweep_cold_sets(layout, 30, 11), 1);
+        assert_eq!(cache.get(k_recent, 31, 11), None);
     }
 
     #[test]
@@ -18982,6 +19627,7 @@ mod tests {
                     cmd_count: rec.active_cmd_count(),
                     allow_mid_pass_split: true,
                     is_readback_trailing: false,
+                    is_strict_sync: true,
                 });
                 device.set_strict_flush_pending(true);
                 rec.flush_deferred_readback_or_strict(&device);
@@ -19191,8 +19837,531 @@ mod tests {
             );
             assert!(!device.strict_flush_pending_fast());
             assert!(device.recorder().has_active_render_pass());
+
+            // (5) An overdue `is_readback_trailing` inside a busy open pass DOES flush
+            //     in `flush_deferred_readback_or_strict` once a guest thread is waiting
+            //     and `last_flush_instant.elapsed() >= READBACK_TRAILING_DEFER_MAX_TIME`.
+            {
+                let mut rec = device.recorder();
+                assert!(rec.has_active_render_pass());
+                let sub_before = rec.current_submission_id();
+                rec.note_direct_readback(&device, 803);
+                rec.create_sync(&device, 803, false);
+                rec.last_flush_instant = Instant::now()
+                    .checked_sub(super::READBACK_TRAILING_DEFER_MAX_TIME)
+                    .unwrap_or_else(Instant::now);
+                if let Some(sync) = rec.strict_flush_pending.as_mut() {
+                    sync.since = Instant::now()
+                        .checked_sub(super::READBACK_TRAILING_DEFER_MAX_TIME * 2)
+                        .unwrap_or_else(Instant::now);
+                }
+                let waiting = device.enter_sync_wait();
+                rec.flush_deferred_readback_or_strict(&device);
+                drop(waiting);
+                let sub_after = rec.current_submission_id();
+                let active_after = rec.has_active_render_pass();
+                drop(rec);
+                assert_eq!(
+                    sub_after,
+                    sub_before + 1,
+                    "overdue in-pass is_readback_trailing with waiter must flush cleanly"
+                );
+                assert!(!active_after);
+            }
         }
 
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn readback_ring_retire_worker_preserves_fifo_order() {
+        use super::ReadbackRing;
+        use std::sync::{Arc, Mutex};
+
+        let mut ring = ReadbackRing::default();
+        ring.start_workers();
+
+        let order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        for seq in 0..8u8 {
+            let order_c = Arc::clone(&order);
+            let payload: Arc<[u8]> =
+                Arc::from(vec![seq; if seq % 2 == 0 { 128 * 1024 } else { 64 }]);
+            ring.dispatch_retired(
+                payload,
+                Box::new(move |data| {
+                    assert_eq!(data[0], seq);
+                    order_c.lock().unwrap().push(seq);
+                }),
+            );
+        }
+        ring.join_workers();
+        assert_eq!(*order.lock().unwrap(), (0..8u8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn outside_pass_non_readback_compute_strict_sync_coalesces_when_recent_idle_and_flushes_on_waiter()
+     {
+        use crate::VulkanRenderer;
+
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::clone(renderer.device());
+        device.flush_and_wait().expect("drain setup");
+
+        // On an idle GPU (`in_flight == 0`) with a recently-flushed CB (`last_flush_instant`
+        // fresh), zero readbacks, zero waiting guest threads, and `cmd_count < 16`,
+        // an outside-pass non-readback strict sync coalesces under the tight
+        // `READBACK_DEFER_MAX_COMMANDS` / `READBACK_DEFER_MAX_TIME` window.
+        let sub_before = device.current_submission_id_fast();
+        {
+            let mut rec = device.recorder();
+            rec.ensure_recording(&device).expect("open slot");
+            rec.last_flush_instant = std::time::Instant::now();
+            assert!(!rec.has_active_render_pass());
+            assert!(!rec.active_slot_awaits_readback());
+            assert!(rec.try_defer_strict_flush(&device));
+            let pending = rec
+                .strict_flush_pending
+                .expect("tight compute coalesce window armed");
+            drop(rec);
+            assert_eq!(pending.max_cmds, READBACK_DEFER_MAX_COMMANDS);
+            assert_eq!(pending.max_time, READBACK_DEFER_MAX_TIME);
+        }
+        assert_eq!(device.current_submission_id_fast(), sub_before);
+        assert!(device.strict_flush_pending_fast());
+
+        // GPFIFO idle (`flush_deferred_readback_or_strict`) still flushes immediately
+        // so polled compute results can never stall.
+        device.recorder().flush_deferred_readback_or_strict(&device);
+        assert_eq!(device.current_submission_id_fast(), sub_before + 1);
+        assert!(!device.strict_flush_pending_fast());
+
+        // With an active guest sync waiter, outside-pass strict sync MUST flush immediately.
+        device.note_guest_sync_waiter(1);
+        {
+            let mut rec = device.recorder();
+            rec.ensure_recording(&device).expect("open slot");
+            rec.last_flush_instant = std::time::Instant::now();
+            let deferred = rec.try_defer_strict_flush(&device);
+            drop(rec);
+            assert!(
+                !deferred,
+                "waiting guest thread must prevent outside-pass compute strict deferral"
+            );
+        }
+        device.note_guest_sync_waiter(-1);
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn early_kick_never_splits_an_open_render_pass_mid_pass_on_discrete_or_integrated() {
+        use super::{STRICT_DEFER_MAX_COMMANDS_DISCRETE, STRICT_DEFER_MAX_TIME_DISCRETE};
+        use ryujinx_graphics_gal::Pipeline;
+        use std::time::{Duration, Instant};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let (pipeline, _program) = triangle_pipeline(&device);
+        let rt = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt");
+        pipeline.set_render_targets(&[Some(&rt)], None);
+        device.flush_and_wait().expect("drain setup");
+
+        pipeline.draw(3, 1, 0, 0);
+        std::thread::sleep(EARLY_KICK_MIN_INTERVAL + Duration::from_millis(2));
+        {
+            let mut rec = device.recorder();
+            assert!(rec.has_active_render_pass());
+            assert!(rec.gpu_is_idle(&device));
+            rec.early_kick_enabled = Some(true);
+            rec.early_kick_integrated = false;
+
+            // With a pending clear: neither splits nor arms deferral.
+            rec.pending_clear = Some(queued_clear(RenderPassKey::single(
+                vk::Format::R8G8B8A8_UNORM,
+                vk::Format::UNDEFINED,
+                vk::SampleCountFlags::TYPE_1,
+            )));
+            assert!(!rec.early_kick(&device, EARLY_KICK_MIN_CMDS));
+            assert!(rec.strict_flush_pending.is_none());
+            rec.pending_clear = None;
+
+            // Elapsed < min_interval: neither splits nor arms deferral.
+            let old_flush = rec.last_flush_instant;
+            rec.last_flush_instant = Instant::now() + Duration::from_secs(60);
+            assert!(!rec.early_kick(&device, EARLY_KICK_MIN_CMDS));
+            assert!(rec.strict_flush_pending.is_none());
+            rec.last_flush_instant = old_flush;
+
+            // Integrated / tile-based GPU: never splits mid-pass.
+            rec.early_kick_integrated = true;
+            assert!(!rec.early_kick(&device, EARLY_KICK_MIN_CMDS * 2));
+            rec.clear_strict_deferral(&device);
+
+            // Idle discrete GPU at >= EARLY_KICK_MIN_CMDS: NEVER splits mid-pass;
+            // instead arms non-splitting deferral for when the pass naturally ends.
+            rec.early_kick_integrated = false;
+            assert!(!rec.early_kick(&device, EARLY_KICK_MIN_CMDS));
+            let armed = rec
+                .strict_flush_pending
+                .expect("idle discrete mid-pass should arm non-splitting deferral");
+            assert!(!armed.allow_mid_pass_split);
+            assert_eq!(armed.max_cmds, STRICT_DEFER_MAX_COMMANDS_DISCRETE);
+            assert_eq!(armed.max_time, STRICT_DEFER_MAX_TIME_DISCRETE);
+            rec.clear_strict_deferral(&device);
+        }
+
+        // Busy discrete GPU: neither splits mid-pass nor arms deferral.
+        {
+            let Some(_gate) = GpuGate::submit(&device) else {
+                eprintln!("skipping busy check: no timeline semaphores");
+                device.flush_and_wait().expect("drain");
+                return;
+            };
+            pipeline.draw(3, 1, 0, 0);
+            std::thread::sleep(EARLY_KICK_MIN_INTERVAL + Duration::from_millis(2));
+            let (kicked, pending) = {
+                let mut rec = device.recorder();
+                rec.early_kick_enabled = Some(true);
+                rec.early_kick_integrated = false;
+                assert!(rec.has_active_render_pass());
+                assert!(!rec.gpu_is_idle(&device));
+                let kicked = rec.early_kick(&device, EARLY_KICK_MIN_CMDS * 2);
+                let pending = rec.strict_flush_pending.is_some();
+                drop(rec);
+                (kicked, pending)
+            };
+            assert!(!kicked);
+            assert!(!pending);
+        }
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn flush_with_semaphores_emits_dr_inter_pass_barrier_with_compute_and_transfer_stages() {
+        use super::take_recorded_barrier_count;
+        use ryujinx_graphics_gal::Pipeline;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+
+        // 1. Verify `take_pending_post_barriers(true, _)` widens DR inter-pass
+        //    `dst_stages` and `dst_access` to include `COMPUTE_SHADER | TRANSFER`
+        //    and `TRANSFER_READ | TRANSFER_WRITE` for cross-CB safety.
+        for tf in [false, true] {
+            let (src_stages, dst_stages, src_access, dst_access, still_pending) = {
+                let mut rec = device.recorder();
+                rec.pending_dr_post_barrier = true;
+                let (src_stages, dst_stages, src_access, dst_access, _, _) =
+                    rec.take_pending_post_barriers(true, tf);
+                (
+                    src_stages,
+                    dst_stages,
+                    src_access,
+                    dst_access,
+                    rec.pending_dr_post_barrier,
+                )
+            };
+            assert!(!still_pending);
+            assert!(src_stages.contains(
+                vk::PipelineStageFlags::ALL_GRAPHICS
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+            ));
+            assert_eq!(
+                src_stages.contains(vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT),
+                tf
+            );
+            assert!(dst_stages.contains(
+                vk::PipelineStageFlags::ALL_GRAPHICS
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::DRAW_INDIRECT
+            ));
+            assert!(src_access.contains(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_WRITE
+            ));
+            assert!(dst_access.contains(
+                vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
+            ));
+        }
+
+        // 2. Verify `flush_with_semaphores` flushes `pending_dr_post_barrier`
+        //    before submitting the CB (even with no other pending barriers).
+        {
+            let (flushed, still_pending) = {
+                let mut rec = device.recorder();
+                rec.ensure_recording(&device).expect("open slot");
+                rec.pending_dr_post_barrier = true;
+                let _ = take_recorded_barrier_count();
+                let flushed = rec
+                    .flush_with_semaphores(&device, &[], &[], &[])
+                    .expect("flush")
+                    .is_some();
+                (flushed, rec.pending_dr_post_barrier)
+            };
+            assert!(flushed);
+            assert_eq!(
+                take_recorded_barrier_count(),
+                1,
+                "flush_with_semaphores must emit the pending DR inter-pass barrier before submit"
+            );
+            assert!(!still_pending);
+        }
+
+        // 3. On devices supporting Vulkan 1.3 dynamic rendering, flushing an open
+        //    dynamic rendering pass emits the inter-pass barrier before submit.
+        if device.dynamic_rendering_supported() {
+            let (pipeline, _program) = triangle_pipeline(&device);
+            let rt = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt");
+            pipeline.set_render_targets(&[Some(&rt)], None);
+            device.flush_and_wait().expect("drain setup");
+
+            pipeline.draw(3, 1, 0, 0);
+            let (is_dr_pass, flushed, still_pending) = {
+                let mut rec = device.recorder();
+                let is_dr_pass = rec
+                    .active_render_pass
+                    .as_ref()
+                    .is_some_and(|rp| rp.base.render_pass == vk::RenderPass::null());
+                let _ = take_recorded_barrier_count();
+                let flushed = rec
+                    .flush_with_semaphores(&device, &[], &[], &[])
+                    .expect("flush open DR pass")
+                    .is_some();
+                (is_dr_pass, flushed, rec.pending_dr_post_barrier)
+            };
+            assert!(is_dr_pass, "expected active dynamic rendering pass");
+            assert!(flushed);
+            assert!(
+                take_recorded_barrier_count() >= 1,
+                "flushing an open dynamic rendering pass must emit an inter-pass barrier before submit"
+            );
+            assert!(!still_pending);
+        }
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn persistent_set_allocation_skips_chunk_retire_when_evicted_sets_inflate_allocated_count() {
+        use super::PersistentSetKind::Ssbos;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let counts = [(vk::DescriptorType::STORAGE_BUFFER, 2)];
+        let layout_a = set_layout(
+            &device,
+            &counts,
+            vk::DescriptorSetLayoutCreateFlags::empty(),
+        );
+        let layout_b = set_layout(
+            &device,
+            &counts,
+            vk::DescriptorSetLayoutCreateFlags::empty(),
+        );
+        let mut rec = device.recorder();
+        rec.ensure_recording(&device).expect("command buffer");
+        rec.retire_persistent_pools(Ssbos);
+        let orig_max = rec.persistent_sets(Ssbos).max_sets;
+        rec.persistent_sets_mut(Ssbos).max_sets = 4;
+
+        // Allocate 4 sets on `layout_a` (hitting `allocated_count == max_sets`),
+        // then evict 2 of them into `free_sets[layout_a]` so `live_sets == 2 < 4`
+        // while `allocated_count == 4 >= max_sets`.
+        for hash in 0..4u64 {
+            let (set, pool_gen) = rec
+                .allocate_persistent_descriptor_set(&device, Ssbos, layout_a, 2, &counts)
+                .expect("set a");
+            rec.insert_persistent_set(Ssbos, (layout_a, hash, 0), set, pool_gen);
+        }
+        let sub_id = rec.current_submission_id();
+        for hash in 0..2u64 {
+            let key = (layout_a, hash, 0);
+            if let Some(entry) = rec.persistent_sets_mut(Ssbos).sets.remove(&key) {
+                rec.persistent_sets_mut(Ssbos)
+                    .free_sets
+                    .entry(layout_a)
+                    .or_default()
+                    .push_back((sub_id, entry.set, entry.pool_gen));
+            }
+        }
+        assert_eq!(rec.persistent_sets(Ssbos).allocated_count, 4);
+        assert_eq!(rec.persistent_sets(Ssbos).sets.len(), 2);
+        let retired_before = rec.persistent_retired_pools.len();
+
+        // Allocating for `layout_b` (no free sets for `layout_b`) must NOT retire
+        // the pool while `live_sets < max_sets` and pool headroom exists.
+        let (set_b, gen_b) = rec
+            .allocate_persistent_descriptor_set(&device, Ssbos, layout_b, 2, &counts)
+            .expect("set b");
+        rec.insert_persistent_set(Ssbos, (layout_b, 10, 0), set_b, gen_b);
+        assert_eq!(rec.persistent_retired_pools.len(), retired_before);
+        assert_eq!(rec.persistent_sets(Ssbos).pools.len(), 1);
+        assert!(rec.get_persistent_set(Ssbos, (layout_a, 2, 0)).is_some());
+        assert!(rec.get_persistent_set(Ssbos, (layout_a, 3, 0)).is_some());
+        assert_eq!(
+            rec.get_persistent_set(Ssbos, (layout_b, 10, 0)),
+            Some(set_b)
+        );
+
+        rec.persistent_sets_mut(Ssbos).max_sets = orig_max;
+        rec.retire_persistent_pools(Ssbos);
+        rec.flush_and_wait(&device).expect("drain");
+        drop(rec);
+        destroy_set_layouts(&device, &[layout_a, layout_b]);
+    }
+
+    #[test]
+    fn discrete_non_readback_strict_deferral_uses_tighter_limits_than_integrated() {
+        use super::{STRICT_DEFER_MAX_COMMANDS_DISCRETE, STRICT_DEFER_MAX_TIME_DISCRETE};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        device.flush_and_wait().expect("drain setup");
+
+        {
+            let Some(_gate) = GpuGate::submit(&device) else {
+                eprintln!("skipping: no timeline semaphores");
+                return;
+            };
+            let mut rec = device.recorder();
+            rec.ensure_recording(&device).expect("open slot");
+
+            rec.early_kick_enabled = Some(true);
+            rec.early_kick_integrated = false;
+            assert!(rec.try_defer_strict_flush(&device));
+            let discrete = rec.strict_flush_pending.expect("discrete deferred");
+            assert_eq!(discrete.max_cmds, STRICT_DEFER_MAX_COMMANDS_DISCRETE);
+            assert_eq!(discrete.max_time, STRICT_DEFER_MAX_TIME_DISCRETE);
+            rec.clear_strict_deferral(&device);
+
+            rec.early_kick_enabled = Some(true);
+            rec.early_kick_integrated = true;
+            assert!(rec.try_defer_strict_flush(&device));
+            let integrated = rec.strict_flush_pending.expect("integrated deferred");
+            assert_eq!(integrated.max_cmds, STRICT_DEFER_MAX_COMMANDS);
+            assert_eq!(integrated.max_time, STRICT_DEFER_MAX_TIME);
+            rec.clear_strict_deferral(&device);
+        }
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn take_pending_post_barriers_clears_unsynced_graphics_writes_only_on_dr_inter_pass() {
+        use ryujinx_graphics_gal::Pipeline;
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+
+        // 1. Legacy `VkRenderPass` (`pending_dr_post_barrier == false`) or calling
+        //    `take_pending_post_barriers(false, _)` MUST preserve `gfx_shader_writes_unsynced`.
+        {
+            let mut rec = device.recorder();
+            rec.note_graphics_shader_writes();
+            rec.pending_dr_post_barrier = true;
+            let _ = rec.take_pending_post_barriers(false, device.transform_feedback_supported());
+            assert!(
+                rec.has_unsynced_graphics_writes(),
+                "include_dr_inter_pass=false must preserve gfx_shader_writes_unsynced"
+            );
+            assert!(rec.pending_dr_post_barrier);
+
+            rec.pending_dr_post_barrier = false;
+            let _ = rec.take_pending_post_barriers(true, device.transform_feedback_supported());
+            let still_unsynced = rec.has_unsynced_graphics_writes();
+            drop(rec);
+            assert!(
+                still_unsynced,
+                "legacy render pass without pending_dr_post_barrier must preserve gfx_shader_writes_unsynced"
+            );
+        }
+
+        // 2. Dynamic rendering (`include_dr_inter_pass=true && pending_dr_post_barrier=true`)
+        //    emits the full DR inter-pass barrier (including COMPUTE_SHADER | TRANSFER +
+        //    TRANSFER_READ | TRANSFER_WRITE) AND clears `gfx_shader_writes_unsynced`.
+        {
+            let mut rec = device.recorder();
+            rec.note_graphics_shader_writes();
+            rec.pending_dr_post_barrier = true;
+            let (src_stages, dst_stages, _, dst_access, _, _) =
+                rec.take_pending_post_barriers(true, device.transform_feedback_supported());
+            assert!(!rec.pending_dr_post_barrier);
+            assert!(
+                !rec.has_unsynced_graphics_writes(),
+                "DR inter-pass barrier must clear gfx_shader_writes_unsynced"
+            );
+            drop(rec);
+            assert!(src_stages.contains(
+                vk::PipelineStageFlags::ALL_GRAPHICS
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+            ));
+            assert!(dst_stages.contains(
+                vk::PipelineStageFlags::ALL_GRAPHICS
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::DRAW_INDIRECT
+            ));
+            assert!(
+                dst_access
+                    .contains(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
+            );
+        }
+
+        // 3. In-pass non-readback strict sync sets `allow_mid_pass_split: false` +
+        //    `is_strict_sync: true`, does not shatter the pass mid-pass, and flushes
+        //    cleanly on natural pass end.
+        let (pipeline, _program) = triangle_pipeline(&device);
+        let rt_a = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_a");
+        let rt_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_b");
+        pipeline.set_render_targets(&[Some(&rt_a)], None);
+        device.flush_and_wait().expect("drain setup");
+        {
+            let Some(_gate) = GpuGate::submit(&device) else {
+                device.flush_and_wait().expect("drain");
+                return;
+            };
+            pipeline.draw(3, 1, 0, 0);
+            let sub_in_pass = {
+                let mut rec = device.recorder();
+                assert!(rec.has_active_render_pass());
+                assert!(!rec.active_slot_awaits_readback());
+                assert!(rec.try_defer_strict_flush(&device));
+                let sync = rec
+                    .strict_flush_pending
+                    .expect("in-pass non-readback strict sync deferred");
+                assert!(!sync.allow_mid_pass_split);
+                assert!(sync.is_strict_sync);
+                rec.current_submission_id()
+            };
+            // Switching targets (natural pass end) flushes cleanly.
+            pipeline.set_render_targets(&[Some(&rt_b)], None);
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(device.current_submission_id_fast(), sub_in_pass + 1);
+            assert!(!device.strict_flush_pending_fast());
+        }
         device.flush_and_wait().expect("drain");
     }
 }

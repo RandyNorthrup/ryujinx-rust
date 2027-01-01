@@ -383,16 +383,24 @@ pub fn drain_pending_gpu_mod_pas() -> Vec<(u64, u64)> {
 }
 
 /// Upper bound of threads converting sparse tiles and blocking ASTC uploads on
-/// a host with `cpus` logical CPUs. Uses up to 4 threads on 6-8 core CPUs
-/// (matching `large_astc_pool`) while leaving headroom on 4-core and smaller CPUs.
+/// a host with `cpus` logical CPUs. Keeps `<= 6` CPUs conservative for guest
+/// headroom while scaling `>= 8`-CPU hosts to `(cpus - 2).clamp(4, 8)`.
 const fn max_tile_workers(cpus: usize) -> usize {
     match cpus {
         0..=1 => 1,
         2..=4 => 2,
         5 => 3,
-        6..=8 => 4,
-        9..=10 => 5,
-        _ => 6,
+        6..=7 => 4,
+        _ => {
+            let n = cpus - 2;
+            if n < 4 {
+                4
+            } else if n > 8 {
+                8
+            } else {
+                n
+            }
+        }
     }
 }
 
@@ -694,6 +702,13 @@ impl SparseTilePool {
     }
 }
 
+std::thread_local! {
+    /// Guards against nested re-entrant `parallel_for_sparse_pool` calls on
+    /// `SparseTilePool` workers (falls back to sequential to avoid `submit_lock`
+    /// self-deadlock).
+    static IN_SPARSE_TILE_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn sparse_tile_pool() -> &'static SparseTilePool {
     static POOL: OnceLock<SparseTilePool> = OnceLock::new();
     static SPAWNED: Once = Once::new();
@@ -701,6 +716,66 @@ fn sparse_tile_pool() -> &'static SparseTilePool {
     SPAWNED.call_once(|| SparseTilePool::spawn_workers(pool));
     pool
 }
+
+/// Runs `f(0..item_count)` across the shared [`SparseTilePool`] workers
+/// (falling back to a sequential loop if `item_count <= 1` or called
+/// re-entrantly from inside a pool task).
+pub fn parallel_for_sparse_pool(item_count: usize, f: &(dyn Fn(usize) + Sync)) {
+    if item_count <= 1 || IN_SPARSE_TILE_POOL.with(std::cell::Cell::get) {
+        for idx in 0..item_count {
+            f(idx);
+        }
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_SPARSE_TILE_POOL.with(|c| c.set(false));
+        }
+    }
+    sparse_tile_pool().parallel_for(item_count, &|idx| {
+        IN_SPARSE_TILE_POOL.with(|c| c.set(true));
+        let _guard = Guard;
+        f(idx);
+    });
+}
+
+/// Payload bytes for one sparse virtual texture tile upload, keeping cached
+/// `HostDataCache` / zero-tile `Arc<Vec<u8>>` payloads zero-copy through
+/// `SparseVirtualTexture::sync` and duplicate-tile resolution.
+pub enum SparseTileData {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl SparseTileData {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(a) => a.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn clone_cheap(&self) -> Self {
+        match self {
+            Self::Owned(v) => Self::Owned(v.clone()),
+            Self::Shared(a) => Self::Shared(Arc::clone(a)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(a) => Arc::unwrap_or_clone(a),
+        }
+    }
+}
+
+/// One sparse tile upload region `(layer, level, rect, payload)`.
+pub type SparseTileUpload = (i32, i32, Rectangle<i32>, SparseTileData);
 
 /// Worker count (including caller) for large full-texture ASTC decodes
 /// (`>= 8,192` blocks, e.g. `1434x1434x46` arrays that otherwise stall
@@ -712,7 +787,17 @@ const fn max_large_astc_workers(cpus: usize) -> usize {
         0..=2 => 1,
         3 => 2,
         4..=5 => 3,
-        _ => 4,
+        6..=7 => 4,
+        _ => {
+            let n = cpus - 2;
+            if n < 4 {
+                4
+            } else if n > 8 {
+                8
+            } else {
+                n
+            }
+        }
     }
 }
 
@@ -959,7 +1044,7 @@ impl SparseVirtualTextureState {
         enable_texture_recompression: bool,
         gpu_mod_pas: &[(u64, u64)],
         flush_pa_range: &mut impl FnMut(u64, u64),
-    ) -> Vec<(i32, i32, Rectangle<i32>, Vec<u8>)> {
+    ) -> Vec<SparseTileUpload> {
         let diag = sparse_diag_stats_enabled();
         let t_scan = diag.then(std::time::Instant::now);
         let tex_end = self.base_va.saturating_add(self.total_size);
@@ -1431,7 +1516,7 @@ impl SparseVirtualTextureState {
                 const { std::cell::RefCell::new(Vec::new()) };
         }
 
-        type TileUpload = (i32, i32, Rectangle<i32>, Vec<u8>);
+        type TileUpload = SparseTileUpload;
         let uploads: Vec<TileUpload> = if inner_astc_parallel {
             struct AstcMiss {
                 slot_idx: usize,
@@ -1441,7 +1526,7 @@ impl SparseVirtualTextureState {
             }
             let pool = sparse_tile_pool();
             let total_threads = pool.worker_count + 1;
-            let mut slots: Vec<Option<TileUpload>> = vec![None; jobs.len()];
+            let mut slots: Vec<Option<TileUpload>> = (0..jobs.len()).map(|_| None).collect();
             let mut misses: Vec<AstcMiss> = Vec::new();
             let mut miss_raw_arena = std::mem::take(&mut self.scratch_miss_raw);
             miss_raw_arena.clear();
@@ -1478,24 +1563,24 @@ impl SparseVirtualTextureState {
                             mip_gob_y: job.mip_gob_y,
                             ampere_gob: info.ampere_gob,
                         };
-                        let host_data = (*get_or_decode_zero_astc_tile(zkey, || {
-                            let out_len = (job.vis_w_blks as usize)
-                                .saturating_mul(job.vis_h_blks as usize)
-                                .saturating_mul(bpp as usize);
-                            let linear = vec![0u8; out_len];
-                            decode_astc_parallel(
-                                &linear,
-                                block_w,
-                                block_h,
-                                job.rect.width as usize,
-                                job.rect.height as usize,
-                                1,
-                                1,
-                                1,
-                                recompress,
-                            )
-                        }))
-                        .clone();
+                        let host_data =
+                            SparseTileData::Shared(get_or_decode_zero_astc_tile(zkey, || {
+                                let out_len = (job.vis_w_blks as usize)
+                                    .saturating_mul(job.vis_h_blks as usize)
+                                    .saturating_mul(bpp as usize);
+                                let linear = vec![0u8; out_len];
+                                decode_astc_parallel(
+                                    &linear,
+                                    block_w,
+                                    block_h,
+                                    job.rect.width as usize,
+                                    job.rect.height as usize,
+                                    1,
+                                    1,
+                                    1,
+                                    recompress,
+                                )
+                            }));
                         slots[slot_idx] = Some((job.layer, job.level, job.rect, host_data));
                         continue;
                     }
@@ -1510,8 +1595,12 @@ impl SparseVirtualTextureState {
                         ];
                         let k = HostDataKey::for_tile(info, tile, raw, recompress);
                         if let Some(cached) = host_data_cache::try_get_cached(&k) {
-                            let host_data = Arc::unwrap_or_clone(cached);
-                            slots[slot_idx] = Some((job.layer, job.level, job.rect, host_data));
+                            slots[slot_idx] = Some((
+                                job.layer,
+                                job.level,
+                                job.rect,
+                                SparseTileData::Shared(cached),
+                            ));
                             continue;
                         }
                         if let Some(&first_slot) = batch_miss_by_key.get(&k) {
@@ -1593,9 +1682,9 @@ impl SparseVirtualTextureState {
                     let host_data = if let Some(key) = miss.key {
                         let arc = Arc::new(decoded);
                         host_data_cache::insert_miss(key, Arc::clone(&arc), elapsed_ns);
-                        Arc::unwrap_or_clone(arc)
+                        SparseTileData::Shared(arc)
                     } else {
-                        decoded
+                        SparseTileData::Owned(decoded)
                     };
                     let ptr = out_ptr;
                     // SAFETY: `miss.slot_idx < slots.len()` and is unique to `m_idx`.
@@ -1628,9 +1717,9 @@ impl SparseVirtualTextureState {
                         let host_data = if let Some(key) = miss.key {
                             let arc = Arc::new(decoded);
                             host_data_cache::insert_miss(key, Arc::clone(&arc), elapsed_ns);
-                            Arc::unwrap_or_clone(arc)
+                            SparseTileData::Shared(arc)
                         } else {
-                            decoded
+                            SparseTileData::Owned(decoded)
                         };
                         slots[miss.slot_idx] = Some((job.layer, job.level, job.rect, host_data));
                     }
@@ -1645,7 +1734,8 @@ impl SparseVirtualTextureState {
             for (dup_slot_idx, first_slot) in dup_slots {
                 if let Some((_, _, _, ref bytes)) = slots[first_slot] {
                     let job = &jobs[dup_slot_idx];
-                    slots[dup_slot_idx] = Some((job.layer, job.level, job.rect, bytes.clone()));
+                    slots[dup_slot_idx] =
+                        Some((job.layer, job.level, job.rect, bytes.clone_cheap()));
                 }
             }
             slots.into_iter().flatten().collect()
@@ -1748,12 +1838,17 @@ impl SparseVirtualTextureState {
                             info.ampere_gob,
                         )
                     };
-                    (job.layer, job.level, job.rect, host_data)
+                    (
+                        job.layer,
+                        job.level,
+                        job.rect,
+                        SparseTileData::Owned(host_data),
+                    )
                 })
             };
 
             if use_parallel {
-                let mut slots: Vec<Option<TileUpload>> = vec![None; jobs.len()];
+                let mut slots: Vec<Option<TileUpload>> = (0..jobs.len()).map(|_| None).collect();
                 #[derive(Clone, Copy)]
                 struct SendSlotPtr(*mut Option<TileUpload>);
                 // SAFETY: `parallel_for` visits every index in `0..jobs.len()` at
@@ -1800,11 +1895,12 @@ impl SparseVirtualTextureState {
             let mut sample_hex = String::new();
             let mut sample_loc = (0, 0, 0, 0);
             for (ly, lv, rect, data) in &uploads {
-                if data.iter().all(|&b| b == 0) {
+                let bytes = data.as_slice();
+                if bytes.iter().all(|&b| b == 0) {
                     zero_tiles += 1;
                 } else {
                     nonzero_tiles += 1;
-                    for blk in data.chunks_exact(16) {
+                    for blk in bytes.chunks_exact(16) {
                         if blk.iter().all(|&b| b == 0) {
                             zero_blocks_in_nz += 1;
                         }
@@ -1812,7 +1908,7 @@ impl SparseVirtualTextureState {
                     if sample_hex.is_empty() {
                         use std::fmt::Write;
                         sample_loc = (*ly, *lv, rect.x, rect.y);
-                        for b in data.iter().take(16) {
+                        for b in bytes.iter().take(16) {
                             let _ = write!(sample_hex, "{b:02x}");
                         }
                     }
@@ -2025,45 +2121,34 @@ pub fn decode_astc_parallel(
             if s.src_start >= s.src_end || s.vis_h == 0 || s.out_len == 0 {
                 continue;
             }
-            let decoded = if recompress {
-                astc::decode_to_bc7(
+            // SAFETY: `s.out_off + s.out_len <= out_cursor` and strip ranges are disjoint.
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(s.out_off), s.out_len) };
+            if recompress {
+                astc::decode_to_bc7_single_threaded_into(
                     &linear[s.src_start..s.src_end],
+                    dst,
                     block,
                     s.w_lvl,
                     s.vis_h,
-                    1,
-                    1,
-                    1,
-                )
+                );
             } else {
-                astc::decode_to_rgba8(
+                let _ = astc::decode_to_rgba8_single_threaded_into(
                     &linear[s.src_start..s.src_end],
+                    dst,
                     block,
                     s.w_lvl,
                     s.vis_h,
-                    1,
-                    1,
-                    1,
-                )
-                .data
-            };
-            let copy_len = decoded.len().min(s.out_len);
-            // SAFETY: `s.out_off + copy_len <= out_cursor` and strip ranges are disjoint.
-            unsafe {
-                std::ptr::copy_nonoverlapping(decoded.as_ptr(), ptr.0.add(s.out_off), copy_len);
+                );
             }
         }
     });
     output
 }
 
-/// Decode a single deswizzled ASTC sparse tile to BC7 or RGBA8 in maximally
-/// sized single-threaded bands (staying strictly below `ryujinx_graphics_texture`'s
-/// inner `worker_pool` thresholds: `< 128` blocks or 1 band for BC7, `< 256` blocks
-/// for RGBA8), minimizing per-band allocations while guaranteeing zero contention
-/// on the lower-priority global `worker_pool` when multiple `SparseTilePool`
-/// workers decode tiles concurrently. Output is bit-for-bit identical to
-/// `astc::decode_to_bc7` / `astc::decode_to_rgba8`.
+/// Decode a single deswizzled ASTC sparse tile to BC7 or RGBA8 directly into
+/// one pre-sized output buffer in a single call (zero per-strip `Vec`
+/// allocations and zero nested `worker_pool` dispatch). Output is bit-for-bit
+/// identical to `astc::decode_to_bc7` / `astc::decode_to_rgba8`.
 fn decode_astc_tile_banded(
     linear: &[u8],
     info: &TextureInfo,
@@ -2071,109 +2156,26 @@ fn decode_astc_tile_banded(
     height: usize,
     recompress: bool,
 ) -> Vec<u8> {
-    const BC7_SINGLE_THREAD_BLOCKS: usize = 127;
-    const RGBA8_SINGLE_THREAD_BLOCKS: usize = 255;
-
-    const fn gcd(mut a: usize, mut b: usize) -> usize {
-        while b != 0 {
-            let t = b;
-            b = a % b;
-            a = t;
-        }
-        a
-    }
-    const fn lcm(a: usize, b: usize) -> usize {
-        (a / gcd(a, b)) * b
-    }
-
     let block = astc::BlockSize {
         width: usize::from(info.format_info.block_width).max(1),
         height: usize::from(info.format_info.block_height).max(1),
     };
-    let bx = width.div_ceil(block.width);
-    let by = height.div_ceil(block.height);
-    let total_blocks = bx.saturating_mul(by);
-    let astc_row_bytes = bx * 16;
 
     if recompress {
         let out_size = bc7::query_encoded_size(width, height, 1, 1, 1);
         if out_size == 0 {
             return Vec::new();
         }
-        // Small tiles stay below `decode_to_bc7`'s parallel threshold: decode in
-        // a single allocation with zero intermediate band copy.
-        if total_blocks <= BC7_SINGLE_THREAD_BLOCKS {
-            let mut out = astc::decode_to_bc7(linear, block, width, height, 1, 1, 1);
-            out.resize(out_size, 0);
-            return out;
-        }
-        let mut out = Vec::with_capacity(out_size);
-        let band_px_h = lcm(block.height, 4);
-        let astc_rows_per_band = band_px_h / block.height;
-        let blocks_per_band = bx.saturating_mul(astc_rows_per_band).max(1);
-        let bands_per_call = (BC7_SINGLE_THREAD_BLOCKS / blocks_per_band).max(1);
-        let rows_per_call = astc_rows_per_band * bands_per_call;
-        let call_px_h = band_px_h * bands_per_call;
-        let mut start_by = 0usize;
-        while start_by < by {
-            let end_by = (start_by + rows_per_call).min(by);
-            let band_y0 = start_by * block.height;
-            let band_vis_h = height.saturating_sub(band_y0).min(call_px_h);
-            let src_start = start_by * astc_row_bytes;
-            let src_end = (end_by * astc_row_bytes).min(linear.len());
-            if src_start < src_end && band_vis_h > 0 {
-                let band = astc::decode_to_bc7(
-                    &linear[src_start..src_end],
-                    block,
-                    width,
-                    band_vis_h,
-                    1,
-                    1,
-                    1,
-                );
-                out.extend_from_slice(&band);
-            }
-            start_by = end_by;
-        }
-        out.resize(out_size, 0);
+        let mut out = vec![0u8; out_size];
+        astc::decode_to_bc7_single_threaded_into(linear, &mut out, block, width, height);
         out
     } else {
         let out_size = width.saturating_mul(height).saturating_mul(4);
         if out_size == 0 {
             return Vec::new();
         }
-        // Small tiles stay below `decode_to_rgba8`'s parallel threshold: decode
-        // in a single allocation with zero intermediate band copy.
-        if total_blocks <= RGBA8_SINGLE_THREAD_BLOCKS {
-            let mut out = astc::decode_to_rgba8(linear, block, width, height, 1, 1, 1).data;
-            out.resize(out_size, 0);
-            return out;
-        }
-        let mut out = Vec::with_capacity(out_size);
-        let rows_per_call = (RGBA8_SINGLE_THREAD_BLOCKS / bx.max(1)).max(1);
-        let call_px_h = rows_per_call * block.height;
-        let mut start_by = 0usize;
-        while start_by < by {
-            let end_by = (start_by + rows_per_call).min(by);
-            let row_y0 = start_by * block.height;
-            let row_vis_h = height.saturating_sub(row_y0).min(call_px_h);
-            let src_start = start_by * astc_row_bytes;
-            let src_end = (end_by * astc_row_bytes).min(linear.len());
-            if src_start < src_end && row_vis_h > 0 {
-                let band = astc::decode_to_rgba8(
-                    &linear[src_start..src_end],
-                    block,
-                    width,
-                    row_vis_h,
-                    1,
-                    1,
-                    1,
-                );
-                out.extend_from_slice(&band.data);
-            }
-            start_by = end_by;
-        }
-        out.resize(out_size, 0);
+        let mut out = vec![0u8; out_size];
+        let _ = astc::decode_to_rgba8_single_threaded_into(linear, &mut out, block, width, height);
         out
     }
 }
@@ -2471,9 +2473,10 @@ mod tests {
 
     #[test]
     fn tile_workers_leave_cores_to_the_guest_on_small_cpus() {
-        let caps = [1, 2, 4, 6, 8, 10, 12, 16, 32].map(max_tile_workers);
-        assert_eq!(caps, [1, 2, 2, 4, 4, 5, 6, 6, 6]);
-        assert_eq!(max_tile_workers(6), 4);
+        let tile_caps = [1, 2, 4, 5, 6, 7, 8, 10, 12, 16, 32].map(max_tile_workers);
+        assert_eq!(tile_caps, [1, 2, 2, 3, 4, 4, 6, 8, 8, 8, 8]);
+        let large_caps = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32].map(max_large_astc_workers);
+        assert_eq!(large_caps, [1, 1, 2, 3, 3, 4, 4, 6, 8, 8, 8, 8]);
     }
 
     #[test]

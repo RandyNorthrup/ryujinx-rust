@@ -15,6 +15,7 @@ use super::SamplerDescriptor;
 use super::pool::{DESCRIPTOR_SIZE, Pool, SlotDeltas};
 use super::pool_cache::IPool;
 use super::sampler::Sampler;
+use super::texture_pool::BackingPageCache;
 use crate::gpu_context::GpuContext;
 use crate::memory::physical_memory::PhysicalMemory;
 
@@ -116,47 +117,6 @@ fn alloc_sampler_shadow_page() -> Box<[u64; SAMPLER_PAGE_WORDS]> {
         Ok(b) => b,
         Err(_) => unreachable!("shadow page length matches SAMPLER_PAGE_WORDS"),
     }
-}
-
-/// Read-only 4-way unrolled equality check of a 4 KiB volatile sampler page in
-/// linear backing memory against `shadow`.
-#[inline]
-fn volatile_sampler_page_eq_backing(
-    guest: &[AtomicU64; SAMPLER_PAGE_WORDS],
-    shadow: &[u64; SAMPLER_PAGE_WORDS],
-) -> bool {
-    let mut d0 = 0u64;
-    let mut d1 = 0u64;
-    let mut d2 = 0u64;
-    let mut d3 = 0u64;
-    for (g, s) in guest.chunks_exact(4).zip(shadow.chunks_exact(4)) {
-        d0 |= u64::from_le(g[0].load(AtomicOrdering::Relaxed)) ^ s[0];
-        d1 |= u64::from_le(g[1].load(AtomicOrdering::Relaxed)) ^ s[1];
-        d2 |= u64::from_le(g[2].load(AtomicOrdering::Relaxed)) ^ s[2];
-        d3 |= u64::from_le(g[3].load(AtomicOrdering::Relaxed)) ^ s[3];
-    }
-    (d0 | d1 | d2 | d3) == 0
-}
-
-/// Read-only 4-way unrolled equality check of a 4 KiB volatile sampler page
-/// byte copy against `shadow`.
-#[inline]
-fn volatile_sampler_page_eq_bytes(bytes: &[u8; 4096], shadow: &[u64; SAMPLER_PAGE_WORDS]) -> bool {
-    let mut d0 = 0u64;
-    let mut d1 = 0u64;
-    let mut d2 = 0u64;
-    let mut d3 = 0u64;
-    for (src, s) in bytes
-        .chunks_exact(DESCRIPTOR_SIZE as usize)
-        .zip(shadow.chunks_exact(4))
-    {
-        let w = sampler_words_from_bytes(src);
-        d0 |= w[0] ^ s[0];
-        d1 |= w[1] ^ s[1];
-        d2 |= w[2] ^ s[2];
-        d3 |= w[3] ^ s[3];
-    }
-    (d0 | d1 | d2 | d3) == 0
 }
 
 /// 4-way unrolled whole-page comparison of a 4 KiB volatile sampler page in
@@ -261,12 +221,20 @@ pub struct SamplerPool<R: Renderer> {
     /// enabling single-pass bulk whole-page comparison instead of up to 128
     /// per-slot `get_descriptor` virtual calls per submission.
     volatile_shadows: Vec<Option<Box<[u64; SAMPLER_PAGE_WORDS]>>>,
+    /// `cpu_remap_generation()`-stamped per-4 KiB-page host backing pointer
+    /// cache avoiding repeated `with_backing_slice` page-table translations on
+    /// volatile sampler sweeps.
+    backing_pages: BackingPageCache,
     /// Reusable 4 KiB scratch buffer for non-backing `read_bytes` shadow diffs.
     sync_page_buf: Vec<u8>,
     /// Test-only counter of unchanged volatile sweeps handled in-place by
-    /// [`Self::try_fast_sync_volatile_unchanged`].
+    /// [`Self::try_fast_sync_volatile_in_place`].
     #[cfg(test)]
     fast_vol_unchanged_hits: u64,
+    /// Test-only counter of changed volatile sweeps handled in-place by
+    /// [`Self::try_fast_sync_volatile_in_place`] without `synchronize_slow`.
+    #[cfg(test)]
+    fast_vol_changed_hits: u64,
     /// Linked-list timestamp for the pool cache (`IPool` equivalent).
     pub cache_timestamp: u64,
 }
@@ -291,9 +259,12 @@ impl<R: Renderer + 'static> SamplerPool<R> {
             direct_deltas,
             sync_changed: Vec::new(),
             volatile_shadows: (0..full_pages).map(|_| None).collect(),
+            backing_pages: BackingPageCache::new(full_pages, address),
             sync_page_buf: Vec::new(),
             #[cfg(test)]
             fast_vol_unchanged_hits: 0,
+            #[cfg(test)]
+            fast_vol_changed_hits: 0,
             cache_timestamp: 0,
         }
     }
@@ -478,13 +449,15 @@ impl<R: Renderer + 'static> SamplerPool<R> {
         self.pool.modified_sequence_number()
     }
 
-    /// Fast read-only shadow-vs-backing check across all volatile pages in this
-    /// sampler pool.
+    /// Fast in-place shadow-vs-backing sweep across all volatile pages in this
+    /// sampler pool using [`BackingPageCache`].
     ///
-    /// When 0 sampler descriptors changed (and no non-volatile write fault or
-    /// precise volatile write is pending), marks `volatile_gen` synced in place
-    /// without the `RefCell` + `std::mem::take` churn of [`Self::synchronize_slow`].
-    fn try_fast_sync_volatile_unchanged(&mut self, volatile_gen: u64) -> bool {
+    /// Handles BOTH unchanged AND changed volatile sampler pages in place
+    /// (diffing changed 32B slots, disposing/removing invalidated cached
+    /// samplers, updating `modified_sequence_number` + `direct_deltas`, and
+    /// marking `volatile_gen` synced) without the `RefCell` + `std::mem::take`
+    /// + `MultiRegionHandle` overhead of [`Self::synchronize_slow`].
+    fn try_fast_sync_volatile_in_place(&mut self, volatile_gen: u64) -> bool {
         if !self.pool.has_volatile_pages() || self.pool.needs_non_volatile_sync() {
             return false;
         }
@@ -494,10 +467,10 @@ impl<R: Renderer + 'static> SamplerPool<R> {
             return false;
         }
 
-        let pool_addr = self.pool.address();
         let word_count = self.pool.volatile_bitmap_word_count();
         let mut seen_any = false;
-
+        // Pre-verify every volatile page already has an initialized shadow so we
+        // never partially mutate shadows before falling back to `synchronize_slow`.
         for w in 0..word_count {
             let mut bits = self.pool.volatile_bitmap_word(w);
             let base = w << 6;
@@ -506,46 +479,111 @@ impl<R: Renderer + 'static> SamplerPool<R> {
                 bits &= bits - 1;
                 let p = base | bit;
                 seen_any = true;
-                let Some(shadow) = self.volatile_shadows.get(p).and_then(Option::as_deref) else {
+                if self
+                    .volatile_shadows
+                    .get(p)
+                    .and_then(Option::as_deref)
+                    .is_none()
+                {
                     return false;
+                }
+            }
+        }
+        if !seen_any {
+            return false;
+        }
+
+        let pool_addr = self.pool.address();
+        let backing_cache_enabled = self
+            .backing_pages
+            .sync_generation(self.pool.physical_memory());
+        let mut changed_slots = [0u8; SAMPLER_PAGE_SLOTS];
+        let mut any_changed = false;
+        self.sync_changed.clear();
+
+        for w in 0..word_count {
+            let mut bits = self.pool.volatile_bitmap_word(w);
+            let base = w << 6;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p = base | bit;
+                let Some(shadow) = self.volatile_shadows[p].as_deref_mut() else {
+                    continue;
                 };
                 let page_addr = pool_addr + (p as u64) * 4096;
-                let matches = self
-                    .pool
-                    .physical_memory()
-                    .with_backing_slice(page_addr, 4096, |words| {
-                        <&[AtomicU64; SAMPLER_PAGE_WORDS]>::try_from(words)
-                            .ok()
-                            .map(|arr| volatile_sampler_page_eq_backing(arr, shadow))
+                // SAFETY: `self.pool.physical_memory()` owns the linear DRAM
+                // backing view cached in `self.backing_pages`, which was just
+                // synchronized via `sync_generation` above.
+                let changed_count = unsafe {
+                    self.backing_pages.with_page_synced(
+                        self.pool.physical_memory(),
+                        p,
+                        page_addr,
+                        backing_cache_enabled,
+                        |arr| diff_volatile_sampler_page_backing(arr, shadow, &mut changed_slots),
+                    )
+                }
+                .unwrap_or_else(|| {
+                    if self.sync_page_buf.len() < 4096 {
+                        self.sync_page_buf.resize(4096, 0);
+                    }
+                    self.pool
+                        .physical_memory()
+                        .read_bytes(page_addr, &mut self.sync_page_buf[..4096]);
+                    <&[u8; 4096]>::try_from(&self.sync_page_buf[..4096]).map_or(0, |bytes| {
+                        diff_volatile_sampler_page_bytes(bytes, shadow, &mut changed_slots)
                     })
-                    .flatten();
-                match matches {
-                    Some(true) => {}
-                    Some(false) => return false,
-                    None => {
-                        if self.sync_page_buf.len() < 4096 {
-                            self.sync_page_buf.resize(4096, 0);
-                        }
-                        self.pool
-                            .physical_memory()
-                            .read_bytes(page_addr, &mut self.sync_page_buf[..4096]);
-                        let eq = <&[u8; 4096]>::try_from(&self.sync_page_buf[..4096])
-                            .is_ok_and(|bytes| volatile_sampler_page_eq_bytes(bytes, shadow));
-                        if !eq {
-                            return false;
+                });
+
+                if changed_count != 0 {
+                    let base_id = p * SAMPLER_PAGE_SLOTS;
+                    for &slot_u8 in &changed_slots[..changed_count] {
+                        let slot = usize::from(slot_u8);
+                        let id = base_id + slot;
+                        if self.pool.items().get(id).is_some_and(Option::is_some) {
+                            let w_base = slot * 4;
+                            let descriptor = sampler_descriptor_from_words(&[
+                                shadow[w_base],
+                                shadow[w_base + 1],
+                                shadow[w_base + 2],
+                                shadow[w_base + 3],
+                            ]);
+                            if descriptor != self.pool.descriptor_cache()[id] {
+                                if let Some(s) = self.pool.items_mut()[id].as_mut() {
+                                    s.dispose();
+                                }
+                                self.pool.items_mut()[id] = None;
+                                self.sync_changed.push(id as i32);
+                                any_changed = true;
+                            }
                         }
                     }
                 }
             }
         }
 
-        if !seen_any {
-            return false;
-        }
         self.pool.mark_volatile_synced(volatile_gen);
-        #[cfg(test)]
-        {
-            self.fast_vol_unchanged_hits += 1;
+        if any_changed {
+            let prev = self.pool.modified_sequence_number();
+            self.pool.update_modified_sequence();
+            if self.pool.modified_sequence_number() == prev {
+                self.pool.bump_modified_sequence();
+            }
+            let modified_seq = self.pool.modified_sequence_number();
+            for &id in &self.sync_changed {
+                self.direct_deltas.push(modified_seq, id);
+            }
+            self.sync_changed.clear();
+            #[cfg(test)]
+            {
+                self.fast_vol_changed_hits += 1;
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.fast_vol_unchanged_hits += 1;
+            }
         }
         true
     }
@@ -562,7 +600,7 @@ impl<R: Renderer + 'static> SamplerPool<R> {
         let needs_vol = self.pool.needs_volatile_sync(volatile_gen);
         if !aniso_changed
             && !needs_non_vol
-            && (!needs_vol || self.try_fast_sync_volatile_unchanged(volatile_gen))
+            && (!needs_vol || self.try_fast_sync_volatile_in_place(volatile_gen))
         {
             return;
         }
@@ -591,6 +629,7 @@ impl<R: Renderer + 'static> SamplerPool<R> {
             let changed = std::cell::RefCell::new(std::mem::take(&mut self.sync_changed));
             let volatile_shadows =
                 std::cell::RefCell::new(std::mem::take(&mut self.volatile_shadows));
+            let backing_pages = std::cell::RefCell::new(std::mem::take(&mut self.backing_pages));
             let sync_page_buf = std::cell::RefCell::new(std::mem::take(&mut self.sync_page_buf));
             self.pool.synchronize_memory_checked_with_volatile_mode(
                 volatile_gen,
@@ -602,12 +641,14 @@ impl<R: Renderer + 'static> SamplerPool<R> {
                         address,
                         size,
                         &mut volatile_shadows.borrow_mut(),
+                        &mut backing_pages.borrow_mut(),
                         &mut sync_page_buf.borrow_mut(),
                         &mut changed.borrow_mut(),
                     )
                 },
             );
             self.volatile_shadows = volatile_shadows.into_inner();
+            self.backing_pages = backing_pages.into_inner();
             self.sync_page_buf = sync_page_buf.into_inner();
             let mut changed = changed.into_inner();
             let modified_seq = self.pool.modified_sequence_number();
@@ -643,6 +684,7 @@ impl<R: Renderer + 'static> SamplerPool<R> {
         address: u64,
         size: u64,
         volatile_shadows: &mut [Option<Box<[u64; SAMPLER_PAGE_WORDS]>>],
+        backing_pages: &mut BackingPageCache,
         sync_page_buf: &mut Vec<u8>,
         changed: &mut Vec<i32>,
     ) -> bool {
@@ -651,6 +693,7 @@ impl<R: Renderer + 'static> SamplerPool<R> {
         let mut addr = address;
         let mut any_changed = false;
         let mut changed_slots = [0u8; SAMPLER_PAGE_SLOTS];
+        let backing_cache_enabled = backing_pages.sync_generation(pool.physical_memory());
 
         while addr < end_address {
             let offset_from_pool = addr - pool_address;
@@ -665,30 +708,30 @@ impl<R: Renderer + 'static> SamplerPool<R> {
             {
                 let base_id = full_page_idx * SAMPLER_PAGE_SLOTS;
                 if let Some(shadow) = volatile_shadows[full_page_idx].as_deref_mut() {
-                    let changed_count = pool
-                        .physical_memory()
-                        .with_backing_slice(addr, 4096, |words| {
-                            <&[AtomicU64; SAMPLER_PAGE_WORDS]>::try_from(words)
-                                .ok()
-                                .map(|arr| {
-                                    diff_volatile_sampler_page_backing(
-                                        arr,
-                                        shadow,
-                                        &mut changed_slots,
-                                    )
-                                })
+                    // SAFETY: `pool.physical_memory()` owns the linear DRAM
+                    // backing view cached in `backing_pages`, which was just
+                    // synchronized via `sync_generation` above.
+                    let changed_count = unsafe {
+                        backing_pages.with_page_synced(
+                            pool.physical_memory(),
+                            full_page_idx,
+                            addr,
+                            backing_cache_enabled,
+                            |arr| {
+                                diff_volatile_sampler_page_backing(arr, shadow, &mut changed_slots)
+                            },
+                        )
+                    }
+                    .unwrap_or_else(|| {
+                        if sync_page_buf.len() < 4096 {
+                            sync_page_buf.resize(4096, 0);
+                        }
+                        pool.physical_memory()
+                            .read_bytes(addr, &mut sync_page_buf[..4096]);
+                        <&[u8; 4096]>::try_from(&sync_page_buf[..4096]).map_or(0, |bytes| {
+                            diff_volatile_sampler_page_bytes(bytes, shadow, &mut changed_slots)
                         })
-                        .flatten()
-                        .unwrap_or_else(|| {
-                            if sync_page_buf.len() < 4096 {
-                                sync_page_buf.resize(4096, 0);
-                            }
-                            pool.physical_memory()
-                                .read_bytes(addr, &mut sync_page_buf[..4096]);
-                            <&[u8; 4096]>::try_from(&sync_page_buf[..4096]).map_or(0, |bytes| {
-                                diff_volatile_sampler_page_bytes(bytes, shadow, &mut changed_slots)
-                            })
-                        });
+                    });
 
                     for &slot_u8 in &changed_slots[..changed_count] {
                         let slot = usize::from(slot_u8);
@@ -800,6 +843,7 @@ impl<R: Renderer + 'static> SamplerPool<R> {
     pub fn dispose(&mut self) {
         self.direct_deltas.reset(i32::MAX);
         self.volatile_shadows.fill_with(|| None);
+        self.backing_pages.clear();
         self.pool.dispose(&|s: &mut Sampler<R>| {
             s.dispose();
         });
@@ -1077,7 +1121,7 @@ mod tests {
         assert!(pool.volatile_shadows[0].is_some());
 
         // Unchanged volatile sweeps via both `check_modified` and `get` must hit
-        // `try_fast_sync_volatile_unchanged`, keep `modified_sequence_number`
+        // `try_fast_sync_volatile_in_place`, keep `modified_sequence_number`
         // steady, and mark `needs_volatile_sync == false`.
         let msn_before = pool.modified_sequence_number();
         let hits_before = pool.fast_vol_unchanged_hits;
@@ -1104,8 +1148,15 @@ mod tests {
         ctx.bump_guest_pool_barrier_gen();
         let msn_changed = pool.check_modified();
         assert_eq!(pool.fast_vol_unchanged_hits, hits_before + 2);
+        assert_eq!(
+            pool.fast_vol_changed_hits, 1,
+            "changed volatile sampler slot must be diffed & invalidated in-place without synchronize_slow"
+        );
         assert_ne!(msn_changed, msn_before);
         assert!(!pool.is_slot_unchanged_synced(1, stamp1));
         assert!(pool.is_slot_unchanged_synced(2, stamp2));
+        let mut delta_slots = Vec::new();
+        assert!(pool.direct_delta_since(msn_before, &mut delta_slots));
+        assert_eq!(delta_slots, vec![1]);
     }
 }

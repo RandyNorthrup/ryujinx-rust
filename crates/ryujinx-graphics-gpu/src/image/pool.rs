@@ -32,6 +32,11 @@ pub const DESCRIPTOR_SIZE: u64 = 0x20;
 /// 4 KiB granular.
 const POOL_TRACKING_GRANULARITY: u64 = 0x1000;
 
+/// Capacity of the lock-free sub-range table recorded by the precise-write
+/// callback for pool pages (both volatile and non-volatile) before falling
+/// back to full-page diffs.
+pub const PRECISE_VOLATILE_RANGE_CAP: usize = 32;
+
 /// Shared sequence state accessed by the precise-action callback and the pool.
 struct SequenceState {
     /// Current sequence number (mirrors `GpuContext.sequence_number` at sync time).
@@ -41,13 +46,21 @@ struct SequenceState {
     /// Offset added to `sequence_number` on precise writes.
     modified_sequence_offset: AtomicI32,
     /// Per-4 KiB-page bitset mirroring which pages in this pool are currently
-    /// volatile (updated by the GPU thread on promotion). Allows the precise
-    /// callback to ignore non-volatile write faults completely while still
-    /// catching DMA/I2M/2D/software writes targeting a specific volatile page.
+    /// volatile (updated by the GPU thread on promotion).
     volatile_bitmap: Box<[AtomicU64]>,
-    /// Per-4 KiB-page bitset of already-volatile pages written via a precise
-    /// tracking event (DMA/I2M/2D/software) since the last sync.
+    /// Per-4 KiB-page bitset of pool pages (volatile or non-volatile) written
+    /// via a precise tracking event (DMA/I2M/2D/software) since the last sync.
     precise_volatile_words: Box<[AtomicU64]>,
+    /// Lock-free fixed table of packed `(start_slot: u32, slot_count: u16)`
+    /// ranges written via precise tracking events on pool pages (`0` = empty).
+    precise_volatile_ranges: [AtomicU64; PRECISE_VOLATILE_RANGE_CAP],
+    /// Set whenever `precise_volatile_ranges` overflows, a write spans
+    /// `> u16::MAX` slots, or a writer overlaps a GPU-thread drain, forcing
+    /// fallback to whole-page `precise_volatile_words`.
+    precise_volatile_overflow: AtomicBool,
+    /// Seqlock-style drain epoch (odd = GPU thread draining, even = idle) so
+    /// wait-free precise callbacks detect overlapping drains and set overflow.
+    precise_drain_epoch: AtomicU64,
     /// Fast summary flag indicating at least one bit is set in `precise_volatile_words`.
     precise_volatile_any: AtomicBool,
 }
@@ -218,10 +231,17 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
             modified_sequence_offset: AtomicI32::new(0),
             volatile_bitmap,
             precise_volatile_words,
+            precise_volatile_ranges: std::array::from_fn(|_| AtomicU64::new(0)),
+            precise_volatile_overflow: AtomicBool::new(false),
+            precise_drain_epoch: AtomicU64::new(0),
             precise_volatile_any: AtomicBool::new(false),
         });
 
-        // Register precise action -- fires on CPU writes when already synced.
+        // Register precise action -- handles ALL pool pages (volatile + non-volatile)
+        // on precise writes (DMA/I2M/2D/software) in lock-free O(1) without acquiring
+        // `tracking_lock` or issuing 2x `mprotect`. Hardware guest CPU faults
+        // (`precise = false`) bypass `try_signal_precise_only` and fault normally on
+        // non-volatile `READ`-protected pages.
         let seq_cb = seq.clone();
         let ctx_cb = context.clone();
         let pool_end = address.saturating_add(size);
@@ -229,34 +249,64 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
             address,
             size,
             Arc::new(move |w_addr: u64, w_size: u64, write: bool| -> bool {
-                if write {
-                    // Only record precise writes (DMA/I2M/2D/software) that land on
-                    // pages ALREADY marked volatile. A write fault on a non-volatile
-                    // page has its `volatile_bitmap` bit clear and NEVER forces
-                    // re-checking unrelated volatile pages.
-                    let clamped_start = w_addr.max(address);
-                    let clamped_end = w_addr.saturating_add(w_size).min(pool_end);
-                    if clamped_start < clamped_end && page_count > 0 {
-                        let start_p =
-                            ((clamped_start - address) / POOL_TRACKING_GRANULARITY) as usize;
-                        let end_p =
-                            (((clamped_end - 1) - address) / POOL_TRACKING_GRANULARITY) as usize;
-                        if start_p < page_count {
-                            let end_p = end_p.min(page_count - 1);
-                            let mut hit_volatile = false;
-                            for p in start_p..=end_p {
-                                let w = p >> 6;
-                                let bit = 1u64 << (p & 63);
-                                if (seq_cb.volatile_bitmap[w].load(Ordering::Acquire) & bit) != 0 {
-                                    seq_cb.precise_volatile_words[w]
-                                        .fetch_or(bit, Ordering::Release);
-                                    hit_volatile = true;
+                if !write {
+                    return false;
+                }
+                let clamped_start = w_addr.max(address);
+                let clamped_end = w_addr.saturating_add(w_size).min(pool_end);
+                if clamped_start < clamped_end && page_count > 0 {
+                    let start_p = ((clamped_start - address) / POOL_TRACKING_GRANULARITY) as usize;
+                    let end_p =
+                        (((clamped_end - 1) - address) / POOL_TRACKING_GRANULARITY) as usize;
+                    if start_p < page_count {
+                        let end_p = end_p.min(page_count - 1);
+                        // Record exact sub-range BEFORE setting `precise_volatile_words`
+                        // and `precise_volatile_any` so a reader draining in reverse
+                        // order sees either the exact range or `precise_volatile_overflow`.
+                        let start_slot = ((clamped_start - address) / DESCRIPTOR_SIZE) as u32;
+                        let end_slot_incl =
+                            (((clamped_end - 1) - address) / DESCRIPTOR_SIZE) as u32;
+                        let slot_count = end_slot_incl - start_slot + 1;
+                        let e1 = seq_cb.precise_drain_epoch.load(Ordering::Acquire);
+                        if (e1 & 1) != 0 || slot_count > u32::from(u16::MAX) {
+                            seq_cb
+                                .precise_volatile_overflow
+                                .store(true, Ordering::Release);
+                        } else {
+                            let packed =
+                                u64::from(start_slot) | (u64::from(slot_count as u16) << 32);
+                            let mut inserted = false;
+                            for slot in &seq_cb.precise_volatile_ranges {
+                                match slot.compare_exchange(
+                                    0,
+                                    packed,
+                                    Ordering::Release,
+                                    Ordering::Relaxed,
+                                ) {
+                                    Ok(_) => {
+                                        inserted = true;
+                                        break;
+                                    }
+                                    Err(cur) if cur == packed => {
+                                        inserted = true;
+                                        break;
+                                    }
+                                    Err(_) => {}
                                 }
                             }
-                            if hit_volatile {
-                                seq_cb.precise_volatile_any.store(true, Ordering::Release);
+                            if !inserted || seq_cb.precise_drain_epoch.load(Ordering::Acquire) != e1
+                            {
+                                seq_cb
+                                    .precise_volatile_overflow
+                                    .store(true, Ordering::Release);
                             }
                         }
+                        for p in start_p..=end_p {
+                            let w = p >> 6;
+                            let bit = 1u64 << (p & 63);
+                            seq_cb.precise_volatile_words[w].fetch_or(bit, Ordering::Release);
+                        }
+                        seq_cb.precise_volatile_any.store(true, Ordering::Release);
                     }
                     let sn = seq_cb.sequence_number.load(Ordering::Acquire);
                     if ctx_cb.sequence_number() == sn {
@@ -271,7 +321,7 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
                         seq_cb.sequence_number.fetch_sub(1, Ordering::Release);
                     }
                 }
-                false
+                true
             }),
         );
 
@@ -386,6 +436,102 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
     #[must_use]
     pub fn has_precise_volatile_writes(&self) -> bool {
         self.seq.precise_volatile_any.load(Ordering::Acquire)
+    }
+
+    /// Attempts to drain exact `(start_slot, slot_count)` sub-ranges written by
+    /// precise tracking callbacks targeting already-volatile pages without
+    /// acquiring `MultiRegionHandle` or scanning full 128-slot pages.
+    ///
+    /// Returns `Some(count)` with `out[..count]` populated when all pending
+    /// precise volatile writes fit cleanly in the sub-range table and no
+    /// non-volatile OS write faults are pending. Returns `None` on overflow,
+    /// non-volatile faults, or overlapping concurrent writes (preserving
+    /// `precise_volatile_words` and `precise_volatile_any` for fallback).
+    pub fn try_drain_precise_volatile_ranges(
+        &mut self,
+        out: &mut [(u32, u16); PRECISE_VOLATILE_RANGE_CAP],
+    ) -> Option<usize> {
+        if self.memory_tracking.is_dirty_relaxed() {
+            return None;
+        }
+        if !self.seq.precise_volatile_any.load(Ordering::Acquire) {
+            return Some(0);
+        }
+        if self.seq.precise_volatile_overflow.load(Ordering::Acquire) {
+            return None;
+        }
+        // Enter odd drain epoch (exclusive GPU thread `&mut self`).
+        self.seq.precise_drain_epoch.fetch_add(1, Ordering::AcqRel);
+        if !self.seq.precise_volatile_any.swap(false, Ordering::AcqRel) {
+            self.seq.precise_drain_epoch.fetch_add(1, Ordering::Release);
+            return Some(0);
+        }
+        // Drain `precise_volatile_words` first (reverse of writer order),
+        // keeping drained words on stack in case we must restore for fallback.
+        let mut drained_words = [(0usize, 0u64); PRECISE_VOLATILE_RANGE_CAP];
+        let mut drained_word_count = 0usize;
+        let mut words_spill = false;
+        for (w, word) in self.seq.precise_volatile_words.iter().enumerate() {
+            let bits = word.swap(0, Ordering::AcqRel);
+            if bits != 0 {
+                if drained_word_count < PRECISE_VOLATILE_RANGE_CAP {
+                    drained_words[drained_word_count] = (w, bits);
+                    drained_word_count += 1;
+                } else {
+                    word.fetch_or(bits, Ordering::Release);
+                    words_spill = true;
+                }
+            }
+        }
+        let overflow = self
+            .seq
+            .precise_volatile_overflow
+            .swap(false, Ordering::AcqRel);
+        let mut count = 0usize;
+        for slot in &self.seq.precise_volatile_ranges {
+            let v = slot.swap(0, Ordering::AcqRel);
+            if v != 0 {
+                out[count] = (v as u32, (v >> 32) as u16);
+                count += 1;
+            }
+        }
+        if !overflow && !words_spill {
+            let mut all_covered = true;
+            'check: for &(w, mut bits) in &drained_words[..drained_word_count] {
+                let base_page = w << 6;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let p = base_page | bit;
+                    let p_start = (p as u32) << 7;
+                    let p_end = p_start.saturating_add(127);
+                    let covered = out[..count].iter().any(|&(start, len)| {
+                        let r_end = start.saturating_add(u32::from(len) - 1);
+                        start <= p_end && r_end >= p_start
+                    });
+                    if !covered {
+                        all_covered = false;
+                        break 'check;
+                    }
+                }
+            }
+            if all_covered {
+                self.seq.precise_drain_epoch.fetch_add(1, Ordering::Release);
+                return Some(count);
+            }
+        }
+        // Fallback: restore drained page bits so whole-page sync scans them.
+        for &(w, bits) in &drained_words[..drained_word_count] {
+            self.seq.precise_volatile_words[w].fetch_or(bits, Ordering::Release);
+        }
+        if overflow || words_spill {
+            self.seq
+                .precise_volatile_overflow
+                .store(true, Ordering::Release);
+        }
+        self.seq.precise_volatile_any.store(true, Ordering::Release);
+        self.seq.precise_drain_epoch.fetch_add(1, Ordering::Release);
+        None
     }
 
     /// Whether any non-volatile write fault or targeted precise volatile write
@@ -713,43 +859,58 @@ impl<R: Renderer + 'static, T1, T2: Copy + Default> Pool<R, T1, T2> {
         }
 
         // Drain any targeted precise writes (DMA/I2M/2D/software) that landed
-        // on already-volatile pages without sweeping unrelated volatile pages.
-        if has_precise_vol && self.seq.precise_volatile_any.swap(false, Ordering::AcqRel) {
-            let mut run_addr = 0u64;
-            let mut run_size = 0u64;
-            for (w, word) in self.seq.precise_volatile_words.iter().enumerate() {
-                let mut bits = word.swap(0, Ordering::AcqRel);
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let page_idx = (w << 6) | bit;
-                    on_precise_volatile(page_idx);
-                    if check_all_volatile
-                        || (check_volatile
-                            && is_capped
-                            && page_idx < cap_pages
-                            && !skip_volatile_page(page_idx))
-                    {
-                        continue;
-                    }
-                    let addr = address + (page_idx as u64) * POOL_TRACKING_GRANULARITY;
-                    if addr < pool_end {
-                        let sz = (pool_end - addr).min(POOL_TRACKING_GRANULARITY);
-                        if run_size != 0 && run_addr + run_size == addr {
-                            run_size += sz;
-                        } else {
-                            if run_size != 0 {
-                                ranges.push((run_addr, run_size));
+        // on volatile or non-volatile pool pages without sweeping unrelated
+        // volatile pages or incurring `mprotect`.
+        if has_precise_vol {
+            self.seq.precise_drain_epoch.fetch_add(1, Ordering::AcqRel);
+            if self.seq.precise_volatile_any.swap(false, Ordering::AcqRel) {
+                let mut run_addr = 0u64;
+                let mut run_size = 0u64;
+                for (w, word) in self.seq.precise_volatile_words.iter().enumerate() {
+                    let mut bits = word.swap(0, Ordering::AcqRel);
+                    let vol_bits = self.seq.volatile_bitmap[w].load(Ordering::Acquire);
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let page_idx = (w << 6) | bit;
+                        let page_is_volatile = (vol_bits & (1u64 << bit)) != 0;
+                        if page_is_volatile {
+                            on_precise_volatile(page_idx);
+                            if check_all_volatile
+                                || (check_volatile
+                                    && is_capped
+                                    && page_idx < cap_pages
+                                    && !skip_volatile_page(page_idx))
+                            {
+                                continue;
                             }
-                            run_addr = addr;
-                            run_size = sz;
+                        }
+                        let addr = address + (page_idx as u64) * POOL_TRACKING_GRANULARITY;
+                        if addr < pool_end {
+                            let sz = (pool_end - addr).min(POOL_TRACKING_GRANULARITY);
+                            if run_size != 0 && run_addr + run_size == addr {
+                                run_size += sz;
+                            } else {
+                                if run_size != 0 {
+                                    ranges.push((run_addr, run_size));
+                                }
+                                run_addr = addr;
+                                run_size = sz;
+                            }
                         }
                     }
                 }
+                self.seq
+                    .precise_volatile_overflow
+                    .store(false, Ordering::Release);
+                for slot in &self.seq.precise_volatile_ranges {
+                    slot.store(0, Ordering::Release);
+                }
+                if run_size != 0 {
+                    ranges.push((run_addr, run_size));
+                }
             }
-            if run_size != 0 {
-                ranges.push((run_addr, run_size));
-            }
+            self.seq.precise_drain_epoch.fetch_add(1, Ordering::Release);
         }
 
         if newly_volatile.get() || saw_volatile {
@@ -1058,5 +1219,149 @@ mod tests {
             },
         );
         assert_eq!(*seen.borrow(), vec![(0x1000, 0x3000)]);
+    }
+
+    #[test]
+    fn precise_volatile_sub_ranges_drain_exact_slots_and_fallback_on_overflow() {
+        let config = GraphicsConfig::default();
+        let ctx = Arc::new(GpuContext::new(MockRenderer, config, DirtyHacks::default()));
+        let phys =
+            Arc::new(crate::memory::physical_memory::tests::make_test_physical_memory(0x20000));
+        let mut pool: Pool<MockRenderer, u64, [u8; 32]> =
+            Pool::new_with_volatile_threshold(ctx, phys, 0x1000, 511, Some(4));
+
+        // Initial sync and promote page 0 to volatile.
+        pool.synchronize_memory_checked_with_volatile_mode(1, true, &|_| {}, &|_, _, _| false);
+        let zeros = [0u8; 0x1000];
+        for _ in 0..8 {
+            pool.physical_memory.write(0x1000, &zeros);
+            pool.synchronize_memory_checked_with_volatile_mode(1, true, &|_| {}, &|_, _, _| false);
+            if pool.is_page_volatile(0) {
+                break;
+            }
+        }
+        assert!(pool.is_page_volatile(0));
+        assert!(!pool.needs_non_volatile_sync());
+
+        // Single-slot precise write to slot 5 (32 bytes) and 3-slot write to slots 20..23.
+        pool.physical_memory
+            .write_tracked_resource(0x1000 + 5 * DESCRIPTOR_SIZE, &[1u8; 32]);
+        pool.physical_memory
+            .write_tracked_resource(0x1000 + 20 * DESCRIPTOR_SIZE, &[2u8; 96]);
+        assert!(pool.has_precise_volatile_writes());
+        assert!(!pool.is_dirty_relaxed());
+
+        let mut out = [(0u32, 0u16); PRECISE_VOLATILE_RANGE_CAP];
+        let count = pool
+            .try_drain_precise_volatile_ranges(&mut out)
+            .expect("exact sub-ranges must drain without fallback");
+        assert_eq!(count, 2);
+        let mut drained = out[..count].to_vec();
+        drained.sort_unstable();
+        assert_eq!(drained, vec![(5, 1), (20, 3)]);
+        assert!(!pool.has_precise_volatile_writes());
+
+        // Overflow (> PRECISE_VOLATILE_RANGE_CAP distinct ranges): must return None
+        // while preserving precise_volatile_words for full-page fallback.
+        for s in 0..(PRECISE_VOLATILE_RANGE_CAP as u64 + 4) {
+            pool.physical_memory
+                .write_tracked_resource(0x1000 + s * DESCRIPTOR_SIZE, &[3u8; 32]);
+        }
+        assert!(pool.has_precise_volatile_writes());
+        assert!(
+            pool.try_drain_precise_volatile_ranges(&mut out).is_none(),
+            "overflowing sub-range ring must return None to trigger full-page fallback"
+        );
+        assert!(
+            pool.has_precise_volatile_writes(),
+            "fallback must keep precise_volatile_any armed for whole-page sync"
+        );
+        let seen = std::cell::RefCell::new(Vec::new());
+        pool.synchronize_memory_checked_with_volatile_range(
+            1,
+            false,
+            None,
+            &|_| false,
+            &|_| {},
+            &|_| {},
+            &|_, addr, sz| {
+                seen.borrow_mut().push((addr, sz));
+                false
+            },
+        );
+        assert_eq!(*seen.borrow(), vec![(0x1000, 0x1000)]);
+        assert!(!pool.has_precise_volatile_writes());
+    }
+
+    #[test]
+    fn precise_writes_on_non_volatile_pages_stay_clean_and_keep_cpu_faults_working() {
+        assert_eq!(PRECISE_VOLATILE_RANGE_CAP, 32);
+        let config = GraphicsConfig::default();
+        let ctx = Arc::new(GpuContext::new(MockRenderer, config, DirtyHacks::default()));
+        let phys =
+            Arc::new(crate::memory::physical_memory::tests::make_test_physical_memory(0x20000));
+        // 4 full 4 KiB pages (512 descriptors), all initially non-volatile.
+        let mut pool: Pool<MockRenderer, u64, [u8; 32]> =
+            Pool::new_with_volatile_threshold(ctx, phys, 0x1000, 511, Some(4));
+        pool.synchronize_memory_checked_with_volatile_mode(1, true, &|_| {}, &|_, _, _| false);
+        assert!(!pool.has_volatile_pages());
+        assert!(!pool.is_dirty_relaxed());
+
+        // Precise write to non-volatile page 1 (slot 130, 2 descriptors) must NOT dirty
+        // MultiRegionHandle (`is_dirty_relaxed() == false`) and must drain exact slots.
+        pool.physical_memory
+            .write_tracked_resource(0x1000 + 130 * DESCRIPTOR_SIZE, &[7u8; 64]);
+        assert!(!pool.is_dirty_relaxed());
+        assert!(pool.has_precise_volatile_writes());
+        assert!(pool.needs_non_volatile_sync());
+
+        let mut out = [(0u32, 0u16); PRECISE_VOLATILE_RANGE_CAP];
+        let count = pool
+            .try_drain_precise_volatile_ranges(&mut out)
+            .expect("non-volatile precise write must drain without fallback");
+        assert_eq!(count, 1);
+        assert_eq!(out[0], (130, 2));
+        assert!(!pool.has_precise_volatile_writes());
+        assert!(!pool.is_dirty_relaxed());
+
+        // Promote page 0 to volatile, then overflow precise ranges on NON-VOLATILE page 2
+        // and verify `check_all_volatile == true` STILL scans non-volatile page 2!
+        let zeros = [0u8; 0x1000];
+        for _ in 0..8 {
+            pool.physical_memory.write(0x1000, &zeros);
+            pool.synchronize_memory_checked_with_volatile_mode(1, true, &|_| {}, &|_, _, _| false);
+            if pool.is_page_volatile(0) {
+                break;
+            }
+        }
+        assert!(pool.is_page_volatile(0));
+        assert!(!pool.is_page_volatile(2));
+        for s in 0..(PRECISE_VOLATILE_RANGE_CAP as u64 + 2) {
+            pool.physical_memory
+                .write_tracked_resource(0x1000 + (256 + s) * DESCRIPTOR_SIZE, &[9u8; 32]);
+        }
+        assert!(!pool.is_dirty_relaxed());
+        assert!(pool.try_drain_precise_volatile_ranges(&mut out).is_none());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let full = pool.synchronize_memory_checked_with_volatile_range(
+            2,
+            true,
+            None,
+            &|_| false,
+            &|_| {},
+            &|_| {},
+            &|_, addr, sz| {
+                seen.borrow_mut().push((addr, sz));
+                false
+            },
+        );
+        assert!(full);
+        assert_eq!(*seen.borrow(), vec![(0x1000, 0x1000), (0x3000, 0x1000)]);
+
+        // Subsequent non-precise CPU write fault on non-volatile page 1 MUST still
+        // dirty MultiRegionHandle normally (`is_dirty_relaxed() == true`).
+        pool.physical_memory
+            .write(0x1000 + 130 * DESCRIPTOR_SIZE, &[5u8; 32]);
+        assert!(pool.is_dirty_relaxed());
     }
 }

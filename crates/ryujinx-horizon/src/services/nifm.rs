@@ -122,7 +122,7 @@ impl IpcService for NifmGeneralService {
                 let ip = detect_local_ipv4();
                 let size = if ctx.command_id == 101 { 0x1B4 } else { 0x17C };
                 let mut profile = vec![0u8; size];
-                let name = b"RyujinxNetwork";
+                let name = b"SwitchEmuNetwork";
                 // UUID at 0x00..0x10, Name at 0x10..0x50
                 profile[0] = 0x52;
                 profile[1] = 0x59;
@@ -142,7 +142,7 @@ impl IpcService for NifmGeneralService {
             // GetCurrentAccessPoint(13) -> buffer<0x48>
             13 => {
                 let mut ap = vec![0u8; 0x48];
-                let ssid = b"RyujinxNetwork";
+                let ssid = b"SwitchEmuNetwork";
                 ap[0x06] = u8::try_from(ssid.len()).unwrap_or(0);
                 ap[0x07..0x07 + ssid.len()].copy_from_slice(ssid);
                 let mut reply = ServiceReply::ok(vec![]);

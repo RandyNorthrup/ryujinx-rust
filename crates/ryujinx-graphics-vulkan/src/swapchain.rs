@@ -22,6 +22,9 @@ use ryujinx_graphics_gal::{ImageCrop, VSyncMode};
 use crate::checkpoints::CheckpointKind;
 use crate::device::{VulkanDevice, VulkanError};
 use crate::hud::{HUD_HEIGHT, HUD_WIDTH};
+use crate::loading_splash::{
+    PROBE_HEIGHT, PROBE_WIDTH, SPLASH_HEIGHT, SPLASH_WIDTH, is_frame_non_blank_rgba,
+};
 use crate::shaders::{FXAA_VERT_SPV, PRESENT_BLIT_FRAG_SPV};
 use crate::texture::ImageLayoutCell;
 
@@ -34,6 +37,145 @@ const HUD_BYTES: usize = (HUD_WIDTH * HUD_HEIGHT * 4) as usize;
 /// `nonCoherentAtomSize` Vulkan permits (256), so flushing one frame's range
 /// never touches a neighbour the GPU is reading.
 const HUD_STAGING_STRIDE: usize = HUD_BYTES.next_multiple_of(256);
+
+/// Size of one boot loading splash frame in RGBA8 bytes.
+const SPLASH_BYTES: usize = (SPLASH_WIDTH * SPLASH_HEIGHT * 4) as usize;
+/// Stride between splash staging frames, aligned to 256 bytes.
+const SPLASH_STAGING_STRIDE: usize = SPLASH_BYTES.next_multiple_of(256);
+/// Size of the tiny downsampled blank-frame probe readback buffer in RGBA8 bytes.
+const PROBE_BYTES: usize = (PROBE_WIDTH * PROBE_HEIGHT * 4) as usize;
+
+/// Lazy GPU texture + triple-buffered staging buffer for the boot loading splash.
+///
+/// Created only while the loading splash is visible in windowed mode and
+/// immediately destroyed once the first non-blank game frame renders (zero
+/// lingering VRAM overhead during gameplay).
+struct SplashGpuResources {
+    image: vk::Image,
+    image_alloc: crate::memory::Allocation,
+    view: vk::ImageView,
+    staging_buf: vk::Buffer,
+    staging_alloc: crate::memory::Allocation,
+}
+
+impl SplashGpuResources {
+    fn create(device: &VulkanDevice) -> Result<Self, VulkanError> {
+        let (image, image_alloc) = device.create_image_2d(
+            SPLASH_WIDTH,
+            SPLASH_HEIGHT,
+            1,
+            vk::ImageType::TYPE_2D,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            1,
+            1,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageCreateFlags::empty(),
+        )?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+        // SAFETY: `image` was created above on this device.
+        let view = match unsafe { device.device().create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                device.destroy_image_alloc(image, image_alloc);
+                return Err(e.into());
+            }
+        };
+        let (staging_buf, staging_alloc) = match device.create_host_buffer(
+            SPLASH_STAGING_STRIDE * ACQUIRE_SEM_COUNT,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            device.host_buffer_location(),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `view` created above and unused.
+                unsafe { device.device().destroy_image_view(view, None) };
+                device.destroy_image_alloc(image, image_alloc);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            image,
+            image_alloc,
+            view,
+            staging_buf,
+            staging_alloc,
+        })
+    }
+
+    fn write_staging(&mut self, device: &VulkanDevice, slot: usize, rgba: &[u8]) -> u64 {
+        let start = slot * SPLASH_STAGING_STRIDE;
+        if let Some(mapped) = self.staging_alloc.mapped_slice_mut() {
+            mapped[start..start + SPLASH_BYTES].copy_from_slice(&rgba[..SPLASH_BYTES]);
+        }
+        device.flush_allocation(&self.staging_alloc, start as u64, SPLASH_BYTES as u64);
+        start as u64
+    }
+
+    fn destroy(self, device: &VulkanDevice) {
+        // SAFETY: caller ensured in-flight splash submissions retired before destruction.
+        unsafe { device.device().destroy_image_view(self.view, None) };
+        device.destroy_image_alloc(self.image, self.image_alloc);
+        device.destroy_buffer_alloc(self.staging_buf, self.staging_alloc);
+    }
+}
+
+/// Tiny `32x18` GPU-to-CPU probe resources used only during boot to distinguish
+/// solid-white/solid-black blank frames from real game visuals.
+struct ProbeGpuResources {
+    image: vk::Image,
+    image_alloc: crate::memory::Allocation,
+    buf: vk::Buffer,
+    buf_alloc: crate::memory::Allocation,
+}
+
+impl ProbeGpuResources {
+    fn create(device: &VulkanDevice) -> Result<Self, VulkanError> {
+        let (image, image_alloc) = device.create_image_2d(
+            PROBE_WIDTH,
+            PROBE_HEIGHT,
+            1,
+            vk::ImageType::TYPE_2D,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            1,
+            1,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ImageCreateFlags::empty(),
+        )?;
+        let (buf, buf_alloc) = match device.create_host_buffer(
+            PROBE_BYTES,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            gpu_allocator::MemoryLocation::GpuToCpu,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                device.destroy_image_alloc(image, image_alloc);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            image,
+            image_alloc,
+            buf,
+            buf_alloc,
+        })
+    }
+
+    fn destroy(self, device: &VulkanDevice) {
+        device.destroy_image_alloc(self.image, self.image_alloc);
+        device.destroy_buffer_alloc(self.buf, self.buf_alloc);
+    }
+}
 
 /// Lazy GPU texture + host-visible staging buffer for the in-window performance HUD.
 ///
@@ -136,6 +278,8 @@ struct PresentResources {
     pipeline: vk::Pipeline,
     hud_pipeline: vk::Pipeline,
     hud_gpu: Option<HudGpuResources>,
+    splash_gpu: Option<SplashGpuResources>,
+    probe_gpu: Option<ProbeGpuResources>,
     linear_sampler: vk::Sampler,
     nearest_sampler: vk::Sampler,
     image_views: Vec<vk::ImageView>,
@@ -339,6 +483,8 @@ impl PresentResources {
             pipeline,
             hud_pipeline,
             hud_gpu: None,
+            splash_gpu: None,
+            probe_gpu: None,
             linear_sampler,
             nearest_sampler,
             image_views,
@@ -411,6 +557,12 @@ impl PresentResources {
         let dev = device.device();
         if let Some(hud_gpu) = self.hud_gpu.take() {
             hud_gpu.destroy(device);
+        }
+        if let Some(splash_gpu) = self.splash_gpu.take() {
+            splash_gpu.destroy(device);
+        }
+        if let Some(probe_gpu) = self.probe_gpu.take() {
+            probe_gpu.destroy(device);
         }
         self.destroy_image_targets(dev);
         // SAFETY: caller ensured `device_wait_idle` before destroying pipeline resources.
@@ -980,6 +1132,397 @@ impl VulkanSwapchain {
             linear_filter,
             None,
         )
+    }
+
+    /// Releases temporary boot loading splash and blank-frame probe GPU
+    /// resources once the first real game frame is visible.
+    pub fn release_splash_resources(&mut self) {
+        if self.present_res.splash_gpu.is_none() && self.present_res.probe_gpu.is_none() {
+            return;
+        }
+        for &(_, sid) in &self.present_res.acquire_sems {
+            if sid != 0 {
+                let _ = self.device.wait_submission(sid);
+            }
+        }
+        if let Some(splash_gpu) = self.present_res.splash_gpu.take() {
+            splash_gpu.destroy(&self.device);
+        }
+        if let Some(probe_gpu) = self.present_res.probe_gpu.take() {
+            probe_gpu.destroy(&self.device);
+        }
+    }
+
+    /// Presents a `SPLASH_WIDTH x SPLASH_HEIGHT` RGBA8 loading splash directly
+    /// onto the swapchain (letterboxed to 16:9 with linear filtering).
+    ///
+    /// # Errors
+    ///
+    /// [`VulkanError`] if acquisition, upload, submission, or present fails.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub fn present_rgba_splash(&mut self, rgba: &[u8]) -> Result<u32, VulkanError> {
+        if rgba.len() < SPLASH_BYTES {
+            return Ok(0);
+        }
+        let sem_slot = self.present_res.acquire_idx;
+        let (acquire_sem, last_sub_id) = self.present_res.acquire_sems[sem_slot];
+        if last_sub_id != 0 {
+            self.device.wait_submission(last_sub_id)?;
+        }
+
+        let splash_gpu = match self.present_res.splash_gpu.take() {
+            Some(g) => g,
+            None => SplashGpuResources::create(&self.device)?,
+        };
+        let splash_gpu = self.present_res.splash_gpu.insert(splash_gpu);
+        let staging_offset = splash_gpu.write_staging(&self.device, sem_slot, rgba);
+        let splash_img = splash_gpu.image;
+        let splash_view = splash_gpu.view;
+        let splash_staging = splash_gpu.staging_buf;
+
+        // SAFETY: `acquire_sem` is unsignaled and unused by any in-flight work.
+        let (index, _suboptimal) = unsafe {
+            self.swapchain_fn.acquire_next_image(
+                self.swapchain,
+                u64::MAX,
+                acquire_sem,
+                vk::Fence::null(),
+            )
+        }?;
+
+        let idx = index as usize;
+        let framebuffer = self.present_res.framebuffers[idx];
+        let render_finished_sem = self.present_res.render_finished_sems[idx];
+        let render_pass = self.present_res.render_pass;
+        let set_layout = self.present_res.set_layout;
+        let pipeline_layout = self.present_res.pipeline_layout;
+        let pipeline = self.present_res.pipeline;
+        let sampler = self.present_res.linear_sampler;
+        let extent = self.extent;
+
+        let crop = ImageCrop {
+            left: 0,
+            right: i32::try_from(SPLASH_WIDTH).unwrap_or(i32::MAX),
+            top: 0,
+            bottom: i32::try_from(SPLASH_HEIGHT).unwrap_or(i32::MAX),
+            flip_x: false,
+            flip_y: false,
+            is_stretched: false,
+            aspect_ratio_x: 16.0,
+            aspect_ratio_y: 9.0,
+        };
+        let regions = compute_present_regions(
+            vk::Extent2D {
+                width: SPLASH_WIDTH,
+                height: SPLASH_HEIGHT,
+            },
+            extent,
+            crop,
+        );
+        let vp_x = regions.dst_x0.min(regions.dst_x1).max(0) as f32;
+        let vp_y = regions.dst_y0.min(regions.dst_y1).max(0) as f32;
+        let vp_w = (regions.dst_x1 - regions.dst_x0).abs().max(1) as f32;
+        let vp_h = (regions.dst_y1 - regions.dst_y0).abs().max(1) as f32;
+
+        let wait_sems = [acquire_sem];
+        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+        let signal_sems = [render_finished_sem];
+        let sub_id = self.device.submit_present_pass(
+            set_layout,
+            false,
+            &wait_sems,
+            &wait_stages,
+            &signal_sems,
+            |dev, cmd, ds, _| {
+                let img_info = vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(splash_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                let img_infos = [img_info];
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_infos);
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(staging_offset)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: SPLASH_WIDTH,
+                        height: SPLASH_HEIGHT,
+                        depth: 1,
+                    });
+                let clear_vals = [vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.035, 0.055, 0.102, 1.0],
+                    },
+                }];
+                let rp_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(render_pass)
+                    .framebuffer(framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent,
+                    })
+                    .clear_values(&clear_vals);
+                let viewport = vk::Viewport {
+                    x: vp_x,
+                    y: vp_y,
+                    width: vp_w,
+                    height: vp_h,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                };
+                let scissor = vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                };
+                let uv_bytes = f32x4_ne_bytes([0.0, 0.0, 1.0, 1.0]);
+                // SAFETY: all handles are live on `dev`; `cmd` is recording outside a render pass.
+                unsafe {
+                    dev.update_descriptor_sets(&[write], &[]);
+                    barrier_stage(
+                        dev,
+                        cmd,
+                        splash_img,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        1,
+                        1,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                    dev.cmd_copy_buffer_to_image(
+                        cmd,
+                        splash_staging,
+                        splash_img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[copy],
+                    );
+                    barrier_stage(
+                        dev,
+                        cmd,
+                        splash_img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        1,
+                        1,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                    dev.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                    dev.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline_layout,
+                        0,
+                        &[ds],
+                        &[],
+                    );
+                    dev.cmd_set_viewport(cmd, 0, &[viewport]);
+                    dev.cmd_set_scissor(cmd, 0, &[scissor]);
+                    dev.cmd_push_constants(
+                        cmd,
+                        pipeline_layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        &uv_bytes,
+                    );
+                    dev.cmd_draw(cmd, 3, 1, 0, 0);
+                    dev.cmd_end_render_pass(cmd);
+                }
+            },
+        )?;
+
+        self.present_res.acquire_sems[sem_slot].1 = sub_id.unwrap_or(0);
+        self.present_res.acquire_idx = (sem_slot + 1) % ACQUIRE_SEM_COUNT;
+
+        let swapchains = [self.swapchain];
+        let indices = [index];
+        let present_info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&signal_sems)
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        let present_res = {
+            let _rec = self.device.recorder();
+            // SAFETY: `render_finished_sem` is signaled by `submit_present_pass`,
+            // and `_rec` enforces exclusive external synchronization on `queue()`.
+            unsafe {
+                self.swapchain_fn
+                    .queue_present(self.device.queue(), &present_info)
+            }
+        };
+        present_res.inspect_err(|&err| self.device.note_device_lost(err, "queue_present"))?;
+        Ok(index)
+    }
+
+    /// Downsamples `source` to a tiny `32x18` RGBA8 probe via linear blit and
+    /// returns `true` if the frame contains real visual content (not a solid
+    /// white/black/flat blank boot screen).
+    ///
+    /// # Errors
+    ///
+    /// [`VulkanError`] if probe allocation or submission fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn probe_texture_is_non_blank(
+        &mut self,
+        source: vk::Image,
+        source_layout_cell: &ImageLayoutCell,
+        post_layout: vk::ImageLayout,
+        src_extent: vk::Extent2D,
+        base_level: u32,
+        base_layer: u32,
+        is_3d: bool,
+    ) -> Result<bool, VulkanError> {
+        let source_layout = source_layout_cell.get();
+        if source_layout == vk::ImageLayout::UNDEFINED {
+            return Ok(false);
+        }
+        let _ = self.device.flush();
+
+        let probe_gpu = match self.present_res.probe_gpu.take() {
+            Some(p) => p,
+            None => ProbeGpuResources::create(&self.device)?,
+        };
+        let probe_gpu = self.present_res.probe_gpu.insert(probe_gpu);
+        let probe_img = probe_gpu.image;
+        let probe_buf = probe_gpu.buf;
+
+        let effective_post_layout = if post_layout == vk::ImageLayout::UNDEFINED {
+            vk::ImageLayout::GENERAL
+        } else {
+            post_layout
+        };
+        let dev = self.device.device();
+        let src_w = i32::try_from(src_extent.width.max(1)).unwrap_or(1);
+        let src_h = i32::try_from(src_extent.height.max(1)).unwrap_or(1);
+        let src_layer = if is_3d { 0 } else { base_layer };
+        let src_z0 = if is_3d {
+            i32::try_from(base_layer).unwrap_or(0)
+        } else {
+            0
+        };
+        let src_z1 = src_z0.saturating_add(1);
+        let dst_w = i32::try_from(PROBE_WIDTH).unwrap_or(32);
+        let dst_h = i32::try_from(PROBE_HEIGHT).unwrap_or(18);
+        let blit = vk::ImageBlit {
+            src_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: base_level,
+                base_array_layer: src_layer,
+                layer_count: 1,
+            },
+            src_offsets: [
+                vk::Offset3D {
+                    x: 0,
+                    y: 0,
+                    z: src_z0,
+                },
+                vk::Offset3D {
+                    x: src_w,
+                    y: src_h,
+                    z: src_z1,
+                },
+            ],
+            dst_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            dst_offsets: [
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D {
+                    x: dst_w,
+                    y: dst_h,
+                    z: 1,
+                },
+            ],
+        };
+        let copy = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: PROBE_WIDTH,
+                height: PROBE_HEIGHT,
+                depth: 1,
+            });
+
+        self.device.one_time_submit(|cmd| {
+            // SAFETY: single-threaded recording on a valid one-time command buffer.
+            unsafe {
+                barrier_all_subresources(
+                    dev,
+                    cmd,
+                    source,
+                    source_layout,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                );
+                barrier(
+                    dev,
+                    cmd,
+                    probe_img,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                );
+                dev.cmd_blit_image(
+                    cmd,
+                    source,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    probe_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::LINEAR,
+                );
+                barrier(
+                    dev,
+                    cmd,
+                    probe_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                );
+                dev.cmd_copy_image_to_buffer(
+                    cmd,
+                    probe_img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    probe_buf,
+                    &[copy],
+                );
+                barrier_all_subresources(
+                    dev,
+                    cmd,
+                    source,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    effective_post_layout,
+                );
+            }
+        })?;
+        source_layout_cell.set(effective_post_layout);
+
+        let non_blank = probe_gpu.buf_alloc.mapped_ptr().is_some_and(|ptr| {
+            // SAFETY: `one_time_submit` waited for completion before returning;
+            // `buf_alloc` is `GpuToCpu` host-mapped of at least `PROBE_BYTES`.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), PROBE_BYTES) };
+            is_frame_non_blank_rgba(bytes)
+        });
+        Ok(non_blank)
     }
 
     /// Pipelined shader presentation with optional RGBA8 performance HUD
@@ -2115,6 +2658,60 @@ fn buffer_copy(extent: vk::Extent2D) -> vk::BufferImageCopy {
             height: extent.height,
             depth: 1,
         })
+}
+
+/// Record a conservative color-image layout transition across all mip levels
+/// and array layers of `image` (`ALL_COMMANDS` stages), keeping whole-image
+/// [`ImageLayoutCell`] tracking consistent even when presenting/probing a
+/// non-zero mip or array-layer view.
+///
+/// # Safety
+///
+/// `cmd` must be a recording command buffer on `device`, and `image` valid.
+unsafe fn barrier_all_subresources(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+) {
+    let (src_stage, src_access) = if old == vk::ImageLayout::UNDEFINED {
+        (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+        )
+    } else {
+        (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_WRITE,
+        )
+    };
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS),
+        )
+        .src_access_mask(src_access)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    // SAFETY: per the contract, `cmd` is recording on `device`.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            src_stage,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
 }
 
 /// Record a conservative color-image layout transition (`ALL_COMMANDS` stages).
