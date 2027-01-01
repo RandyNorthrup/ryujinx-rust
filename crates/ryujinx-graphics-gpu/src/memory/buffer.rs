@@ -13540,7 +13540,7 @@ impl Buffer {
             return;
         }
         let sealed_bda_epoch = self.bda_epoch_of_sync(completed_sync);
-        let bda_epoch = if may_lift {
+        let bda_epoch = if may_lift || !self.host_backed.load(Ordering::Acquire) {
             let last_sig = self.last_signal_bda_epoch.load(Ordering::Acquire);
             // `write_back_current` is not going to accept the data, so there is no point in
             // reading it. As in there, writes after the completed sync do not matter.

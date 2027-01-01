@@ -12206,10 +12206,15 @@ mod tests {
             &self,
             _handle: BufferHandle,
             _offset: usize,
-            _size: usize,
+            size: usize,
             sync_id: u64,
             on_retire: OnRetire,
         ) -> bool {
+            if size == 0 {
+                // Direct-readback tier notification (`note_direct_readback` sentinel),
+                // not a ring-buffered data snapshot.
+                return false;
+            }
             self.snapshots.lock().push_back((sync_id, on_retire));
             true
         }
