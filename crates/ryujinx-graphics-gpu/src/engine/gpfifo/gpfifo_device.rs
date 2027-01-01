@@ -898,6 +898,12 @@ struct BatchEntryFeed<'a> {
     pending_first: Option<(CommandBuffer, bool)>,
     current: Option<CommandBuffer>,
     current_lazy_len: usize,
+    /// `(word_offset, entry_address, entry_count)` of contiguous same-page
+    /// `Prefetch` lazy entries coalesced into `current`. If `current` yields on
+    /// a blocking semaphore before executing them, any unstarted entries are
+    /// restored onto `self.queue` as lazy (`words: None`) instead of being
+    /// frozen into a stale prefetched tail.
+    coalesced_tails: Vec<(usize, u64, u32)>,
     entries_in_window: usize,
     words_in_window: usize,
     any_completed: bool,
@@ -949,6 +955,7 @@ impl<'a> BatchEntryFeed<'a> {
             pending_first: Some((first, force_first_sem)),
             current: None,
             current_lazy_len: 0,
+            coalesced_tails: Vec::new(),
             entries_in_window: 0,
             words_in_window: 0,
             any_completed: false,
@@ -1448,16 +1455,24 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
             }
             self.any_completed = true;
         }
+        self.coalesced_tails.clear();
         let mut next = self.queue.pop_front().expect("checked front");
         let mut word_count = entry_count as usize;
         self.entries_in_window += 1;
         self.words_in_window += word_count;
         if is_lazy {
             if let Some((_, cached_host_page_ptr)) = matched_page {
-                // Coalesce consecutive contiguous same-page lazy micro-entries
-                // (up to 128 words / page end, respecting batch window limits)
-                // into a single `scratch_words` fill.
-                if !skip_flush && skips == 0 && hit_same_page.is_some() {
+                // Coalesce consecutive contiguous same-page `Prefetch` lazy
+                // micro-entries (up to 128 words / page end, respecting batch
+                // window limits) into a single `scratch_words` fill. Never
+                // coalesce across `CommandBufferType::NoPrefetch` (`Entry1Sync::Wait`)
+                // boundaries, and record each merged follow-up entry so a
+                // mid-entry semaphore yield restores unstarted entries lazily.
+                if !skip_flush
+                    && skips == 0
+                    && hit_same_page.is_some()
+                    && next.cb_type == CommandBufferType::Prefetch
+                {
                     let page_end = entry_page + 0x1000;
                     let mut cur_end = entry_address + (word_count as u64) * 4;
                     while word_count < MAX_COALESCE_WORDS
@@ -1472,6 +1487,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                         let peek_bytes = u64::from(peek.entry_count) * 4;
                         if peek.entry_address != cur_end
                             || peek.processor_id != self.processor_id
+                            || peek.cb_type != CommandBufferType::Prefetch
                             || peek.starts_submission.is_some()
                             || peek.words.is_some()
                             || cur_end.saturating_add(peek_bytes) > page_end
@@ -1480,7 +1496,12 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                         {
                             break;
                         }
-                        let _ = self.queue.pop_front();
+                        let popped = self.queue.pop_front().expect("checked front");
+                        self.coalesced_tails.push((
+                            word_count,
+                            popped.entry_address,
+                            popped.entry_count,
+                        ));
                         word_count += peek_words;
                         cur_end += peek_bytes;
                         self.entries_in_window += 1;
@@ -1537,6 +1558,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
             }
             self.any_completed = true;
         }
+        self.coalesced_tails.clear();
         let next = self.queue.pop_front().expect("checked front");
         let entry_address = next.entry_address;
         let entry_count = next.entry_count;
@@ -1561,6 +1583,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
             }
             self.any_completed = true;
         }
+        self.coalesced_tails.clear();
         let next = self.queue.pop_front().expect("checked front");
         let entry_address = next.entry_address;
         let entry_count = next.entry_count;
@@ -1590,21 +1613,74 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                 );
             }
             if let Some(resume_idx) = yield_at {
-                let remaining = match cur.words {
-                    Some(words) => words.into_tail(resume_idx, &self.device.prefetch_pool),
-                    None => PrefetchWords::copy_of(
-                        &self.scratch_words[resume_idx..self.current_lazy_len],
-                        &self.device.prefetch_pool,
-                    ),
-                };
-                let rem_count = remaining.as_slice().len() as u32;
-                let tail = CommandBuffer {
-                    processor_id: cur.processor_id,
-                    cb_type: CommandBufferType::Prefetch,
-                    words: Some(remaining),
-                    entry_address: cur.entry_address.wrapping_add((resume_idx as u64) * 4),
-                    entry_count: rem_count,
-                    starts_submission: None,
+                let mut tail_end = self.current_lazy_len;
+                let mut exact_lazy_tail: Option<(u64, u32)> = None;
+                if cur.words.is_none() && !self.coalesced_tails.is_empty() {
+                    let mut restored_entries = 0usize;
+                    let mut restored_words = 0usize;
+                    let mut first_tail_idx = self.coalesced_tails.len();
+                    for (idx, &(word_off, addr, count)) in self.coalesced_tails.iter().enumerate() {
+                        if word_off >= resume_idx {
+                            first_tail_idx = idx;
+                            tail_end = word_off;
+                            if word_off == resume_idx {
+                                exact_lazy_tail = Some((addr, count));
+                            }
+                            break;
+                        }
+                    }
+                    let restore_start = if exact_lazy_tail.is_some() {
+                        first_tail_idx + 1
+                    } else {
+                        first_tail_idx
+                    };
+                    for &(_, addr, count) in self.coalesced_tails[restore_start..].iter().rev() {
+                        self.queue.push_front(CommandBuffer {
+                            processor_id: cur.processor_id,
+                            cb_type: CommandBufferType::Prefetch,
+                            words: None,
+                            entry_address: addr,
+                            entry_count: count,
+                            starts_submission: None,
+                        });
+                        restored_entries += 1;
+                        restored_words += count as usize;
+                    }
+                    if let Some((_, count)) = exact_lazy_tail {
+                        restored_entries += 1;
+                        restored_words += count as usize;
+                    }
+                    self.entries_in_window =
+                        self.entries_in_window.saturating_sub(restored_entries);
+                    self.words_in_window = self.words_in_window.saturating_sub(restored_words);
+                }
+                self.coalesced_tails.clear();
+                let tail = if let Some((entry_address, entry_count)) = exact_lazy_tail {
+                    CommandBuffer {
+                        processor_id: cur.processor_id,
+                        cb_type: CommandBufferType::Prefetch,
+                        words: None,
+                        entry_address,
+                        entry_count,
+                        starts_submission: None,
+                    }
+                } else {
+                    let remaining = match cur.words {
+                        Some(words) => words.into_tail(resume_idx, &self.device.prefetch_pool),
+                        None => PrefetchWords::copy_of(
+                            &self.scratch_words[resume_idx..tail_end],
+                            &self.device.prefetch_pool,
+                        ),
+                    };
+                    let rem_count = remaining.as_slice().len() as u32;
+                    CommandBuffer {
+                        processor_id: cur.processor_id,
+                        cb_type: CommandBufferType::Prefetch,
+                        words: Some(remaining),
+                        entry_address: cur.entry_address.wrapping_add((resume_idx as u64) * 4),
+                        entry_count: rem_count,
+                        starts_submission: None,
+                    }
                 };
                 match YIELD_REASON.take() {
                     Some(YieldReason::Released) => {
@@ -1636,6 +1712,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                 if let Some(words) = cur.words {
                     words.recycle(&self.device.prefetch_pool);
                 }
+                self.coalesced_tails.clear();
                 self.any_completed = true;
             }
         }
@@ -4232,5 +4309,71 @@ mod tests {
         assert_eq!(addr2, VA_PAGE + 0x200);
         assert_eq!(words2.len(), 100);
         assert_eq!(feed.queue.len(), 1);
+
+        // Verify `CommandBufferType::NoPrefetch` entries are never coalesced as
+        // either head or tail, and that yielding mid-entry restores unstarted
+        // coalesced entries onto `queue` as lazy (`words: None`).
+        feed.queue.clear();
+        feed.entries_in_window = 0;
+        feed.words_in_window = 0;
+        let make_noprefetch = |addr: u64, count: u32| CommandBuffer {
+            processor_id: 0,
+            cb_type: CommandBufferType::NoPrefetch,
+            words: None,
+            entry_address: addr,
+            entry_count: count,
+            starts_submission: None,
+        };
+        feed.queue.push_back(make_noprefetch(VA_PAGE, 8));
+        feed.queue.push_back(make_lazy(VA_PAGE + 32, 8, None));
+        feed.queue.push_back(make_noprefetch(VA_PAGE + 64, 8));
+
+        assert!(matches!(
+            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(7)
+        ));
+        assert_eq!(feed.current_words().1.len(), 8);
+        assert_eq!(feed.queue.len(), 2);
+
+        assert!(matches!(
+            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(7)
+        ));
+        assert_eq!(feed.current_words().1.len(), 8);
+        assert_eq!(feed.queue.len(), 1);
+        let _ = feed.queue.pop_front();
+
+        feed.queue.push_back(make_lazy(VA_PAGE, 8, None));
+        feed.queue.push_back(make_lazy(VA_PAGE + 32, 8, None));
+        feed.queue.push_back(make_lazy(VA_PAGE + 64, 8, None));
+        assert!(matches!(
+            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(7)
+        ));
+        assert_eq!(feed.current_words().1.len(), 24);
+        assert!(feed.queue.is_empty());
+
+        let mut on_sub = |_| {};
+        let mut on_rel = || {};
+        let mut try_clean = |_, _| true;
+        assert!(
+            feed.finish_and_next(Some(3), &mut on_sub, &mut on_rel, &mut try_clean)
+                .is_none()
+        );
+        assert_eq!(feed.queue.len(), 2);
+        assert_eq!(feed.queue[0].entry_address, VA_PAGE + 32);
+        assert_eq!(feed.queue[0].entry_count, 8);
+        assert!(feed.queue[0].words.is_none());
+        assert_eq!(feed.queue[1].entry_address, VA_PAGE + 64);
+        assert_eq!(feed.queue[1].entry_count, 8);
+        assert!(feed.queue[1].words.is_none());
+        match feed.into_outcome() {
+            RunCbOutcome::Yielded { tail, .. } => {
+                assert_eq!(tail.entry_address, VA_PAGE + 12);
+                assert_eq!(tail.entry_count, 5);
+                assert_eq!(tail.words.as_ref().unwrap().as_slice().len(), 5);
+            }
+            RunCbOutcome::Completed => panic!("expected Yielded outcome"),
+        }
     }
 }

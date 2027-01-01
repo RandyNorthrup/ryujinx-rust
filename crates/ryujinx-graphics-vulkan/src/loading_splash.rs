@@ -547,30 +547,53 @@ fn layout_title_lines(title: &str, max_width_px: u32) -> (Vec<String>, u32) {
     if text_width(trimmed, 2) <= max_width_px {
         return (vec![trimmed.to_owned()], 2);
     }
-    // Wrap into up to 2 lines at 2x scale.
+    // Wrap into up to 2 lines at 2x scale using character counts (never raw
+    // byte lengths) so multibyte UTF-8 titles wrap accurately and never panic.
     let max_chars = (max_width_px / 12).max(16) as usize;
     let mut line1 = String::new();
     let mut line2 = String::new();
+    let mut line1_chars = 0usize;
     for word in trimmed.split_whitespace() {
-        let target = if line1.is_empty() || line1.len() + 1 + word.len() <= max_chars {
-            &mut line1
+        let word_chars = word.chars().count();
+        if line1.is_empty() || (line2.is_empty() && line1_chars + 1 + word_chars <= max_chars) {
+            if !line1.is_empty() {
+                line1.push(' ');
+                line1_chars += 1;
+            }
+            line1.push_str(word);
+            line1_chars += word_chars;
         } else {
-            &mut line2
-        };
-        if !target.is_empty() {
-            target.push(' ');
+            if !line2.is_empty() {
+                line2.push(' ');
+            }
+            line2.push_str(word);
         }
-        target.push_str(word);
     }
-    if line2.len() > max_chars {
-        line2.truncate(max_chars.saturating_sub(3));
-        line2.push_str("...");
+    // Split a single overly long whitespace-free token (e.g., CJK titles) across
+    // both lines at a UTF-8 character boundary before applying ellipsis.
+    if line2.is_empty() && line1_chars > max_chars {
+        if let Some((split_byte, _)) = line1.char_indices().nth(max_chars) {
+            line2 = line1.split_off(split_byte);
+        }
     }
+    truncate_chars_ellipsis(&mut line1, max_chars);
+    truncate_chars_ellipsis(&mut line2, max_chars);
     if line2.is_empty() {
         (vec![line1], 2)
     } else {
         (vec![line1, line2], 2)
     }
+}
+
+fn truncate_chars_ellipsis(text: &mut String, max_chars: usize) {
+    if text.chars().count() <= max_chars {
+        return;
+    }
+    let keep = max_chars.saturating_sub(3);
+    if let Some((byte_idx, _)) = text.char_indices().nth(keep) {
+        text.truncate(byte_idx);
+    }
+    text.push_str("...");
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -797,7 +820,7 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
 mod tests {
     use super::{
         LoadingSplashConfig, LoadingSplashOverlay, SPLASH_HEIGHT, SPLASH_WIDTH,
-        is_frame_non_blank_rgba,
+        is_frame_non_blank_rgba, layout_title_lines,
     };
 
     #[test]
@@ -840,5 +863,39 @@ mod tests {
             .filter(|px| px[1] > 180 && px[0] < 60)
             .count();
         assert!(green_icon_px > 1000, "green_icon_px={green_icon_px}");
+    }
+
+    #[test]
+    fn layout_title_lines_handles_multibyte_utf8_without_panicking() {
+        // Exact long ASCII + CJK title that panicked when byte-indexed (92 bytes
+        // on line 2, but only 32 characters so it fits cleanly without ellipsis).
+        let mixed_fit = format!("{}{}", "A ".repeat(36), "あ".repeat(30));
+        let (lines_fit, scale_fit) = layout_title_lines(&mixed_fit, 840);
+        assert_eq!(scale_fit, 2);
+        assert_eq!(lines_fit.len(), 2);
+        for line in &lines_fit {
+            assert!(line.chars().count() <= 70, "line too long: {line:?}");
+        }
+        assert!(!lines_fit[1].ends_with("..."));
+
+        // Overlong ASCII + CJK line 2 (> 70 chars) truncates at a UTF-8 char boundary.
+        let mixed_long = format!("{}{}", "A ".repeat(36), "あ".repeat(80));
+        let (lines_long, scale_long) = layout_title_lines(&mixed_long, 840);
+        assert_eq!(scale_long, 2);
+        assert_eq!(lines_long.len(), 2);
+        for line in &lines_long {
+            assert!(line.chars().count() <= 70, "line too long: {line:?}");
+        }
+        assert_eq!(lines_long[1].chars().count(), 70);
+        assert!(lines_long[1].ends_with("..."));
+
+        // Single whitespace-free CJK title exceeding 2 lines also wraps & truncates safely.
+        let cjk_only = "ゼルダの伝説ティアーズオブザキングダム".repeat(10);
+        let (cjk_lines, cjk_scale) = layout_title_lines(&cjk_only, 840);
+        assert_eq!(cjk_scale, 2);
+        assert_eq!(cjk_lines.len(), 2);
+        assert_eq!(cjk_lines[0].chars().count(), 70);
+        assert_eq!(cjk_lines[1].chars().count(), 70);
+        assert!(cjk_lines[1].ends_with("..."));
     }
 }
