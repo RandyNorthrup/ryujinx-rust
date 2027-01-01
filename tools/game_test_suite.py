@@ -26,10 +26,17 @@ from typing import Any
 from PIL import Image, ImageChops, ImageStat
 
 DEFAULT_ROMS_DIR = Path(r"D:\Emulation\Handheld Emulation\Nintendo Switch Emulation\Roms")
-DEFAULT_EXE = (
-    Path("target/release/ryujinx-rust.exe")
-    if Path("target/release/ryujinx-rust.exe").exists()
-    else Path("target/release/ryujinx.exe")
+DEFAULT_EXE = next(
+    (
+        cand
+        for cand in (
+            Path("target/release/switchemu.exe"),
+            Path("target/release/ryujinx-rust.exe"),
+            Path("target/release/ryujinx.exe"),
+        )
+        if cand.exists()
+    ),
+    Path("target/release/switchemu.exe"),
 )
 DEFAULT_OUT = Path("temp/test_suite")
 

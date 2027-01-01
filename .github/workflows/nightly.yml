@@ -469,6 +469,7 @@ jobs:
       - name: Publish immutable dated Nightly Pre-Release (draft -> upload -> publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TARGET_SHA: ${{ needs.sync-nightly-branch.outputs.sha }}
           SHORT_SHA: ${{ needs.sync-nightly-branch.outputs.short_sha }}
           DATE_TAG: ${{ needs.sync-nightly-branch.outputs.date }}

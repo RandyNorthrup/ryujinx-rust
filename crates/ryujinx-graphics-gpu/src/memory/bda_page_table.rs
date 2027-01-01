@@ -473,6 +473,10 @@ pub struct BdaPageTable {
     /// L0 slots woken by write-watch callbacks on skipped all-hole Linux slabs.
     #[cfg(target_os = "linux")]
     dirty_hole_l0s: Arc<parking_lot::Mutex<Vec<usize>>>,
+    /// Whether any live L2 table currently has skipped all-hole Linux slabs
+    /// that must be materialized before a raw GPU write (`writes_raw == true`).
+    #[cfg(target_os = "linux")]
+    has_skipped_hole_slabs: bool,
     /// Records whether the most recent `sync` bumped `BDA_UNOVERLAID_GEN_BY_MM`.
     #[cfg(test)]
     last_sync_bumped_unoverlaid_gen: bool,
@@ -542,6 +546,8 @@ impl BdaPageTable {
             last_hole_slab_dirty_gen: 0,
             #[cfg(target_os = "linux")]
             dirty_hole_l0s: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            #[cfg(target_os = "linux")]
+            has_skipped_hole_slabs: false,
             #[cfg(test)]
             last_sync_bumped_unoverlaid_gen: false,
         }
@@ -673,14 +679,18 @@ impl BdaPageTable {
         let promote_for_write = writes_raw && self.has_unoverlaid_buffers;
         let prune_slabs = self.is_slab_prune_due(cur_frame, promote_for_write);
         #[cfg(target_os = "linux")]
-        let (cur_hole_dirty_gen, hole_slabs_dirty) = {
+        let (cur_hole_dirty_gen, hole_slabs_dirty, promote_holes_for_write) = {
             let g = self
                 .hole_slab_dirty_gen
                 .load(std::sync::atomic::Ordering::Acquire);
-            (g, g != self.last_hole_slab_dirty_gen)
+            (
+                g,
+                g != self.last_hole_slab_dirty_gen,
+                writes_raw && self.has_skipped_hole_slabs,
+            )
         };
         #[cfg(not(target_os = "linux"))]
-        let hole_slabs_dirty = false;
+        let (hole_slabs_dirty, promote_holes_for_write) = (false, false);
         #[cfg(test)]
         {
             self.last_sync_bumped_unoverlaid_gen = false;
@@ -693,6 +703,7 @@ impl BdaPageTable {
             || self.overlay_queue.has_pending()
             || promote_for_write
             || hole_slabs_dirty
+            || promote_holes_for_write
         {
             let t0 = std::time::Instant::now();
             #[cfg(target_os = "linux")]
@@ -703,6 +714,8 @@ impl BdaPageTable {
             let mut cold_candidate_slabs: HashSet<usize> = HashSet::new();
             #[cfg(target_os = "linux")]
             let mut cold_skipped_slabs: HashSet<usize> = HashSet::new();
+            #[cfg(target_os = "linux")]
+            let mut any_new_skipped_holes = false;
             // Before looking at any buffer: those that diverge from now on may have been
             // left out already, and are up to the next sync.
             let diverged = self.overlay_queue.take();
@@ -722,15 +735,29 @@ impl BdaPageTable {
                 }
             }
             #[cfg(target_os = "linux")]
-            if hole_slabs_dirty {
-                self.last_hole_slab_dirty_gen = cur_hole_dirty_gen;
-                let mut woken = self.dirty_hole_l0s.lock();
-                for l0 in woken.drain(..) {
-                    if self.l2_tables.contains_key(&l0) && !dirty_l0.contains(&l0) {
-                        dirty_l0.push(l0);
+            {
+                let mut hole_dirty_added = false;
+                if hole_slabs_dirty {
+                    self.last_hole_slab_dirty_gen = cur_hole_dirty_gen;
+                    let mut woken = self.dirty_hole_l0s.lock();
+                    for l0 in woken.drain(..) {
+                        if self.l2_tables.contains_key(&l0) && !dirty_l0.contains(&l0) {
+                            dirty_l0.push(l0);
+                            hole_dirty_added = true;
+                        }
                     }
                 }
-                dirty_l0.sort_unstable();
+                if promote_holes_for_write {
+                    for (&l0, table) in &self.l2_tables {
+                        if !table.hole_watch_handles.is_empty() && !dirty_l0.contains(&l0) {
+                            dirty_l0.push(l0);
+                            hole_dirty_added = true;
+                        }
+                    }
+                }
+                if hole_dirty_added {
+                    dirty_l0.sort_unstable();
+                }
             }
 
             // Probe zero-copy `VK_EXT_external_memory_host` once on the first
@@ -757,13 +784,15 @@ impl BdaPageTable {
                                     if let Some(dram_pa) = phys.translate_to_backing_pa(cva) {
                                         let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
                                         #[cfg(target_os = "linux")]
-                                        if should_skip_linux_all_hole_slab(
-                                            phys,
-                                            backing_size,
-                                            slab_idx,
-                                            kind_raw,
-                                            avail_mem_bytes,
-                                        ) {
+                                        if !writes_raw
+                                            && should_skip_linux_all_hole_slab(
+                                                phys,
+                                                backing_size,
+                                                slab_idx,
+                                                kind_raw,
+                                                avail_mem_bytes,
+                                            )
+                                        {
                                             probe_skipped_all_hole = true;
                                             let rem_in_slab = (HOST_SLAB_BYTES as u64)
                                                 - (dram_pa % (HOST_SLAB_BYTES as u64));
@@ -1151,13 +1180,14 @@ impl BdaPageTable {
                                     CachedSlabState::Imported(bda)
                                 } else {
                                     #[cfg(target_os = "linux")]
-                                    let skip_hole = should_skip_linux_all_hole_slab(
-                                        phys,
-                                        backing_size,
-                                        slab_idx,
-                                        kind_raw,
-                                        avail_mem_bytes,
-                                    );
+                                    let skip_hole = !writes_raw
+                                        && should_skip_linux_all_hole_slab(
+                                            phys,
+                                            backing_size,
+                                            slab_idx,
+                                            kind_raw,
+                                            avail_mem_bytes,
+                                        );
                                     #[cfg(not(target_os = "linux"))]
                                     let skip_hole = false;
                                     #[cfg(target_os = "linux")]
@@ -1241,6 +1271,7 @@ impl BdaPageTable {
                 }
                 #[cfg(target_os = "linux")]
                 if !skipped_hole_ranges.is_empty() {
+                    any_new_skipped_holes = true;
                     arm_hole_write_watches(
                         phys,
                         l0,
@@ -1552,10 +1583,24 @@ impl BdaPageTable {
                 self.overlay_refs.release_unused();
             }
             self.has_unoverlaid_buffers = !self.unoverlaid_l0s.is_empty();
+            #[cfg(target_os = "linux")]
+            {
+                self.has_skipped_hole_slabs = self
+                    .l2_tables
+                    .values()
+                    .any(|table| !table.hole_watch_handles.is_empty());
+            }
             if needs_hidden_rescan {
                 self.has_hidden_slabs = self.l2_tables.values().any(|table| table.hides_slabs);
             }
-            if any_new_unoverlaid && self.has_unoverlaid_buffers {
+            #[cfg(target_os = "linux")]
+            let skipped_holes_need_write_promote =
+                any_new_skipped_holes && self.has_skipped_hole_slabs;
+            #[cfg(not(target_os = "linux"))]
+            let skipped_holes_need_write_promote = false;
+            if (any_new_unoverlaid && self.has_unoverlaid_buffers)
+                || skipped_holes_need_write_promote
+            {
                 BDA_UNOVERLAID_GEN_BY_MM[bda_unoverlaid_bucket(memory_manager.id())]
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 #[cfg(test)]
@@ -1797,6 +1842,7 @@ impl BdaPageTable {
         #[cfg(target_os = "linux")]
         {
             self.dirty_hole_l0s.lock().clear();
+            self.has_skipped_hole_slabs = false;
             self.last_hole_slab_dirty_gen = self
                 .hole_slab_dirty_gen
                 .load(std::sync::atomic::Ordering::Acquire);
@@ -5111,6 +5157,50 @@ pub(crate) mod tests {
         assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
         assert_eq!(address_at(&table, 2 * PAGE_SIZE), 0);
         assert_eq!(table.auto_backed_bytes, 0);
+
+        table.dispose(&renderer);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_writes_raw_materializes_previously_skipped_hole_slabs() {
+        let generic_kind = PteKind::Z16MS162C; // raw 0x06 == AMPERE_GENERIC_KIND
+        assert_eq!(generic_kind as u8, AMPERE_GENERIC_KIND);
+
+        let slab_0 = SparseWatchDram::slab_for_page(0);
+        let slab_1 = SparseWatchDram::slab_for_page(1);
+        let dram = SparseWatchDram::new(&[slab_1]);
+
+        let (buf_renderer, phys, ctx) = make_test_deps(0x40_0000);
+        let mut cache = BufferCache::new(buf_renderer, phys, ctx);
+        let mm = MemoryManager::new(Box::new(Arc::clone(&dram)));
+        mm.map(PA, VA, 2 * PAGE_SIZE, generic_kind);
+
+        let renderer = HostPtrKeyedRenderer::new();
+        let mut table = BdaPageTable::new();
+
+        // Read-only sync skips untouched all-hole slab_0 and bumps unoverlaid gen.
+        assert_ne!(
+            table.sync(&renderer, &mut cache, &mm, 0, 0, false, Vec::new),
+            0
+        );
+        assert!(table.has_skipped_hole_slabs);
+        assert!(table.last_sync_bumped_unoverlaid_gen);
+        assert_eq!(address_at(&table, 0), 0);
+        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+
+        // Subsequent `writes_raw = true` sync (with NO remap or CPU write!) must
+        // materialize slab_0 so GPU global stores are not silently dropped.
+        assert_ne!(
+            table.sync(&renderer, &mut cache, &mm, 0, 0, true, Vec::new),
+            0
+        );
+        assert!(!table.has_skipped_hole_slabs);
+        assert!(table.host_slabs.contains_key(&slab_0));
+        assert_eq!(address_at(&table, 0), table.host_slabs[&slab_0].1);
+        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        let l0 = (VA >> 26) as usize;
+        assert!(table.l2_tables[&l0].hole_watch_handles.is_empty());
 
         table.dispose(&renderer);
     }

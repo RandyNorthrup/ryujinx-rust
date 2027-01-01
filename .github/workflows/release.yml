@@ -358,6 +358,7 @@ jobs:
       - name: Publish immutable GitHub Release (draft -> upload -> publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail

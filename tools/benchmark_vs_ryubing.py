@@ -42,10 +42,17 @@ from PIL import Image, ImageGrab
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from game_test_suite import DEFAULT_ROMS_DIR, GameBundle, discover_library, slugify  # noqa: E402
 
-RUST_EXE = (
-    Path("target/release/ryujinx-rust.exe")
-    if Path("target/release/ryujinx-rust.exe").exists()
-    else Path("target/release/ryujinx.exe")
+RUST_EXE = next(
+    (
+        cand
+        for cand in (
+            Path("target/release/switchemu.exe"),
+            Path("target/release/ryujinx-rust.exe"),
+            Path("target/release/ryujinx.exe"),
+        )
+        if cand.exists()
+    ),
+    Path("target/release/switchemu.exe"),
 )
 RYUBING_EXE = Path("temp/ryubing_canary_1.4.8_win/Ryujinx.exe")
 LAYER_DIR = Path("tools/vk_bench_layer")
