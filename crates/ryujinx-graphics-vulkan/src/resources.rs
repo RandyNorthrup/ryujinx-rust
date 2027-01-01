@@ -27,6 +27,7 @@ use ryujinx_graphics_gal::{
 use crate::device::{VulkanDevice, VulkanError};
 use crate::effects::{AreaScalingEffect, FsrScalingEffect, FxaaEffect, SmaaEffect, SmaaQuality};
 use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
+use crate::loading_splash::{LoadingSplashConfig, LoadingSplashOverlay};
 use crate::queries::AsyncCounterSpan;
 use crate::swapchain::{VulkanSwapchain, compute_present_regions};
 use crate::texture::ImageLayoutCell;
@@ -641,6 +642,7 @@ struct ImageArrayInner {
     buffer_slots: Arc<[ArrayBufferRange]>,
     slots: Arc<BTreeMap<usize, ImageArraySlot>>,
     live_images: Arc<HashMap<vk::Image, u32>>,
+    changes: SlotChangeLog,
 }
 
 struct TextureArrayInner {
@@ -653,8 +655,8 @@ struct TextureArrayInner {
     changes: SlotChangeLog,
 }
 
-/// Slot changes kept per texture array. Older ones make room for newer ones.
-const CHANGE_LOG_CAPACITY: usize = 4096;
+/// Slot changes kept per texture/image array. Older ones make room for newer ones.
+const CHANGE_LOG_CAPACITY: usize = 65_536;
 
 /// Pin changes kept process-wide. Older ones make room for newer ones.
 const PIN_CHANGE_LOG_CAPACITY: usize = 256;
@@ -851,6 +853,42 @@ fn image_ref_inc(live: &mut HashMap<vk::Image, u32>, img: vk::Image) {
     }
 }
 
+/// Version of the contents in a snapshot of a [`VulkanImageArray`], with
+/// access to the changes made since older versions.
+#[derive(Clone)]
+pub(crate) struct ImageArrayRevision {
+    array_id: u64,
+    mutation_seq: u64,
+    slots: Arc<Mutex<ImageArrayInner>>,
+}
+
+impl ImageArrayRevision {
+    /// Unique identity of the array.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn array_id(&self) -> u64 {
+        self.array_id
+    }
+
+    /// Number of slot changes the snapshot contains.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn mutation_seq(&self) -> u64 {
+        self.mutation_seq
+    }
+
+    /// See [`VulkanImageArray::changed_slots_since`]. May also name slots that
+    /// changed after the snapshot was taken.
+    #[must_use]
+    pub(crate) fn changed_slots_since(&self, since_seq: u64) -> Option<Vec<usize>> {
+        self.slots
+            .lock()
+            .expect("image array lock")
+            .changes
+            .changed_slots_since(since_seq)
+    }
+}
+
 /// Bindable array of storage images or storage texel buffers (`IImageArray`).
 ///
 /// Backed by a sparse `BTreeMap` of populated slots so huge bindless pools
@@ -858,8 +896,9 @@ fn image_ref_inc(live: &mut HashMap<vk::Image, u32>, img: vk::Image) {
 /// megabytes on single-slot updates. Non-buffer images live in this array are
 /// refcount-pinned to `GENERAL` layout until overwritten, cleared, or dropped.
 pub struct VulkanImageArray {
+    array_id: u64,
     is_buffer: bool,
-    slots: Mutex<ImageArrayInner>,
+    slots: Arc<Mutex<ImageArrayInner>>,
     newly_pinned: Arc<NewlyPinnedImageQueue>,
 }
 
@@ -875,17 +914,52 @@ impl VulkanImageArray {
     pub fn new(size: i32, is_buffer: bool) -> Self {
         let len = usize::try_from(size).unwrap_or(0);
         Self {
+            array_id: NEXT_TEXTURE_ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             is_buffer,
-            slots: Mutex::new(ImageArrayInner {
+            slots: Arc::new(Mutex::new(ImageArrayInner {
                 fingerprint: ArrayFingerprint::default(),
                 len,
                 buffer_slots_map: BTreeMap::new(),
                 buffer_slots: Vec::new().into(),
                 slots: Arc::new(BTreeMap::new()),
                 live_images: Arc::new(HashMap::new()),
-            }),
+                changes: SlotChangeLog::default(),
+            })),
             newly_pinned: Arc::new(NewlyPinnedImageQueue::default()),
         }
+    }
+
+    /// Identity and version of the contents as `(array_id, mutation_seq)`. The
+    /// identity is never reused; the version advances on every real slot change.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn version(&self) -> (u64, u64) {
+        let mutation_seq = self
+            .slots
+            .lock()
+            .expect("image array lock")
+            .changes
+            .mutation_seq;
+        (self.array_id, mutation_seq)
+    }
+
+    /// Indices of the slots that changed after version `since_seq`, in ascending
+    /// order, or `None` if the log no longer reaches back that far and every slot
+    /// has to be brought up to date.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn changed_slots_since(&self, since_seq: u64) -> Option<Vec<usize>> {
+        self.slots
+            .lock()
+            .expect("image array lock")
+            .changes
+            .changed_slots_since(since_seq)
     }
 
     /// Whether this array stores texel buffer views rather than 2D/3D image views.
@@ -936,10 +1010,8 @@ impl VulkanImageArray {
         Arc::clone(&self.newly_pinned)
     }
 
-    /// O(1) shared snapshot `(fingerprint_lo, fingerprint_hi, buffer_slots, slots,
-    /// live_images)` including compact live buffer ranges and refcounted live
-    /// `vk::Image` handles for exact render-target feedback-loop detection
-    /// (`general_subpass_mask`).
+    /// [`Self::snapshot_with_revision`] without the revision.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn snapshot_arc_with_images(
         &self,
@@ -950,6 +1022,26 @@ impl VulkanImageArray {
         Arc<BTreeMap<usize, ImageArraySlot>>,
         Arc<HashMap<vk::Image, u32>>,
     ) {
+        let (lo, hi, buffer_slots, slots, live_images, _) = self.snapshot_with_revision();
+        (lo, hi, buffer_slots, slots, live_images)
+    }
+
+    /// O(1) shared snapshot `(fingerprint_lo, fingerprint_hi, buffer_slots, slots,
+    /// live_images, revision)` including compact live buffer ranges, refcounted
+    /// live `vk::Image` handles for exact render-target feedback-loop detection
+    /// (`general_subpass_mask`), and the version of the contents for incremental
+    /// bindless descriptor updates.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn snapshot_with_revision(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        Arc<[ArrayBufferRange]>,
+        Arc<BTreeMap<usize, ImageArraySlot>>,
+        Arc<HashMap<vk::Image, u32>>,
+        ImageArrayRevision,
+    ) {
         let guard = self.slots.lock().expect("image array lock");
         (
             guard.fingerprint.0,
@@ -957,6 +1049,11 @@ impl VulkanImageArray {
             Arc::clone(&guard.buffer_slots),
             Arc::clone(&guard.slots),
             Arc::clone(&guard.live_images),
+            ImageArrayRevision {
+                array_id: self.array_id,
+                mutation_seq: guard.changes.mutation_seq,
+                slots: Arc::clone(&self.slots),
+            },
         )
     }
 
@@ -981,7 +1078,7 @@ impl Drop for VulkanImageArray {
     fn drop(&mut self) {
         let state = self
             .slots
-            .get_mut()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut pin_changes = Vec::new();
         for slot in state.slots.values() {
@@ -992,6 +1089,7 @@ impl Drop for VulkanImageArray {
                 }
             }
         }
+        drop(state);
         record_pin_changes(&pin_changes);
         self.newly_pinned.clear();
     }
@@ -1080,12 +1178,14 @@ impl ImageArray for VulkanImageArray {
         let buffer_slots_map = &mut state.buffer_slots_map;
         let slots = Arc::make_mut(&mut state.slots);
         let live_imgs = Arc::make_mut(&mut state.live_images);
+        let change_log = &mut state.changes;
         for (offset, slot) in updates.iter().enumerate() {
             let idx = start + offset;
             if slot.image_view == vk::ImageView::null()
                 && slot.buffer_view == vk::BufferView::null()
             {
                 if let Some(prev) = slots.remove(&idx) {
+                    change_log.record(idx);
                     fingerprint.toggle(idx, prev.fingerprint_words());
                     buffer_slots_changed |= buffer_slots_map.remove(&idx).is_some();
                     image_ref_dec(live_imgs, prev.image);
@@ -1125,6 +1225,7 @@ impl ImageArray for VulkanImageArray {
                 }
                 fingerprint.toggle(idx, slot.fingerprint_words());
                 let prev = slots.insert(idx, slot.clone());
+                let slot_changed = prev.as_ref() != Some(slot);
                 let prev_img = if let Some(prev) = prev {
                     fingerprint.toggle(idx, prev.fingerprint_words());
                     if let Some(ref prev_layout) = prev.layout {
@@ -1137,6 +1238,9 @@ impl ImageArray for VulkanImageArray {
                 } else {
                     vk::Image::null()
                 };
+                if slot_changed {
+                    change_log.record(idx);
+                }
                 if prev_img != slot.image {
                     image_ref_dec(live_imgs, prev_img);
                     image_ref_inc(live_imgs, slot.image);
@@ -1920,6 +2024,11 @@ pub struct VulkanWindow {
     state: Mutex<WindowState>,
     /// In-window performance HUD overlay state (`F3` toggle).
     hud: parking_lot::Mutex<HudOverlay>,
+    /// Fast lock-free flag indicating whether the boot loading splash is active.
+    /// Latches to `false` forever after the first non-blank game frame (~0.3 ns check).
+    loading_active: AtomicBool,
+    /// Boot loading splash overlay state (windowed mode only).
+    loading_splash: parking_lot::Mutex<Option<LoadingSplashOverlay>>,
     /// Count of frames actually presented through the swapchain (diagnostics +
     /// test observability).
     presented_frames: AtomicU64,
@@ -1945,6 +2054,8 @@ impl VulkanWindow {
             device,
             state: Mutex::new(WindowState::new()),
             hud: parking_lot::Mutex::new(HudOverlay::new()),
+            loading_active: AtomicBool::new(false),
+            loading_splash: parking_lot::Mutex::new(None),
             presented_frames: AtomicU64::new(0),
             headless_inflight: parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(
                 4,
@@ -1980,6 +2091,102 @@ impl VulkanWindow {
     #[must_use]
     pub fn pipeline_stats(&self) -> (u64, u64, u64) {
         self.device.pipeline_stats()
+    }
+
+    /// Enables the in-window boot loading splash screen with game artwork and
+    /// title metadata (windowed mode only; never called in headless runs).
+    pub fn configure_loading_splash(&self, config: LoadingSplashConfig) {
+        *self.loading_splash.lock() = Some(LoadingSplashOverlay::new(config));
+        self.loading_active.store(true, Ordering::Release);
+    }
+
+    /// Returns whether the boot loading splash screen is still active.
+    #[must_use]
+    pub fn loading_splash_active(&self) -> bool {
+        self.loading_active.load(Ordering::Acquire)
+    }
+
+    /// Dismisses the boot loading splash screen and releases its temporary GPU
+    /// resources.
+    pub fn dismiss_loading_splash(&self) {
+        if !self.loading_active.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        *self.loading_splash.lock() = None;
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(ref mut sc) = st.swapchain {
+                sc.release_splash_resources();
+            }
+        }
+    }
+
+    /// Renders and presents one animated frame of the boot loading splash if
+    /// active and due (~30 Hz). Non-blocking on the window state lock so the OS
+    /// UI event loop never stalls while the GPU thread presents.
+    pub fn present_loading_splash_if_active(&self) -> bool {
+        if !self.loading_active.load(Ordering::Acquire) {
+            return false;
+        }
+        let rgba = {
+            let mut guard = self.loading_splash.lock();
+            let Some(ref mut splash) = *guard else {
+                self.loading_active.store(false, Ordering::Release);
+                return false;
+            };
+            if !splash.should_present_now() {
+                return false;
+            }
+            let (compiled, compiling, gpl_links) = self.device.pipeline_stats();
+            let presented = self.presented_frames.load(Ordering::Relaxed);
+            let ram_mib = ryujinx_common::system_interop::process_resident_memory_mib();
+            let (vram_used, vram_budget) = self.device.vram_usage_mib();
+            let bytes = splash
+                .render_rgba(
+                    compiled,
+                    compiling,
+                    gpl_links,
+                    presented,
+                    ram_mib,
+                    vram_used,
+                    vram_budget,
+                )
+                .to_vec();
+            splash.note_splash_presented();
+            drop(guard);
+            bytes
+        };
+
+        let Ok(mut st) = self.state.try_lock() else {
+            return false;
+        };
+        if st.swapchain.is_none() {
+            return false;
+        }
+        let (target_w, target_h) = st.requested_size.unwrap_or((1280, 720));
+        if st
+            .ensure_swapchain(&self.device, target_w, target_h)
+            .is_err()
+        {
+            return false;
+        }
+        let vsync_mode = st.vsync_mode;
+        let color_space_passthrough = st.color_space_passthrough;
+        let Some(ref mut sc) = st.swapchain else {
+            return false;
+        };
+        let res = sc.present_rgba_splash(&rgba);
+        if let Err(VulkanError::Vk(
+            vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR,
+        )) = res
+        {
+            if sc
+                .recreate(target_w, target_h, vsync_mode, color_space_passthrough)
+                .is_ok()
+            {
+                let _ = sc.present_rgba_splash(&rgba);
+            }
+        }
+        true
     }
 
     /// Attach a native OS window surface (from `winit` / `raw-window-handle`)
@@ -2252,6 +2459,99 @@ impl VulkanWindow {
             width: post_aa.width().max(1),
             height: post_aa.height().max(1),
         };
+
+        // While the windowed boot loading splash is active, probe the guest's
+        // presented texture at ~5 Hz and keep showing the animated splash until
+        // real non-blank visuals (logo, UI, or 3D scene) replace the initial
+        // solid-white / solid-black boot frames. Zero cost once dismissed!
+        if self.loading_active.load(Ordering::Acquire) {
+            let presented_so_far = self.presented_frames.load(Ordering::Relaxed);
+            let (should_probe, force_dismiss) = {
+                let guard = self.loading_splash.lock();
+                guard.as_ref().map_or((false, true), |s| {
+                    (
+                        s.should_probe_guest_frame(),
+                        s.should_force_dismiss(presented_so_far),
+                    )
+                })
+            };
+            let mut dismiss = force_dismiss;
+            if !dismiss && should_probe {
+                match sc.probe_texture_is_non_blank(
+                    post_aa.image(),
+                    post_aa.layout_cell(),
+                    post_aa.upload_target_layout(),
+                    src_extent,
+                ) {
+                    Ok(true) => {
+                        dismiss = true;
+                    }
+                    Ok(false) => {
+                        if let Some(ref mut s) = *self.loading_splash.lock() {
+                            s.note_probe_attempt(false);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(?err, "loading splash blank-frame probe failed");
+                        if let Some(ref mut s) = *self.loading_splash.lock() {
+                            s.note_probe_attempt(true);
+                            if s.should_force_dismiss(presented_so_far) {
+                                dismiss = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if dismiss {
+                self.loading_active.store(false, Ordering::Release);
+                *self.loading_splash.lock() = None;
+                sc.release_splash_resources();
+            } else {
+                let splash_rgba = {
+                    let mut guard = self.loading_splash.lock();
+                    guard.as_mut().and_then(|splash| {
+                        splash.note_blank_guest_frame();
+                        if !splash.should_present_now() {
+                            return None;
+                        }
+                        let (compiled, compiling, gpl_links) = self.device.pipeline_stats();
+                        let ram_mib = ryujinx_common::system_interop::process_resident_memory_mib();
+                        let (vram_used, vram_budget) = self.device.vram_usage_mib();
+                        let bytes = splash
+                            .render_rgba(
+                                compiled,
+                                compiling,
+                                gpl_links,
+                                presented_so_far.saturating_add(1),
+                                ram_mib,
+                                vram_used,
+                                vram_budget,
+                            )
+                            .to_vec();
+                        splash.note_splash_presented();
+                        Some(bytes)
+                    })
+                };
+                if let Some(ref bytes) = splash_rgba {
+                    let res = sc.present_rgba_splash(bytes);
+                    if let Err(VulkanError::Vk(
+                        vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR,
+                    )) = res
+                    {
+                        if sc
+                            .recreate(target_w, target_h, vsync_mode, color_space_passthrough)
+                            .is_ok()
+                        {
+                            let _ = sc.present_rgba_splash(bytes);
+                        }
+                    }
+                }
+                drop(st);
+                self.presented_frames.fetch_add(1, Ordering::AcqRel);
+                return Ok(true);
+            }
+        }
 
         // Run optional compute scaling filter (Area or FSR 1.0) into a swapchain-sized texture.
         let regions = compute_present_regions(src_extent, dst_extent, crop);
@@ -3512,6 +3812,49 @@ mod tests {
 
         drop(buf_tex);
         registry.delete(&device, handle);
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn image_array_change_log_records_mutations_and_returns_changed_slots() {
+        assert_eq!(CHANGE_LOG_CAPACITY, 65_536);
+
+        let arr = VulkanImageArray::new(16, false);
+        let (arr_id, seq0) = arr.version();
+        assert_ne!(arr_id, 0);
+        assert_eq!(seq0, 0);
+        assert_eq!(arr.changed_slots_since(0), Some(Vec::new()));
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping GPU image array mutation assertions: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let img_a = VulkanTexture::new(Arc::clone(&device), 4, 4).expect("img_a");
+        let img_b = VulkanTexture::new(Arc::clone(&device), 4, 4).expect("img_b");
+
+        arr.set_images(3, &[&img_a]);
+        arr.set_images(11, &[&img_b]);
+        let (_, _, _, _, _, rev1) = arr.snapshot_with_revision();
+        assert_eq!(rev1.array_id(), arr_id);
+        assert_eq!(rev1.mutation_seq(), 2);
+        assert_eq!(rev1.changed_slots_since(0), Some(vec![3, 11]));
+
+        // Re-writing an identical slot must NOT advance the revision sequence.
+        arr.set_images(3, &[&img_a]);
+        assert_eq!(arr.version(), (arr_id, 2));
+
+        // Mutating slot 3 again records ONLY slot 3 since `rev1.mutation_seq()`.
+        arr.set_images(3, &[&img_b]);
+        let (_, _, _, _, _, rev2) = arr.snapshot_with_revision();
+        assert_eq!(rev2.mutation_seq(), 3);
+        assert_eq!(rev2.changed_slots_since(rev1.mutation_seq()), Some(vec![3]));
+        assert_eq!(rev2.changed_slots_since(0), Some(vec![3, 11]));
+        assert_eq!(
+            rev2.changed_slots_since(rev2.mutation_seq()),
+            Some(Vec::new())
+        );
+
         device.flush_and_wait().expect("drain");
     }
 }

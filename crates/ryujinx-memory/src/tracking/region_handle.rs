@@ -1728,6 +1728,17 @@ impl RegionHandle {
         dirty_or_volatile
     }
 
+    /// Side-effect-free check for whether this handle is dirty or volatile.
+    ///
+    /// Unlike [`Self::dirty_or_volatile`], this does not mark volatility as
+    /// checked or advance `check_count` / `clean_frame`, making it safe for
+    /// lock-free fast-path clean probes.
+    #[inline]
+    #[must_use]
+    pub fn is_dirty_or_volatile_raw(&self) -> bool {
+        self.is_volatile() || self.dirty()
+    }
+
     /// Whether this handle has been promoted to volatile mode.
     #[inline]
     #[must_use]
@@ -1868,6 +1879,22 @@ impl RegionHandle {
         flush_batched_reprotects(tracking, &mut pending);
         drop(lock);
         demoted
+    }
+
+    /// Like [`Self::demote_volatile`], but records the protection updates in
+    /// `batch` so demotions across multiple handles coalesce into a single
+    /// `tracking_lock` acquisition and OS protection pass.
+    ///
+    /// Writes to the demoted handle are not trapped until `batch` is flushed
+    /// or dropped; callers MUST flush `batch` before comparing the content
+    /// again.
+    #[must_use = "writes racing with the demotion are only found by checking the content again"]
+    pub fn demote_volatile_deferred<'a>(&'a self, batch: &mut ReprotectBatch<'a>) -> bool {
+        if !self.is_volatile() {
+            return false;
+        }
+        let pending = batch.pending_updates(self.tracking());
+        self.clear_volatile_and_reprotect(pending)
     }
 
     /// Have this handle become volatile again as soon as its next write is found to
@@ -3129,6 +3156,108 @@ mod tests {
             vec![
                 (0x1000, 0x3000, MemoryPermission::NONE, false),
                 (0x1000, 0x3000, MemoryPermission::NONE, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn is_dirty_or_volatile_raw_does_not_bump_check_count() {
+        let tracking = make_tracking();
+        let handle = tracking.begin_tracking(0x1000, 0x1000, 1, RegionFlags::NONE);
+        handle.reprotect(false);
+
+        // Frame 0: clean probe via `is_dirty_or_volatile_raw` must not bump
+        // `check_count` or mark `volatility_checked`.
+        assert_eq!(handle.state.check_count.load(Ordering::Relaxed), 0);
+        assert!(!handle.state.volatility_checked.load(Ordering::Relaxed));
+        for _ in 0..8 {
+            assert!(!handle.is_dirty_or_volatile_raw());
+        }
+        assert_eq!(handle.state.check_count.load(Ordering::Relaxed), 0);
+        assert!(!handle.state.volatility_checked.load(Ordering::Relaxed));
+
+        // Frame > 0: clean probe still leaves `check_count` and `clean_frame` untouched.
+        tracking.set_frame_number(5);
+        assert!(!handle.is_dirty_or_volatile_raw());
+        assert_eq!(handle.state.check_count.load(Ordering::Relaxed), 0);
+        assert!(!handle.state.volatility_checked.load(Ordering::Relaxed));
+
+        // Dirty handle reports `true` without side effects.
+        handle.force_dirty();
+        assert!(handle.is_dirty_or_volatile_raw());
+        assert_eq!(handle.state.check_count.load(Ordering::Relaxed), 0);
+        assert!(!handle.state.volatility_checked.load(Ordering::Relaxed));
+
+        // Contrast: `dirty_or_volatile()` DOES advance `check_count` and `volatility_checked`.
+        handle.reprotect(false);
+        assert!(!handle.dirty_or_volatile());
+        assert_eq!(handle.state.check_count.load(Ordering::Relaxed), 1);
+        assert!(handle.state.volatility_checked.load(Ordering::Relaxed));
+
+        // Volatile handle reports `true` without side effects.
+        tracking.set_frame_number(0);
+        make_volatile(&tracking, &handle);
+        let after_volatile = handle.state.check_count.load(Ordering::Relaxed);
+        assert!(handle.is_dirty_or_volatile_raw());
+        assert_eq!(
+            handle.state.check_count.load(Ordering::Relaxed),
+            after_volatile
+        );
+    }
+
+    #[test]
+    fn demote_volatile_deferred_coalesces_adjacent_single_page_handles() {
+        type ReprotectCall = (u64, u64, MemoryPermission, bool);
+
+        struct RecordingMemory {
+            calls: Arc<Mutex<Vec<ReprotectCall>>>,
+        }
+
+        impl TrackableMemory for RecordingMemory {
+            fn is_range_mapped(&self, _va: u64, _size: u64) -> bool {
+                true
+            }
+            fn tracking_reprotect(&self, va: u64, size: u64, perm: MemoryPermission, guest: bool) {
+                self.calls.lock().push((va, size, perm, guest));
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let tracking = MemoryTracking::new(
+            Box::new(RecordingMemory {
+                calls: Arc::clone(&calls),
+            }),
+            4096,
+            false,
+        );
+        let h1 = tracking.begin_tracking(0x1000, 0x1000, 1, RegionFlags::NONE);
+        let h2 = tracking.begin_tracking(0x2000, 0x1000, 2, RegionFlags::NONE);
+        h1.reprotect(false);
+        h2.reprotect(false);
+        for _ in 0..VOLATILE_THRESHOLD {
+            assert!(tracking.virtual_memory_event(0x1000, 4, true, false, None, true));
+            h1.reprotect_with_check(false, true);
+            assert!(tracking.virtual_memory_event(0x2000, 4, true, false, None, true));
+            h2.reprotect_with_check(false, true);
+        }
+        assert!(h1.is_volatile() && h2.is_volatile());
+        calls.lock().clear();
+
+        {
+            let mut batch = ReprotectBatch::new();
+            assert!(h1.demote_volatile_deferred(&mut batch));
+            assert!(h2.demote_volatile_deferred(&mut batch));
+            // Second deferred demote on an already-demoted handle returns `false`.
+            assert!(!h1.demote_volatile_deferred(&mut batch));
+            assert!(calls.lock().is_empty());
+        }
+
+        assert!(!h1.is_volatile() && !h2.is_volatile());
+        assert_eq!(
+            *calls.lock(),
+            vec![
+                (0x1000, 0x2000, MemoryPermission::READ, false),
+                (0x1000, 0x2000, MemoryPermission::READ, true),
             ]
         );
     }

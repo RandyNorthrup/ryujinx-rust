@@ -154,7 +154,7 @@ impl SetSys {
             version,
             settings,
             color_set_id: 0,
-            device_nickname: "Ryujinx".to_owned(),
+            device_nickname: "SwitchEmu".to_owned(),
         }
     }
 

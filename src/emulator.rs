@@ -570,6 +570,12 @@ pub struct PreparedSession {
     pub title_id: u64,
     /// Human-readable title name.
     pub title_name: String,
+    /// Display version string from NACP (may be empty).
+    pub display_version: String,
+    /// `true` for Nintendo Switch 2 titles.
+    pub is_switch2: bool,
+    /// Embedded NACP JPEG cover icon extracted from the ROM (if present).
+    pub icon_jpeg: Option<Vec<u8>>,
     /// Active graphics backend label (`"Vulkan"`, `"OpenGL"`, `"Null"`).
     pub backend_name: String,
     /// Initial docked vs handheld console mode.
@@ -795,7 +801,20 @@ impl PreparedSession {
         } else {
             config.custom_rtc_offset_secs
         };
-        let display_version = app.control.as_ref().map_or("", |n| n.display_version());
+        let display_version = app
+            .control
+            .as_ref()
+            .map_or_else(String::new, |n| n.display_version().to_owned());
+        let icon_jpeg = rom_backing.first().and_then(|mapped| {
+            let bytes: &[u8] = (**mapped).as_ref();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut icon_keys = keys.clone();
+                scan_package_metadata(&opts.rom_path, bytes, &mut icon_keys)
+                    .and_then(|m| m.icon_jpeg)
+            }))
+            .ok()
+            .flatten()
+        });
         tracing::info!(
             title_id = format_args!("{title_id:016x}"),
             program_index,
@@ -1245,6 +1264,9 @@ impl PreparedSession {
         Ok(Self {
             title_id,
             title_name,
+            display_version,
+            is_switch2,
+            icon_jpeg,
             backend_name,
             docked: config.docked_mode,
             res_scale,

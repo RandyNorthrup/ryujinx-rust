@@ -389,9 +389,9 @@ static NEXT_PHYSICAL_MEMORY_ID: AtomicU64 = AtomicU64::new(1);
 /// (power of two; 64 entries cover 256 KiB of active report/semaphore pages).
 const REPORT_PAGE_CACHE_SIZE: usize = 64;
 
-/// Cached verified untracked report page mapping `(pm_id, pa_page)` at
-/// `(tracked_gen, remap_gen)` directly to its unprotected linear host DRAM
-/// page pointer (`host_page_ptr`).
+/// Cached report page mapping `(pm_id, pa_page)` at `(tracked_gen, remap_gen)`
+/// directly to its unprotected linear host DRAM page pointer (`host_page_ptr`),
+/// tagging whether the page is host-tracked (`is_tracked`).
 #[derive(Clone, Copy)]
 struct ReportPageCacheEntry {
     pm_id: u64,
@@ -399,6 +399,7 @@ struct ReportPageCacheEntry {
     tracked_gen: u64,
     remap_gen: u64,
     host_page_ptr: usize,
+    is_tracked: bool,
 }
 
 impl ReportPageCacheEntry {
@@ -408,6 +409,7 @@ impl ReportPageCacheEntry {
         tracked_gen: 0,
         remap_gen: 0,
         host_page_ptr: 0,
+        is_tracked: false,
     };
 
     #[inline]
@@ -420,8 +422,8 @@ impl ReportPageCacheEntry {
     }
 }
 
-/// Thread-local cache of verified untracked report/semaphore page host DRAM
-/// pointers (1-entry MRU front + 64-entry direct-mapped table).
+/// Thread-local cache of verified report/semaphore page host DRAM pointers
+/// (1-entry MRU front + 64-entry direct-mapped table).
 struct ReportPageCache {
     mru: Cell<ReportPageCacheEntry>,
     entries: [Cell<ReportPageCacheEntry>; REPORT_PAGE_CACHE_SIZE],
@@ -442,17 +444,23 @@ impl ReportPageCache {
     }
 
     #[inline]
-    fn lookup(&self, pm_id: u64, pa_page: u64, tracked_gen: u64, remap_gen: u64) -> usize {
+    fn lookup(
+        &self,
+        pm_id: u64,
+        pa_page: u64,
+        tracked_gen: u64,
+        remap_gen: u64,
+    ) -> Option<(usize, bool)> {
         let mru = self.mru.get();
         if mru.matches(pm_id, pa_page, tracked_gen, remap_gen) {
-            return mru.host_page_ptr;
+            return Some((mru.host_page_ptr, mru.is_tracked));
         }
         let entry = self.entries[Self::slot_index(pa_page)].get();
         if entry.matches(pm_id, pa_page, tracked_gen, remap_gen) {
             self.mru.set(entry);
-            return entry.host_page_ptr;
+            return Some((entry.host_page_ptr, entry.is_tracked));
         }
-        0
+        None
     }
 
     #[inline]
@@ -1053,12 +1061,16 @@ impl PhysicalMemory {
         };
         if single_page && remap_gen != 0 {
             let pa_page = pa & !PAGE_MASK;
-            let cached_ptr = REPORT_PAGE_CACHE
+            let cached = REPORT_PAGE_CACHE
                 .with(|cache| cache.lookup(self.id, pa_page, tracked_gen, remap_gen));
-            if cached_ptr != 0 {
+            if let Some((cached_ptr, is_tracked)) = cached {
+                if is_tracked {
+                    self.cpu_memory
+                        .signal_memory_tracking(pa, len as u64, true, true, None);
+                }
                 // SAFETY: `cached_ptr` was validated against `(self.id, pa_page,
-                // tracked_gen, remap_gen)` as a live, committed, untracked 4 KiB
-                // host DRAM backing page owned by `self.cpu_memory`, and
+                // tracked_gen, remap_gen)` as a live, committed 4 KiB host DRAM
+                // backing page owned by `self.cpu_memory`, and
                 // `page_off + len <= 4096`.
                 unsafe { write_report_bytes_direct(cached_ptr + page_off, data) };
                 self.notify_linux_bda_untracked_write(pa, len);
@@ -1070,6 +1082,25 @@ impl PhysicalMemory {
         }
         if self.has_host_tracked_page_fast(pa) {
             self.write_tracked_resource(pa, data);
+            if single_page && remap_gen != 0 {
+                let pa_page = pa & !PAGE_MASK;
+                if let Some(host_page_ptr) = self.resolve_report_page_host_ptr(pa_page) {
+                    if self.cpu_memory.cpu_remap_generation() == remap_gen
+                        && self.host_tracked_gen.load(Ordering::Acquire) == tracked_gen
+                    {
+                        REPORT_PAGE_CACHE.with(|cache| {
+                            cache.insert(ReportPageCacheEntry {
+                                pm_id: self.id,
+                                pa_page,
+                                tracked_gen,
+                                remap_gen,
+                                host_page_ptr,
+                                is_tracked: true,
+                            });
+                        });
+                    }
+                }
+            }
         } else {
             if single_page && remap_gen != 0 {
                 let pa_page = pa & !PAGE_MASK;
@@ -1084,6 +1115,7 @@ impl PhysicalMemory {
                                 tracked_gen,
                                 remap_gen,
                                 host_page_ptr,
+                                is_tracked: false,
                             });
                         });
                         // SAFETY: `host_page_ptr` is a live, committed,
@@ -2088,6 +2120,15 @@ pub(crate) mod tests {
         assert_eq!(pm.get_span(0x150, 4, false), 0x55AA_1234u32.to_le_bytes());
         assert_eq!(has_tracked_calls.load(Ordering::Relaxed), 3);
         assert_eq!(signal_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(write_untracked_calls.load(Ordering::Relaxed), 1);
+
+        // Subsequent writes to the same tracked page hit the cached tracked
+        // direct-host-DRAM fast path: still signal tracking soundly, while
+        // avoiding repeat `has_host_tracked_page` and `write_untracked` calls.
+        pm.write_report_pa(0x160, &payload16);
+        assert_eq!(pm.get_span(0x160, 16, false), payload16);
+        assert_eq!(has_tracked_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(signal_calls.load(Ordering::Relaxed), 2);
         assert_eq!(write_untracked_calls.load(Ordering::Relaxed), 1);
 
         // Cross-page write bypasses the single-page TLS cache and writes via fallback.

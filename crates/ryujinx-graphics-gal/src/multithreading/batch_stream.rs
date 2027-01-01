@@ -43,6 +43,13 @@ const CREATE_SYNC_FLUSH_THRESHOLD: usize = 64;
 const MAX_IN_FLIGHT_BATCHES: u64 = 64;
 /// In-flight batch watermark at which a backpressured producer resumes.
 const BATCH_BACKPRESSURE_RESUME_IN_FLIGHT: u64 = 48;
+/// Tighter uncompleted-batch cap while readbacks or guest sync waits are active
+/// so readback submissions never queue behind 64 render batches and inflate
+/// `wait_sync_created`.
+const MAX_IN_FLIGHT_BATCHES_DURING_READBACK: u64 = 24;
+/// In-flight batch watermark at which a backpressured producer resumes while
+/// readbacks or guest sync waits are active.
+const BATCH_BACKPRESSURE_RESUME_DURING_READBACK: u64 = 16;
 /// Auto-flush threshold in inline upload bytes per batch.
 const BATCH_BYTE_FLUSH_THRESHOLD: usize = 256 * 1024;
 /// Maximum byte-arena capacity retained when recycling a batch (prevents one-off
@@ -53,6 +60,12 @@ const MAX_RECYCLED_BYTE_CAP: usize = 4 * 1024 * 1024;
 /// Maximum number of frames queued ahead of the render thread before `present`
 /// applies backpressure.
 const MAX_QUEUED_PRESENTS: u64 = 2;
+/// Tighter frame-in-flight cap while readbacks or sync waits are active, so a
+/// readback submission never queues behind a full prior frame on the FIFO queue.
+const MAX_QUEUED_PRESENTS_DURING_READBACK: u64 = 1;
+/// Number of subsequent presents after readback or sync-wait activity during
+/// which [`MAX_QUEUED_PRESENTS_DURING_READBACK`] stays engaged.
+const READBACK_PRESENT_BACKPRESSURE_WINDOW: u64 = 4;
 /// Number of recycled command batches held in the lock-free slab pool.
 const RECYCLE_POOL_CAPACITY: usize = 32;
 /// Uninterrupted pushes after which a thread becomes the producer of a stream.
@@ -94,8 +107,8 @@ pub const NO_COUNTER_NOTIFY: u32 = u32::MAX;
 
 /// Shared async counter slot populated on the render thread when
 /// `report_counter` executes, allowing `report_counter` to return immediately
-/// without a synchronous round-trip.
-pub type AsyncCounterSlot<R> = Arc<OnceLock<Arc<<R as BackendRenderer>::CounterEvent>>>;
+/// without a synchronous round-trip or an inner `Arc<CounterEvent>` allocation.
+pub type AsyncCounterSlot<R> = Arc<OnceLock<<R as BackendRenderer>::CounterEvent>>;
 
 /// Binding, texture, and sampler of one bind in [`RenderCmd::SetTexturesAndSamplers`].
 type TextureBind<R> = (
@@ -706,6 +719,7 @@ fn with_sparse_refs<T>(items: &[(i32, Arc<T>)], f: impl FnOnce(&[(i32, &T)])) {
 /// `CommandBatch::execute`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CoalesceUploadKind {
+    Default,
     UboInline,
     Engine,
 }
@@ -719,6 +733,14 @@ impl CoalesceUploadKind {
     ) -> Option<(i32, ArenaSlice)> {
         match (self, cmd) {
             (
+                Self::Default,
+                Some(&RenderCmd::SetBufferData {
+                    buffer,
+                    offset,
+                    bytes,
+                }),
+            )
+            | (
                 Self::UboInline,
                 Some(&RenderCmd::SetBufferDataUboInline {
                     buffer,
@@ -747,6 +769,7 @@ impl CoalesceUploadKind {
         data: &[u8],
     ) {
         match self {
+            Self::Default => r.set_buffer_data(buffer, offset, data),
             Self::UboInline => r.set_buffer_data_ubo_inline(buffer, offset, data),
             Self::Engine => r.set_buffer_data_engine(buffer, offset, data),
         }
@@ -806,8 +829,8 @@ fn coalesce_overlapping_upload<R: BackendRenderer + 'static>(
     kind.dispatch(r, buffer, dst_off, &scratch[..cur_len]);
 }
 
-/// Coalesce consecutive same-buffer `SetBufferDataUboInline` or
-/// `SetBufferDataEngine` commands with zero copies when contiguous in both the
+/// Coalesce consecutive same-buffer `SetBufferData`, `SetBufferDataUboInline`,
+/// or `SetBufferDataEngine` commands with zero copies when contiguous in both the
 /// destination buffer and byte arena (or when a later write completely
 /// supersedes the earlier one), falling back to bounded stack merging for
 /// touching/overlapping ranges.
@@ -1331,6 +1354,17 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 continue;
             }
             match cmd {
+                RenderCmd::SetBufferData {
+                    buffer,
+                    offset,
+                    bytes,
+                } => coalesce_and_dispatch_upload(
+                    &self.bytes,
+                    &mut iter,
+                    r,
+                    CoalesceUploadKind::Default,
+                    (buffer, offset, bytes),
+                ),
                 RenderCmd::SetBufferDataUboInline {
                     buffer,
                     offset,
@@ -1880,7 +1914,7 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 shared
                     .host_predicates
                     .note(ev.supports_host_conditional_rendering());
-                let _ = slot.set(Arc::new(ev));
+                let _ = slot.set(ev);
                 if immediate {
                     if let Some(&(tag, target_idx)) = self.counter_notifies.get(notify_idx as usize)
                     {
@@ -2032,7 +2066,7 @@ impl<R: BackendRenderer + 'static> RenderBatch<R> for CommandBatch<R> {
         impl<R: BackendRenderer + 'static> Drop for RunGuard<'_, R> {
             fn drop(&mut self) {
                 IN_RENDER_BATCH.with(|flag| flag.set(self.prev_in_batch));
-                self.shared.batch_bp.on_complete();
+                self.shared.batch_bp.on_complete(&self.shared.present_sig);
             }
         }
         let Some(shared) = self.shared.take() else {
@@ -2052,7 +2086,7 @@ impl<R: BackendRenderer + 'static> RenderBatch<R> for CommandBatch<R> {
 impl<R: BackendRenderer + 'static> Drop for CommandBatch<R> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
-            shared.batch_bp.on_complete();
+            shared.batch_bp.on_complete(&shared.present_sig);
         }
     }
 }
@@ -2250,10 +2284,12 @@ impl SyncSignal {
 }
 
 /// Tracks presented frames completed on the render thread for bounded
-/// producer backpressure (`<= MAX_QUEUED_PRESENTS` frames ahead).
+/// producer backpressure (`<= MAX_QUEUED_PRESENTS` frames ahead, tightening to
+/// `MAX_QUEUED_PRESENTS_DURING_READBACK` while readbacks or sync waits are active).
 struct PresentSignal {
     queued: AtomicU64,
     done_fast: AtomicU64,
+    readback_active_until_present: AtomicU64,
     closed: AtomicBool,
     cv: (Mutex<u64>, Condvar),
 }
@@ -2263,6 +2299,7 @@ impl PresentSignal {
         Self {
             queued: AtomicU64::new(0),
             done_fast: AtomicU64::new(0),
+            readback_active_until_present: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             cv: (Mutex::new(0), Condvar::new()),
         }
@@ -2271,6 +2308,37 @@ impl PresentSignal {
     #[inline]
     fn next_seq(&self) -> u64 {
         self.queued.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    }
+
+    /// Record readback snapshot or guest sync-wait activity so subsequent
+    /// presents tighten backpressure to 1 queued frame through `present_seq + 4`.
+    #[inline]
+    fn note_readback_activity(&self) {
+        let target = self
+            .queued
+            .load(Ordering::Relaxed)
+            .saturating_add(READBACK_PRESENT_BACKPRESSURE_WINDOW);
+        if self.readback_active_until_present.load(Ordering::Relaxed) < target {
+            self.readback_active_until_present
+                .fetch_max(target, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether readback or guest sync-wait activity has occurred within the
+    /// active present backpressure window (`queued < readback_active_until_present`).
+    #[inline]
+    fn is_readback_active(&self) -> bool {
+        let until = self.readback_active_until_present.load(Ordering::Relaxed);
+        until > 0 && self.queued.load(Ordering::Relaxed) < until
+    }
+
+    #[inline]
+    fn max_queued_for(&self, seq: u64) -> u64 {
+        if seq <= self.readback_active_until_present.load(Ordering::Relaxed) {
+            MAX_QUEUED_PRESENTS_DURING_READBACK
+        } else {
+            MAX_QUEUED_PRESENTS
+        }
     }
 
     #[inline]
@@ -2285,7 +2353,8 @@ impl PresentSignal {
     }
 
     fn wait_backpressure(&self, seq: u64) {
-        let min_done = seq.saturating_sub(MAX_QUEUED_PRESENTS);
+        let max_queued = self.max_queued_for(seq);
+        let min_done = seq.saturating_sub(max_queued);
         if min_done == 0 || self.done_fast.load(Ordering::Acquire) >= min_done {
             return;
         }
@@ -2335,6 +2404,26 @@ impl BatchBackpressure {
         shipped.saturating_sub(completed)
     }
 
+    /// Active in-flight batch cap, tightening during readback/sync-wait windows.
+    #[inline]
+    const fn max_in_flight(readback_active: bool) -> u64 {
+        if readback_active {
+            MAX_IN_FLIGHT_BATCHES_DURING_READBACK
+        } else {
+            MAX_IN_FLIGHT_BATCHES
+        }
+    }
+
+    /// Active resume watermark, tightening during readback/sync-wait windows.
+    #[inline]
+    const fn resume_watermark(readback_active: bool) -> u64 {
+        if readback_active {
+            BATCH_BACKPRESSURE_RESUME_DURING_READBACK
+        } else {
+            BATCH_BACKPRESSURE_RESUME_IN_FLIGHT
+        }
+    }
+
     /// Current uncompleted batches in flight.
     #[inline]
     fn in_flight(&self) -> u64 {
@@ -2344,26 +2433,27 @@ impl BatchBackpressure {
     }
 
     /// Record completion (or unexecuted drop) of one shipped batch and wake any
-    /// paused producer once in-flight batches drop to the resume watermark.
+    /// paused producer once in-flight batches drop to the active resume watermark.
     #[inline]
-    fn on_complete(&self) {
+    fn on_complete(&self, present_sig: &PresentSignal) {
         let completed = self
             .completed
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
         if self.waiters.load(Ordering::SeqCst) > 0 {
             let shipped = self.shipped.load(Ordering::SeqCst);
-            if shipped.saturating_sub(completed) <= BATCH_BACKPRESSURE_RESUME_IN_FLIGHT {
+            let resume = Self::resume_watermark(present_sig.is_readback_active());
+            if shipped.saturating_sub(completed) <= resume {
                 drop(self.cv.0.lock());
                 self.cv.1.notify_all();
             }
         }
     }
 
-    /// Pause until in-flight batches drain to `<= BATCH_BACKPRESSURE_RESUME_IN_FLIGHT`
-    /// or the stream closes. Never blocks on the render thread itself.
+    /// Pause until in-flight batches drain to `<= resume_watermark(...)` or the
+    /// stream closes. Never blocks on the render thread itself.
     #[cold]
-    fn wait_below_resume<R: 'static>(&self, thread: &RenderThread<R>) {
+    fn wait_below_resume<R: 'static>(&self, thread: &RenderThread<R>, present_sig: &PresentSignal) {
         struct WaiterGuard<'a>(&'a AtomicU32);
         impl Drop for WaiterGuard<'_> {
             fn drop(&mut self) {
@@ -2373,7 +2463,7 @@ impl BatchBackpressure {
         if IN_RENDER_BATCH.with(Cell::get) || std::thread::current().name() == Some("gal-render") {
             return;
         }
-        if self.in_flight() <= BATCH_BACKPRESSURE_RESUME_IN_FLIGHT
+        if self.in_flight() <= Self::resume_watermark(present_sig.is_readback_active())
             || self.closed.load(Ordering::Acquire)
             || thread.is_closed()
         {
@@ -2382,7 +2472,7 @@ impl BatchBackpressure {
         self.waiters.fetch_add(1, Ordering::SeqCst);
         let _guard = WaiterGuard(&self.waiters);
         let mut guard = self.cv.0.lock();
-        while self.in_flight() > BATCH_BACKPRESSURE_RESUME_IN_FLIGHT
+        while self.in_flight() > Self::resume_watermark(present_sig.is_readback_active())
             && !self.closed.load(Ordering::Acquire)
             && !thread.is_closed()
         {
@@ -3250,9 +3340,13 @@ struct BatchState<R: BackendRenderer + 'static> {
     last_program: Option<Arc<R::Program>>,
     /// Producer-side shadow for deduplicating unchanged pipeline state and bindings.
     shadow: Box<ProducerShadow>,
-    /// Set when `ship_current` crosses [`MAX_IN_FLIGHT_BATCHES`] so `with_current`
-    /// applies backpressure *after* releasing [`ProducerLock`].
+    /// Set when `ship_current` crosses the active in-flight batch cap so
+    /// `with_current` applies backpressure *after* releasing [`ProducerLock`].
     pending_backpressure: bool,
+    /// Set when `ship_current` ships a batch carrying a readback snapshot so a
+    /// following non-strict `CreateSync` that landed in a fresh batch after a
+    /// 256-cmd auto-flush boundary split still ships immediately.
+    last_shipped_had_readback: bool,
 }
 
 /// Batched command stream shared by [`super::ThreadedRenderer`],
@@ -3274,6 +3368,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
                 last_program: None,
                 shadow: Box::new(ProducerShadow::new()),
                 pending_backpressure: false,
+                last_shipped_had_readback: false,
             }),
             shared: Arc::new(StreamShared {
                 recycle: ArrayQueue::new(RECYCLE_POOL_CAPACITY),
@@ -3311,7 +3406,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
     pub(crate) fn supports_host_predicate(&self, slot: &AsyncCounterSlot<R>) -> bool {
         slot.get().map_or_else(
             || self.shared.host_predicates.get(),
-            |counter| counter.supports_host_conditional_rendering(),
+            CounterEvent::supports_host_conditional_rendering,
         )
     }
 
@@ -3326,7 +3421,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         batch.shared = Some(Arc::clone(&self.shared));
         let in_flight = self.shared.batch_bp.on_ship();
         self.thread.run_batch(batch);
-        in_flight >= MAX_IN_FLIGHT_BATCHES
+        in_flight >= BatchBackpressure::max_in_flight(self.shared.present_sig.is_readback_active())
     }
 
     /// Ship what is in the active batch, if anything. Has to happen before leaving
@@ -3335,7 +3430,11 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         if current.batch.is_empty() {
             return;
         }
+        let had_readback = current.batch.has_readback_snapshot();
         let batch = std::mem::replace(&mut current.batch, self.take_recycled());
+        if had_readback {
+            current.last_shipped_had_readback = true;
+        }
         if self.ship_batch(batch) {
             current.pending_backpressure = true;
         }
@@ -3344,7 +3443,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
 
     /// Run `f` against the active [`BatchState`] under [`ProducerLock`], then
     /// apply bounded in-flight batch backpressure *outside* the lock if a shipped
-    /// batch crossed [`MAX_IN_FLIGHT_BATCHES`].
+    /// batch crossed the active in-flight cap.
     #[inline]
     fn with_current<U>(&self, f: impl FnOnce(&mut BatchState<R>) -> U) -> U {
         let mut wait_bp = false;
@@ -3357,7 +3456,9 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
             res
         });
         if wait_bp {
-            self.shared.batch_bp.wait_below_resume(&self.thread);
+            self.shared
+                .batch_bp
+                .wait_below_resume(&self.thread, &self.shared.present_sig);
         }
         out
     }
@@ -3369,6 +3470,9 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
             return;
         }
         let is_snapshot = matches!(cmd, RenderCmd::SnapshotBufferForReadback { .. });
+        if is_snapshot {
+            self.shared.present_sig.note_readback_activity();
+        }
         let deleted_buf = match &cmd {
             RenderCmd::DeleteBuffer(h) => Some(*h),
             _ => None,
@@ -4358,11 +4462,13 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
             self.shared.sync_sig.note_queued(id);
             if strict
                 || cur.batch.has_readback_snapshot()
+                || cur.last_shipped_had_readback
                 || cur.batch.cmds.len() >= CREATE_SYNC_FLUSH_THRESHOLD
                 || cur.batch.should_flush()
                 || self.shared.sync_sig.has_active_waiters()
             {
                 self.ship_current(cur);
+                cur.last_shipped_had_readback = false;
             }
         });
     }
@@ -4371,6 +4477,7 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
     /// the render thread) and wait until `CreateSync(id)` has executed on the
     /// render thread (without blocking the render thread on the GPU wait).
     pub(crate) fn wait_sync_created(&self, id: u64) {
+        self.shared.present_sig.note_readback_activity();
         if self.shared.sync_sig.is_created(id) {
             return;
         }
@@ -4752,6 +4859,8 @@ mod tests {
             pub exclusive: bool,
             /// Whether to log when it is dropped, and on which thread.
             pub log_drop: bool,
+            /// Whether to log `set_buffer_data` uploads.
+            pub log_set_buffer_data: bool,
         }
 
         impl Drop for DummyBackend {
@@ -4775,6 +4884,7 @@ mod tests {
                     id,
                     exclusive: false,
                     log_drop: false,
+                    log_set_buffer_data: false,
                 }
             }
 
@@ -5068,7 +5178,11 @@ mod tests {
             fn get_buffer_data(&self, _: BufferHandle, _: i32, _: i32) -> Vec<u8> {
                 Vec::new()
             }
-            fn set_buffer_data(&self, _: BufferHandle, _: i32, _: &[u8]) {}
+            fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+                if self.log_set_buffer_data {
+                    self.log("set_buffer_data", &[&buffer.as_raw(), &offset, &data]);
+                }
+            }
             fn get_capabilities(&self) -> Capabilities {
                 Capabilities::default()
             }
@@ -5823,5 +5937,295 @@ mod tests {
         batch.clear();
         assert_eq!(batch.owned_buf_bytes, 0);
         assert!(!batch.should_flush());
+    }
+
+    #[test]
+    fn present_backpressure_tightens_during_readback_and_relaxes_after_window() {
+        const {
+            assert!(MAX_QUEUED_PRESENTS == 2);
+            assert!(MAX_QUEUED_PRESENTS_DURING_READBACK == 1);
+            assert!(READBACK_PRESENT_BACKPRESSURE_WINDOW == 4);
+        }
+        let sig = Arc::new(PresentSignal::new());
+
+        // Normal workload (no readback activity): 2 queued presents return immediately.
+        let s1 = sig.next_seq();
+        let s2 = sig.next_seq();
+        assert_eq!((s1, s2), (1, 2));
+        assert_eq!(sig.max_queued_for(s1), 2);
+        assert_eq!(sig.max_queued_for(s2), 2);
+        sig.wait_backpressure(s1);
+        sig.wait_backpressure(s2);
+        sig.notify_done(s2);
+
+        // Readback activity at present_seq == 2 sets window through present_seq == 6.
+        sig.note_readback_activity();
+        assert_eq!(
+            sig.readback_active_until_present.load(Ordering::Relaxed),
+            s2 + READBACK_PRESENT_BACKPRESSURE_WINDOW
+        );
+
+        // Seq 3 (1 queued ahead of done=2) returns immediately.
+        let s3 = sig.next_seq();
+        assert_eq!(s3, 3);
+        assert_eq!(sig.max_queued_for(s3), 1);
+        sig.wait_backpressure(s3);
+
+        // Seq 4 (2 queued ahead of done=2) must block until done >= 3 while active.
+        let s4 = sig.next_seq();
+        assert_eq!(s4, 4);
+        assert_eq!(sig.max_queued_for(s4), 1);
+        let (done_tx, done_rx) = channel();
+        let sig_bg = Arc::clone(&sig);
+        let waiter = std::thread::spawn(move || {
+            sig_bg.wait_backpressure(s4);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+            "active readback window must cap queued presents to 1"
+        );
+        sig.notify_done(s3);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter woke once in-flight presents dropped to 1");
+        waiter.join().expect("waiter joined cleanly");
+
+        // Advance through seq 5 and seq 6 (last present inside the active window).
+        let s5 = sig.next_seq();
+        let s6 = sig.next_seq();
+        assert_eq!((s5, s6), (5, 6));
+        assert_eq!(sig.max_queued_for(s5), 1);
+        assert_eq!(sig.max_queued_for(s6), 1);
+        sig.notify_done(s5);
+        sig.wait_backpressure(s6);
+
+        // Seq 7 exceeds `readback_active_until_present` (6): relaxes automatically
+        // back to 2 queued presents (returns immediately with done == 5).
+        let s7 = sig.next_seq();
+        assert_eq!(s7, 7);
+        assert_eq!(sig.max_queued_for(s7), 2);
+        sig.wait_backpressure(s7);
+
+        // Pushing a readback snapshot or entering `wait_sync_created` on `BatchStream`
+        // both engage `readback_active_until_present`.
+        let (stream, _rx) = dummy_stream(false);
+        assert_eq!(
+            stream
+                .shared
+                .present_sig
+                .readback_active_until_present
+                .load(Ordering::Relaxed),
+            0
+        );
+        stream.push(RenderCmd::SnapshotBufferForReadback {
+            handle: BufferHandle::from_raw(9),
+            offset: 0,
+            size: 64,
+            sync_id: 1,
+            on_retire: Box::new(|_| {}),
+        });
+        assert_eq!(
+            stream
+                .shared
+                .present_sig
+                .readback_active_until_present
+                .load(Ordering::Relaxed),
+            READBACK_PRESENT_BACKPRESSURE_WINDOW
+        );
+        let _ = stream.shared.present_sig.next_seq();
+        stream.shared.sync_sig.notify_created(5);
+        stream.wait_sync_created(5);
+        assert_eq!(
+            stream
+                .shared
+                .present_sig
+                .readback_active_until_present
+                .load(Ordering::Relaxed),
+            1 + READBACK_PRESENT_BACKPRESSURE_WINDOW
+        );
+        stream.shutdown();
+    }
+
+    #[test]
+    fn non_strict_create_sync_ships_after_readback_snapshot_256_cmd_boundary_split() {
+        let (stream, rx) = dummy_stream(false);
+
+        // Fill 255 commands so the readback snapshot lands as command #256 and
+        // immediately auto-flushes the active batch before `CreateSync` arrives.
+        for _ in 0..(BATCH_CMD_FLUSH_THRESHOLD - 1) {
+            stream.push_packed(RenderCmd::UpdateCounters);
+        }
+        stream.push(RenderCmd::SnapshotBufferForReadback {
+            handle: BufferHandle::from_raw(11),
+            offset: 0,
+            size: 64,
+            sync_id: 10,
+            on_retire: Box::new(|_| {}),
+        });
+        assert!(
+            stream
+                .current
+                .with(|cur| cur.batch.is_empty() && cur.last_shipped_had_readback),
+            "256-cmd auto-flush of readback snapshot must arm last_shipped_had_readback"
+        );
+
+        // The immediately following non-strict `CreateSync` lands in a fresh batch
+        // yet must ship right away and clear `last_shipped_had_readback`.
+        stream.push_create_sync(10, false);
+        assert!(
+            stream
+                .current
+                .with(|cur| cur.batch.is_empty() && !cur.last_shipped_had_readback),
+            "non-strict create_sync after 256-cmd readback split must ship immediately"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok("snapshot(11, 0, 64, 10)".to_owned())
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok("create_sync(10, false)".to_owned())
+        );
+
+        // A subsequent plain non-strict sync stays buffered again.
+        stream.push_create_sync(11, false);
+        assert!(
+            !stream.current.with(|cur| cur.batch.is_empty()),
+            "plain non-strict create_sync after cleared flag should stay buffered"
+        );
+        stream.shutdown();
+    }
+
+    #[test]
+    fn batch_backpressure_tightens_during_readback_and_relaxes_after_window() {
+        const {
+            assert!(MAX_IN_FLIGHT_BATCHES_DURING_READBACK == 24);
+            assert!(BATCH_BACKPRESSURE_RESUME_DURING_READBACK == 16);
+        }
+
+        let sig = PresentSignal::new();
+        assert!(!sig.is_readback_active());
+        sig.note_readback_activity();
+        assert!(sig.is_readback_active());
+        for _ in 0..(READBACK_PRESENT_BACKPRESSURE_WINDOW - 1) {
+            let _ = sig.next_seq();
+            assert!(sig.is_readback_active());
+        }
+        let _ = sig.next_seq();
+        assert!(
+            !sig.is_readback_active(),
+            "readback-active window must relax after READBACK_PRESENT_BACKPRESSURE_WINDOW presents"
+        );
+
+        let (stream, _) = dummy_stream(false);
+        let (started_tx, started_rx) = crossbeam::channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam::channel::bounded::<()>(1);
+        stream.run(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        stream.flush();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("render thread entered blocker");
+
+        stream.shared.present_sig.note_readback_activity();
+        assert!(stream.shared.present_sig.is_readback_active());
+
+        let producer_stream = Arc::clone(&stream);
+        let batches_done = Arc::new(AtomicU64::new(0));
+        let producer_done = Arc::clone(&batches_done);
+        let total_batches = MAX_IN_FLIGHT_BATCHES_DURING_READBACK + 2;
+        let producer = std::thread::spawn(move || {
+            for _ in 0..total_batches {
+                for _ in 0..BATCH_CMD_FLUSH_THRESHOLD {
+                    producer_stream.push_packed(RenderCmd::UpdateCounters);
+                }
+                producer_done.fetch_add(1, Ordering::Release);
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stream.shared.batch_bp.waiters.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "producer never hit tightened readback batch backpressure limit"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            batches_done.load(Ordering::Acquire) < MAX_IN_FLIGHT_BATCHES_DURING_READBACK,
+            "producer must pause once MAX_IN_FLIGHT_BATCHES_DURING_READBACK are in flight"
+        );
+
+        let _ = release_tx.send(());
+        producer.join().expect("producer resumed and completed");
+        assert_eq!(batches_done.load(Ordering::Acquire), total_batches);
+        stream.invoke(|_| {});
+        assert_eq!(stream.shared.batch_bp.in_flight(), 0);
+        stream.shutdown();
+    }
+
+    #[test]
+    fn coalesces_consecutive_set_buffer_data_uploads_for_same_handle() {
+        let (events, log) = channel();
+        let thread = RenderThread::new_backend(move || {
+            let mut backend = DummyBackend::new(events, 0);
+            backend.log_set_buffer_data = true;
+            backend
+        });
+        let stream = Arc::new(BatchStream::new(Arc::new(thread), true));
+        let buf_a = BufferHandle::from_raw(10);
+        let buf_b = BufferHandle::from_raw(20);
+
+        // 1. Contiguous same-handle `SetBufferData` uploads coalesce into ONE call.
+        stream.with_current(|cur| {
+            let b = &mut cur.batch;
+            let s1 = b.push_bytes(&[1, 2, 3, 4]);
+            b.cmds.push(RenderCmd::SetBufferData {
+                buffer: buf_a,
+                offset: 16,
+                bytes: s1,
+            });
+            let s2 = b.push_bytes(&[5, 6, 7, 8]);
+            b.cmds.push(RenderCmd::SetBufferData {
+                buffer: buf_a,
+                offset: 20,
+                bytes: s2,
+            });
+            // 2. Overlapping same-handle upload merges in exact stream order.
+            let s3 = b.push_bytes(&[99, 100]);
+            b.cmds.push(RenderCmd::SetBufferData {
+                buffer: buf_a,
+                offset: 18,
+                bytes: s3,
+            });
+            // 3. Different handle breaks coalescing cleanly.
+            let s4 = b.push_bytes(&[42, 43]);
+            b.cmds.push(RenderCmd::SetBufferData {
+                buffer: buf_b,
+                offset: 0,
+                bytes: s4,
+            });
+            // 4. Subsequent contiguous upload on `buf_a` stays separate after `buf_b`.
+            let s5 = b.push_bytes(&[7, 8]);
+            b.cmds.push(RenderCmd::SetBufferData {
+                buffer: buf_a,
+                offset: 24,
+                bytes: s5,
+            });
+        });
+
+        let calls = logged(&stream, &log);
+        assert_eq!(
+            calls,
+            [
+                "set_buffer_data(10, 16, [1, 2, 99, 100, 5, 6, 7, 8])".to_owned(),
+                "set_buffer_data(20, 0, [42, 43])".to_owned(),
+                "set_buffer_data(10, 24, [7, 8])".to_owned(),
+            ]
+        );
+        stream.shutdown();
     }
 }

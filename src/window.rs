@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use ryujinx_audio::integration::HardwareDeviceDriver;
 use ryujinx_graphics_gal::{ScreenCaptureImageInfo, Window as GalWindow};
-use ryujinx_graphics_vulkan::VulkanWindow;
+use ryujinx_graphics_vulkan::{LoadingSplashConfig, VulkanWindow};
 use ryujinx_horizon::services::am::{OperationMode, SharedApplet};
 use ryujinx_horizon::services::amiibo::{AmiiboTag, SharedAmiiboBridge};
 use ryujinx_horizon::services::display::{CompositorControl, SharedDisplay};
@@ -45,6 +45,21 @@ fn load_winit_window_icon() -> Option<Icon> {
     let img = image::load_from_memory(BRAND_LOGO_PNG).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+/// Decodes `bytes` (JPEG/PNG) into an RGBA8 `(width, height, pixels)` tuple
+/// resized to `max_dim x max_dim` for crisp boot loading splash artwork.
+fn decode_splash_artwork(bytes: &[u8], target_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = img
+        .resize_exact(
+            target_dim,
+            target_dim,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgba8();
+    let (w, h) = resized.dimensions();
+    Some((w, h, resized.into_raw()))
 }
 
 use crate::config::EmulatorConfig;
@@ -116,6 +131,9 @@ pub fn run_windowed(
 struct WindowRunner {
     title_id: u64,
     title_name: String,
+    display_version: String,
+    is_switch2: bool,
+    icon_jpeg: Option<Vec<u8>>,
     backend_name: String,
     docked: bool,
     res_scale: f32,
@@ -175,6 +193,9 @@ impl WindowRunner {
         Self {
             title_id: session.title_id,
             title_name: session.title_name.clone(),
+            display_version: session.display_version.clone(),
+            is_switch2: session.is_switch2,
+            icon_jpeg: session.icon_jpeg.clone(),
             backend_name: session.backend_name.clone(),
             docked: session.docked,
             res_scale: session.res_scale,
@@ -215,6 +236,23 @@ impl WindowRunner {
             last_frame_count: 0,
             last_fps: 0.0,
             final_report: None,
+        }
+    }
+
+    fn build_loading_splash_config(&self) -> LoadingSplashConfig {
+        let game_icon_rgba = self
+            .icon_jpeg
+            .as_deref()
+            .and_then(|bytes| decode_splash_artwork(bytes, 184));
+        let brand_logo_rgba = decode_splash_artwork(BRAND_LOGO_PNG, 34);
+        LoadingSplashConfig {
+            title_name: self.title_name.clone(),
+            display_version: self.display_version.clone(),
+            title_id: self.title_id,
+            is_switch2: self.is_switch2,
+            backend_label: self.backend_name.to_ascii_uppercase(),
+            game_icon_rgba,
+            brand_logo_rgba,
         }
     }
 
@@ -408,6 +446,9 @@ impl WindowRunner {
             Ok(session) => {
                 self.title_id = session.title_id;
                 self.title_name.clone_from(&session.title_name);
+                self.display_version.clone_from(&session.display_version);
+                self.is_switch2 = session.is_switch2;
+                self.icon_jpeg.clone_from(&session.icon_jpeg);
                 self.backend_name.clone_from(&session.backend_name);
                 self.docked = session.docked;
                 self.res_scale = session.res_scale;
@@ -445,6 +486,9 @@ impl WindowRunner {
                         };
                         if let Err(err) = res {
                             tracing::warn!(error = %err, "failed to re-attach Vulkan surface on restart");
+                        } else {
+                            vw.configure_loading_splash(self.build_loading_splash_config());
+                            vw.present_loading_splash_if_active();
                         }
                     }
                 }
@@ -552,6 +596,25 @@ impl WindowRunner {
 
     fn refresh_title(&self, frames: u64) {
         if let Some(ref win) = self.window {
+            if let Some(ref vw) = self.vulkan_window {
+                if vw.loading_splash_active() {
+                    let (compiled, compiling, _) = vw.pipeline_stats();
+                    let status = if compiling > 0 {
+                        format!(
+                            "Loading (compiling shaders: {compiled} ready, +{compiling} active)..."
+                        )
+                    } else if compiled > 0 {
+                        format!("Loading ({compiled} shaders ready)...")
+                    } else {
+                        "Loading game & caches...".to_owned()
+                    };
+                    win.set_title(&format!(
+                        "SwitchEmu - {} | {status} | {} [F11:Full]",
+                        self.title_name, self.backend_name
+                    ));
+                    return;
+                }
+            }
             let ms = if self.last_fps > 0.1 {
                 1000.0 / self.last_fps
             } else {
@@ -691,6 +754,13 @@ impl ApplicationHandler for WindowRunner {
             .with_title(format!("SwitchEmu - {}", self.title_name))
             .with_inner_size(LogicalSize::new(1280.0, 720.0))
             .with_window_icon(load_winit_window_icon());
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, "SwitchEmu", "SwitchEmu");
+            attrs = WindowAttributesExtX11::with_name(attrs, "SwitchEmu", "SwitchEmu");
+        }
         if self.start_fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -722,6 +792,9 @@ impl ApplicationHandler for WindowRunner {
                 };
                 if let Err(err) = res {
                     tracing::warn!(error = %err, "could not attach native Vulkan surface; staying headless");
+                } else {
+                    vw.configure_loading_splash(self.build_loading_splash_config());
+                    vw.present_loading_splash_if_active();
                 }
             }
         }
@@ -989,6 +1062,9 @@ impl ApplicationHandler for WindowRunner {
         let poll_interval = input_poll_interval(&self.compositor_control);
         if let Some(polled_at) = due_input_poll(self.last_tick, now, poll_interval) {
             self.last_tick = polled_at;
+            if let Some(ref vw) = self.vulkan_window {
+                vw.present_loading_splash_if_active();
+            }
             if self.input_recorder.is_recording() {
                 let mut hid = self.hid_state.lock();
                 hid.tick_input();

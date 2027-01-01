@@ -1402,6 +1402,14 @@ pub trait Program: Send + Sync {
     fn ubo_used_sizes(&self) -> Option<&[u32]> {
         None
     }
+    /// Non-zero per-workgroup byte stride when a compute shader spills
+    /// workgroup shared memory to `SupportBuffer::shared_mem_scratch_addr` via
+    /// `PhysicalStorageBufferAddresses` (for example when guest shared memory
+    /// plus internal `Workgroup` helper variables exceed
+    /// `maxComputeSharedMemorySize`).
+    fn shared_mem_scratch_stride_bytes(&self) -> u64 {
+        0
+    }
     /// Pre-compile the backend compute pipeline (`VkPipeline`) during disk
     /// shader cache loading so first runtime dispatch incurs zero PSO stall.
     /// Default implementation is a no-op for graphics programs and backends

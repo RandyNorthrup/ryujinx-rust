@@ -33,8 +33,12 @@ type AvCodecDecodeFn = unsafe extern "C" fn(
     *mut ffi::AVPacket,
 ) -> c_int;
 
-/// `FFCodec` callback discriminator for simple frame decoders (`cb.decode`).
-const FF_CODEC_CB_TYPE_DECODE: u32 = 1;
+/// `FFCodec` callback discriminator for simple frame decoders (`cb.decode`)
+/// in `libavcodec` 62+ (`FFmpeg` 8.x), where `struct FFCodec` packs
+/// `unsigned caps_internal:29` in bits `0..28` and `enum FFCodecType cb_type:3`
+/// in bits `29..31` with `FF_CODEC_CB_TYPE_DECODE = 0` (`DECODE_SUB = 1`,
+/// `RECEIVE_FRAME = 2`, `ENCODE = 3`, `ENCODE_SUB = 4`).
+const FF_CODEC_CB_TYPE_DECODE_V62: u32 = 0;
 
 /// Prefix of libavcodec's internal `struct FFCodec` in libavcodec 62+ (`FFmpeg` 8.x),
 /// where `init_static_data` has been removed.
@@ -83,9 +87,10 @@ unsafe fn resolve_direct_decode_cb(codec: ptr::NonNull<ffi::AVCodec>) -> Option<
         // SAFETY: In libavcodec 62 (FFmpeg 8.x), every static `AVCodec` returned
         // by `avcodec_find_decoder` is the first field `p` of an `FFCodec`.
         let ff = unsafe { codec.cast::<FFCodecV62>().as_ref() };
-        // `cb_type` sits at bits 24..26 of `caps_internal_and_cb_type`.
-        let cb_type = (ff.caps_internal_and_cb_type >> 24) & 0x7;
-        if cb_type == FF_CODEC_CB_TYPE_DECODE && ff.priv_data_size > 0 {
+        // In libavcodec 62 (`FFmpeg` 8.0 / 8.1), `struct FFCodec` packs
+        // `caps_internal:29` in bits `0..28` and `cb_type:3` in bits `29..31`.
+        let cb_type = ff.caps_internal_and_cb_type >> 29;
+        if cb_type == FF_CODEC_CB_TYPE_DECODE_V62 && ff.priv_data_size > 0 {
             return ff.cb_decode;
         }
         tracing::warn!(
@@ -588,5 +593,24 @@ fn copy_plane(
             break;
         };
         dst_slice.copy_from_slice(src_slice);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h264_resolves_direct_decode_cb_on_supported_libavcodec() {
+        let dec = FfmpegDecoder::new(ffmpeg::codec::Id::H264, "h264")
+            .expect("libavcodec h264 decoder must open");
+        // SAFETY: `avcodec_version` is a pure library version query.
+        let major = unsafe { ffi::avcodec_version() } >> 16;
+        if (60..=62).contains(&major) {
+            assert!(
+                dec.uses_direct_decode(),
+                "H.264 must resolve FFCodec::cb.decode on libavcodec {major}.x"
+            );
+        }
     }
 }

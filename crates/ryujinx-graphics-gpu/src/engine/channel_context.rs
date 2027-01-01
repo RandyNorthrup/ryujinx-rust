@@ -277,6 +277,9 @@ impl<R: Renderer + 'static> BufferContextOps for ContextBufferOps<R> {
     fn frame_number(&self) -> u64 {
         self.0.frame_number()
     }
+    fn set_pending_readback_sync(&self) {
+        self.0.set_pending_readback_sync();
+    }
     fn guest_cpu_write_gen(&self) -> u64 {
         self.0.guest_cpu_write_gen()
     }

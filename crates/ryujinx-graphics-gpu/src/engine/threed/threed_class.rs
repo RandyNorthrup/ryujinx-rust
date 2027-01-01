@@ -21,14 +21,18 @@
 
 use std::sync::Arc;
 
-use ryujinx_graphics_gal::{BufferRange, Capabilities, Pipeline, PrimitiveTopology, Renderer};
+use ryujinx_graphics_gal::{
+    BufferRange, Capabilities, CounterType, Pipeline, PrimitiveTopology, Renderer,
+};
 use ryujinx_memory::range::MultiRange;
 
 use core::mem::offset_of;
 
 use crate::engine::device_state_with_shadow::{DeviceStateWithShadow, SHADOW_TRACKED_START};
 use crate::engine::gpfifo::gpfifo_class::{GPFifoClass, InlineFifoKind};
-use crate::engine::gpfifo::gpfifo_device::{FifoEntryFeed, Sub0AdvanceStep, blocked_acquire_ready};
+use crate::engine::gpfifo::gpfifo_device::{
+    BURST_PB_CLEAN_PAGES, FifoEntryFeed, Sub0AdvanceStep, blocked_acquire_ready,
+};
 use crate::engine::gpfifo::gpfifo_processor::{MultiEntryBurst, PacketBurst, sub0_diag};
 use crate::engine::gpfifo::{CompressedMethod, SecOp};
 use crate::engine::guest_write_journal::GuestWriteJournal;
@@ -36,7 +40,9 @@ use crate::engine::inline_to_memory::inline_to_memory_class::InlineToMemoryClass
 use crate::engine::inline_to_memory::inline_to_memory_class_state::InlineToMemoryClassState;
 use crate::engine::mme::{FifoWord, MacroHleFunctionName, MacroStartResult, RegisterWindow};
 use crate::engine::threed::blender::advanced_blend_manager::AdvancedBlendManager;
-use crate::engine::threed::constant_buffer_updater::{ActiveHotUboPage, ConstantBufferUpdater};
+use crate::engine::threed::constant_buffer_updater::{
+    ActiveHotUboPage, ConstantBufferUpdater, PENDING_DIRTY_SLOTS,
+};
 use crate::engine::threed::draw_manager::{DrawManager, EngineContext};
 use crate::engine::threed::draw_state::DrawState;
 use crate::engine::threed::indirect_draw_type::IndirectDrawType;
@@ -168,9 +174,9 @@ impl<R: Renderer + 'static> PacketFastDeps for StateUpdaterDeps<'_, R> {
 const PB_CLEAN_PAGE_CACHE_SETS: usize = 1024;
 
 /// Number of distinct enclosing unmodified buffers referenced by `PbCleanEntry`
-/// slots on [`ThreeDClass`] (power of two; cleared whenever
-/// `BufferCache::removal_generation()` advances).
-const PB_UNMOD_BUF_SLOTS: usize = 16;
+/// slots on [`ThreeDClass`] (power of two; entries survive unrelated
+/// `BufferCache::removal_generation()` bumps via live `!buf.is_disposed()`).
+const PB_UNMOD_BUF_SLOTS: usize = 64;
 
 /// Sentinel `PbCleanEntry::buf_slot` marking a strictly clean 4 KiB page
 /// (zero overlapping physical buffers and zero overlapping cached textures).
@@ -276,31 +282,29 @@ impl PbCleanEntry {
     };
 }
 
-/// Burst-local 2-page MRU clean-pushbuffer cache for `REG_ADVANCE`
+/// Burst-local 8-page MRU clean-pushbuffer cache for `REG_ADVANCE`
 /// (`Main CB <-> Secondary/Indirect CB` alternation) with hoisted global
-/// generation validation so steady bursts skip per-entry 4M/64M bucket table
-/// lookups.
+/// generation validation AND per-entry 4 MiB buffer / 64 MiB texture bucket
+/// revalidation so unrelated allocations never wipe hot clean pages.
 #[derive(Clone, Copy)]
 struct BurstPbCleanCache {
-    entries: [PbCleanEntry; 2],
-    pages: [(u64, usize); 2],
+    entries: [PbCleanEntry; BURST_PB_CLEAN_PAGES],
+    pages: [(u64, usize); BURST_PB_CLEAN_PAGES],
     remap_gen: u64,
     buf_struct_gen: u64,
-    buf_removal_gen: u64,
     tex_gen: u64,
-    non_strict_mask: u8,
+    non_strict_mask: u16,
     validated: bool,
 }
 
 impl BurstPbCleanCache {
     #[inline]
-    const fn new(pb0: PbCleanEntry, pb1: PbCleanEntry) -> Self {
+    const fn new(entries: [PbCleanEntry; BURST_PB_CLEAN_PAGES]) -> Self {
         Self {
-            entries: [pb0, pb1],
-            pages: [(u64::MAX, 0); 2],
+            entries,
+            pages: [(u64::MAX, 0); BURST_PB_CLEAN_PAGES],
             remap_gen: u64::MAX,
             buf_struct_gen: u64::MAX,
-            buf_removal_gen: u64::MAX,
             tex_gen: u64::MAX,
             non_strict_mask: 0,
             validated: false,
@@ -314,8 +318,14 @@ impl BurstPbCleanCache {
         }
         if self.entries[0].va_page == entry.va_page {
             self.entries[0] = entry;
+        } else if let Some(pos) = self.entries[1..]
+            .iter()
+            .position(|e| e.va_page == entry.va_page)
+        {
+            self.entries[..=pos + 1].rotate_right(1);
+            self.entries[0] = entry;
         } else {
-            self.entries[1] = self.entries[0];
+            self.entries.rotate_right(1);
             self.entries[0] = entry;
         }
         self.validated = false;
@@ -323,12 +333,16 @@ impl BurstPbCleanCache {
 
     #[inline]
     fn promote_hit(&mut self, page_idx: u8) -> bool {
-        if page_idx == 1 {
-            self.entries.swap(0, 1);
-            self.pages.swap(0, 1);
-            let b0 = self.non_strict_mask & 1;
-            let b1 = (self.non_strict_mask >> 1) & 1;
-            self.non_strict_mask = (b0 << 1) | b1;
+        let idx = usize::from(page_idx);
+        if idx > 0 && idx < BURST_PB_CLEAN_PAGES {
+            self.entries[..=idx].rotate_right(1);
+            self.pages[..=idx].rotate_right(1);
+            let moved_bit = (self.non_strict_mask >> idx) & 1;
+            let low_mask = (1u16 << idx) - 1;
+            let high_mask = !((1u16 << (idx + 1)) - 1);
+            self.non_strict_mask = (self.non_strict_mask & high_mask)
+                | ((self.non_strict_mask & low_mask) << 1)
+                | moved_bit;
         }
         self.entries[0].buf_slot == PB_STRICT_CLEAN_SLOT
     }
@@ -409,16 +423,21 @@ pub struct ThreeDClass<R: Renderer + 'static> {
     pb_clean_last: PbCleanEntry,
     /// Second MRU clean pushbuffer page paired with `pb_clean_last`.
     pb_clean_prev: PbCleanEntry,
+    /// Remaining MRU clean pushbuffer pages behind `pb_clean_last`/`pb_clean_prev`.
+    pb_clean_extra: [PbCleanEntry; BURST_PB_CLEAN_PAGES - 2],
     /// 1024-set × 2-way (2048-entry) clean pushbuffer page cache validated
-    /// against `(remap_gen, buf_struct_gen/buf_removal_gen, tex_index_gen)`
-    /// plus live `Buffer::is_modified` checks via `pb_unmod_bufs`.
+    /// against `(remap_gen, buf_struct_gen, tex_index_gen)` plus live
+    /// `!buf.is_disposed() && !buf.is_modified(...)` checks via `pb_unmod_bufs`.
     pb_clean_pages: Box<[[PbCleanEntry; 2]]>,
     /// Up to [`PB_UNMOD_BUF_SLOTS`] enclosing physical buffers (`(start, end, buf)`)
-    /// referenced by `PbCleanEntry::buf_slot`, cleared immediately whenever
-    /// `BufferCache::removal_generation()` advances.
-    pb_unmod_bufs: [Option<(u64, u64, Arc<Buffer>)>; PB_UNMOD_BUF_SLOTS],
-    /// `BufferCache::removal_generation()` that all entries in `pb_unmod_bufs` belong to.
+    /// referenced by `PbCleanEntry::buf_slot`. Entries survive unrelated
+    /// `BufferCache::removal_generation()` bumps; only disposed buffers are pruned.
+    pb_unmod_bufs: Box<[Option<(u64, u64, Arc<Buffer>)>; PB_UNMOD_BUF_SLOTS]>,
+    /// Last `BufferCache::removal_generation()` at which disposed slots in
+    /// `pb_unmod_bufs` were pruned.
     pb_unmod_bufs_gen: u64,
+    /// Number of currently populated slots in `pb_unmod_bufs`.
+    pb_unmod_bufs_live: usize,
     /// Round-robin insertion cursor for `pb_unmod_bufs`.
     pb_unmod_bufs_next: usize,
     /// Shared L1-friendly packed table indexed by method (`0..ENGINE_METHOD_END`):
@@ -427,6 +446,12 @@ pub struct ThreeDClass<R: Renderer + 'static> {
     /// Direct-mapped 256-entry 4 KiB report/semaphore page translation cache
     /// owned by this channel (zero TLS / `RefCell` overhead).
     report_page_cache: semaphore_updater::ReportPageCache,
+    /// Number of draws executed since the last `RESET_COUNTER` for
+    /// `[SamplesPassed, PrimitivesGenerated, TransformFeedbackPrimitivesWritten]`.
+    counter_draws_since_reset: [u64; 3],
+    /// Whether a deferred `ResetCounter` command is pending for each counter
+    /// kind (`[SamplesPassed, PrimitivesGenerated, TransformFeedbackPrimitivesWritten]`).
+    counter_reset_pending: [bool; 3],
 }
 
 // ---------------------------------------------------------------------------
@@ -959,6 +984,20 @@ const fn inline_macro_packet_vas(sec_op: SecOp, base_gpu_va: u64, index: usize) 
     }
 }
 
+/// Scales a 1-in-64 sampled duration `ns` by `64x` normally, clamping
+/// single-sample outliers exceeding 20 ms to `1x` (matching
+/// `draw_diag::scale_sampled_ns`) so cold-init spikes never inject phantom
+/// multi-second bottlenecks into `sub0_diag` totals.
+#[inline]
+const fn scale_sub0_sampled_ns(ns: u64) -> u64 {
+    const OUTLIER_THRESHOLD_NS: u64 = 20_000_000;
+    if ns > OUTLIER_THRESHOLD_NS {
+        ns
+    } else {
+        ns.saturating_mul(64)
+    }
+}
+
 /// Cold diagnostic recorder for 1-in-64 sampled inline HLE macro timing so
 /// `Instant::elapsed` and diagnostic updates stay out of the hot loop I-cache.
 #[cold]
@@ -971,9 +1010,7 @@ fn record_inline_hle_sample(
     rest_args_len: usize,
 ) {
     let sampled_ns = hle_t0.map_or(0, |t| {
-        u64::try_from(t.elapsed().as_nanos())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(64)
+        scale_sub0_sampled_ns(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX))
     });
     sub0_diag::record_inline_hle_fn_weighted(hle_fn, 64, sampled_ns);
     fc.record_inline_hle_diag_weighted(macro_index, 64, rest_args_len);
@@ -1039,14 +1076,77 @@ where
             indirect_page_cache: Box::new([(u64::MAX, crate::memory::PTE_UNMAPPED, u64::MAX); 64]),
             pb_clean_last: PbCleanEntry::EMPTY,
             pb_clean_prev: PbCleanEntry::EMPTY,
+            pb_clean_extra: [PbCleanEntry::EMPTY; BURST_PB_CLEAN_PAGES - 2],
             pb_clean_pages: vec![[PbCleanEntry::EMPTY; 2]; PB_CLEAN_PAGE_CACHE_SETS]
                 .into_boxed_slice(),
-            pb_unmod_bufs: [const { None }; PB_UNMOD_BUF_SLOTS],
+            pb_unmod_bufs: Box::new([const { None }; PB_UNMOD_BUF_SLOTS]),
             pb_unmod_bufs_gen: u64::MAX,
+            pb_unmod_bufs_live: 0,
             pb_unmod_bufs_next: 0,
             plain_group_table,
             report_page_cache: semaphore_updater::ReportPageCache::new(),
+            counter_draws_since_reset: [0; 3],
+            counter_reset_pending: [false; 3],
         }
+    }
+
+    /// Records a deferred `RESET_COUNTER` without immediately pushing a
+    /// `RenderCmd::ResetCounter` into `BatchStream` until the first draw runs.
+    #[inline]
+    fn reset_counter_deferred(&mut self, argument: i32) {
+        let idx = match argument as u32 {
+            1 => 0usize,    // SamplesPassed
+            0x1f => 1usize, // PrimitivesGenerated
+            0x10 => 2usize, // TransformFeedbackPrimitivesWritten
+            _ => return,
+        };
+        self.counter_draws_since_reset[idx] = 0;
+        self.counter_reset_pending[idx] = true;
+    }
+
+    /// Flushes any deferred `ResetCounter` commands right before a draw runs
+    /// and advances `counter_draws_since_reset` so subsequent `REPORT_COUNTER`
+    /// queries use the hardware query path.
+    #[inline]
+    fn note_draw_for_counters(&mut self) {
+        if self.counter_reset_pending[0] {
+            self.counter_reset_pending[0] = false;
+            self.context
+                .renderer()
+                .reset_counter(CounterType::SamplesPassed);
+        }
+        if self.counter_reset_pending[1] {
+            self.counter_reset_pending[1] = false;
+            self.context
+                .renderer()
+                .reset_counter(CounterType::PrimitivesGenerated);
+        }
+        if self.counter_reset_pending[2] {
+            self.counter_reset_pending[2] = false;
+            self.context
+                .renderer()
+                .reset_counter(CounterType::TransformFeedbackPrimitivesWritten);
+        }
+        self.counter_draws_since_reset[0] = self.counter_draws_since_reset[0].saturating_add(1);
+        self.counter_draws_since_reset[1] = self.counter_draws_since_reset[1].saturating_add(1);
+        self.counter_draws_since_reset[2] = self.counter_draws_since_reset[2].saturating_add(1);
+    }
+
+    /// Bitmask of counter kinds that have a pending reset with zero draws
+    /// executed since `RESET_COUNTER` (eligible for O(1) `{0, ticks}` report).
+    #[inline]
+    const fn zero_draw_counter_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.counter_reset_pending[0] && self.counter_draws_since_reset[0] == 0 {
+            mask |= semaphore_updater::ZERO_DRAW_SAMPLES_PASSED;
+        }
+        if self.counter_reset_pending[1] && self.counter_draws_since_reset[1] == 0 {
+            mask |= semaphore_updater::ZERO_DRAW_PRIMITIVES_GENERATED;
+        }
+        if self.counter_reset_pending[2] && self.counter_draws_since_reset[2] == 0 {
+            mask |= semaphore_updater::ZERO_DRAW_TRANSFORM_FEEDBACK;
+        }
+        mask
     }
 
     /// Flushes pending inline UBO updates ahead of a `CLASS_REPORT` operation
@@ -1125,6 +1225,11 @@ where
         if self.pb_clean_prev.va_page == va_page {
             return Some((self.pb_clean_prev, 1));
         }
+        for &extra in &self.pb_clean_extra {
+            if extra.va_page == va_page {
+                return Some((extra, 1));
+            }
+        }
         let pair = &self.pb_clean_pages[Self::pb_clean_page_slot(va_page)];
         if pair[0].va_page == va_page {
             return Some((pair[0], 1));
@@ -1135,18 +1240,33 @@ where
         None
     }
 
+    /// Drops only disposed `Arc<Buffer>` entries from `pb_unmod_bufs` when
+    /// `buf_removal_gen` advances, preserving all live unmodified buffer slots
+    /// in place so unrelated buffer evictions/merges never cause `buf_unmod`
+    /// clean-pushbuffer misses.
     #[inline]
-    fn entry_buf_matches_pb_clean(
-        &self,
-        entry: PbCleanEntry,
-        buffer_cache: &BufferCache,
-        buf_removal_gen: u64,
-    ) -> bool {
+    fn prune_disposed_pb_unmod_bufs(&mut self, buf_removal_gen: u64) {
+        if self.pb_unmod_bufs_gen == buf_removal_gen || self.pb_unmod_bufs_live == 0 {
+            return;
+        }
+        self.pb_unmod_bufs_gen = buf_removal_gen;
+        let mut live = 0usize;
+        for slot in &mut *self.pb_unmod_bufs {
+            if let Some((_, _, buf)) = slot.as_ref() {
+                if buf.is_disposed() {
+                    *slot = None;
+                } else {
+                    live += 1;
+                }
+            }
+        }
+        self.pb_unmod_bufs_live = live;
+    }
+
+    #[inline]
+    fn entry_buf_matches_pb_clean(&self, entry: PbCleanEntry, buffer_cache: &BufferCache) -> bool {
         if entry.buf_slot == PB_STRICT_CLEAN_SLOT {
             return entry.buf_gen == buffer_cache.struct_gen_for_4m_bucket(entry.pa_page);
-        }
-        if entry.buf_gen != buf_removal_gen || self.pb_unmod_bufs_gen != buf_removal_gen {
-            return false;
         }
         let slot = usize::from(entry.buf_slot);
         if slot >= PB_UNMOD_BUF_SLOTS {
@@ -1157,28 +1277,46 @@ where
             .is_some_and(|(bs, be, buf)| {
                 entry.pa_page >= *bs
                     && entry.pa_page.saturating_add(0x1000) <= *be
+                    && !buf.is_disposed()
+                    && buf.fully_contains(entry.pa_page, 0x1000)
                     && !buf.is_modified(entry.pa_page, 0x1000)
             })
     }
 
     #[inline]
     fn register_pb_unmod_buf(&mut self, buf_removal_gen: u64, buf: Arc<Buffer>) -> u8 {
-        if self.pb_unmod_bufs_gen != buf_removal_gen {
-            self.pb_unmod_bufs.fill(None);
-            self.pb_unmod_bufs_gen = buf_removal_gen;
-            self.pb_unmod_bufs_next = 0;
-        }
+        self.prune_disposed_pb_unmod_bufs(buf_removal_gen);
         let bs = buf.address();
         let be = buf.end_address();
-        for (i, slot) in self.pb_unmod_bufs.iter().enumerate() {
-            if slot.as_ref().is_some_and(|(s, e, _)| *s == bs && *e == be) {
-                return i as u8;
+        let mut first_free: Option<usize> = None;
+        for (i, slot) in self.pb_unmod_bufs.iter_mut().enumerate() {
+            if let Some((s, e, existing)) = slot.as_mut() {
+                if existing.is_disposed() {
+                    *slot = None;
+                    self.pb_unmod_bufs_live = self.pb_unmod_bufs_live.saturating_sub(1);
+                    if first_free.is_none() {
+                        first_free = Some(i);
+                    }
+                } else if Arc::ptr_eq(existing, &buf) || (*s == bs && *e == be) {
+                    *s = bs;
+                    *e = be;
+                    return i as u8;
+                }
+            } else if first_free.is_none() {
+                first_free = Some(i);
             }
         }
         const { assert!(PB_UNMOD_BUF_SLOTS.is_power_of_two()) };
-        let idx = self.pb_unmod_bufs_next & (PB_UNMOD_BUF_SLOTS - 1);
-        self.pb_unmod_bufs_next = self.pb_unmod_bufs_next.wrapping_add(1);
+        let idx = if let Some(free_idx) = first_free {
+            self.pb_unmod_bufs_live += 1;
+            free_idx
+        } else {
+            let rr = self.pb_unmod_bufs_next & (PB_UNMOD_BUF_SLOTS - 1);
+            self.pb_unmod_bufs_next = self.pb_unmod_bufs_next.wrapping_add(1);
+            rr
+        };
         self.pb_unmod_bufs[idx] = Some((bs, be, buf));
+        self.pb_unmod_bufs_gen = buf_removal_gen;
         idx as u8
     }
 
@@ -1193,15 +1331,11 @@ where
         buf_removal_gen: u64,
         texture_cache: &TextureCache<R>,
     ) -> Option<PbCleanEntry> {
-        if self.pb_unmod_bufs_gen != buf_removal_gen && self.pb_unmod_bufs_next != 0 {
-            self.pb_unmod_bufs.fill(None);
-            self.pb_unmod_bufs_gen = buf_removal_gen;
-            self.pb_unmod_bufs_next = 0;
-        }
+        self.prune_disposed_pb_unmod_bufs(buf_removal_gen);
         let (entry, src) = self.find_pb_clean_candidate(va_page)?;
         if entry.remap_gen != remap_gen
             || entry.tex_gen != texture_cache.generation_for_64m_bucket(entry.pa_page)
-            || !self.entry_buf_matches_pb_clean(entry, buffer_cache, buf_removal_gen)
+            || !self.entry_buf_matches_pb_clean(entry, buffer_cache)
         {
             return None;
         }
@@ -1233,13 +1367,10 @@ where
         if entry.remap_gen != memory_manager.remap_generation() {
             return false;
         }
-        let buf_removal_gen = buffer_cache.removal_generation();
-        if self.pb_unmod_bufs_gen != buf_removal_gen && self.pb_unmod_bufs_next != 0 {
-            self.pb_unmod_bufs.fill(None);
-            self.pb_unmod_bufs_gen = buf_removal_gen;
-            self.pb_unmod_bufs_next = 0;
+        if self.pb_unmod_bufs_live != 0 {
+            self.prune_disposed_pb_unmod_bufs(buffer_cache.removal_generation());
         }
-        if !self.entry_buf_matches_pb_clean(entry, buffer_cache, buf_removal_gen) {
+        if !self.entry_buf_matches_pb_clean(entry, buffer_cache) {
             return false;
         }
         if src == 1 {
@@ -1254,9 +1385,26 @@ where
 
     #[inline]
     fn set_pb_clean_mru(&mut self, entry: PbCleanEntry) {
-        if self.pb_clean_last.va_page != entry.va_page {
-            self.pb_clean_prev = self.pb_clean_last;
+        if self.pb_clean_last.va_page == entry.va_page {
+            self.pb_clean_last = entry;
+            return;
         }
+        if self.pb_clean_prev.va_page == entry.va_page {
+            self.pb_clean_prev = self.pb_clean_last;
+            self.pb_clean_last = entry;
+            return;
+        }
+        let extra_len = self.pb_clean_extra.len();
+        let pos = self
+            .pb_clean_extra
+            .iter()
+            .position(|e| e.va_page == entry.va_page)
+            .unwrap_or(extra_len - 1);
+        for i in (1..=pos).rev() {
+            self.pb_clean_extra[i] = self.pb_clean_extra[i - 1];
+        }
+        self.pb_clean_extra[0] = self.pb_clean_prev;
+        self.pb_clean_prev = self.pb_clean_last;
         self.pb_clean_last = entry;
     }
 
@@ -1272,60 +1420,190 @@ where
         self.set_pb_clean_mru(entry);
     }
 
-    /// Validates the burst-local 2-page MRU [`BurstPbCleanCache`] for
+    /// Burst-hoisted wrapper around [`Self::validate_pb_pair_for_advance`]: when
+    /// no draw, macro, or cache-mutating operation ran since the last validated
+    /// advance (`!*pb_gens_dirty`) and `active_page_flush_gen` is unchanged,
+    /// checks only `mm.remap_generation()` and inline `pending_dirty`
+    /// disjointness across up to `PENDING_DIRTY_SLOTS` (8) pages.
+    #[inline]
+    fn resolve_pb_pages_for_advance<D: PacketDeps<R>>(
+        &mut self,
+        cache: &mut BurstPbCleanCache,
+        pb_gens_dirty: &mut bool,
+        last_pb_flush_gen: &mut u64,
+        fast_deps: &mut D,
+    ) -> [(u64, usize); BURST_PB_CLEAN_PAGES] {
+        let cur_flush_gen = self.cb_updater.active_page_flush_gen();
+        if !*pb_gens_dirty && cache.validated && *last_pb_flush_gen == cur_flush_gen {
+            let has_pending_dirty = self.cb_updater.has_pending_dirty();
+            let fast_dirty_ok = !has_pending_dirty
+                || (!self.cb_updater.has_staged_data()
+                    && self.cb_updater.pending_dirty_len() <= PENDING_DIRTY_SLOTS);
+            if fast_dirty_ok {
+                let (mm, _, _, _) = fast_deps.get();
+                if mm.remap_generation() == cache.remap_gen {
+                    if !has_pending_dirty {
+                        return cache.pages;
+                    }
+                    let mut out = cache.pages;
+                    for i in 0..BURST_PB_CLEAN_PAGES {
+                        if out[i].1 != 0 {
+                            let e = cache.entries[i];
+                            if !self
+                                .cb_updater
+                                .pending_dirty_disjoint_fast(e.va_page, e.pa_page)
+                            {
+                                out[i] = (u64::MAX, 0);
+                            }
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+        let pages = self.validate_pb_pair_for_advance(cache, fast_deps);
+        *pb_gens_dirty = !cache.validated;
+        *last_pb_flush_gen = self.cb_updater.active_page_flush_gen();
+        pages
+    }
+
+    /// Validates the burst-local 8-page MRU [`BurstPbCleanCache`] for
     /// single-call same-page fast advance.
     ///
-    /// When `cb_updater` has no pending dirty data and the burst-hoisted global
-    /// generations (`mm.remap_generation()`, `bc.structure_generation()`,
-    /// `tex_cache.generation()`) are unchanged since the last validation, skips
-    /// per-entry `pending_may_overlap_page` and 4 MiB / 64 MiB bucket table
-    /// lookups completely (checking only `!buf.is_modified` if a validated
-    /// entry belongs to `pb_unmod_bufs`).
+    /// Stays on the fast path even when `cb_updater` has `1..=PENDING_DIRTY_SLOTS`
+    /// coalesced direct dirty UBO spans (`!has_staged_data() && pending_dirty_len() <= 8`)
+    /// by checking inline VA/PA page disjointness against `pending_dirty[0..len]`,
+    /// and revalidates per-entry 4 MiB buffer / 64 MiB texture buckets when
+    /// unrelated allocations advance global `structure_generation` or `tex_gen`.
     #[inline]
     fn validate_pb_pair_for_advance<D: PacketDeps<R>>(
         &mut self,
         cache: &mut BurstPbCleanCache,
         fast_deps: &mut D,
-    ) -> [(u64, usize); 2] {
-        if cache.entries[0].host_page_ptr == 0 && cache.entries[1].host_page_ptr == 0 {
-            return [(u64::MAX, 0); 2];
+    ) -> [(u64, usize); BURST_PB_CLEAN_PAGES] {
+        if cache.entries.iter().all(|e| e.host_page_ptr == 0) {
+            return [(u64::MAX, 0); BURST_PB_CLEAN_PAGES];
         }
         let has_pending_dirty = self.cb_updater.has_pending_dirty();
-        if !has_pending_dirty && cache.validated {
-            if let Some((mm, bc, tex_gen)) = fast_deps.fast_cache_gens() {
-                if mm.remap_generation() == cache.remap_gen
-                    && bc.structure_generation() == cache.buf_struct_gen
-                    && tex_gen == cache.tex_gen
-                {
-                    if cache.non_strict_mask == 0 {
+        let fast_dirty_ok = !has_pending_dirty
+            || (!self.cb_updater.has_staged_data()
+                && self.cb_updater.pending_dirty_len() <= PENDING_DIRTY_SLOTS);
+        if fast_dirty_ok && cache.validated {
+            let mut revalidate_tex_info: Option<(u64, u64, bool)> = None;
+            if let Some((mm, bc, cur_tex_gen)) = fast_deps.fast_cache_gens() {
+                if mm.remap_generation() == cache.remap_gen {
+                    let cur_buf_struct_gen = bc.structure_generation();
+                    let gens_exact =
+                        cur_buf_struct_gen == cache.buf_struct_gen && cur_tex_gen == cache.tex_gen;
+                    if gens_exact {
+                        let non_strict_ok = if cache.non_strict_mask == 0 {
+                            true
+                        } else {
+                            (0..BURST_PB_CLEAN_PAGES).all(|i| {
+                                (cache.non_strict_mask & (1u16 << i)) == 0
+                                    || self.entry_buf_matches_pb_clean(cache.entries[i], bc)
+                            })
+                        };
+                        if non_strict_ok {
+                            if !has_pending_dirty {
+                                return cache.pages;
+                            }
+                            let mut out = cache.pages;
+                            for i in 0..BURST_PB_CLEAN_PAGES {
+                                if out[i].1 != 0 {
+                                    let e = cache.entries[i];
+                                    if !self
+                                        .cb_updater
+                                        .pending_dirty_disjoint_fast(e.va_page, e.pa_page)
+                                    {
+                                        out[i] = (u64::MAX, 0);
+                                    }
+                                }
+                            }
+                            return out;
+                        }
+                    } else {
+                        // Unrelated buffer/texture allocation bumped global gens:
+                        // first revalidate per-entry 4M buffer buckets and live
+                        // unmodified buffers while holding `(mm, bc)`, then release
+                        // `fast_deps` before checking per-entry 64M texture buckets.
+                        let buf_changed = cur_buf_struct_gen != cache.buf_struct_gen;
+                        let tex_changed = cur_tex_gen != cache.tex_gen;
+                        if self.pb_unmod_bufs_live != 0 {
+                            self.prune_disposed_pb_unmod_bufs(bc.removal_generation());
+                        }
+                        let mut any_buf_ok = false;
+                        for i in 0..BURST_PB_CLEAN_PAGES {
+                            if cache.pages[i].1 == 0 {
+                                continue;
+                            }
+                            let e = cache.entries[i];
+                            let buf_ok = if !buf_changed && e.buf_slot == PB_STRICT_CLEAN_SLOT {
+                                true
+                            } else {
+                                self.entry_buf_matches_pb_clean(e, bc)
+                            };
+                            if buf_ok {
+                                any_buf_ok = true;
+                            } else {
+                                cache.pages[i] = (u64::MAX, 0);
+                                cache.non_strict_mask &= !(1u16 << i);
+                            }
+                        }
+                        if any_buf_ok {
+                            revalidate_tex_info =
+                                Some((cur_buf_struct_gen, cur_tex_gen, tex_changed));
+                        }
+                    }
+                }
+            }
+            if let Some((cur_buf_struct_gen, cur_tex_gen, tex_changed)) = revalidate_tex_info {
+                let mut any_valid = !tex_changed;
+                if tex_changed {
+                    let mut last_tex_bkt = u64::MAX;
+                    let mut last_tex_val = u64::MAX;
+                    for i in 0..BURST_PB_CLEAN_PAGES {
+                        if cache.pages[i].1 == 0 {
+                            continue;
+                        }
+                        let e = cache.entries[i];
+                        let bkt = e.pa_page >> 26;
+                        let cur_bkt_tex = if bkt == last_tex_bkt {
+                            last_tex_val
+                        } else if let Some((_, _, tg)) = fast_deps.fast_pb_bucket_gens(e.pa_page) {
+                            last_tex_bkt = bkt;
+                            last_tex_val = tg;
+                            tg
+                        } else {
+                            u64::MAX
+                        };
+                        if e.tex_gen == cur_bkt_tex {
+                            any_valid = true;
+                        } else {
+                            cache.pages[i] = (u64::MAX, 0);
+                            cache.non_strict_mask &= !(1u16 << i);
+                        }
+                    }
+                }
+                if any_valid {
+                    cache.buf_struct_gen = cur_buf_struct_gen;
+                    cache.tex_gen = cur_tex_gen;
+                    if !has_pending_dirty {
                         return cache.pages;
                     }
-                    let buf_removal_gen = bc.removal_generation();
-                    if buf_removal_gen == cache.buf_removal_gen {
-                        let mut all_ok = true;
-                        if (cache.non_strict_mask & 1) != 0
-                            && !self.entry_buf_matches_pb_clean(
-                                cache.entries[0],
-                                bc,
-                                buf_removal_gen,
-                            )
-                        {
-                            all_ok = false;
-                        }
-                        if all_ok
-                            && (cache.non_strict_mask & 2) != 0
-                            && !self.entry_buf_matches_pb_clean(
-                                cache.entries[1],
-                                bc,
-                                buf_removal_gen,
-                            )
-                        {
-                            all_ok = false;
-                        }
-                        if all_ok {
-                            return cache.pages;
+                    let mut out = cache.pages;
+                    for i in 0..BURST_PB_CLEAN_PAGES {
+                        if out[i].1 != 0 {
+                            let e = cache.entries[i];
+                            if !self
+                                .cb_updater
+                                .pending_dirty_disjoint_fast(e.va_page, e.pa_page)
+                            {
+                                out[i] = (u64::MAX, 0);
+                            }
                         }
                     }
+                    return out;
                 }
             }
             cache.validated = false;
@@ -1339,92 +1617,130 @@ where
         cache: &mut BurstPbCleanCache,
         fast_deps: &mut D,
         has_pending_dirty: bool,
-    ) -> [(u64, usize); 2] {
-        let mut pages = [(u64::MAX, 0usize); 2];
-        let mut non_strict_mask = 0u8;
-        let e0 = cache.entries[0];
-        let e1 = cache.entries[1];
-        let c0_ok = e0.host_page_ptr != 0
-            && (!has_pending_dirty
-                || !self
+    ) -> [(u64, usize); BURST_PB_CLEAN_PAGES] {
+        let mut pages = [(u64::MAX, 0usize); BURST_PB_CLEAN_PAGES];
+        let mut non_strict_mask = 0u16;
+        let entries = cache.entries;
+        let has_staged = has_pending_dirty && self.cb_updater.has_staged_data();
+        let mut cand_ok = [false; BURST_PB_CLEAN_PAGES];
+        let mut any_cand = false;
+        let mut first_pa = 0u64;
+        for i in 0..BURST_PB_CLEAN_PAGES {
+            let e = entries[i];
+            if e.host_page_ptr == 0 {
+                continue;
+            }
+            if entries[..i].iter().any(|prev| prev.va_page == e.va_page) {
+                continue;
+            }
+            if has_staged
+                && self
                     .cb_updater
-                    .pending_may_overlap_page(e0.va_page, e0.pa_page));
-        let c1_ok = e1.host_page_ptr != 0
-            && e1.va_page != e0.va_page
-            && (!has_pending_dirty
-                || !self
-                    .cb_updater
-                    .pending_may_overlap_page(e1.va_page, e1.pa_page));
-        if !c0_ok && !c1_ok {
+                    .pending_may_overlap_page(e.va_page, e.pa_page)
+            {
+                continue;
+            }
+            cand_ok[i] = true;
+            if !any_cand {
+                first_pa = e.pa_page;
+                any_cand = true;
+            }
+        }
+        if !any_cand {
             cache.validated = false;
             return pages;
         }
-        let first_pa = if c0_ok { e0.pa_page } else { e1.pa_page };
-        let Some((mm, bc, tex_gen_first)) = fast_deps.fast_pb_bucket_gens(first_pa) else {
-            cache.validated = false;
-            return pages;
-        };
-        let remap_gen = mm.remap_generation();
-        let need_removal = self.pb_unmod_bufs_next != 0
-            || (c0_ok && e0.buf_slot != PB_STRICT_CLEAN_SLOT)
-            || (c1_ok && e1.buf_slot != PB_STRICT_CLEAN_SLOT);
-        let buf_removal_gen = if need_removal {
-            let g = bc.removal_generation();
-            if self.pb_unmod_bufs_gen != g && self.pb_unmod_bufs_next != 0 {
-                self.pb_unmod_bufs.fill(None);
-                self.pb_unmod_bufs_gen = g;
-                self.pb_unmod_bufs_next = 0;
+        let first_bkt = first_pa >> 26;
+        let (remap_gen, tex_gen_first, mut any_valid, pending_other_bkt) = {
+            let Some((mm, bc, tex_gen_first)) = fast_deps.fast_pb_bucket_gens(first_pa) else {
+                cache.validated = false;
+                return pages;
+            };
+            let remap_gen = mm.remap_generation();
+            if self.pb_unmod_bufs_live != 0 {
+                self.prune_disposed_pb_unmod_bufs(bc.removal_generation());
             }
-            g
-        } else {
-            0
-        };
-        if c0_ok
-            && e0.remap_gen == remap_gen
-            && e0.tex_gen == tex_gen_first
-            && self.entry_buf_matches_pb_clean(e0, bc, buf_removal_gen)
-        {
-            pages[0] = (e0.va_page, e0.host_page_ptr);
-            if e0.buf_slot != PB_STRICT_CLEAN_SLOT {
-                non_strict_mask |= 1;
-            }
-        }
-        if c1_ok && e1.remap_gen == remap_gen {
-            let same_bucket = c0_ok && (e0.pa_page >> 26) == (e1.pa_page >> 26);
-            if !c0_ok || same_bucket {
-                if e1.tex_gen == tex_gen_first
-                    && self.entry_buf_matches_pb_clean(e1, bc, buf_removal_gen)
-                {
-                    pages[1] = (e1.va_page, e1.host_page_ptr);
-                    if e1.buf_slot != PB_STRICT_CLEAN_SLOT {
-                        non_strict_mask |= 2;
-                    }
+            let mut any_valid = false;
+            let mut pending_other_bkt = 0u16;
+            for i in 0..BURST_PB_CLEAN_PAGES {
+                if !cand_ok[i] {
+                    continue;
                 }
-            } else if self.entry_buf_matches_pb_clean(e1, bc, buf_removal_gen) {
-                if let Some((_, _, tex_gen1)) = fast_deps.fast_pb_bucket_gens(e1.pa_page) {
-                    if e1.tex_gen == tex_gen1 {
-                        pages[1] = (e1.va_page, e1.host_page_ptr);
-                        if e1.buf_slot != PB_STRICT_CLEAN_SLOT {
-                            non_strict_mask |= 2;
+                let e = entries[i];
+                if e.remap_gen != remap_gen {
+                    continue;
+                }
+                if !self.entry_buf_matches_pb_clean(e, bc) {
+                    continue;
+                }
+                if (e.pa_page >> 26) == first_bkt {
+                    if e.tex_gen == tex_gen_first {
+                        pages[i] = (e.va_page, e.host_page_ptr);
+                        if e.buf_slot != PB_STRICT_CLEAN_SLOT {
+                            non_strict_mask |= 1u16 << i;
                         }
+                        any_valid = true;
                     }
+                } else {
+                    pending_other_bkt |= 1u16 << i;
+                }
+            }
+            (remap_gen, tex_gen_first, any_valid, pending_other_bkt)
+        };
+        if pending_other_bkt != 0 {
+            let mut last_bkt = first_bkt;
+            let mut last_tex_gen = tex_gen_first;
+            for i in 0..BURST_PB_CLEAN_PAGES {
+                if (pending_other_bkt & (1u16 << i)) == 0 {
+                    continue;
+                }
+                let e = entries[i];
+                let bkt = e.pa_page >> 26;
+                let bkt_tex_gen = if bkt == last_bkt {
+                    last_tex_gen
+                } else if let Some((_, _, tg)) = fast_deps.fast_pb_bucket_gens(e.pa_page) {
+                    last_bkt = bkt;
+                    last_tex_gen = tg;
+                    tg
+                } else {
+                    continue;
+                };
+                if e.tex_gen == bkt_tex_gen {
+                    pages[i] = (e.va_page, e.host_page_ptr);
+                    if e.buf_slot != PB_STRICT_CLEAN_SLOT {
+                        non_strict_mask |= 1u16 << i;
+                    }
+                    any_valid = true;
                 }
             }
         }
-        if !has_pending_dirty && (pages[0].1 != 0 || pages[1].1 != 0) {
+        let can_cache_validated = !has_staged
+            && any_valid
+            && (!has_pending_dirty || self.cb_updater.pending_dirty_len() <= PENDING_DIRTY_SLOTS);
+        if can_cache_validated {
             if let Some((mm_g, bc_g, global_tex_gen)) = fast_deps.fast_cache_gens() {
                 if mm_g.remap_generation() == remap_gen {
                     cache.pages = pages;
                     cache.remap_gen = remap_gen;
                     cache.buf_struct_gen = bc_g.structure_generation();
-                    cache.buf_removal_gen = if non_strict_mask != 0 {
-                        bc_g.removal_generation()
-                    } else {
-                        0
-                    };
                     cache.tex_gen = global_tex_gen;
                     cache.non_strict_mask = non_strict_mask;
                     cache.validated = true;
+                    if has_pending_dirty {
+                        let mut out = pages;
+                        for i in 0..BURST_PB_CLEAN_PAGES {
+                            if out[i].1 != 0 {
+                                let e = entries[i];
+                                if !self
+                                    .cb_updater
+                                    .pending_dirty_disjoint_fast(e.va_page, e.pa_page)
+                                {
+                                    out[i] = (u64::MAX, 0);
+                                }
+                            }
+                        }
+                        return out;
+                    }
                     return pages;
                 }
             }
@@ -1457,25 +1773,10 @@ where
         if mm.remap_generation() != last_pb.remap_gen || tex_bucket_gen != last_pb.tex_gen {
             return (u64::MAX, 0);
         }
-        let buf_ok = if last_pb.buf_slot == PB_STRICT_CLEAN_SLOT {
-            if self.pb_unmod_bufs_next != 0 {
-                let buf_removal_gen = bc.removal_generation();
-                if self.pb_unmod_bufs_gen != buf_removal_gen {
-                    self.pb_unmod_bufs.fill(None);
-                    self.pb_unmod_bufs_gen = buf_removal_gen;
-                    self.pb_unmod_bufs_next = 0;
-                }
-            }
-            last_pb.buf_gen == bc.struct_gen_for_4m_bucket(last_pb.pa_page)
-        } else {
-            let buf_removal_gen = bc.removal_generation();
-            if self.pb_unmod_bufs_gen != buf_removal_gen && self.pb_unmod_bufs_next != 0 {
-                self.pb_unmod_bufs.fill(None);
-                self.pb_unmod_bufs_gen = buf_removal_gen;
-                self.pb_unmod_bufs_next = 0;
-            }
-            self.entry_buf_matches_pb_clean(last_pb, bc, buf_removal_gen)
-        };
+        if self.pb_unmod_bufs_live != 0 {
+            self.prune_disposed_pb_unmod_bufs(bc.removal_generation());
+        }
+        let buf_ok = self.entry_buf_matches_pb_clean(last_pb, bc);
         if buf_ok {
             (last_pb.va_page, last_pb.host_page_ptr)
         } else {
@@ -1500,19 +1801,10 @@ where
         if entry.remap_gen != remap_gen || entry.tex_gen != tex_bucket_gen {
             return None;
         }
-        let buf_removal_gen =
-            if entry.buf_slot == PB_STRICT_CLEAN_SLOT && self.pb_unmod_bufs_next == 0 {
-                0
-            } else {
-                let g = bc.removal_generation();
-                if self.pb_unmod_bufs_gen != g && self.pb_unmod_bufs_next != 0 {
-                    self.pb_unmod_bufs.fill(None);
-                    self.pb_unmod_bufs_gen = g;
-                    self.pb_unmod_bufs_next = 0;
-                }
-                g
-            };
-        if !self.entry_buf_matches_pb_clean(entry, bc, buf_removal_gen)
+        if self.pb_unmod_bufs_live != 0 {
+            self.prune_disposed_pb_unmod_bufs(bc.removal_generation());
+        }
+        if !self.entry_buf_matches_pb_clean(entry, bc)
             || self
                 .cb_updater
                 .pending_may_overlap_page(first_page, entry.pa_page)
@@ -1559,19 +1851,11 @@ where
         }
         let both_strict =
             entry0.buf_slot == PB_STRICT_CLEAN_SLOT && entry1.buf_slot == PB_STRICT_CLEAN_SLOT;
-        let buf_removal_gen = if both_strict && self.pb_unmod_bufs_next == 0 {
-            0
-        } else {
-            let g = bc.removal_generation();
-            if self.pb_unmod_bufs_gen != g && self.pb_unmod_bufs_next != 0 {
-                self.pb_unmod_bufs.fill(None);
-                self.pb_unmod_bufs_gen = g;
-                self.pb_unmod_bufs_next = 0;
-            }
-            g
-        };
-        if !self.entry_buf_matches_pb_clean(entry0, bc, buf_removal_gen)
-            || !self.entry_buf_matches_pb_clean(entry1, bc, buf_removal_gen)
+        if self.pb_unmod_bufs_live != 0 {
+            self.prune_disposed_pb_unmod_bufs(bc.removal_generation());
+        }
+        if !self.entry_buf_matches_pb_clean(entry0, bc)
+            || !self.entry_buf_matches_pb_clean(entry1, bc)
             || self
                 .cb_updater
                 .pending_may_overlap_page(first_page, entry0.pa_page)
@@ -1647,21 +1931,13 @@ where
                 all_strict = false;
             }
         }
-        let buf_removal_gen = if all_strict && self.pb_unmod_bufs_next == 0 {
-            0
-        } else {
-            let g = bc.removal_generation();
-            if self.pb_unmod_bufs_gen != g && self.pb_unmod_bufs_next != 0 {
-                self.pb_unmod_bufs.fill(None);
-                self.pb_unmod_bufs_gen = g;
-                self.pb_unmod_bufs_next = 0;
-            }
-            g
-        };
+        if self.pb_unmod_bufs_live != 0 {
+            self.prune_disposed_pb_unmod_bufs(bc.removal_generation());
+        }
         let mut need_other_tex_bucket = false;
         for (i, &e) in entries[..page_count].iter().enumerate() {
             let va_page = first_page.wrapping_add((i as u64) << 12);
-            if !self.entry_buf_matches_pb_clean(e, bc, buf_removal_gen)
+            if !self.entry_buf_matches_pb_clean(e, bc)
                 || self.cb_updater.pending_may_overlap_page(va_page, e.pa_page)
             {
                 return None;
@@ -1784,11 +2060,7 @@ where
             );
             buf_removal_gen = deps.buffer_cache.removal_generation();
         }
-        if self.pb_unmod_bufs_gen != buf_removal_gen && self.pb_unmod_bufs_next != 0 {
-            self.pb_unmod_bufs.fill(None);
-            self.pb_unmod_bufs_gen = buf_removal_gen;
-            self.pb_unmod_bufs_next = 0;
-        }
+        self.prune_disposed_pb_unmod_bufs(buf_removal_gen);
 
         let mut last_page_whole = None;
         for i in 0..page_count {
@@ -1818,9 +2090,9 @@ where
                         return None;
                     }
                     None
-                } else if let Some(s) = stale.filter(|&e| {
-                    self.entry_buf_matches_pb_clean(e, deps.buffer_cache, buf_removal_gen)
-                }) {
+                } else if let Some(s) =
+                    stale.filter(|&e| self.entry_buf_matches_pb_clean(e, deps.buffer_cache))
+                {
                     if s.tex_gen == tex_bucket_gen {
                         Some(s)
                     } else {
@@ -2036,11 +2308,7 @@ where
                 );
                 buf_removal_gen = deps.buffer_cache.removal_generation();
             }
-            if self.pb_unmod_bufs_gen != buf_removal_gen && self.pb_unmod_bufs_next != 0 {
-                self.pb_unmod_bufs.fill(None);
-                self.pb_unmod_bufs_gen = buf_removal_gen;
-                self.pb_unmod_bufs_next = 0;
-            }
+            self.prune_disposed_pb_unmod_bufs(buf_removal_gen);
             let tex_bucket_gen = deps.texture_cache.generation_for_64m_bucket(pa_page);
             let tex_already_clean = stale_same_map.is_some_and(|e| e.tex_gen == tex_bucket_gen);
             if !tex_already_clean && deps.texture_cache.has_overlap_range(pa_page, 0x1000) {
@@ -2056,8 +2324,8 @@ where
                     whole_page: None,
                 });
             }
-            if let Some(stale) = stale_same_map
-                .filter(|&e| self.entry_buf_matches_pb_clean(e, deps.buffer_cache, buf_removal_gen))
+            if let Some(stale) =
+                stale_same_map.filter(|&e| self.entry_buf_matches_pb_clean(e, deps.buffer_cache))
             {
                 let refreshed = PbCleanEntry {
                     tex_gen: tex_bucket_gen,
@@ -2474,6 +2742,9 @@ where
                 };
             }
         };
+        if self.state_updater.has_va_dirty() {
+            self.state_updater.mark_va_dirty_mask(u32::MAX);
+        }
         let (dirty_groups, dirty_mask) = self.state_updater.window_pointers();
         // SAFETY: `ENGINE_METHOD_END == BLOCK_SIZE <= REGISTER_COUNT`, so
         // `registers`, `shadow` (when non-null), `plain`, and `dirty_groups`
@@ -3064,6 +3335,7 @@ where
     /// immediately on any L0 miss or other packet so the outer burst loop
     /// handles it seamlessly.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn consume_ubo_update_run<D: PacketDeps<R>>(
         &mut self,
         fast_deps: &mut D,
@@ -3072,14 +3344,23 @@ where
         mode: SetMmeShadowRamControlMode,
         words: &[i32],
         mut index: usize,
+        active_page: &mut ActiveHotUboPage,
+        active_gens: &mut (u64, u64, u64, u64),
     ) -> (usize, u64, u64, u64) {
         debug_assert_ne!(mode, SetMmeShadowRamControlMode::MethodReplay);
+        if self.cb_updater.has_staged_data() {
+            return (index, 0, 0, 0);
+        }
         let Some((mm, bc, tex_gen)) = fast_deps.fast_cache_gens() else {
             return (index, 0, 0, 0);
         };
         let remap_gen = mm.remap_generation();
         let mut buf_removal_gen = bc.removal_generation();
-        let mut active_page = ActiveHotUboPage::EMPTY;
+        let flush_gen = self.cb_updater.active_page_flush_gen();
+        if *active_gens != (remap_gen, tex_gen, buf_removal_gen, flush_gen) {
+            *active_page = ActiveHotUboPage::EMPTY;
+        }
+        let diag_ubo = crate::engine::threed::constant_buffer_updater::ubo_diag::enabled();
         let (regs_ptr, shadow_ptr, _) = self.state.window_pointers();
         let track_shadow = mode != SetMmeShadowRamControlMode::MethodPassthrough;
         let words_len = words.len();
@@ -3087,6 +3368,13 @@ where
         let mut hle_upd_cnt = 0u64;
         let mut hle_cbu_cnt = 0u64;
         let mut ub_offset_dirty = false;
+        let mut deferred_immd_method = 0usize;
+        let mut deferred_immd_val = 0i32;
+        // Run-local physical dirty bounds `[run_dirty_min, run_dirty_max)` on
+        // the current `active_page`, merged into `cb_updater.pending_dirty`
+        // once on 4 KiB page switch or run exit instead of per packet.
+        let mut run_dirty_min = u64::MAX;
+        let mut run_dirty_max = 0u64;
         // SAFETY: `UNIFORM_BUFFER_STATE_METHOD..UNIFORM_BUFFER_UPDATE_DATA_END_METHOD`
         // lies inside `SHADOW_TRACKED_START_METHOD..ENGINE_METHOD_END <= REGISTER_COUNT`
         // and carries no `StateUpdater` dirty group; `self.cb_updater` is a
@@ -3121,18 +3409,61 @@ where
                     }
                     let off = *words.get_unchecked(index + 1);
                     let tail = words.get_unchecked(index + 2..index + 1 + count);
+                    let len = tail.len();
                     let gpu_va = ub_base + u64::from(off as u32);
-                    let Some(written) = self.cb_updater.try_update_bulk_l0_hot_with_active(
-                        gpu_va,
-                        tail,
-                        remap_gen,
-                        &mut buf_removal_gen,
-                        tex_gen,
-                        bc,
-                        &mut active_page,
-                    ) else {
+                    let byte_size = (len as u64) * 4;
+                    if len == 0
+                        || len > 64
+                        || (gpu_va & 3) != 0
+                        || (gpu_va ^ gpu_va.wrapping_add(byte_size - 1)) >= 0x1000
+                    {
                         break;
-                    };
+                    }
+                    let va_page = gpu_va & !0xFFF;
+                    if !active_page.is_valid_for(va_page, buf_removal_gen) {
+                        if run_dirty_min < run_dirty_max {
+                            self.cb_updater.record_active_dirty_span(
+                                run_dirty_min,
+                                run_dirty_max,
+                                &mut buf_removal_gen,
+                                bc,
+                                active_page,
+                            );
+                            run_dirty_min = u64::MAX;
+                            run_dirty_max = 0;
+                        }
+                        let Some(hp) = self.cb_updater.resolve_active_hot_page(
+                            va_page,
+                            remap_gen,
+                            tex_gen,
+                            buf_removal_gen,
+                        ) else {
+                            break;
+                        };
+                        *active_page = hp;
+                    }
+                    let page_off = (gpu_va & 0xFFF) as usize;
+                    if self
+                        .cb_updater
+                        .write_bulk_active(active_page, page_off, tail, diag_ubo)
+                    {
+                        let pa = active_page.pa_page() | (page_off as u64);
+                        let end = pa + byte_size;
+                        if pa < run_dirty_min {
+                            run_dirty_min = pa;
+                        }
+                        if end > run_dirty_max {
+                            run_dirty_max = end;
+                        }
+                    }
+                    let written = (len as i32) * 4;
+                    if deferred_immd_method != 0 {
+                        *regs_ptr.add(deferred_immd_method) = deferred_immd_val;
+                        if track_shadow {
+                            *shadow_ptr.add(deferred_immd_method) = deferred_immd_val;
+                        }
+                        deferred_immd_method = 0;
+                    }
                     if sec_op == SecOp::OneInc {
                         let last = *tail.get_unchecked(tail.len() - 1);
                         *regs_ptr.add(UNIFORM_BUFFER_UPDATE_DATA_METHOD) = last;
@@ -3160,24 +3491,58 @@ where
                     let sec_op = header.sec_op();
                     if sec_op == SecOp::ImmdDataMethod {
                         let val = header.immd_data();
-                        let word = [val];
                         let gpu_va = ub_base + u64::from(ub_offset as u32);
-                        let Some(written) = self.cb_updater.try_update_bulk_l0_hot_with_active(
-                            gpu_va,
-                            &word,
-                            remap_gen,
-                            &mut buf_removal_gen,
-                            tex_gen,
-                            bc,
-                            &mut active_page,
-                        ) else {
+                        if (gpu_va & 3) != 0 {
                             break;
-                        };
-                        *regs_ptr.add(method) = val;
-                        if track_shadow {
-                            *shadow_ptr.add(method) = val;
                         }
-                        ub_offset = ub_offset.wrapping_add(written);
+                        let va_page = gpu_va & !0xFFF;
+                        if !active_page.is_valid_for(va_page, buf_removal_gen) {
+                            if run_dirty_min < run_dirty_max {
+                                self.cb_updater.record_active_dirty_span(
+                                    run_dirty_min,
+                                    run_dirty_max,
+                                    &mut buf_removal_gen,
+                                    bc,
+                                    active_page,
+                                );
+                                run_dirty_min = u64::MAX;
+                                run_dirty_max = 0;
+                            }
+                            let Some(hp) = self.cb_updater.resolve_active_hot_page(
+                                va_page,
+                                remap_gen,
+                                tex_gen,
+                                buf_removal_gen,
+                            ) else {
+                                break;
+                            };
+                            *active_page = hp;
+                        }
+                        let page_off = (gpu_va & 0xFFF) as usize;
+                        if self.cb_updater.write_immd_word_active(
+                            active_page,
+                            page_off,
+                            val,
+                            diag_ubo,
+                        ) {
+                            let pa = active_page.pa_page() | (page_off as u64);
+                            let end = pa + 4;
+                            if pa < run_dirty_min {
+                                run_dirty_min = pa;
+                            }
+                            if end > run_dirty_max {
+                                run_dirty_max = end;
+                            }
+                        }
+                        if deferred_immd_method != method && deferred_immd_method != 0 {
+                            *regs_ptr.add(deferred_immd_method) = deferred_immd_val;
+                            if track_shadow {
+                                *shadow_ptr.add(deferred_immd_method) = deferred_immd_val;
+                            }
+                        }
+                        deferred_immd_method = method;
+                        deferred_immd_val = val;
+                        ub_offset = ub_offset.wrapping_add(4);
                         ub_offset_dirty = true;
                         index += 1;
                         ubo_pkts += 1;
@@ -3197,18 +3562,61 @@ where
                         break;
                     }
                     let tail = words.get_unchecked(index + 1..index + 1 + count);
+                    let len = tail.len();
                     let gpu_va = ub_base + u64::from(ub_offset as u32);
-                    let Some(written) = self.cb_updater.try_update_bulk_l0_hot_with_active(
-                        gpu_va,
-                        tail,
-                        remap_gen,
-                        &mut buf_removal_gen,
-                        tex_gen,
-                        bc,
-                        &mut active_page,
-                    ) else {
+                    let byte_size = (len as u64) * 4;
+                    if len == 0
+                        || len > 64
+                        || (gpu_va & 3) != 0
+                        || (gpu_va ^ gpu_va.wrapping_add(byte_size - 1)) >= 0x1000
+                    {
                         break;
-                    };
+                    }
+                    let va_page = gpu_va & !0xFFF;
+                    if !active_page.is_valid_for(va_page, buf_removal_gen) {
+                        if run_dirty_min < run_dirty_max {
+                            self.cb_updater.record_active_dirty_span(
+                                run_dirty_min,
+                                run_dirty_max,
+                                &mut buf_removal_gen,
+                                bc,
+                                active_page,
+                            );
+                            run_dirty_min = u64::MAX;
+                            run_dirty_max = 0;
+                        }
+                        let Some(hp) = self.cb_updater.resolve_active_hot_page(
+                            va_page,
+                            remap_gen,
+                            tex_gen,
+                            buf_removal_gen,
+                        ) else {
+                            break;
+                        };
+                        *active_page = hp;
+                    }
+                    let page_off = (gpu_va & 0xFFF) as usize;
+                    if self
+                        .cb_updater
+                        .write_bulk_active(active_page, page_off, tail, diag_ubo)
+                    {
+                        let pa = active_page.pa_page() | (page_off as u64);
+                        let end = pa + byte_size;
+                        if pa < run_dirty_min {
+                            run_dirty_min = pa;
+                        }
+                        if end > run_dirty_max {
+                            run_dirty_max = end;
+                        }
+                    }
+                    let written = (len as i32) * 4;
+                    if deferred_immd_method != 0 {
+                        *regs_ptr.add(deferred_immd_method) = deferred_immd_val;
+                        if track_shadow {
+                            *shadow_ptr.add(deferred_immd_method) = deferred_immd_val;
+                        }
+                        deferred_immd_method = 0;
+                    }
                     match sec_op {
                         SecOp::NonIncMethod => {
                             let last = *tail.get_unchecked(count - 1);
@@ -3309,6 +3717,12 @@ where
                 }
                 break;
             }
+            if deferred_immd_method != 0 {
+                *regs_ptr.add(deferred_immd_method) = deferred_immd_val;
+                if track_shadow {
+                    *shadow_ptr.add(deferred_immd_method) = deferred_immd_val;
+                }
+            }
             if ub_offset_dirty {
                 *regs_ptr.add(UNIFORM_BUFFER_STATE_METHOD + 3) = ub_offset;
                 if track_shadow {
@@ -3316,6 +3730,21 @@ where
                 }
             }
         }
+        if run_dirty_min < run_dirty_max {
+            self.cb_updater.record_active_dirty_span(
+                run_dirty_min,
+                run_dirty_max,
+                &mut buf_removal_gen,
+                bc,
+                active_page,
+            );
+        }
+        *active_gens = (
+            remap_gen,
+            tex_gen,
+            buf_removal_gen,
+            self.cb_updater.active_page_flush_gen(),
+        );
         (index, ubo_pkts, hle_upd_cnt, hle_cbu_cnt)
     }
 
@@ -3443,6 +3872,8 @@ where
         reg_sample: &mut u32,
         ubo_sample: &mut u32,
         ubo_ns: Option<&mut u64>,
+        active_ubo_page: &mut ActiveHotUboPage,
+        active_ubo_gens: &mut (u64, u64, u64, u64),
     ) {
         if shadow_mode == SetMmeShadowRamControlMode::MethodReplay || *index >= words.len() {
             return;
@@ -3480,19 +3911,18 @@ where
             shadow_mode,
             words,
             *index,
+            active_ubo_page,
+            active_ubo_gens,
         );
         *index = next_idx;
         if let (Some(t), Some(acc)) = (run_ubo_t0.filter(|_| ubo_pkts != 0), ubo_ns) {
-            *acc = acc.saturating_add(
-                u64::try_from(t.elapsed().as_nanos())
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(64),
-            );
+            *acc = acc.saturating_add(scale_sub0_sampled_ns(
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            ));
         }
         if let Some(t) = run_reg_t0 {
-            let total_ns = u64::try_from(t.elapsed().as_nanos())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(64);
+            let total_ns =
+                scale_sub0_sampled_ns(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
             if ubo_pkts != 0 {
                 sub0_diag::record_reg_bucket_weighted(
                     sub0_diag::REG_UBO_UPD,
@@ -3725,6 +4155,14 @@ where
                 let (groups_ptr, _) = state_updater.window_pointers();
                 let g = *groups_ptr.add(method);
                 *local_dirty |= u64::from(g != 0) << (g.wrapping_sub(1) & 63);
+                if g == 2 {
+                    const VA_START_METHOD: usize =
+                        offset_of!(ThreedClassState, vertex_attrib_state) / 4;
+                    let idx = method.wrapping_sub(VA_START_METHOD);
+                    if idx < 32 {
+                        state_updater.mark_va_dirty_mask(1u32 << idx);
+                    }
+                }
             }
         }
     }
@@ -3812,9 +4250,11 @@ where
             return;
         }
         debug_assert!(burst_method_end(start_method).is_some_and(|end| start_method + len <= end));
+        const VA_START_METHOD: usize = offset_of!(ThreedClassState, vertex_attrib_state) / 4;
         let (regs_ptr, shadow_ptr, _) = state.window_pointers();
         let (groups_ptr, _) = state_updater.window_pointers();
         let mut dirty = *local_dirty;
+        let mut va_dirty = 0u32;
         // SAFETY: `start_method + len <= ENGINE_METHOD_END == BLOCK_SIZE <= REGISTER_COUNT`;
         // `regs`, `shadow`, and `groups` come from disjoint fields.
         unsafe {
@@ -3830,6 +4270,8 @@ where
                         let changed = u64::from(old != value);
                         let g = *groups.get_unchecked(i);
                         dirty |= (changed & u64::from(g != 0)) << (g.wrapping_sub(1) & 63);
+                        va_dirty |= u32::from(old != value && g == 2)
+                            << ((start_method + i).wrapping_sub(VA_START_METHOD) & 31);
                     }
                 }
                 SetMmeShadowRamControlMode::MethodTrack
@@ -3847,6 +4289,8 @@ where
                                 let changed = u64::from(old != value);
                                 let g = *groups.get_unchecked(i);
                                 dirty |= (changed & u64::from(g != 0)) << (g.wrapping_sub(1) & 63);
+                                va_dirty |= u32::from(old != value && g == 2)
+                                    << ((start_method + i).wrapping_sub(VA_START_METHOD) & 31);
                             }
                         } else {
                             core::ptr::copy_nonoverlapping(
@@ -3862,6 +4306,8 @@ where
                                 let changed = u64::from(old != value);
                                 let g = *groups.get_unchecked(i);
                                 dirty |= (changed & u64::from(g != 0)) << (g.wrapping_sub(1) & 63);
+                                va_dirty |= u32::from(old != value && g == 2)
+                                    << ((start_method + i).wrapping_sub(VA_START_METHOD) & 31);
                             }
                         }
                     } else {
@@ -3877,6 +4323,8 @@ where
                             let changed = u64::from(old != value);
                             let g = *groups.get_unchecked(i);
                             dirty |= (changed & u64::from(g != 0)) << (g.wrapping_sub(1) & 63);
+                            va_dirty |= u32::from(old != value && g == 2)
+                                << (m.wrapping_sub(VA_START_METHOD) & 31);
                         }
                     }
                 }
@@ -3894,22 +4342,50 @@ where
                         let changed = u64::from(old != actual);
                         let g = *groups.get_unchecked(i);
                         dirty |= (changed & u64::from(g != 0)) << (g.wrapping_sub(1) & 63);
+                        va_dirty |= u32::from(old != actual && g == 2)
+                            << (m.wrapping_sub(VA_START_METHOD) & 31);
                     }
                 }
             }
         }
         *local_dirty = dirty;
+        if va_dirty != 0 {
+            state_updater.mark_va_dirty_mask(va_dirty);
+        }
     }
 
     /// Consumes a run of consecutive `CLASS_PLAIN` subchannel-0 packets in
     /// `SHADOW_TRACKED_START_METHOD..ENGINE_METHOD_END` with `(regs_ptr,
     /// shadow_ptr, packed_ptr)` hoisted and `TRACK_SHADOW` monomorphized.
     /// Returns `(new_index, packets_consumed)`.
+    #[cfg(test)]
     #[inline]
     fn consume_plain_run(
         state: &mut DeviceStateWithShadow<ThreedClassState>,
         plain_group_table: &[u16; ENGINE_METHOD_END],
         local_dirty: &mut u64,
+        mode: SetMmeShadowRamControlMode,
+        words: &[i32],
+        index: usize,
+    ) -> (usize, u64) {
+        let mut ignored_va_dirty = 0u32;
+        Self::consume_plain_run_va(
+            state,
+            plain_group_table,
+            local_dirty,
+            &mut ignored_va_dirty,
+            mode,
+            words,
+            index,
+        )
+    }
+
+    #[inline]
+    fn consume_plain_run_va(
+        state: &mut DeviceStateWithShadow<ThreedClassState>,
+        plain_group_table: &[u16; ENGINE_METHOD_END],
+        local_dirty: &mut u64,
+        va_dirty: &mut u32,
         mode: SetMmeShadowRamControlMode,
         words: &[i32],
         index: usize,
@@ -3920,6 +4396,7 @@ where
                 state,
                 plain_group_table,
                 local_dirty,
+                va_dirty,
                 words,
                 index,
             )
@@ -3928,24 +4405,27 @@ where
                 state,
                 plain_group_table,
                 local_dirty,
+                va_dirty,
                 words,
                 index,
             )
         }
     }
 
-    /// Monomorphized inner loop of [`Self::consume_plain_run`].
+    /// Monomorphized inner loop of [`Self::consume_plain_run_va`].
     #[inline]
     fn consume_plain_run_const<const TRACK_SHADOW: bool>(
         state: &mut DeviceStateWithShadow<ThreedClassState>,
         plain_group_table: &[u16; ENGINE_METHOD_END],
         local_dirty: &mut u64,
+        va_dirty: &mut u32,
         words: &[i32],
         mut index: usize,
     ) -> (usize, u64) {
         let (regs_ptr, shadow_ptr, _) = state.window_pointers();
         let packed_ptr = plain_group_table.as_ptr();
         let mut dirty = *local_dirty;
+        let mut local_va = *va_dirty;
         let mut pkts = 0u64;
         let words_len = words.len();
         #[inline(always)]
@@ -3954,10 +4434,12 @@ where
             regs_ptr: *mut i32,
             shadow_ptr: *mut i32,
             dirty: &mut u64,
+            va_dirty: &mut u32,
             method: usize,
             value: i32,
             group: u8,
         ) {
+            const VA_START_METHOD: usize = offset_of!(ThreedClassState, vertex_attrib_state) / 4;
             // SAFETY: Caller guarantees `method < ENGINE_METHOD_END <= REGISTER_COUNT`
             // and disjoint register/shadow pointers.
             unsafe {
@@ -3969,6 +4451,8 @@ where
                 *slot = value;
                 let changed = u64::from(old != value);
                 *dirty |= (changed & u64::from(group != 0)) << (group.wrapping_sub(1) & 63);
+                *va_dirty |= u32::from(old != value && group == 2)
+                    << (method.wrapping_sub(VA_START_METHOD) & 31);
             }
         }
 
@@ -3978,10 +4462,12 @@ where
             regs_ptr: *mut i32,
             shadow_ptr: *mut i32,
             dirty: &mut u64,
+            va_dirty: &mut u32,
             method: usize,
             data: &[i32],
             group: u8,
         ) {
+            const VA_START_METHOD: usize = offset_of!(ThreedClassState, vertex_attrib_state) / 4;
             // SAFETY: Caller guarantees `method < ENGINE_METHOD_END <= REGISTER_COUNT`
             // and `!data.is_empty()`.
             unsafe {
@@ -4000,6 +4486,8 @@ where
                 *slot = cur;
                 *dirty |=
                     (u64::from(changed) & u64::from(group != 0)) << (group.wrapping_sub(1) & 63);
+                *va_dirty |=
+                    u32::from(changed && group == 2) << (method.wrapping_sub(VA_START_METHOD) & 31);
             }
         }
 
@@ -4028,6 +4516,7 @@ where
                             regs_ptr,
                             shadow_ptr,
                             &mut dirty,
+                            &mut local_va,
                             method,
                             header.immd_data(),
                             (packed >> 8) as u8,
@@ -4067,6 +4556,7 @@ where
                                 regs_ptr,
                                 shadow_ptr,
                                 &mut dirty,
+                                &mut local_va,
                                 method,
                                 *src,
                                 (packed0 >> 8) as u8,
@@ -4079,6 +4569,7 @@ where
                                     regs_ptr,
                                     shadow_ptr,
                                     &mut dirty,
+                                    &mut local_va,
                                     method + i,
                                     *src.add(i),
                                     g,
@@ -4091,6 +4582,7 @@ where
                                     regs_ptr,
                                     shadow_ptr,
                                     &mut dirty,
+                                    &mut local_va,
                                     method + i,
                                     *src.add(i),
                                     g,
@@ -4115,6 +4607,7 @@ where
                                 regs_ptr,
                                 shadow_ptr,
                                 &mut dirty,
+                                &mut local_va,
                                 method,
                                 *words.get_unchecked(index + 1),
                                 group,
@@ -4124,6 +4617,7 @@ where
                                 regs_ptr,
                                 shadow_ptr,
                                 &mut dirty,
+                                &mut local_va,
                                 method,
                                 words.get_unchecked(index + 1..index + 1 + count),
                                 group,
@@ -4148,6 +4642,7 @@ where
                                 regs_ptr,
                                 shadow_ptr,
                                 &mut dirty,
+                                &mut local_va,
                                 method,
                                 *words.get_unchecked(index + 1),
                                 group0,
@@ -4158,6 +4653,7 @@ where
                                 regs_ptr,
                                 shadow_ptr,
                                 &mut dirty,
+                                &mut local_va,
                                 method,
                                 *words.get_unchecked(index + 1),
                                 group0,
@@ -4167,6 +4663,7 @@ where
                                     regs_ptr,
                                     shadow_ptr,
                                     &mut dirty,
+                                    &mut local_va,
                                     method + 1,
                                     *words.get_unchecked(index + 2),
                                     group1,
@@ -4176,6 +4673,7 @@ where
                                     regs_ptr,
                                     shadow_ptr,
                                     &mut dirty,
+                                    &mut local_va,
                                     method + 1,
                                     words.get_unchecked(index + 2..index + 1 + count),
                                     group1,
@@ -4190,6 +4688,7 @@ where
             }
         }
         *local_dirty = dirty;
+        *va_dirty = local_va;
         (index, pkts)
     }
 
@@ -4257,6 +4756,14 @@ where
                 let (groups_ptr, _) = state_updater.window_pointers();
                 let g = *groups_ptr.add(method);
                 *local_dirty |= u64::from(g != 0) << (g.wrapping_sub(1) & 63);
+                if g == 2 {
+                    const VA_START_METHOD: usize =
+                        offset_of!(ThreedClassState, vertex_attrib_state) / 4;
+                    let idx = method.wrapping_sub(VA_START_METHOD);
+                    if idx < 32 {
+                        state_updater.mark_va_dirty_mask(1u32 << idx);
+                    }
+                }
             }
         }
     }
@@ -4493,7 +5000,7 @@ where
             }
             RESET_COUNTER => {
                 let argument = self.state.read(offset);
-                semaphore_updater::reset_counter(&self.context, argument);
+                self.reset_counter_deferred(argument);
             }
             // C# `DrawManager.SetIndexBufferCount`: the next draw is indexed.
             INDEX_BUFFER_COUNT => self.draw_state.draw_indexed = true,
@@ -4800,7 +5307,20 @@ where
         let mut released = false;
         let mut pending_split: Option<PendingSplit> = None;
         let mut split_head_buf = [0i32; MAX_STITCH_REST_WORDS];
-        let mut last_pb_clean = BurstPbCleanCache::new(self.pb_clean_last, self.pb_clean_prev);
+        let mut last_pb_clean = BurstPbCleanCache::new([
+            self.pb_clean_last,
+            self.pb_clean_prev,
+            self.pb_clean_extra[0],
+            self.pb_clean_extra[1],
+            self.pb_clean_extra[2],
+            self.pb_clean_extra[3],
+            self.pb_clean_extra[4],
+            self.pb_clean_extra[5],
+        ]);
+        let mut pb_gens_dirty = true;
+        let mut last_pb_flush_gen = u64::MAX;
+        let mut active_ubo_page = ActiveHotUboPage::EMPTY;
+        let mut active_ubo_gens = (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
 
         loop {
             let (base_gpu_va, words): (u64, &[i32]) = if let Some(init) = initial_words {
@@ -4813,127 +5333,357 @@ where
 
             let entry_start_idx = index;
             if let Some(split) = pending_split.take() {
-                let (hle_fn, macro_index, arg0_va, arg0, rest_va, rest_args, next_idx) = match split
+                pb_gens_dirty = true;
+                if let PendingSplit::RestArgs {
+                    hle_fn: MacroHleFunctionName::DrawElementsIndirect,
+                    macro_index,
+                    arg0_va,
+                    arg0,
+                    rem: 5,
+                } = split
                 {
-                    PendingSplit::RestArgs {
-                        hle_fn,
-                        macro_index,
-                        arg0_va,
-                        arg0,
-                        rem,
-                    } => (
-                        hle_fn,
-                        macro_index,
-                        arg0_va,
-                        arg0,
-                        base_gpu_va,
-                        &words[..rem],
-                        rem,
-                    ),
-                    PendingSplit::AllArgs {
-                        hle_fn,
-                        macro_index,
+                    let mut ran_mme_fallback = false;
+                    let mut ran_draw = false;
+                    let fc = fifo_class
+                        .as_deref_mut()
+                        .expect("fifo_class present for split macro");
+                    let sample = diag && {
+                        let n = hle_sample;
+                        hle_sample = n.wrapping_add(1);
+                        (n & 63) == 0
+                    };
+                    let hle_t0 = sample.then(std::time::Instant::now);
+                    let rest_args = &words[..5];
+                    let [
                         count,
-                    } => (
-                        hle_fn,
-                        macro_index,
-                        base_gpu_va,
-                        words[0],
-                        base_gpu_va.wrapping_add(4),
-                        &words[1..count],
-                        count,
-                    ),
-                    PendingSplit::PartialArgs {
-                        hle_fn,
-                        macro_index,
-                        arg0_va,
-                        arg0,
-                        head_len,
-                        rem,
-                    } => {
-                        split_head_buf[head_len..head_len + rem].copy_from_slice(&words[..rem]);
-                        (
-                            hle_fn,
-                            macro_index,
-                            arg0_va,
-                            arg0,
-                            u64::MAX,
-                            &split_head_buf[..head_len + rem],
-                            rem,
-                        )
-                    }
-                };
-                let fc = fifo_class
-                    .as_deref_mut()
-                    .expect("fifo_class present for split macro");
-                let sample = diag && {
-                    let n = hle_sample;
-                    hle_sample = n.wrapping_add(1);
-                    (n & 63) == 0
-                };
-                let hle_t0 = sample.then(std::time::Instant::now);
-                let mut args =
-                    crate::engine::mme::macro_hle::MacroArgs::from_slice(rest_args, rest_va);
-                let shared = fc.mme2_shared_mut();
-                // Short-circuit indirect draws and compute-only HLEs directly
-                // to `fast_deps.full()` + `execute_with_mme2_args`, skipping the
-                // monomorphized inline attempt.
-                let handled = !matches!(
-                    hle_fn,
-                    MacroHleFunctionName::DrawElementsIndirect
-                        | MacroHleFunctionName::DrawArraysIndirect
-                        | MacroHleFunctionName::AmpereDrawArraysIndirect
-                        | MacroHleFunctionName::AmpereDrawMeshTasksIndirect
-                        | MacroHleFunctionName::MultiDrawElementsIndirectCount
-                        | MacroHleFunctionName::AmpereMultiDrawElementsIndirectCount
-                        | MacroHleFunctionName::MultiDrawArraysIndirectCount
-                        | MacroHleFunctionName::AmpereMultiDrawMeshTasksIndirectCount
-                        | MacroHleFunctionName::AmpereDispatchInlineQmd
-                        | MacroHleFunctionName::AmpereComputeUploadInlineUbo
-                        | MacroHleFunctionName::AmpereComputePatchAndScheduleQmd
-                ) && crate::engine::mme::macro_hle::try_execute_inline_sub0_hle(
-                    hle_fn,
-                    FifoWord::new(arg0_va, arg0),
-                    &mut args,
-                    self,
-                    shared,
-                    fast_deps,
-                    shadow_mode,
-                    &mut local_dirty,
-                );
-                if !handled {
+                        instance_count,
+                        first_index,
+                        first_vertex,
+                        first_instance,
+                    ] = [
+                        rest_args[0],
+                        rest_args[1],
+                        rest_args[2],
+                        rest_args[3],
+                        rest_args[4],
+                    ];
                     if let Some(mut deps) = fast_deps.full() {
                         Self::flush_local_dirty(
                             &mut self.state_updater,
                             core::mem::take(&mut local_dirty),
                         );
-                        crate::engine::mme::macro_hle::execute_with_mme2_args(
-                            hle_fn,
-                            FifoWord::new(arg0_va, arg0),
-                            &mut args,
-                            self,
-                            &mut deps,
-                            shared,
-                        );
+                        let topology = match arg0 & 0xFFFF {
+                            0 => PrimitiveTopology::Points,
+                            1 => PrimitiveTopology::Lines,
+                            2 => PrimitiveTopology::LineLoop,
+                            3 => PrimitiveTopology::LineStrip,
+                            5 => PrimitiveTopology::TriangleStrip,
+                            6 => PrimitiveTopology::TriangleFan,
+                            7 => PrimitiveTopology::Quads,
+                            8 => PrimitiveTopology::QuadStrip,
+                            9 => PrimitiveTopology::Polygon,
+                            10 => PrimitiveTopology::LinesAdjacency,
+                            11 => PrimitiveTopology::LineStripAdjacency,
+                            12 => PrimitiveTopology::TrianglesAdjacency,
+                            13 => PrimitiveTopology::TriangleStripAdjacency,
+                            14 => PrimitiveTopology::Patches,
+                            _ => PrimitiveTopology::Triangles,
+                        };
+                        let skip_draw = if self.is_ampere() {
+                            instance_count == 0
+                        } else {
+                            (self.read(0xD1B * 4) & instance_count) == 0
+                        };
+                        const IND_SIZE: u64 = 20;
+                        let gpu_va = base_gpu_va;
+                        if gpu_va == u64::MAX {
+                            if !skip_draw {
+                                self.draw(
+                                    topology,
+                                    count,
+                                    instance_count,
+                                    first_index,
+                                    first_vertex,
+                                    first_instance,
+                                    true,
+                                    None,
+                                    &mut deps,
+                                );
+                            }
+                        } else {
+                            let t_ind =
+                                crate::engine::threed::state_updater::draw_diag::sample_start(
+                                    crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
+                                );
+                            if (gpu_va & 0xFFF) + IND_SIZE <= 0x1000
+                                && self.is_pb_page_buffer_unmodified(
+                                    gpu_va & !0xFFF,
+                                    deps.memory_manager,
+                                    deps.buffer_cache,
+                                )
+                            {
+                                crate::engine::threed::state_updater::draw_diag::sample_end(
+                                    crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
+                                    t_ind,
+                                );
+                                if !skip_draw {
+                                    self.draw(
+                                        topology,
+                                        count,
+                                        instance_count,
+                                        first_index,
+                                        first_vertex,
+                                        first_instance,
+                                        true,
+                                        None,
+                                        &mut deps,
+                                    );
+                                }
+                            } else {
+                                let pa_start =
+                                    self.translate_indirect_cached(deps.memory_manager, gpu_va);
+                                let contig_pa = if pa_start == crate::memory::PTE_UNMAPPED {
+                                    None
+                                } else if (gpu_va & 0xFFF) <= 0x1000 - IND_SIZE {
+                                    Some(pa_start)
+                                } else {
+                                    let pa_last = self.translate_indirect_cached(
+                                        deps.memory_manager,
+                                        gpu_va.wrapping_add(IND_SIZE - 1),
+                                    );
+                                    (pa_last != crate::memory::PTE_UNMAPPED
+                                        && pa_last == pa_start.wrapping_add(IND_SIZE - 1))
+                                    .then_some(pa_start)
+                                };
+                                if let Some(address) = contig_pa {
+                                    let resolved = deps
+                                        .buffer_cache
+                                        .resolve_modified_indirect_buffer(address, IND_SIZE);
+                                    crate::engine::threed::state_updater::draw_diag::sample_end(
+                                        crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
+                                        t_ind,
+                                    );
+                                    if let Some(resolved) = resolved {
+                                        let index_count = first_index.wrapping_add(count);
+                                        let indirect_range =
+                                            ryujinx_memory::range::MultiRange::single(
+                                                address, IND_SIZE,
+                                            );
+                                        let param_range = ryujinx_memory::range::MultiRange::single(
+                                            crate::memory::PTE_UNMAPPED,
+                                            0,
+                                        );
+                                        self.draw_indirect_resolved(
+                                            topology,
+                                            &indirect_range,
+                                            &param_range,
+                                            1,
+                                            IND_SIZE as i32,
+                                            index_count,
+                                            IndirectDrawType::DRAW_INDEXED_INDIRECT,
+                                            Some(resolved),
+                                            None,
+                                            &mut deps,
+                                        );
+                                    } else if !skip_draw {
+                                        self.draw(
+                                            topology,
+                                            count,
+                                            instance_count,
+                                            first_index,
+                                            first_vertex,
+                                            first_instance,
+                                            true,
+                                            None,
+                                            &mut deps,
+                                        );
+                                    }
+                                } else {
+                                    crate::engine::threed::state_updater::draw_diag::sample_end(
+                                        crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
+                                        t_ind,
+                                    );
+                                    let mut args =
+                                        crate::engine::mme::macro_hle::MacroArgs::from_slice(
+                                            rest_args, gpu_va,
+                                        );
+                                    let shared = fc.mme2_shared_mut();
+                                    crate::engine::mme::macro_hle::execute_with_mme2_args(
+                                        MacroHleFunctionName::DrawElementsIndirect,
+                                        FifoWord::new(arg0_va, arg0),
+                                        &mut args,
+                                        self,
+                                        &mut deps,
+                                        shared,
+                                    );
+                                    ran_mme_fallback = true;
+                                }
+                            }
+                        }
+                        if !skip_draw {
+                            ran_draw = true;
+                        }
                         if self.has_deferred_draws() {
                             self.perform_deferred_draws(&mut deps);
+                            ran_draw = true;
                         }
                     }
+                    if ran_mme_fallback
+                        || (ran_draw
+                            && active_ubo_page.va_page() != u64::MAX
+                            && !self
+                                .cb_updater
+                                .is_active_hot_page_unmodified(&active_ubo_page))
+                    {
+                        active_ubo_page = ActiveHotUboPage::EMPTY;
+                        active_ubo_gens.0 = u64::MAX;
+                    }
+                    if sample {
+                        let sampled_ns = hle_t0.map_or(0, |t| {
+                            scale_sub0_sampled_ns(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            )
+                        });
+                        sub0_diag::record_inline_hle_fn_weighted(
+                            MacroHleFunctionName::DrawElementsIndirect,
+                            64,
+                            sampled_ns,
+                        );
+                        sub0_diag::record_in_sub0_split_weighted(64, sampled_ns);
+                        fc.record_inline_hle_diag_weighted(macro_index, 64, 5);
+                    }
+                    deferred_draws = self.has_deferred_draws();
+                    can_inline_macros =
+                        allow_inline_macros && !deferred_draws && fifo_class.is_some();
+                    index = 5;
+                    any_consumed = true;
+                } else {
+                    active_ubo_page = ActiveHotUboPage::EMPTY;
+                    active_ubo_gens.0 = u64::MAX;
+                    let (hle_fn, macro_index, arg0_va, arg0, rest_va, rest_args, next_idx) =
+                        match split {
+                            PendingSplit::RestArgs {
+                                hle_fn,
+                                macro_index,
+                                arg0_va,
+                                arg0,
+                                rem,
+                            } => (
+                                hle_fn,
+                                macro_index,
+                                arg0_va,
+                                arg0,
+                                base_gpu_va,
+                                &words[..rem],
+                                rem,
+                            ),
+                            PendingSplit::AllArgs {
+                                hle_fn,
+                                macro_index,
+                                count,
+                            } => (
+                                hle_fn,
+                                macro_index,
+                                base_gpu_va,
+                                words[0],
+                                base_gpu_va.wrapping_add(4),
+                                &words[1..count],
+                                count,
+                            ),
+                            PendingSplit::PartialArgs {
+                                hle_fn,
+                                macro_index,
+                                arg0_va,
+                                arg0,
+                                head_len,
+                                rem,
+                            } => {
+                                split_head_buf[head_len..head_len + rem]
+                                    .copy_from_slice(&words[..rem]);
+                                (
+                                    hle_fn,
+                                    macro_index,
+                                    arg0_va,
+                                    arg0,
+                                    u64::MAX,
+                                    &split_head_buf[..head_len + rem],
+                                    rem,
+                                )
+                            }
+                        };
+                    let fc = fifo_class
+                        .as_deref_mut()
+                        .expect("fifo_class present for split macro");
+                    let sample = diag && {
+                        let n = hle_sample;
+                        hle_sample = n.wrapping_add(1);
+                        (n & 63) == 0
+                    };
+                    let hle_t0 = sample.then(std::time::Instant::now);
+                    let mut args =
+                        crate::engine::mme::macro_hle::MacroArgs::from_slice(rest_args, rest_va);
+                    let shared = fc.mme2_shared_mut();
+                    // Short-circuit indirect draws and compute-only HLEs directly
+                    // to `fast_deps.full()` + `execute_with_mme2_args`, skipping the
+                    // monomorphized inline attempt.
+                    let handled = !matches!(
+                        hle_fn,
+                        MacroHleFunctionName::DrawElementsIndirect
+                            | MacroHleFunctionName::DrawArraysIndirect
+                            | MacroHleFunctionName::AmpereDrawArraysIndirect
+                            | MacroHleFunctionName::AmpereDrawMeshTasksIndirect
+                            | MacroHleFunctionName::MultiDrawElementsIndirectCount
+                            | MacroHleFunctionName::AmpereMultiDrawElementsIndirectCount
+                            | MacroHleFunctionName::MultiDrawArraysIndirectCount
+                            | MacroHleFunctionName::AmpereMultiDrawMeshTasksIndirectCount
+                            | MacroHleFunctionName::AmpereDispatchInlineQmd
+                            | MacroHleFunctionName::AmpereComputeUploadInlineUbo
+                            | MacroHleFunctionName::AmpereComputePatchAndScheduleQmd
+                    ) && crate::engine::mme::macro_hle::try_execute_inline_sub0_hle(
+                        hle_fn,
+                        FifoWord::new(arg0_va, arg0),
+                        &mut args,
+                        self,
+                        shared,
+                        fast_deps,
+                        shadow_mode,
+                        &mut local_dirty,
+                    );
+                    if !handled {
+                        if let Some(mut deps) = fast_deps.full() {
+                            Self::flush_local_dirty(
+                                &mut self.state_updater,
+                                core::mem::take(&mut local_dirty),
+                            );
+                            crate::engine::mme::macro_hle::execute_with_mme2_args(
+                                hle_fn,
+                                FifoWord::new(arg0_va, arg0),
+                                &mut args,
+                                self,
+                                &mut deps,
+                                shared,
+                            );
+                            if self.has_deferred_draws() {
+                                self.perform_deferred_draws(&mut deps);
+                            }
+                        }
+                    }
+                    if sample {
+                        let sampled_ns = hle_t0.map_or(0, |t| {
+                            scale_sub0_sampled_ns(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            )
+                        });
+                        sub0_diag::record_inline_hle_fn_weighted(hle_fn, 64, sampled_ns);
+                        sub0_diag::record_in_sub0_split_weighted(64, sampled_ns);
+                        fc.record_inline_hle_diag_weighted(macro_index, 64, rest_args.len());
+                    }
+                    deferred_draws = self.has_deferred_draws();
+                    can_inline_macros =
+                        allow_inline_macros && !deferred_draws && fifo_class.is_some();
+                    index = next_idx;
+                    any_consumed = true;
                 }
-                if sample {
-                    let sampled_ns = hle_t0.map_or(0, |t| {
-                        u64::try_from(t.elapsed().as_nanos())
-                            .unwrap_or(u64::MAX)
-                            .saturating_mul(64)
-                    });
-                    sub0_diag::record_inline_hle_fn_weighted(hle_fn, 64, sampled_ns);
-                    sub0_diag::record_in_sub0_split_weighted(64, sampled_ns);
-                    fc.record_inline_hle_diag_weighted(macro_index, 64, rest_args.len());
-                }
-                deferred_draws = self.has_deferred_draws();
-                can_inline_macros = allow_inline_macros && !deferred_draws && fifo_class.is_some();
-                index = next_idx;
-                any_consumed = true;
             }
 
             let mut entry_action = EntryAction::Break;
@@ -5152,6 +5902,8 @@ where
                                     &mut reg_sample,
                                     &mut ubo_sample,
                                     ubo_ns.as_deref_mut(),
+                                    &mut active_ubo_page,
+                                    &mut active_ubo_gens,
                                 );
                                 continue;
                             }
@@ -5168,9 +5920,10 @@ where
                                 );
                                 if sample {
                                     let sampled_ns = hle_t0.map_or(0, |t| {
-                                        u64::try_from(t.elapsed().as_nanos())
-                                            .unwrap_or(u64::MAX)
-                                            .saturating_mul(64)
+                                        scale_sub0_sampled_ns(
+                                            u64::try_from(t.elapsed().as_nanos())
+                                                .unwrap_or(u64::MAX),
+                                        )
                                     });
                                     let weighted = pkts.saturating_mul(64);
                                     sub0_diag::record_inline_hle_fn_weighted(
@@ -5211,6 +5964,8 @@ where
                                     &mut reg_sample,
                                     &mut ubo_sample,
                                     ubo_ns.as_deref_mut(),
+                                    &mut active_ubo_page,
+                                    &mut active_ubo_gens,
                                 );
                                 continue;
                             }
@@ -5418,7 +6173,7 @@ where
                                     let (regs_ptr, shadow_ptr, _) = self.state.window_pointers();
                                     let track_shadow = shadow_mode
                                         != SetMmeShadowRamControlMode::MethodPassthrough;
-                                    let mut changed = false;
+                                    let mut changed_mask = 0u32;
                                     // SAFETY: `VERTEX_ATTRIB_START_METHOD + total <= 0x458 + 32
                                     // < ENGINE_METHOD_END <= REGISTER_COUNT`, above
                                     // `SHADOW_TRACKED_START_METHOD`.
@@ -5433,7 +6188,7 @@ where
                                             let slot = &mut *regs_base.add(i);
                                             if *slot != val {
                                                 *slot = val;
-                                                changed = true;
+                                                changed_mask |= 1u32 << i;
                                             }
                                         }
                                         for i in n_active..total {
@@ -5443,12 +6198,13 @@ where
                                             let slot = &mut *regs_base.add(i);
                                             if *slot != DISABLED_ATTRIB {
                                                 *slot = DISABLED_ATTRIB;
-                                                changed = true;
+                                                changed_mask |= 1u32 << i;
                                             }
                                         }
                                     }
-                                    if changed {
+                                    if changed_mask != 0 {
                                         local_dirty |= VERTEX_ATTRIB_DIRTY_BIT;
+                                        self.state_updater.mark_va_dirty_mask(changed_mask);
                                     }
                                 }
                                 true
@@ -5473,6 +6229,9 @@ where
                                     rest_args, rest_va,
                                 );
                                 let shared = fc.mme2_shared_mut();
+                                active_ubo_page = ActiveHotUboPage::EMPTY;
+                                active_ubo_gens.0 = u64::MAX;
+                                pb_gens_dirty = true;
                                 let ok = crate::engine::mme::macro_hle::try_execute_inline_sub0_hle(
                                     hle_fn,
                                     FifoWord::new(arg0_va, arg0),
@@ -5514,6 +6273,9 @@ where
                             core::mem::take(&mut local_dirty),
                         );
                         let mme_t0 = diag.then(std::time::Instant::now);
+                        active_ubo_page = ActiveHotUboPage::EMPTY;
+                        active_ubo_gens.0 = u64::MAX;
+                        pb_gens_dirty = true;
                         let handled = fast_deps.execute_non_hle_macro(
                             self,
                             fc,
@@ -5564,6 +6326,9 @@ where
                                 let hle_t0 = sample.then(std::time::Instant::now);
                                 let mut ran = false;
                                 let mut matched_fn = MacroHleFunctionName::None;
+                                active_ubo_page = ActiveHotUboPage::EMPTY;
+                                active_ubo_gens.0 = u64::MAX;
+                                pb_gens_dirty = true;
                                 let _ = fc.execute_pending_hle_slice_with_mme2(
                                             macro_index,
                                             rest_va,
@@ -5616,9 +6381,10 @@ where
                                                 matched_fn
                                             };
                                         let sampled_ns = hle_t0.map_or(0, |t| {
-                                            u64::try_from(t.elapsed().as_nanos())
-                                                .unwrap_or(u64::MAX)
-                                                .saturating_mul(64)
+                                            scale_sub0_sampled_ns(
+                                                u64::try_from(t.elapsed().as_nanos())
+                                                    .unwrap_or(u64::MAX),
+                                            )
                                         });
                                         sub0_diag::record_inline_hle_fn_weighted(
                                             sampled_fn, 64, sampled_ns,
@@ -5667,22 +6433,22 @@ where
                             shadow_mode,
                             words,
                             index,
+                            &mut active_ubo_page,
+                            &mut active_ubo_gens,
                         );
                         if next_idx > index {
                             index = next_idx;
                             if let (Some(t), Some(acc)) =
                                 (run_ubo_t0.filter(|_| ubo_pkts != 0), ubo_ns.as_deref_mut())
                             {
-                                *acc = acc.saturating_add(
-                                    u64::try_from(t.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX)
-                                        .saturating_mul(64),
-                                );
+                                *acc = acc.saturating_add(scale_sub0_sampled_ns(
+                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                ));
                             }
                             if let Some(t) = run_reg_t0 {
-                                let total_ns = u64::try_from(t.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX)
-                                    .saturating_mul(64);
+                                let total_ns = scale_sub0_sampled_ns(
+                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                );
                                 if ubo_pkts != 0 {
                                     sub0_diag::record_reg_bucket_weighted(
                                         sub0_diag::REG_UBO_UPD,
@@ -5714,23 +6480,28 @@ where
                             n.trailing_zeros() >= 6
                         })
                         .then(std::time::Instant::now);
-                        let (next_idx, pkts) = Self::consume_plain_run(
+                        let mut va_dirty = 0u32;
+                        let (next_idx, pkts) = Self::consume_plain_run_va(
                             &mut self.state,
                             self.plain_group_table,
                             &mut local_dirty,
+                            &mut va_dirty,
                             shadow_mode,
                             words,
                             index,
                         );
+                        if va_dirty != 0 {
+                            self.state_updater.mark_va_dirty_mask(va_dirty);
+                        }
                         if pkts != 0 {
                             index = next_idx;
                             if let Some(t) = run_t0 {
                                 sub0_diag::record_reg_bucket_weighted(
                                     sub0_diag::REG_PLAIN,
                                     pkts.saturating_mul(64),
-                                    u64::try_from(t.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX)
-                                        .saturating_mul(64),
+                                    scale_sub0_sampled_ns(
+                                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                    ),
                                 );
                             }
                             continue;
@@ -5800,6 +6571,7 @@ where
                                                 core::mem::take(&mut local_dirty),
                                             );
                                             self.perform_deferred_draws(&mut deps);
+                                            pb_gens_dirty = true;
                                             deferred_draws = self.has_deferred_draws();
                                             can_inline_macros =
                                                 allow_inline_macros && !deferred_draws;
@@ -5814,9 +6586,9 @@ where
                                     InlineFifoKind::Break => unreachable!(),
                                 }
                                 if let Some(t) = reg_t0 {
-                                    let ns = u64::try_from(t.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX)
-                                        .saturating_mul(64);
+                                    let ns = scale_sub0_sampled_ns(
+                                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                    );
                                     sub0_diag::record_reg_bucket_weighted(
                                         sub0_diag::REG_SIDE_EFF,
                                         64,
@@ -5919,9 +6691,10 @@ where
                                             _ => unreachable!(),
                                         }
                                         if let Some(t) = reg_t0 {
-                                            let ns = u64::try_from(t.elapsed().as_nanos())
-                                                .unwrap_or(u64::MAX)
-                                                .saturating_mul(64);
+                                            let ns = scale_sub0_sampled_ns(
+                                                u64::try_from(t.elapsed().as_nanos())
+                                                    .unwrap_or(u64::MAX),
+                                            );
                                             sub0_diag::record_reg_bucket_weighted(
                                                 sub0_diag::REG_SIDE_EFF,
                                                 64,
@@ -5944,6 +6717,7 @@ where
                                             core::mem::take(&mut local_dirty),
                                         );
                                         self.perform_deferred_draws(&mut deps);
+                                        pb_gens_dirty = true;
                                         deferred_draws = self.has_deferred_draws();
                                         can_inline_macros = allow_inline_macros && !deferred_draws;
                                     }
@@ -5959,6 +6733,8 @@ where
                                                 shadow_mode = self.state.shadow_ram_control();
                                             }
                                             InlineFifoKind::WaitForIdle => {
+                                                active_ubo_page = ActiveHotUboPage::EMPTY;
+                                                active_ubo_gens.0 = u64::MAX;
                                                 fc.write_plain_register((reg * 4) as i32, val);
                                                 fc.set_sync_pending();
                                                 self.context
@@ -5971,9 +6747,10 @@ where
                                         }
                                     }
                                     if let Some(t) = reg_t0 {
-                                        let ns = u64::try_from(t.elapsed().as_nanos())
-                                            .unwrap_or(u64::MAX)
-                                            .saturating_mul(64);
+                                        let ns = scale_sub0_sampled_ns(
+                                            u64::try_from(t.elapsed().as_nanos())
+                                                .unwrap_or(u64::MAX),
+                                        );
                                         sub0_diag::record_reg_bucket_weighted(
                                             sub0_diag::REG_SIDE_EFF,
                                             64,
@@ -6061,6 +6838,9 @@ where
                                 (n & 63) == 0
                             })
                             .then(std::time::Instant::now);
+                            active_ubo_page = ActiveHotUboPage::EMPTY;
+                            active_ubo_gens.0 = u64::MAX;
+                            pb_gens_dirty = true;
                             if shadow_mode == SetMmeShadowRamControlMode::MethodReplay {
                                 let byte_off = (method * 4) as i32;
                                 self.state.write(byte_off, value);
@@ -6078,11 +6858,9 @@ where
                                 );
                             }
                             if let (Some(t), Some(acc)) = (t0, ubo_ns.as_deref_mut()) {
-                                *acc = acc.saturating_add(
-                                    u64::try_from(t.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX)
-                                        .saturating_mul(64),
-                                );
+                                *acc = acc.saturating_add(scale_sub0_sampled_ns(
+                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                ));
                             }
                             sub0_diag::REG_UBO_UPD
                         }
@@ -6096,6 +6874,8 @@ where
                             sub0_diag::REG_ROOT_TBL
                         }
                         class @ (CLASS_DRAW | CLASS_REPORT) => {
+                            active_ubo_page = ActiveHotUboPage::EMPTY;
+                            active_ubo_gens.0 = u64::MAX;
                             if class == CLASS_REPORT {
                                 if fast_deps.report_deps().is_none() {
                                     break_reason = sub0_diag::REASON_OTHER;
@@ -6128,8 +6908,9 @@ where
                                     let op = (argument & 3) as u32;
                                     let report_type = ((argument >> 23) & 0x1f) as u32;
                                     self.flush_ubo_for_report(fast_deps, gpu_va, op, report_type);
+                                    let zero_draw_mask = self.zero_draw_counter_mask();
                                     if let Some((mm, gw, rt_scale)) = fast_deps.report_deps() {
-                                        semaphore_updater::report_with_cache(
+                                        semaphore_updater::report_with_cache_and_zero_draw(
                                             &self.context,
                                             mm,
                                             gw,
@@ -6138,6 +6919,7 @@ where
                                             address,
                                             payload,
                                             rt_scale,
+                                            zero_draw_mask,
                                         );
                                     }
                                 } else {
@@ -6167,8 +6949,9 @@ where
                                     let op = exec & 3;
                                     let report_type = (exec >> 7) & 0x1f;
                                     self.flush_ubo_for_report(fast_deps, gpu_va, op, report_type);
+                                    let zero_draw_mask = self.zero_draw_counter_mask();
                                     if let Some((mm, gw, rt_scale)) = fast_deps.report_deps() {
-                                        semaphore_updater::report_ampere_with_cache(
+                                        semaphore_updater::report_ampere_with_cache_and_zero_draw(
                                             &self.context,
                                             mm,
                                             gw,
@@ -6179,10 +6962,12 @@ where
                                             payload_hi,
                                             rt_scale,
                                             false,
+                                            zero_draw_mask,
                                         );
                                     }
                                 }
                             } else {
+                                pb_gens_dirty = true;
                                 let Some(mut deps) = fast_deps.full() else {
                                     break_reason = sub0_diag::REASON_OTHER;
                                     break;
@@ -6196,6 +6981,7 @@ where
                                         shadow_mode,
                                     );
                                     if deferred_draws {
+                                        self.note_draw_for_counters();
                                         Self::flush_local_dirty(
                                             &mut self.state_updater,
                                             core::mem::take(&mut local_dirty),
@@ -6212,6 +6998,7 @@ where
                                         value,
                                         shadow_mode,
                                     );
+                                    self.note_draw_for_counters();
                                     Self::flush_local_dirty(
                                         &mut self.state_updater,
                                         core::mem::take(&mut local_dirty),
@@ -6236,9 +7023,9 @@ where
                                     allow_inline_macros && !deferred_draws && fifo_class.is_some();
                             }
                             if let Some(t) = reg_t0 {
-                                let ns = u64::try_from(t.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX)
-                                    .saturating_mul(64);
+                                let ns = scale_sub0_sampled_ns(
+                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                );
                                 if class == CLASS_REPORT {
                                     sub0_diag::record_reg_bucket_weighted(
                                         sub0_diag::REG_REPORT,
@@ -6273,9 +7060,9 @@ where
                         }
                     };
                     if let Some(t) = reg_t0 {
-                        let ns = u64::try_from(t.elapsed().as_nanos())
-                            .unwrap_or(u64::MAX)
-                            .saturating_mul(64);
+                        let ns = scale_sub0_sampled_ns(
+                            u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
                         sub0_diag::record_reg_bucket_weighted(reg_bucket, 64, ns);
                         if reg_bucket == sub0_diag::REG_SIDE_EFF {
                             sub0_diag::record_side_eff_site(method, 0, 0xFD, 64, ns);
@@ -6394,6 +7181,9 @@ where
                     && (shadow_mode != SetMmeShadowRamControlMode::MethodReplay
                         || method >= UNIFORM_BUFFER_UPDATE_DATA_METHOD)
                 {
+                    active_ubo_page = ActiveHotUboPage::EMPTY;
+                    active_ubo_gens.0 = u64::MAX;
+                    pb_gens_dirty = true;
                     // `UNIFORM_BUFFER_UPDATE_DATA` (`0x8e4..0x8f4`) burst,
                     // optionally prefixed by plain `UniformBufferState` writes
                     // (`Inc(0x8e0, 4+N)` or `OneInc(0x8e3, 1+N)`): write any
@@ -6416,11 +7206,9 @@ where
                             fast_deps,
                         );
                         if let (Some(t), Some(acc)) = (t0, ubo_ns.as_deref_mut()) {
-                            *acc = acc.saturating_add(
-                                u64::try_from(t.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX)
-                                    .saturating_mul(64),
-                            );
+                            *acc = acc.saturating_add(scale_sub0_sampled_ns(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            ));
                         }
                     } else {
                         let tail = if method < UNIFORM_BUFFER_UPDATE_DATA_METHOD {
@@ -6448,16 +7236,16 @@ where
                             .then(std::time::Instant::now);
                             self.constant_buffer_update_bulk_with_mode(tail, shadow_mode, mm, bc);
                             if let (Some(t), Some(acc)) = (t0, ubo_ns.as_deref_mut()) {
-                                *acc = acc.saturating_add(
-                                    u64::try_from(t.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX)
-                                        .saturating_mul(64),
-                                );
+                                *acc = acc.saturating_add(scale_sub0_sampled_ns(
+                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                ));
                             }
                         }
                     }
                     sub0_diag::REG_UBO_UPD
                 } else if class & CLASS_FULL_DEPS != 0 {
+                    active_ubo_page = ActiveHotUboPage::EMPTY;
+                    active_ubo_gens.0 = u64::MAX;
                     let report_fast = if class == CLASS_REPORT
                         && header.sec_op() == SecOp::IncMethod
                         && method == SEMAPHORE_ADDRESS_METHOD
@@ -6497,8 +7285,9 @@ where
                         let op = (data[3] & 3) as u32;
                         let report_type = ((data[3] >> 23) & 0x1f) as u32;
                         self.flush_ubo_for_report(fast_deps, gpu_va, op, report_type);
+                        let zero_draw_mask = self.zero_draw_counter_mask();
                         if let Some((mm, gw, rt_scale)) = fast_deps.report_deps() {
-                            semaphore_updater::report_with_cache(
+                            semaphore_updater::report_with_cache_and_zero_draw(
                                 &self.context,
                                 mm,
                                 gw,
@@ -6507,6 +7296,7 @@ where
                                 address,
                                 data[2],
                                 rt_scale,
+                                zero_draw_mask,
                             );
                         }
                         true
@@ -6540,8 +7330,9 @@ where
                         let op = exec & 3;
                         let report_type = (exec >> 7) & 0x1f;
                         self.flush_ubo_for_report(fast_deps, gpu_va, op, report_type);
+                        let zero_draw_mask = self.zero_draw_counter_mask();
                         if let Some((mm, gw, rt_scale)) = fast_deps.report_deps() {
-                            semaphore_updater::report_ampere_with_cache(
+                            semaphore_updater::report_ampere_with_cache_and_zero_draw(
                                 &self.context,
                                 mm,
                                 gw,
@@ -6552,10 +7343,12 @@ where
                                 payload_hi,
                                 rt_scale,
                                 false,
+                                zero_draw_mask,
                             );
                         }
                         true
                     } else {
+                        pb_gens_dirty = true;
                         let Some(mut deps) = fast_deps.full() else {
                             break_reason = sub0_diag::REASON_OTHER;
                             break;
@@ -6610,9 +7403,9 @@ where
                         false
                     };
                     if let Some(t) = reg_t0 {
-                        let ns = u64::try_from(t.elapsed().as_nanos())
-                            .unwrap_or(u64::MAX)
-                            .saturating_mul(64);
+                        let ns = scale_sub0_sampled_ns(
+                            u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
                         if report_fast {
                             sub0_diag::record_reg_bucket_weighted(sub0_diag::REG_REPORT, 64, ns);
                         } else {
@@ -6882,9 +7675,9 @@ where
                     sub0_diag::REG_SIDE_EFF
                 };
                 if let Some(t) = reg_t0 {
-                    let ns = u64::try_from(t.elapsed().as_nanos())
-                        .unwrap_or(u64::MAX)
-                        .saturating_mul(64);
+                    let ns = scale_sub0_sampled_ns(
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
                     sub0_diag::record_reg_bucket_weighted(reg_bucket, 64, ns);
                     if reg_bucket == sub0_diag::REG_SIDE_EFF {
                         sub0_diag::record_side_eff_site(method, span, class, 64, ns);
@@ -6917,8 +7710,12 @@ where
                         (n & 63) == 0
                     })
                     .then(std::time::Instant::now);
-                    let fast_pages =
-                        self.validate_pb_pair_for_advance(&mut last_pb_clean, fast_deps);
+                    let fast_pages = self.resolve_pb_pages_for_advance(
+                        &mut last_pb_clean,
+                        &mut pb_gens_dirty,
+                        &mut last_pb_flush_gen,
+                        fast_deps,
+                    );
                     let ok = match feed_ref.try_advance_sub0_step_same_page(false, 0, fast_pages) {
                         Sub0AdvanceStep::Stop => false,
                         Sub0AdvanceStep::Advanced => true,
@@ -6949,6 +7746,7 @@ where
                                 }) => {
                                     if let Some(entry) = whole_page {
                                         last_pb_clean.record(entry);
+                                        pb_gens_dirty = true;
                                     }
                                     feed_ref.commit_advance_sub0_lazy(pa, host);
                                     true
@@ -6962,6 +7760,7 @@ where
                                 }) => {
                                     if let Some(entry) = page1_whole {
                                         last_pb_clean.record(entry);
+                                        pb_gens_dirty = true;
                                     }
                                     feed_ref
                                         .commit_advance_sub0_lazy_two_page(pa0, host0, pa1, host1);
@@ -6974,6 +7773,7 @@ where
                                 }) => {
                                     if let Some(entry) = last_page_whole {
                                         last_pb_clean.record(entry);
+                                        pb_gens_dirty = true;
                                     }
                                     feed_ref.commit_advance_sub0_lazy_multi_page(
                                         &multi_hosts[..usize::from(page_count)],
@@ -6983,6 +7783,7 @@ where
                                 }
                                 Some(PbCleanHit::Uncached) => {
                                     last_pb_clean.validated = false;
+                                    pb_gens_dirty = true;
                                     feed_ref
                                         .commit_advance_sub0_lazy(crate::memory::PTE_UNMAPPED, 0);
                                     true
@@ -6995,9 +7796,9 @@ where
                         sub0_diag::record_reg_bucket_weighted(
                             sub0_diag::REG_ADVANCE,
                             64,
-                            u64::try_from(t.elapsed().as_nanos())
-                                .unwrap_or(u64::MAX)
-                                .saturating_mul(64),
+                            scale_sub0_sampled_ns(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            ),
                         );
                     }
                     if ok {
@@ -7021,6 +7822,7 @@ where
                     })
                     .then(std::time::Instant::now);
                     if skip_flush && self.cb_updater.has_staged_data() {
+                        pb_gens_dirty = true;
                         if let Some(deps) = fast_deps.full() {
                             let tex_cache = &*deps.texture_cache;
                             let tex_gen = tex_cache.generation();
@@ -7036,8 +7838,12 @@ where
                             self.flush_ubo_dirty(mm, bc);
                         }
                     }
-                    let fast_pages =
-                        self.validate_pb_pair_for_advance(&mut last_pb_clean, fast_deps);
+                    let fast_pages = self.resolve_pb_pages_for_advance(
+                        &mut last_pb_clean,
+                        &mut pb_gens_dirty,
+                        &mut last_pb_flush_gen,
+                        fast_deps,
+                    );
                     let ok = match feed_ref
                         .try_advance_sub0_step_same_page(skip_flush, rem, fast_pages)
                     {
@@ -7070,6 +7876,7 @@ where
                                 }) => {
                                     if let Some(entry) = whole_page {
                                         last_pb_clean.record(entry);
+                                        pb_gens_dirty = true;
                                     }
                                     feed_ref.commit_advance_sub0_lazy(pa, host);
                                     true
@@ -7083,6 +7890,7 @@ where
                                 }) => {
                                     if let Some(entry) = page1_whole {
                                         last_pb_clean.record(entry);
+                                        pb_gens_dirty = true;
                                     }
                                     feed_ref
                                         .commit_advance_sub0_lazy_two_page(pa0, host0, pa1, host1);
@@ -7095,6 +7903,7 @@ where
                                 }) => {
                                     if let Some(entry) = last_page_whole {
                                         last_pb_clean.record(entry);
+                                        pb_gens_dirty = true;
                                     }
                                     feed_ref.commit_advance_sub0_lazy_multi_page(
                                         &multi_hosts[..usize::from(page_count)],
@@ -7104,6 +7913,7 @@ where
                                 }
                                 Some(PbCleanHit::Uncached) => {
                                     last_pb_clean.validated = false;
+                                    pb_gens_dirty = true;
                                     feed_ref
                                         .commit_advance_sub0_lazy(crate::memory::PTE_UNMAPPED, 0);
                                     true
@@ -7116,9 +7926,9 @@ where
                         sub0_diag::record_reg_bucket_weighted(
                             sub0_diag::REG_ADVANCE,
                             64,
-                            u64::try_from(t.elapsed().as_nanos())
-                                .unwrap_or(u64::MAX)
-                                .saturating_mul(64),
+                            scale_sub0_sampled_ns(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            ),
                         );
                     }
                     if ok {
@@ -7136,6 +7946,8 @@ where
         if advanced_entries > 0 {
             self.pb_clean_last = last_pb_clean.entries[0];
             self.pb_clean_prev = last_pb_clean.entries[1];
+            self.pb_clean_extra
+                .copy_from_slice(&last_pb_clean.entries[2..]);
         }
         Self::flush_local_dirty(&mut self.state_updater, local_dirty);
         if diag {
@@ -7270,27 +8082,50 @@ where
                 self.context.note_guest_barrier(GuestBarrier::Sync);
                 self.increment_syncpoint(argument, deps.memory_manager);
             }
-            DRAW_TEXTURE_SRC_Y => draw_call!(draw_texture),
-            DRAW_VERTEX_ARRAY_FIRST => draw_call!(draw_vertex_array_begin_end_instance_first),
+            DRAW_TEXTURE_SRC_Y => {
+                self.note_draw_for_counters();
+                draw_call!(draw_texture);
+            }
+            DRAW_VERTEX_ARRAY_FIRST => {
+                self.note_draw_for_counters();
+                draw_call!(draw_vertex_array_begin_end_instance_first);
+            }
             DRAW_VERTEX_ARRAY_SUBSEQUENT => {
+                self.note_draw_for_counters();
                 draw_call!(draw_vertex_array_begin_end_instance_subsequent);
             }
-            DRAW_END => draw_call!(draw_end),
-            DRAW_BEGIN => draw_call!(draw_begin),
+            DRAW_END => {
+                self.note_draw_for_counters();
+                draw_call!(draw_end);
+            }
+            DRAW_BEGIN => {
+                if self.has_deferred_draws() {
+                    self.note_draw_for_counters();
+                }
+                draw_call!(draw_begin);
+            }
             DRAW_INDEX_BUFFER_32_FIRST => {
+                self.note_draw_for_counters();
                 draw_call!(draw_index_buffer_32_begin_end_instance_first);
             }
             DRAW_INDEX_BUFFER_16_FIRST => {
+                self.note_draw_for_counters();
                 draw_call!(draw_index_buffer_16_begin_end_instance_first);
             }
-            DRAW_INDEX_BUFFER_8_FIRST => draw_call!(draw_index_buffer_8_begin_end_instance_first),
+            DRAW_INDEX_BUFFER_8_FIRST => {
+                self.note_draw_for_counters();
+                draw_call!(draw_index_buffer_8_begin_end_instance_first);
+            }
             DRAW_INDEX_BUFFER_32_SUBSEQUENT => {
+                self.note_draw_for_counters();
                 draw_call!(draw_index_buffer_32_begin_end_instance_subsequent);
             }
             DRAW_INDEX_BUFFER_16_SUBSEQUENT => {
+                self.note_draw_for_counters();
                 draw_call!(draw_index_buffer_16_begin_end_instance_subsequent);
             }
             DRAW_INDEX_BUFFER_8_SUBSEQUENT => {
+                self.note_draw_for_counters();
                 draw_call!(draw_index_buffer_8_begin_end_instance_subsequent);
             }
             CLEAR => draw_call!(clear, 1),
@@ -7452,6 +8287,9 @@ where
     /// class (a deferred `DrawImpl` does not call `UpdateState`), so no
     /// `fifo_class` is threaded here.
     pub fn perform_deferred_draws(&mut self, deps: &mut StateUpdaterDeps<'_, R>) {
+        if self.has_deferred_draws() {
+            self.note_draw_for_counters();
+        }
         let (mut engine, draw_manager) = self.engine_parts(None);
         draw_manager.perform_deferred_draws(&mut engine, deps);
     }
@@ -7474,6 +8312,7 @@ where
         fifo_class: Option<&mut GPFifoClass>,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        self.note_draw_for_counters();
         let (mut engine, draw_manager) = self.engine_parts(fifo_class);
         draw_manager.draw(
             &mut engine,
@@ -7537,6 +8376,7 @@ where
         fifo_class: Option<&mut GPFifoClass>,
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        self.note_draw_for_counters();
         let (mut engine, draw_manager) = self.engine_parts(fifo_class);
         draw_manager.draw_indirect_with_resolved(
             &mut engine,
@@ -7587,6 +8427,9 @@ where
         draws: &[(i32, i32)],
         deps: &mut StateUpdaterDeps<'_, R>,
     ) {
+        if !draws.is_empty() {
+            self.note_draw_for_counters();
+        }
         let (mut engine, draw_manager) = self.engine_parts(None);
         draw_manager.draw_mesh_tasks_batch(&mut engine, deps, draws);
     }
@@ -7941,7 +8784,8 @@ where
             .field::<u32>(AMPERE_REPORT_SEMAPHORE_ADDRESS_UPPER)
             & 0x1_FFFF;
         let gpu_va = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
-        semaphore_updater::report_ampere_with_cache(
+        let zero_draw_mask = self.zero_draw_counter_mask();
+        semaphore_updater::report_ampere_with_cache_and_zero_draw(
             &self.context,
             deps.memory_manager,
             deps.guest_writes,
@@ -7952,6 +8796,7 @@ where
             payload_hi,
             deps.texture_manager.render_target_scale(),
             false,
+            zero_draw_mask,
         );
     }
 
@@ -7967,7 +8812,8 @@ where
         let payload = self
             .state
             .field::<i32>(core::mem::offset_of!(ThreedClassState, semaphore_payload));
-        semaphore_updater::report_with_cache(
+        let zero_draw_mask = self.zero_draw_counter_mask();
+        semaphore_updater::report_with_cache_and_zero_draw(
             &self.context,
             deps.memory_manager,
             deps.guest_writes,
@@ -7976,6 +8822,7 @@ where
             address,
             payload,
             deps.texture_manager.render_target_scale(),
+            zero_draw_mask,
         );
     }
 
@@ -11076,5 +11923,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pb_unmod_bufs_survives_unrelated_buf_removal_gen_bump_and_invalidates_on_dispose() {
+        use crate::memory::{BufferStage, PteKind};
+
+        let mut fx = make_fx();
+        const PB_PA: u64 = 0x1000;
+        const PB_VA: u64 = 0x10_0000;
+        fx.mm.map(PB_PA, PB_VA, 0x1000, PteKind::Pitch);
+        fx.bc.create_buffer(PB_PA, 0x2000, BufferStage::IndexBuffer);
+        let pb_buf = fx.bc.find_buffer_arc(PB_PA, 0x1000).expect("pb buffer");
+        let gen0 = fx.bc.removal_generation();
+        let slot = fx.td.register_pb_unmod_buf(gen0, Arc::clone(&pb_buf));
+        let entry = PbCleanEntry {
+            va_page: PB_VA,
+            pa_page: PB_PA,
+            remap_gen: fx.mm.remap_generation(),
+            buf_gen: gen0,
+            tex_gen: fx.tc.generation_for_64m_bucket(PB_PA),
+            host_page_ptr: 0x4000,
+            buf_slot: slot,
+        };
+        fx.td.insert_pb_clean_page(entry);
+        assert!(fx.td.is_pb_page_buffer_unmodified(PB_VA, &fx.mm, &fx.bc));
+
+        // Merge two unrelated buffers far away to bump global `removal_generation`.
+        fx.bc.create_buffer(0x8000, 0x1000, BufferStage::Compute);
+        fx.bc.create_buffer(0x8800, 0x1000, BufferStage::Compute);
+        let gen1 = fx.bc.removal_generation();
+        assert_ne!(
+            gen1, gen0,
+            "unrelated buffer merge must advance removal_generation"
+        );
+
+        // Live unmodified pushbuffer buffer MUST survive unrelated `removal_generation` bump!
+        assert!(
+            fx.td.is_pb_page_buffer_unmodified(PB_VA, &fx.mm, &fx.bc),
+            "pb_unmod_bufs must survive unrelated buf_removal_gen bumps"
+        );
+        assert!(fx.td.entry_buf_matches_pb_clean(entry, &fx.bc));
+
+        // Merging an overlapping range over `PB_PA` disposes `pb_buf` and invalidates the entry.
+        fx.bc
+            .create_buffer(PB_PA + 0x1800, 0x2000, BufferStage::IndexBuffer);
+        assert!(pb_buf.is_disposed());
+        assert!(
+            !fx.td.is_pb_page_buffer_unmodified(PB_VA, &fx.mm, &fx.bc),
+            "disposed pushbuffer buffer must immediately fail validation"
+        );
+    }
+
+    #[test]
+    fn zero_draw_reset_counter_and_report_counter_short_circuits_until_draw() {
+        use crate::memory::PteKind;
+
+        let mut fx = make_fx();
+        const VA: u64 = 0x20_0000;
+        fx.mm.map(0x2000, VA, 0x1000, PteKind::Pitch);
+        // Pre-fill guest RAM with sentinel non-zero bytes so we verify `{0, ticks}` write.
+        fx.mm.write(VA, &[0xAAu8; 16]);
+
+        // `RESET_COUNTER(SamplesPassed = 1)` sets deferred pending state with 0 draws.
+        fx.write(RESET_COUNTER, 1);
+        assert_eq!(fx.td.counter_draws_since_reset[0], 0);
+        assert!(fx.td.counter_reset_pending[0]);
+        assert_eq!(
+            fx.td.zero_draw_counter_mask(),
+            semaphore_updater::ZERO_DRAW_SAMPLES_PASSED
+        );
+
+        // Calling `perform_deferred_draws` with NO deferred draws must NOT clear zero-draw state.
+        {
+            let mut deps = StateUpdaterDeps {
+                context: &fx.ctx,
+                memory_manager: &fx.mm,
+                physical_memory: &fx.phys,
+                buffer_manager: &mut fx.bm,
+                buffer_cache: &mut fx.bc,
+                texture_manager: &mut fx.tm,
+                texture_cache: &mut fx.tc,
+                texture_pool_cache: &mut fx.tpc,
+                sampler_pool_cache: &mut fx.spc,
+                shader_cache: &mut fx.sc,
+                support_buffer_updater: &mut fx.sbu,
+                guest_writes: &fx.guest_writes,
+            };
+            fx.td.perform_deferred_draws(&mut deps);
+        }
+        assert!(fx.td.counter_reset_pending[0]);
+        assert_eq!(fx.td.counter_draws_since_reset[0], 0);
+
+        // `REPORT_COUNTER(SamplesPassed = 0x15, op = 2)` with 0 draws short-circuits:
+        // zero live events registered in `CounterCache` and `{0, ticks}` written directly.
+        fx.write(offset_of!(ThreedClassState, semaphore_address), 0);
+        fx.write(
+            offset_of!(ThreedClassState, semaphore_address) + 4,
+            VA as i32,
+        );
+        fx.write(offset_of!(ThreedClassState, semaphore_payload), 0);
+        fx.write(SEMAPHORE_CONTROL, 2 | (0x15 << 23));
+        assert!(!fx.mm.counter_cache().has_live_events());
+        let written = fx.mm.get_span(VA, 16, false);
+        assert_eq!(
+            u64::from_le_bytes(written[0..8].try_into().expect("8 bytes")),
+            0
+        );
+        assert_ne!(
+            u64::from_le_bytes(written[8..16].try_into().expect("8 bytes")),
+            0xAAAA_AAAA_AAAA_AAAA
+        );
+
+        // Executing a draw flushes the deferred reset and clears the zero-draw bit.
+        fx.td.note_draw_for_counters();
+        assert!(!fx.td.counter_reset_pending[0]);
+        assert_eq!(fx.td.counter_draws_since_reset[0], 1);
+        assert_eq!(fx.td.zero_draw_counter_mask(), 0);
+
+        // Outlier clamp keeps > 20 ms samples at 1x while scaling normal samples by 64x.
+        assert_eq!(scale_sub0_sampled_ns(1_000), 64_000);
+        assert_eq!(scale_sub0_sampled_ns(20_000_000), 20_000_000 * 64);
+        assert_eq!(scale_sub0_sampled_ns(25_000_000), 25_000_000);
     }
 }

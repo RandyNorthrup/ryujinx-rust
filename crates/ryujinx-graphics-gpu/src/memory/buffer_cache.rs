@@ -9,8 +9,10 @@
 //! Corresponds to C# `Ryujinx.Graphics.Gpu.Memory.BufferCache`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use parking_lot::Mutex;
 
 use ryujinx_graphics_gal::types::{BufferHandle, BufferRange};
 use ryujinx_memory::range::{
@@ -19,8 +21,8 @@ use ryujinx_memory::range::{
 };
 
 use super::buffer::{
-    BOUND_KIND_TBO, BdaDirtyQueue, Buffer, BufferContextOps, BufferRendererOps,
-    VirtualBufferDependency,
+    BOUND_KIND_TBO, BOUND_KIND_UBO, BdaDirtyQueue, Buffer, BufferContextOps, BufferRendererOps,
+    RangeDirtyClass, VirtualBufferDependency,
 };
 use super::memory_manager::MemoryManager;
 use super::multi_range_buffer::MultiRangeBuffer;
@@ -71,8 +73,26 @@ const MAX_EXPOSED_EVICTION_COMPARE_BYTES_HOST_VISIBLE: u64 = 32 * 1024 * 1024;
 const MIN_EXPOSED_EVICTION_INTERVAL_FRAMES: u64 = 30;
 /// [`MAX_EVICTION_COMPARE_BYTES`] if the CPU can read all buffers directly (256 MiB).
 const MAX_EVICTION_COMPARE_BYTES_HOST_VISIBLE: u64 = 256 * 1024 * 1024;
+/// Minimum untouched presented frames before a BDA-exposed buffer is eligible
+/// for stale exposed withdrawal/eviction even during continuous `writes_raw`
+/// frames (provided a sync point after its last exposure has retired).
+const MIN_STALE_EXPOSED_IDLE_FRAMES: u64 = 300;
+/// Maximum synchronous unmapped-VRAM `host_equals_guest_memory()` readbacks
+/// per exposed-BDA eviction or stale-trim sweep so periodic sweeps never stall
+/// a frame.
+const MAX_STALE_VRAM_SYNC_READS_PER_TRIM: usize = 2;
+/// Wall-clock budget (1.5 ms) for synchronous unmapped-VRAM readbacks in a
+/// single exposed-BDA eviction or stale-trim sweep.
+const MAX_STALE_VRAM_SYNC_BUDGET_NS: u64 = 1_500_000;
+/// Single-candidate size cap (1 MiB) for unmapped-VRAM exposed-BDA candidates
+/// while physical buffer usage is at or below half of
+/// [`MAX_PHYSICAL_BUFFER_BYTES`] (`<= 512 MiB`).
+const MAX_STALE_VRAM_LOW_PRESSURE_CANDIDATE_BYTES: u64 = 1024 * 1024;
 /// Physical buffer changes remembered for [`BufferCache::physical_deltas_since`].
-const MAX_PHYSICAL_DELTAS: usize = 256;
+const MAX_PHYSICAL_DELTAS: usize = 4096;
+/// Number of recent entries at the tail of [`BufferCache::physical_deltas`]
+/// checked for overlapping/adjacent range coalescing on push.
+const PHYSICAL_DELTA_COALESCE_TAIL: usize = 16;
 
 /// Either of [`Buffer::force_dirty`] and [`Buffer::force_dirty_ubo_inline`].
 type ForceDirtyFn = fn(&Buffer, u64, u64);
@@ -201,6 +221,42 @@ impl BufferCacheEntry {
 // BufferCache
 // ---------------------------------------------------------------------------
 
+/// One remembered physical buffer change in [`BufferCache::physical_deltas`].
+#[derive(Clone, Copy)]
+struct PhysicalDelta {
+    /// [`BufferCache::physical_delta_cursor`] value immediately after the most
+    /// recent change folded into this entry.
+    cursor: u64,
+    /// Inclusive start physical address.
+    start: u64,
+    /// Exclusive end physical address.
+    end: u64,
+}
+
+/// Per-exposed-buffer tracking metadata used both for O(1)/fast CPU-idle BDA
+/// search skipping (detecting write-tracked page faults) and for Pass-3 stale
+/// exposed buffer withdrawal after [`MIN_STALE_EXPOSED_IDLE_FRAMES`] idle frames.
+struct BdaExposedWatch {
+    /// Raw pointer identity (`Arc::as_ptr(&buf) as usize`) for O(1) dedup/removal.
+    key: usize,
+    /// Weak reference so watching never extends buffer lifetime.
+    buf: Weak<Buffer>,
+    /// `context.sync_number()` when this buffer was last exposed to BDA.
+    exposed_sync: u64,
+    /// `context.frame_number()` when this buffer was last exposed to BDA.
+    exposed_frame: u64,
+    /// `Buffer::granular_dirty_gen()` at the completion of the last full BDA search.
+    granular_dirty_gen: u64,
+    /// `Buffer::dirty_watch_gen()` at the completion of the last full BDA search.
+    dirty_watch_gen: u64,
+    /// `Buffer::force_dirty_gen()` at the completion of the last full BDA search.
+    force_dirty_gen: u64,
+    /// `true` when `buf.size() > BUFFER_ALIGNMENT_SIZE` (granular tracking).
+    is_granular: bool,
+    /// `true` when `(buf.address() & BUFFER_ALIGNMENT_MASK) != 0`.
+    unaligned: bool,
+}
+
 /// Buffer cache -- manages creation, lookup, and merging of GPU buffers.
 ///
 /// Buffers are stored in a non-overlapping range list sorted by physical
@@ -222,6 +278,8 @@ pub struct BufferCache {
     /// Presented frame of the last [`Self::evict_unmodified_exposed_buffers`] that looked at
     /// any buffer.
     last_exposed_evict_frame: Option<u64>,
+    /// Presented frame of the last [`Self::trim_stale_exposed_bda_buffers`] check.
+    last_stale_bda_trim_frame: Option<u64>,
     /// See [`Self::eviction_generation`].
     eviction_generation: u64,
     /// See [`Self::without_evictions`].
@@ -294,15 +352,51 @@ pub struct BufferCache {
     bda_dirty_queue: Arc<BdaDirtyQueue>,
     /// Sequence number at which those were last checked for tracked CPU writes.
     bda_synced_sequence: Option<i32>,
+    /// `true` when `bda_synced_sequence` was advanced via the CPU-idle skip
+    /// rather than running [`BdaDirtyQueue::sync_tracked`].
+    bda_synced_via_idle_skip: bool,
+    /// `true` when `last_bda_*` and `bda_exposed_watches` hold a valid post-sync
+    /// snapshot from the most recent [`BdaDirtyQueue::sync_tracked`] search.
+    bda_idle_snapshot_valid: bool,
+    /// `true` when the last BDA idle snapshot observed any exposed buffer with
+    /// volatile pages, unaligned bounds, or non-empty tracked queue, requiring
+    /// a search whenever `guest_cpu_write_gen` advances.
+    bda_snapshot_has_volatile: bool,
+    /// `context.guest_cpu_write_gen()` at the last full BDA tracked search.
+    last_bda_cpu_write_gen: u64,
+    /// [`Self::bda_expose_gen`] at the last full BDA tracked search.
+    last_bda_expose_gen: u64,
+    /// Monotonic counter incremented whenever [`Self::expose_buffer_to_bda`]
+    /// exposes a buffer that was not previously exposed.
+    bda_expose_gen: AtomicU64,
+    /// Newly exposed buffers queued from `&self` [`Self::expose_buffer_to_bda`]
+    /// as `(weak_buf, exposed_sync, exposed_frame)`.
+    bda_newly_exposed: Mutex<Vec<(Weak<Buffer>, u64, u64)>>,
+    /// Live BDA-exposed buffers tracked for fault-free CPU-idle skip verification
+    /// and Pass-3 stale exposed buffer withdrawal.
+    bda_exposed_watches: Vec<BdaExposedWatch>,
+    /// `(exposed_sync, exposed_frame)` keyed by buffer pointer identity for O(1)
+    /// Pass-3 retirement checks.
+    bda_exposure_meta: HashMap<usize, (u64, u64)>,
     /// Monotonic count incremented on every [`Self::synchronize_bda_buffers`]
     /// call so per-channel BDA sync skip checks detect intervening syncs from
     /// any other channel or graphics draw.
     bda_sync_count: u64,
-    /// Most recent `(start, end)` ranges whose physical buffers were added,
-    /// replaced or removed, oldest first.
-    physical_deltas: VecDeque<(u64, u64)>,
+    /// Number of times [`BdaDirtyQueue::sync_tracked`] actually executed.
+    bda_tracked_search_count: u64,
+    /// Number of sequence advances skipped in O(1)/fast path due to idle CPU.
+    bda_idle_skip_count: u64,
+    /// Most recent physical buffer changes, ordered by ascending `cursor`.
+    physical_deltas: VecDeque<PhysicalDelta>,
     /// Total number of ranges ever pushed to `physical_deltas`.
     physical_delta_cursor: u64,
+    /// Oldest `cursor` for which `physical_deltas` still holds a complete
+    /// history (cursors strictly older than this have lost evicted deltas).
+    physical_deltas_floor: u64,
+    /// Most recent `physical_delta_cursor` observed by a caller of
+    /// [`Self::physical_delta_cursor`], keeping pre-observation entries exact
+    /// while coalescing overlapping/adjacent deltas within unobserved bursts.
+    last_observed_delta_cursor: AtomicU64,
 }
 
 impl BufferCache {
@@ -318,6 +412,7 @@ impl BufferCache {
             last_phys_evict_frame: u64::MAX,
             last_phys_evict_empty: false,
             last_exposed_evict_frame: None,
+            last_stale_bda_trim_frame: None,
             eviction_generation: 0,
             evictions_paused: false,
             multi_range_buffers: MultiRangeList::new(),
@@ -346,9 +441,22 @@ impl BufferCache {
             id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             bda_dirty_queue: Arc::new(BdaDirtyQueue::default()),
             bda_synced_sequence: None,
+            bda_synced_via_idle_skip: false,
+            bda_idle_snapshot_valid: false,
+            bda_snapshot_has_volatile: true,
+            last_bda_cpu_write_gen: 0,
+            last_bda_expose_gen: 0,
+            bda_expose_gen: AtomicU64::new(0),
+            bda_newly_exposed: Mutex::new(Vec::new()),
+            bda_exposed_watches: Vec::new(),
+            bda_exposure_meta: HashMap::new(),
             bda_sync_count: 0,
+            bda_tracked_search_count: 0,
+            bda_idle_skip_count: 0,
             physical_deltas: VecDeque::new(),
             physical_delta_cursor: 0,
+            physical_deltas_floor: 0,
+            last_observed_delta_cursor: AtomicU64::new(0),
         }
     }
 
@@ -368,7 +476,9 @@ impl BufferCache {
 
     /// Cursor to pass to [`Self::physical_deltas_since`] later on.
     #[must_use]
-    pub const fn physical_delta_cursor(&self) -> u64 {
+    pub fn physical_delta_cursor(&self) -> u64 {
+        self.last_observed_delta_cursor
+            .store(self.physical_delta_cursor, Ordering::Relaxed);
         self.physical_delta_cursor
     }
 
@@ -379,11 +489,23 @@ impl BufferCache {
     #[must_use]
     pub fn physical_deltas_since(&self, cursor: u64, out: &mut Vec<(u64, u64)>) -> bool {
         out.clear();
+        if cursor == self.physical_delta_cursor {
+            return true;
+        }
+        let span = self
+            .physical_delta_cursor
+            .wrapping_sub(self.physical_deltas_floor);
         let missed = self.physical_delta_cursor.wrapping_sub(cursor);
-        if missed > self.physical_deltas.len() as u64 {
+        if missed > span {
             return false;
         }
-        out.extend(self.physical_deltas.iter().rev().take(missed as usize));
+        for entry in self.physical_deltas.iter().rev() {
+            let age = self.physical_delta_cursor.wrapping_sub(entry.cursor);
+            if age >= missed {
+                break;
+            }
+            out.push((entry.start, entry.end));
+        }
         out.sort_unstable();
         out.dedup_by(|next, merged| {
             let joins = next.0 <= merged.1;
@@ -396,11 +518,69 @@ impl BufferCache {
     }
 
     fn record_physical_delta(&mut self, start: u64, end: u64) {
-        if self.physical_deltas.len() == MAX_PHYSICAL_DELTAS {
-            self.physical_deltas.pop_front();
+        if start >= end {
+            return;
         }
-        self.physical_deltas.push_back((start, end));
-        self.physical_delta_cursor = self.physical_delta_cursor.wrapping_add(1);
+        let next_cursor = self.physical_delta_cursor.wrapping_add(1);
+        let observed = self.last_observed_delta_cursor.load(Ordering::Relaxed);
+        let mut merged_start = start;
+        let mut merged_end = end;
+
+        // Coalesce overlapping or adjacent ranges within the recent tail of
+        // unobserved entries so dense buffer creation/merge passes never
+        // overflow the delta ring while keeping observed-cursor queries exact.
+        let tail_start = self
+            .physical_deltas
+            .len()
+            .saturating_sub(PHYSICAL_DELTA_COALESCE_TAIL);
+        let mut i = self.physical_deltas.len();
+        while i > tail_start {
+            i -= 1;
+            let entry = self.physical_deltas[i];
+            let after_observed =
+                next_cursor.wrapping_sub(entry.cursor) < next_cursor.wrapping_sub(observed);
+            if !after_observed {
+                break;
+            }
+            if merged_start <= entry.end && merged_end >= entry.start {
+                merged_start = merged_start.min(entry.start);
+                merged_end = merged_end.max(entry.end);
+                self.physical_deltas.remove(i);
+            }
+        }
+
+        // Under extreme pressure where the 4096-entry ring is completely full,
+        // coalesce overlapping/adjacent entries across the tail even past the
+        // last observed cursor before evicting from the front (supersets remain
+        // 100% sound for BDA overlay refreshes and avoid full L2 rebuilds).
+        if self.physical_deltas.len() == MAX_PHYSICAL_DELTAS {
+            let full_tail = self
+                .physical_deltas
+                .len()
+                .saturating_sub(PHYSICAL_DELTA_COALESCE_TAIL);
+            let mut j = self.physical_deltas.len();
+            while j > full_tail {
+                j -= 1;
+                let entry = self.physical_deltas[j];
+                if merged_start <= entry.end && merged_end >= entry.start {
+                    merged_start = merged_start.min(entry.start);
+                    merged_end = merged_end.max(entry.end);
+                    self.physical_deltas.remove(j);
+                }
+            }
+        }
+
+        if self.physical_deltas.len() == MAX_PHYSICAL_DELTAS {
+            if let Some(evicted) = self.physical_deltas.pop_front() {
+                self.physical_deltas_floor = evicted.cursor;
+            }
+        }
+        self.physical_delta_cursor = next_cursor;
+        self.physical_deltas.push_back(PhysicalDelta {
+            cursor: next_cursor,
+            start: merged_start,
+            end: merged_end,
+        });
     }
 
     #[inline]
@@ -622,11 +802,13 @@ impl BufferCache {
             .map(|(sz, addr)| format!("{addr:#x}:{}MiB", sz / (1024 * 1024)))
             .collect();
         eprintln!(
-            "[diag-buf] phys_bufs={} total={}MiB | multi_range={}({}MiB) | top=[{}]",
+            "[diag-buf] phys_bufs={} total={}MiB | multi_range={}({}MiB) | bda_searches={} bda_idle_skips={} | top=[{}]",
             all.len(),
             total_bytes / (1024 * 1024),
             self.multi_range_entries.len(),
             self.multi_range_total_bytes / (1024 * 1024),
+            self.bda_tracked_search_count,
+            self.bda_idle_skip_count,
             top.join(", "),
         );
     }
@@ -1066,13 +1248,41 @@ impl BufferCache {
                 MIN_EVICTABLE_PHYSICAL_BUFFER_BYTES,
             )
         };
-        let evicted = self.evict_idle_physical_buffers_with_limits(
+        let mut evicted = self.evict_idle_physical_buffers_with_limits(
             budget,
             min_idle_frames,
             min_buf_bytes,
             low_vram && severe,
         );
+        // Even on high-VRAM hosts (or non-severe pressure), allow Pass 3 to
+        // trim stale exposed buffers that have been idle >= 300 frames once
+        // the cache is still above target bytes.
+        let target_bytes = (budget * 3) / 4;
+        if !(low_vram && severe) && self.physical_total_bytes > target_bytes {
+            let stale_evicted = self.evict_unmodified_exposed_buffers(
+                target_bytes,
+                MIN_STALE_EXPOSED_IDLE_FRAMES,
+                min_buf_bytes,
+            );
+            if stale_evicted > 0 {
+                self.finish_physical_eviction();
+                evicted += stale_evicted;
+            }
+        }
         self.last_phys_evict_empty = evicted == 0;
+    }
+
+    /// Completes cache invalidation, generation bumps, and BDA queue compaction
+    /// after one or more physical buffers were removed by [`Self::evict_physical_buffer`].
+    fn finish_physical_eviction(&mut self) {
+        self.clear_mru_buffers();
+        self.dirty_cache.clear();
+        self.modified_cache.clear();
+        self.prune_caches = false;
+        self.eviction_generation = self.eviction_generation.wrapping_add(1);
+        self.note_removal();
+        self.bda_dirty_queue.compact_tracked();
+        self.compact_bda_exposed_watches();
     }
 
     /// Evicts idle buffers until the cache is well below `budget_bytes`: first those that
@@ -1109,13 +1319,7 @@ impl BufferCache {
                 self.evict_unmodified_exposed_buffers(target_bytes, min_idle_frames, min_buf_bytes);
         }
         if evicted > 0 {
-            self.clear_mru_buffers();
-            self.dirty_cache.clear();
-            self.modified_cache.clear();
-            self.prune_caches = false;
-            self.eviction_generation = self.eviction_generation.wrapping_add(1);
-            self.note_removal();
-            self.bda_dirty_queue.compact_tracked();
+            self.finish_physical_eviction();
         }
         evicted
     }
@@ -1200,35 +1404,49 @@ impl BufferCache {
     /// withdraw any, however long ago a buffer was last used. The BDA page table has shaders
     /// use guest memory from the next draw on instead, or creates the buffer again.
     ///
-    /// The GPU must not write to them while they are compared. If in-flight BDA
-    /// writes have not retired yet (`!buf.are_bda_writes_completed()`), candidates
-    /// are skipped and deferred to a later frame rather than blocking the GPU-FE
-    /// thread on `ensure_sync_created(FORCE | STRICT)` + `wait_sync`.
+    /// The GPU must not write to them while they are compared. When in-flight BDA
+    /// writes have not retired yet (`bda_writes_in_flight`), recently-used buffers
+    /// are deferred rather than stalling GPU-FE; buffers that have been completely
+    /// idle for at least [`MIN_STALE_EXPOSED_IDLE_FRAMES`] frames (both since last
+    /// use and since last BDA exposure, with a retired sync after exposure) remain
+    /// eligible so continuous `writes_raw` titles do not leak stale exposed buffers.
     fn evict_unmodified_exposed_buffers(
         &mut self,
         target_bytes: u64,
         min_idle_frames: u64,
         min_buf_bytes: u64,
     ) -> usize {
+        self.drain_newly_exposed_bda();
         let cur_frame = self.context.frame_number();
         let is_too_early = self.last_exposed_evict_frame.is_some_and(|frame| {
             cur_frame.saturating_sub(frame) < MIN_EXPOSED_EVICTION_INTERVAL_FRAMES
         });
         let completed_sync = self.renderer.get_current_sync();
-        // Either nothing completed yet, the renderer cannot tell, or in-flight BDA
-        // writes have not retired yet (defer eviction instead of stalling GPU-FE).
+        if is_too_early || completed_sync == 0 {
+            return 0;
+        }
+        // Either all BDA writes have retired (`!bda_writes_in_flight`), or we
+        // are in continuous `writes_raw` frames and restrict eviction strictly
+        // to stale buffers idle >= MIN_STALE_EXPOSED_IDLE_FRAMES with a retired
+        // exposure sync.
         #[allow(clippy::cast_possible_wrap)]
         let bda_writes_in_flight =
             (completed_sync.wrapping_sub(self.context.last_bda_write_sync()) as i64) < 0;
-        if is_too_early || completed_sync == 0 || bda_writes_in_flight {
-            return 0;
-        }
-        let candidates = self.idle_physical_buffers(min_idle_frames, min_buf_bytes, |b| {
+        let effective_min_idle = if bda_writes_in_flight {
+            min_idle_frames.max(MIN_STALE_EXPOSED_IDLE_FRAMES)
+        } else {
+            min_idle_frames
+        };
+        let candidates = self.idle_physical_buffers(effective_min_idle, min_buf_bytes, |b| {
             b.is_safe_to_evict_ignoring_bda()
                 && b.is_bda_exposed()
                 && !b.has_pending_cpu_sync()
                 && !b.is_known_to_differ_from_guest()
-                && b.are_bda_writes_completed()
+                && if bda_writes_in_flight {
+                    self.is_bda_exposure_retired(b, cur_frame, completed_sync)
+                } else {
+                    b.are_bda_writes_completed()
+                }
         });
         if candidates.is_empty() {
             return 0;
@@ -1245,7 +1463,15 @@ impl BufferCache {
                 break;
             }
             // There may be smaller ones that still fit.
-            if sz > compare_bytes_left || !buf.are_bda_writes_completed() {
+            if sz > compare_bytes_left {
+                continue;
+            }
+            let sync_ok = if bda_writes_in_flight {
+                self.is_bda_exposure_retired(&buf, cur_frame, completed_sync)
+            } else {
+                buf.are_bda_writes_completed()
+            };
+            if !sync_ok {
                 continue;
             }
             compare_bytes_left -= sz;
@@ -1257,10 +1483,180 @@ impl BufferCache {
         evicted
     }
 
+    /// Whether `buf` may reside in unmapped VRAM where
+    /// [`Buffer::host_equals_guest_memory`] triggers a synchronous GPU
+    /// copy + fence stall (`get_buffer_data_synced`).
+    #[inline]
+    fn is_unmapped_vram_candidate(&self, buf: &Buffer, size: u64) -> bool {
+        if self.renderer.all_buffers_are_host_visible() {
+            return false;
+        }
+        match self.context.system_memory_type() {
+            ryujinx_graphics_gal::SystemMemoryType::UnifiedMemory => false,
+            ryujinx_graphics_gal::SystemMemoryType::BackendManaged => {
+                // Backend-managed discrete GPUs place buffers >= 64 KiB in
+                // device-local VRAM (and BDA-exposed buffers never migrate to
+                // host memory while exposed).
+                size >= 64 * 1024
+            }
+            ryujinx_graphics_gal::SystemMemoryType::DedicatedMemory
+            | ryujinx_graphics_gal::SystemMemoryType::DedicatedMemorySlowStorage => {
+                buf.is_device_local()
+            }
+        }
+    }
+
+    /// Periodically trims stale BDA-exposed buffers that have been idle for at
+    /// least [`MIN_STALE_EXPOSED_IDLE_FRAMES`] frames (with a retired sync after
+    /// exposure) even when total VRAM is below budget and even during continuous
+    /// `writes_raw` frames.
+    ///
+    /// MUST be called BEFORE `BdaPageTable::sync` reads `eviction_generation` /
+    /// `physical_delta_cursor` (when zero-copy host slabs are active) so the
+    /// page table immediately replaces every withdrawn buffer's L2 overlay with
+    /// its zero-copy host slab BDA before the upcoming draw/dispatch executes.
+    pub(crate) fn trim_stale_exposed_bda_buffers(&mut self) -> usize {
+        if self.evictions_paused {
+            return 0;
+        }
+        let cur_frame = self.context.frame_number();
+        if cur_frame < MIN_STALE_EXPOSED_IDLE_FRAMES {
+            return 0;
+        }
+        if self.last_stale_bda_trim_frame.is_some_and(|frame| {
+            cur_frame.saturating_sub(frame) < MIN_EXPOSED_EVICTION_INTERVAL_FRAMES
+        }) {
+            return 0;
+        }
+        let completed_sync = self.renderer.get_current_sync();
+        if completed_sync == 0 {
+            return 0;
+        }
+        self.drain_newly_exposed_bda();
+        if self.bda_exposed_watches.is_empty() {
+            self.last_stale_bda_trim_frame = Some(cur_frame);
+            return 0;
+        }
+        self.last_stale_bda_trim_frame = Some(cur_frame);
+
+        #[allow(clippy::cast_possible_wrap)]
+        let bda_writes_in_flight =
+            (completed_sync.wrapping_sub(self.context.last_bda_write_sync()) as i64) < 0;
+
+        let mut candidates: Vec<(u64, u64, Arc<Buffer>)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.bda_exposed_watches.len() {
+            let entry = &self.bda_exposed_watches[idx];
+            let Some(buf) = entry.buf.upgrade() else {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+                continue;
+            };
+            if !buf.is_bda_exposed() {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+                continue;
+            }
+            let last_used = buf.last_used_frame();
+            let idle_used = cur_frame.saturating_sub(last_used);
+            let idle_exposed = cur_frame.saturating_sub(entry.exposed_frame);
+            #[allow(clippy::cast_possible_wrap)]
+            let exposure_retired = (completed_sync.wrapping_sub(entry.exposed_sync) as i64) >= 0;
+            let sync_ok = if bda_writes_in_flight {
+                exposure_retired
+            } else {
+                buf.are_bda_writes_completed() && exposure_retired
+            };
+            if idle_used >= MIN_STALE_EXPOSED_IDLE_FRAMES
+                && idle_exposed >= MIN_STALE_EXPOSED_IDLE_FRAMES
+                && sync_ok
+                && buf.is_safe_to_evict_ignoring_bda()
+                && !buf.has_pending_cpu_sync()
+                && !buf.is_known_to_differ_from_guest()
+            {
+                candidates.push((last_used, buf.size(), buf));
+            }
+            idx += 1;
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        // Oldest first; tie-break smallest first to remove the maximum number
+        // of stale entries from `BdaDirtyQueue::tracked` per compare budget.
+        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut vram_compare_bytes_left = MAX_EXPOSED_EVICTION_COMPARE_BYTES;
+        let mut host_compare_bytes_left = MAX_EXPOSED_EVICTION_COMPARE_BYTES_HOST_VISIBLE;
+        let mut vram_sync_reads = 0usize;
+        let mut vram_sync_ns = 0u64;
+        let mut evicted = 0usize;
+        for (_, sz, buf) in candidates {
+            let is_unmapped_vram = self.is_unmapped_vram_candidate(&buf, sz);
+            if is_unmapped_vram {
+                if vram_sync_reads >= MAX_STALE_VRAM_SYNC_READS_PER_TRIM
+                    || vram_sync_ns >= MAX_STALE_VRAM_SYNC_BUDGET_NS
+                {
+                    continue;
+                }
+                if self.physical_total_bytes <= MAX_PHYSICAL_BUFFER_BYTES / 2
+                    && sz > MAX_STALE_VRAM_LOW_PRESSURE_CANDIDATE_BYTES
+                {
+                    continue;
+                }
+                if sz > vram_compare_bytes_left {
+                    continue;
+                }
+                vram_compare_bytes_left -= sz;
+                let t0 = std::time::Instant::now();
+                let eq = buf.host_equals_guest_memory();
+                vram_sync_reads += 1;
+                vram_sync_ns = vram_sync_ns
+                    .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                if eq {
+                    self.evict_physical_buffer(&buf, sz);
+                    evicted += 1;
+                }
+            } else {
+                if sz > host_compare_bytes_left {
+                    continue;
+                }
+                host_compare_bytes_left -= sz;
+                if buf.host_equals_guest_memory() {
+                    self.evict_physical_buffer(&buf, sz);
+                    evicted += 1;
+                }
+            }
+        }
+        if evicted > 0 {
+            self.finish_physical_eviction();
+        }
+        evicted
+    }
+
+    /// Returns `true` when `buf` has been idle for at least
+    /// [`MIN_STALE_EXPOSED_IDLE_FRAMES`] frames since both its last use and
+    /// its last BDA exposure, and `completed_sync` has retired past the sync
+    /// number at which it was exposed.
+    #[inline]
+    fn is_bda_exposure_retired(&self, buf: &Buffer, cur_frame: u64, completed_sync: u64) -> bool {
+        if cur_frame.saturating_sub(buf.last_used_frame()) < MIN_STALE_EXPOSED_IDLE_FRAMES {
+            return false;
+        }
+        let key = std::ptr::from_ref(buf) as usize;
+        let Some(&(exposed_sync, exposed_frame)) = self.bda_exposure_meta.get(&key) else {
+            return false;
+        };
+        #[allow(clippy::cast_possible_wrap)]
+        let sync_retired = (completed_sync.wrapping_sub(exposed_sync) as i64) >= 0;
+        cur_frame.saturating_sub(exposed_frame) >= MIN_STALE_EXPOSED_IDLE_FRAMES && sync_retired
+    }
+
     /// Removes `buf`, which is `size` bytes large. The caller has to drop everything that
     /// may refer to it.
     fn evict_physical_buffer(&mut self, buf: &Buffer, size: u64) {
         let addr = buf.address();
+        let key = std::ptr::from_ref(buf) as usize;
+        self.bda_exposure_meta.remove(&key);
         self.buffers.remove_range(addr, size);
         self.bump_struct_gen_for_range(addr, size);
         self.physical_total_bytes = self.physical_total_bytes.saturating_sub(size);
@@ -1546,6 +1942,112 @@ impl BufferCache {
                 }
                 if !sub_buf.is_synced_for_seq(addr, sz, cur_seq) {
                     sub_buf.synchronize_memory(addr, sz);
+                    all_synced = false;
+                }
+            });
+        }
+        all_synced
+    }
+
+    /// Synchronize mapped physical sub-ranges of `range` up to `sync_limit`
+    /// bytes (`0` = full `range`) that are not already clean for `cur_seq`,
+    /// avoiding redundant `synchronize_memory` calls. Optionally marks
+    /// `bound_kind` on each backing physical buffer.
+    ///
+    /// For read-only UBO bindings (`bound_kind == BOUND_KIND_UBO`) with a
+    /// non-zero `cur_cpu_gen`, skips volatile sub-ranges already verified at
+    /// `cur_cpu_gen` with no overlapping inline dirty, and uses the fused
+    /// volatile UBO sync path when a volatile-only sub-range needs checking.
+    ///
+    /// Returns `true` if every inspected mapped sub-range was already synced.
+    pub fn synchronize_multi_range_for_seq_clamped(
+        &self,
+        range: &MultiRange,
+        cur_seq: i32,
+        bound_kind: u8,
+        sync_limit: u64,
+        cur_cpu_gen: u64,
+    ) -> bool {
+        let mut all_synced = true;
+        let has_limit = sync_limit > 0;
+        let mut remaining_sync = sync_limit;
+        let compact_gen = if bound_kind == BOUND_KIND_UBO {
+            super::buffer::compact_cpu_gen(cur_cpu_gen)
+        } else {
+            0
+        };
+        for i in 0..range.count() {
+            if has_limit && remaining_sync == 0 {
+                break;
+            }
+            let sub = range.get_sub_range(i);
+            let addr = sub.address();
+            let raw_sz = sub.size();
+            if raw_sz == 0 {
+                continue;
+            }
+            let sz = if has_limit {
+                let clamped = raw_sz.min(remaining_sync);
+                remaining_sync -= clamped;
+                clamped
+            } else {
+                raw_sz
+            };
+            if addr == PTE_UNMAPPED || sz == 0 {
+                continue;
+            }
+            let end = addr.saturating_add(sz);
+            let sync_one = |sub_buf: &Buffer| -> bool {
+                if bound_kind != 0 {
+                    sub_buf.mark_bound_kind(bound_kind);
+                }
+                if compact_gen != 0 && !sub_buf.has_pending_virtual_writes_fast() {
+                    if sub_buf.is_range_volatile_verified_for_cpu_gen(addr, sz, compact_gen) {
+                        return true;
+                    }
+                    if !sub_buf.is_synced_for_seq(addr, sz, cur_seq) {
+                        if sub_buf.is_granular() {
+                            if let RangeDirtyClass::VolatileOnly { all_volatile } =
+                                sub_buf.classify_granular_range_fast(addr, sz)
+                            {
+                                let res = sub_buf.try_sync_volatile_ubo_fused(
+                                    addr,
+                                    sz,
+                                    cur_seq,
+                                    compact_gen,
+                                    Some(all_volatile),
+                                );
+                                return !res.uploaded;
+                            }
+                        } else if sub_buf.is_non_granular_volatile_only() {
+                            let res = sub_buf.try_sync_volatile_ubo_fused(
+                                addr,
+                                sz,
+                                cur_seq,
+                                compact_gen,
+                                Some(true),
+                            );
+                            return !res.uploaded;
+                        }
+                        sub_buf.synchronize_memory(addr, sz);
+                        return false;
+                    }
+                    return true;
+                }
+                if !sub_buf.is_synced_for_seq(addr, sz, cur_seq) {
+                    sub_buf.synchronize_memory(addr, sz);
+                    return false;
+                }
+                true
+            };
+            if let Some(sub_buf) = self.lookup_mru_buffer(addr, end) {
+                if !sync_one(sub_buf) {
+                    all_synced = false;
+                }
+                continue;
+            }
+            let _ = self.buffers.with_overlap(addr, sz, |sub_buf| {
+                if !sync_one(sub_buf) {
                     all_synced = false;
                 }
             });
@@ -1987,6 +2489,8 @@ impl BufferCache {
             let dst_offset = (old_buf.address() - new_buffer.address()) as i32;
             old_buf.copy_to(&new_buffer, dst_offset);
             new_buffer.inherit_modified_ranges(&old_buf.0);
+            let old_key = Arc::as_ptr(&old_buf.0) as usize;
+            self.bda_exposure_meta.remove(&old_key);
             old_buf.0.withdraw_from_bda();
             old_buf.decrement_reference_count();
         }
@@ -3038,14 +3542,288 @@ impl BufferCache {
     /// Note that shaders can reach `buf` (a member of this cache) through the
     /// BDA page table, so [`Self::synchronize_bda_buffers`] has to cover it.
     pub fn expose_buffer_to_bda(&self, buf: &Arc<Buffer>) {
-        buf.expose_to_bda(&self.bda_dirty_queue);
+        if buf.expose_to_bda(&self.bda_dirty_queue) {
+            let exposed_sync = self.context.sync_number();
+            let exposed_frame = self.context.frame_number();
+            self.bda_newly_exposed
+                .lock()
+                .push((Arc::downgrade(buf), exposed_sync, exposed_frame));
+            self.bda_expose_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Moves buffers queued by `&self` [`Self::expose_buffer_to_bda`] into
+    /// `self.bda_exposed_watches` and `self.bda_exposure_meta`.
+    fn drain_newly_exposed_bda(&mut self) {
+        let mut pending = {
+            let mut guard = self.bda_newly_exposed.lock();
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        #[allow(clippy::iter_with_drain)]
+        for (weak, exposed_sync, exposed_frame) in pending.drain(..) {
+            let Some(buf) = weak.upgrade() else {
+                continue;
+            };
+            if !buf.is_bda_exposed() {
+                continue;
+            }
+            let key = Arc::as_ptr(&buf) as usize;
+            let size = buf.size();
+            let is_granular = size > BUFFER_ALIGNMENT_SIZE;
+            let unaligned = (buf.address() & BUFFER_ALIGNMENT_MASK) != 0;
+            let granular_dirty_gen = buf.granular_dirty_gen();
+            let dirty_watch_gen = buf.dirty_watch_gen();
+            let force_dirty_gen = buf.force_dirty_gen();
+            let existed = self
+                .bda_exposure_meta
+                .insert(key, (exposed_sync, exposed_frame))
+                .is_some();
+            if existed {
+                if let Some(entry) = self.bda_exposed_watches.iter_mut().find(|e| e.key == key) {
+                    entry.buf = weak;
+                    entry.exposed_sync = exposed_sync;
+                    entry.exposed_frame = exposed_frame;
+                    entry.granular_dirty_gen = granular_dirty_gen;
+                    entry.dirty_watch_gen = dirty_watch_gen;
+                    entry.force_dirty_gen = force_dirty_gen;
+                    entry.is_granular = is_granular;
+                    entry.unaligned = unaligned;
+                    continue;
+                }
+            }
+            self.bda_exposed_watches.push(BdaExposedWatch {
+                key,
+                buf: weak,
+                exposed_sync,
+                exposed_frame,
+                granular_dirty_gen,
+                dirty_watch_gen,
+                force_dirty_gen,
+                is_granular,
+                unaligned,
+            });
+        }
+        let mut guard = self.bda_newly_exposed.lock();
+        if guard.is_empty() {
+            *guard = pending;
+        }
+    }
+
+    /// Drops dead or withdrawn entries from `self.bda_exposed_watches` and
+    /// `self.bda_exposure_meta`.
+    fn compact_bda_exposed_watches(&mut self) {
+        let mut idx = 0usize;
+        while idx < self.bda_exposed_watches.len() {
+            let keep = self.bda_exposed_watches[idx]
+                .buf
+                .upgrade()
+                .is_some_and(|b| b.is_bda_exposed());
+            if keep {
+                idx += 1;
+            } else {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+            }
+        }
+    }
+
+    /// O(1) check that global CPU-write and BDA-exposure generations are
+    /// unchanged since the last full tracked search (or all exposed buffers
+    /// are write-tracked volatile-free with an empty tracked queue) and no
+    /// inline BDA queue entries are pending.
+    #[inline]
+    fn are_bda_idle_globals_unchanged(&self) -> bool {
+        if !self.bda_idle_snapshot_valid || self.bda_synced_sequence.is_none() {
+            return false;
+        }
+        if self.bda_expose_gen.load(Ordering::Acquire) != self.last_bda_expose_gen
+            || self.bda_dirty_queue.has_pending()
+        {
+            return false;
+        }
+        let cur_cpu_gen = self.context.guest_cpu_write_gen();
+        if cur_cpu_gen == 0 {
+            return false;
+        }
+        if cur_cpu_gen == self.last_bda_cpu_write_gen {
+            return true;
+        }
+        // Even when `cur_cpu_gen` bumped (e.g. on `begin_submission`), if zero
+        // exposed buffers have volatile pages and `BdaDirtyQueue::tracked` is
+        // empty (no write-tracked page faulted since the last search), skip.
+        !self.bda_snapshot_has_volatile
+            && (!self.bda_dirty_queue.has_tracked()
+                || self.bda_dirty_queue.all_tracked_volatile_free_and_clean())
+    }
+
+    /// Returns `true` when `sequence_number` advanced with zero newly exposed
+    /// BDA buffers, zero per-buffer `force_dirty` bumps, zero write-tracked
+    /// page faults across all live exposed buffers, and either zero guest CPU
+    /// visibility edges OR every exposed buffer (and `BdaDirtyQueue::tracked`)
+    /// is volatile-free and whole-buffer clean.
+    fn can_skip_bda_search_cpu_idle(&mut self, sequence_number: i32) -> bool {
+        if !self.bda_idle_snapshot_valid || self.bda_synced_sequence.is_none() {
+            return false;
+        }
+        if self.bda_expose_gen.load(Ordering::Acquire) != self.last_bda_expose_gen
+            || self.bda_dirty_queue.has_pending()
+        {
+            return false;
+        }
+        let cur_cpu_gen = self.context.guest_cpu_write_gen();
+        if cur_cpu_gen == 0 {
+            return false;
+        }
+        let cpu_gen_same = cur_cpu_gen == self.last_bda_cpu_write_gen;
+        if !cpu_gen_same
+            && self.bda_dirty_queue.has_tracked()
+            && !self.bda_dirty_queue.all_tracked_volatile_free_and_clean()
+        {
+            return false;
+        }
+        let compact_gen = super::buffer::compact_cpu_gen(self.last_bda_cpu_write_gen);
+        if compact_gen == 0 {
+            return false;
+        }
+        let mut idx = 0usize;
+        while idx < self.bda_exposed_watches.len() {
+            let entry = &self.bda_exposed_watches[idx];
+            let Some(buf) = entry.buf.upgrade() else {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+                continue;
+            };
+            if !buf.is_bda_exposed() {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+                continue;
+            }
+            if entry.unaligned
+                || buf.dirty_watch_gen() != entry.dirty_watch_gen
+                || buf.force_dirty_gen() != entry.force_dirty_gen
+            {
+                return false;
+            }
+            if !cpu_gen_same && (buf.has_volatile_pages() || !buf.is_whole_buffer_clean_fast()) {
+                return false;
+            }
+            if entry.is_granular {
+                if buf.granular_dirty_gen() != entry.granular_dirty_gen
+                    || buf.has_inline_dirty_overlapping(buf.address(), buf.size())
+                {
+                    return false;
+                }
+            } else if buf.has_pending_cpu_sync_for_seq(sequence_number)
+                && !(cpu_gen_same
+                    && buf.is_non_granular_volatile_only()
+                    && buf.is_range_volatile_verified_for_cpu_gen(
+                        buf.address(),
+                        buf.size(),
+                        compact_gen,
+                    ))
+            {
+                return false;
+            }
+            idx += 1;
+        }
+        if !cpu_gen_same {
+            self.last_bda_cpu_write_gen = cur_cpu_gen;
+            self.bda_snapshot_has_volatile = false;
+        }
+        true
+    }
+
+    /// Prunes dead `Weak<Buffer>` entries from `self.bda_exposed_watches`
+    /// without atomic `Weak::upgrade()` / `Arc::drop()` refcount churn.
+    fn prune_dead_bda_exposed_watches(&mut self) {
+        let mut idx = 0usize;
+        while idx < self.bda_exposed_watches.len() {
+            if self.bda_exposed_watches[idx].buf.strong_count() == 0 {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+                continue;
+            }
+            idx += 1;
+        }
+    }
+
+    /// Captures post-sync per-buffer tracked dirty generations after a full
+    /// [`BdaDirtyQueue::sync_tracked`] + [`BdaDirtyQueue::drain`] pass so
+    /// subsequent GPU-only or volatile-free submission advances can skip
+    /// `sync_tracked` safely.
+    fn refresh_bda_idle_snapshot(&mut self, cpu_gen_before: u64, expose_before: u64) {
+        if cpu_gen_before == 0
+            || self.context.guest_cpu_write_gen() != cpu_gen_before
+            || self.bda_expose_gen.load(Ordering::Acquire) != expose_before
+            || self.bda_dirty_queue.has_pending()
+        {
+            self.bda_idle_snapshot_valid = false;
+            self.bda_snapshot_has_volatile = true;
+            return;
+        }
+        let mut any_volatile_or_dirty = self.bda_dirty_queue.has_tracked()
+            && !self.bda_dirty_queue.all_tracked_volatile_free_and_clean();
+        // On submission-driven searches (`cpu_gen` advanced) where tracked BDA
+        // buffers are already known to have volatile/dirty pages, skip the
+        // full `bda_exposed_watches` walk and prune dead `Weak`s periodically.
+        if any_volatile_or_dirty && cpu_gen_before != self.last_bda_cpu_write_gen {
+            self.last_bda_cpu_write_gen = cpu_gen_before;
+            self.last_bda_expose_gen = expose_before;
+            self.bda_snapshot_has_volatile = true;
+            self.bda_idle_snapshot_valid = false;
+            if (self.bda_tracked_search_count & 63) == 0 {
+                self.prune_dead_bda_exposed_watches();
+            }
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < self.bda_exposed_watches.len() {
+            if self.bda_exposed_watches[idx].buf.strong_count() == 0 {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+                continue;
+            }
+            let Some(buf) = self.bda_exposed_watches[idx].buf.upgrade() else {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+                continue;
+            };
+            if !buf.is_bda_exposed() {
+                let removed = self.bda_exposed_watches.swap_remove(idx);
+                self.bda_exposure_meta.remove(&removed.key);
+                continue;
+            }
+            let entry = &mut self.bda_exposed_watches[idx];
+            entry.granular_dirty_gen = buf.granular_dirty_gen();
+            entry.dirty_watch_gen = buf.dirty_watch_gen();
+            entry.force_dirty_gen = buf.force_dirty_gen();
+            if !any_volatile_or_dirty
+                && (entry.unaligned
+                    || buf.has_volatile_pages()
+                    || !buf.is_whole_buffer_clean_with_refresh())
+            {
+                any_volatile_or_dirty = true;
+            }
+            idx += 1;
+        }
+        self.last_bda_cpu_write_gen = cpu_gen_before;
+        self.last_bda_expose_gen = expose_before;
+        self.bda_snapshot_has_volatile = any_volatile_or_dirty;
+        self.bda_idle_snapshot_valid = true;
     }
 
     /// Whether [`Self::synchronize_bda_buffers`] is going to look for tracked CPU
     /// writes, rather than having done so for `sequence_number` already.
     #[must_use]
     pub fn is_bda_search_due(&self, sequence_number: i32) -> bool {
-        self.bda_synced_sequence != Some(sequence_number)
+        if self.bda_synced_sequence == Some(sequence_number) {
+            self.bda_synced_via_idle_skip && !self.are_bda_idle_globals_unchanged()
+        } else {
+            true
+        }
     }
 
     /// Whether [`Self::synchronize_bda_buffers`] has any pending work (either
@@ -3063,17 +3841,48 @@ impl BufferCache {
         self.bda_sync_count
     }
 
+    /// Number of full [`BdaDirtyQueue::sync_tracked`] searches executed on this cache.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn bda_tracked_search_count(&self) -> u64 {
+        self.bda_tracked_search_count
+    }
+
+    /// Number of GPU-only sequence advances skipped via the CPU-idle fast path.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn bda_idle_skip_count(&self) -> u64 {
+        self.bda_idle_skip_count
+    }
+
     /// Upload guest writes to all BDA-exposed buffers, so that
     /// `PhysicalStorageBuffer64` reads observe up-to-date data.
     ///
     /// Tracked CPU writes are looked for once per `sequence_number`, and only in
     /// buffers that have dirty or volatile pages; within one sequence only the spans
-    /// dirtied since the last call are uploaded.
+    /// dirtied since the last call are uploaded. When `sequence_number` advances
+    /// with zero CPU visibility edges, zero force-dirty bumps, zero newly exposed
+    /// buffers, and zero tracked page faults since the last full search, the
+    /// search is skipped in O(1) without locking or walking `BdaDirtyQueue::tracked`.
     pub fn synchronize_bda_buffers(&mut self, sequence_number: i32) {
         self.bda_sync_count = self.bda_sync_count.wrapping_add(1);
         if self.is_bda_search_due(sequence_number) {
-            self.bda_synced_sequence = Some(sequence_number);
-            self.bda_dirty_queue.sync_tracked(sequence_number);
+            if self.can_skip_bda_search_cpu_idle(sequence_number) {
+                self.bda_synced_sequence = Some(sequence_number);
+                self.bda_synced_via_idle_skip = true;
+                self.bda_idle_skip_count = self.bda_idle_skip_count.wrapping_add(1);
+            } else {
+                self.drain_newly_exposed_bda();
+                let cpu_gen_before = self.context.guest_cpu_write_gen();
+                let expose_before = self.bda_expose_gen.load(Ordering::Acquire);
+                self.bda_synced_sequence = Some(sequence_number);
+                self.bda_synced_via_idle_skip = false;
+                self.bda_tracked_search_count = self.bda_tracked_search_count.wrapping_add(1);
+                self.bda_dirty_queue.sync_tracked(sequence_number);
+                self.bda_dirty_queue.drain();
+                self.refresh_bda_idle_snapshot(cpu_gen_before, expose_before);
+                return;
+            }
         }
         self.bda_dirty_queue.drain();
     }
@@ -3411,9 +4220,10 @@ mod tests {
         assert!(cache.physical_deltas_since(cursor, &mut deltas));
         assert_eq!(deltas, vec![(0x0000, 0x9000)]);
 
-        // A cursor older than the remembered changes is rejected.
-        for _ in 0..=MAX_PHYSICAL_DELTAS {
-            cache.record_physical_delta(0x1000, 0x2000);
+        // A cursor older than the remembered disjoint changes is rejected.
+        for i in 0..=MAX_PHYSICAL_DELTAS {
+            let base = (i as u64 + 0x10) * 0x2000;
+            cache.record_physical_delta(base, base + 0x1000);
         }
         assert!(!cache.physical_deltas_since(start, &mut deltas));
         assert_eq!(deltas, []);
@@ -4366,5 +5176,297 @@ mod tests {
             .find_buffer_arc(0x24_0000, 0x2000)
             .expect("MRB-backing neighbor must not be swallowed");
         assert!(Arc::ptr_eq(&mrb_phys, &mrb_phys_after));
+    }
+
+    #[test]
+    fn bda_cpu_idle_skip_avoids_search_on_gpu_only_sequence_advance_and_runs_on_changes() {
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        let (_, phys, _) = make_test_deps(0x40000);
+        let renderer = Arc::new(MockRendererOps::new());
+        let ctx = Arc::new(MockContextOps::new());
+        ctx.guest_cpu_write_gen.store(1, Ordering::Release);
+        let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), ctx.clone());
+
+        // Granular (16 KiB) + non-granular (4 KiB) BDA-exposed buffers.
+        cache.create_buffer(0x10000, 0x4000, BufferStage::None);
+        cache.create_buffer(0x20000, 0x1000, BufferStage::None);
+        let granular = cache.find_buffer_arc(0x10000, 0x4000).unwrap();
+        let small = cache.find_buffer_arc(0x20000, 0x1000).unwrap();
+        phys.write_untracked(0x10000, &[0x11; 4]);
+        phys.write_untracked(0x20000, &[0x22; 4]);
+        cache.expose_buffer_to_bda(&granular);
+        cache.expose_buffer_to_bda(&small);
+
+        // Initial search at seq=0 runs `sync_tracked`.
+        cache.synchronize_bda_buffers(0);
+        assert_eq!(cache.bda_tracked_search_count(), 1);
+        assert_eq!(cache.bda_idle_skip_count(), 0);
+        assert_eq!(
+            renderer.get_buffer_data(granular.handle(), 0, 4),
+            vec![0x11; 4]
+        );
+        assert_eq!(
+            renderer.get_buffer_data(small.handle(), 0, 4),
+            vec![0x22; 4]
+        );
+
+        // GPU-only sequence advances (zero CPU write gen bump, zero faults,
+        // zero force-dirty on exposed buffers, zero new exposures) skip
+        // `sync_tracked` in O(1) even when an unexposed buffer is forced dirty.
+        cache.create_buffer(0x38000, 0x1000, BufferStage::None);
+        cache.force_dirty(0x38000, 4);
+        for seq in 1..=3 {
+            cache.synchronize_bda_buffers(seq);
+        }
+        assert_eq!(cache.bda_tracked_search_count(), 1);
+        assert_eq!(cache.bda_idle_skip_count(), 3);
+        assert!(!cache.is_bda_search_due(3));
+
+        // A tracked guest CPU write fault (`precise = false`) on a write-tracked
+        // page MUST disable the skip and upload the written bytes even when
+        // `guest_cpu_write_gen` did not bump.
+        ctx.sequence_number.store(4, Ordering::Relaxed);
+        phys.cpu_memory()
+            .signal_memory_tracking(0x11000, 4, true, false, None);
+        phys.write_untracked(0x11000, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        cache.synchronize_bda_buffers(4);
+        assert_eq!(cache.bda_tracked_search_count(), 2);
+        assert_eq!(
+            renderer.get_buffer_data(granular.handle(), 0x1000, 4),
+            vec![0xAA, 0xBB, 0xCC, 0xDD]
+        );
+
+        // Another GPU-only sequence advance skips again cleanly.
+        cache.synchronize_bda_buffers(5);
+        assert_eq!(cache.bda_tracked_search_count(), 2);
+        assert_eq!(cache.bda_idle_skip_count(), 4);
+
+        // When every exposed buffer is volatile-free and clean (no tracked
+        // write faults), a submission-driven `guest_cpu_write_gen` bump
+        // (`1 -> 2`) safely skips `sync_tracked`!
+        ctx.guest_cpu_write_gen.store(2, Ordering::Release);
+        assert!(!cache.is_bda_search_due(5));
+        cache.synchronize_bda_buffers(6);
+        assert_eq!(cache.bda_tracked_search_count(), 2);
+        assert_eq!(cache.bda_idle_skip_count(), 5);
+
+        // Exposing a new BDA buffer MUST trigger a full search.
+        cache.create_buffer(0x30000, 0x2000, BufferStage::None);
+        let newly_exposed = cache.find_buffer_arc(0x30000, 0x2000).unwrap();
+        phys.write_untracked(0x30000, &[0x55; 4]);
+        cache.expose_buffer_to_bda(&newly_exposed);
+        cache.synchronize_bda_buffers(7);
+        assert_eq!(cache.bda_tracked_search_count(), 3);
+        assert_eq!(
+            renderer.get_buffer_data(newly_exposed.handle(), 0, 4),
+            vec![0x55; 4]
+        );
+
+        // A `force_dirty` bump MUST disable the skip and upload the bytes.
+        phys.write_untracked(0x20000, &[0x77; 4]);
+        cache.force_dirty(0x20000, 4);
+        cache.synchronize_bda_buffers(8);
+        assert_eq!(cache.bda_tracked_search_count(), 4);
+        assert_eq!(
+            renderer.get_buffer_data(small.handle(), 0, 4),
+            vec![0x77; 4]
+        );
+
+        // Promote `granular` page 0 to volatile via consecutive guest CPU
+        // tracked write faults (`precise = false`): once a buffer has volatile
+        // pages, a `guest_cpu_write_gen` bump MUST trigger a full search and
+        // upload untracked volatile mutations.
+        for step in 0..6u8 {
+            let seq = 9 + i32::from(step);
+            ctx.sequence_number.store(seq, Ordering::Relaxed);
+            phys.cpu_memory()
+                .signal_memory_tracking(0x10000, 4, true, false, None);
+            phys.write_untracked(0x10000, &[0x80 + step; 4]);
+            cache.synchronize_bda_buffers(seq);
+        }
+        assert!(granular.has_volatile_pages());
+        let searches_before = cache.bda_tracked_search_count();
+        phys.write_untracked(0x10000, &[0xF1, 0xF2, 0xF3, 0xF4]);
+        ctx.guest_cpu_write_gen.store(3, Ordering::Release);
+        assert!(cache.is_bda_search_due(14));
+        ctx.sequence_number.store(15, Ordering::Relaxed);
+        cache.synchronize_bda_buffers(15);
+        assert_eq!(cache.bda_tracked_search_count(), searches_before + 1);
+        assert_eq!(
+            renderer.get_buffer_data(granular.handle(), 0, 4),
+            vec![0xF1, 0xF2, 0xF3, 0xF4]
+        );
+    }
+
+    #[test]
+    fn physical_deltas_enlarged_4096_and_coalesces_adjacent_ranges_without_overflow() {
+        assert_eq!(MAX_PHYSICAL_DELTAS, 4096);
+
+        let (renderer, phys, ctx) = make_test_deps(0x10000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+        let mut deltas = Vec::new();
+
+        // Pushing > MAX_PHYSICAL_DELTAS overlapping/adjacent ranges between
+        // observations coalesces in-place without overflowing the delta ring.
+        let cursor_coalesce = cache.physical_delta_cursor();
+        for i in 0..(MAX_PHYSICAL_DELTAS + 1024) {
+            let start = (i as u64) * 0x1000;
+            cache.record_physical_delta(start, start + 0x1000);
+        }
+        assert!(cache.physical_deltas_since(cursor_coalesce, &mut deltas));
+        assert_eq!(
+            deltas,
+            vec![(0, ((MAX_PHYSICAL_DELTAS + 1024) as u64) * 0x1000)]
+        );
+
+        // Pre-observation entries stay isolated so a cursor taken right before
+        // adjacent post-cursor deltas reports ONLY the post-cursor range.
+        let cursor_exact = cache.physical_delta_cursor();
+        let next_start = ((MAX_PHYSICAL_DELTAS + 1024) as u64) * 0x1000;
+        cache.record_physical_delta(next_start, next_start + 0x2000);
+        assert!(cache.physical_deltas_since(cursor_exact, &mut deltas));
+        assert_eq!(deltas, vec![(next_start, next_start + 0x2000)]);
+
+        // 3000 disjoint non-adjacent deltas (> legacy 256 limit, < 4096) are
+        // remembered without falling back to a full L2 overlay rebuild.
+        let cursor_disjoint = cache.physical_delta_cursor();
+        for i in 0..3000u64 {
+            let base = 0x1000_0000 + i * 0x2000;
+            cache.record_physical_delta(base, base + 0x1000);
+        }
+        assert!(cache.physical_deltas_since(cursor_disjoint, &mut deltas));
+        assert_eq!(deltas.len(), 3000);
+    }
+
+    #[test]
+    fn pass3_stale_exposed_buffer_withdrawal_trims_idle_300_frames_during_writes_raw() {
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        const SIZE: u64 = 0x1_0000;
+        const STALE_CLEAN: u64 = SIZE;
+        const STALE_MODIFIED: u64 = SIZE * 2;
+        const RECENT: u64 = SIZE * 3;
+        const PENDING: u64 = SIZE * 4;
+
+        let (_, phys, _) = make_test_deps(0x10_0000);
+        let renderer = Arc::new(MockRendererOps::new());
+        let ctx = Arc::new(MockContextOps::new());
+        ctx.frame_number.store(1, Ordering::Relaxed);
+        ctx.sync_number.store(5, Ordering::Relaxed);
+        let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), ctx.clone());
+
+        for addr in [STALE_CLEAN, STALE_MODIFIED, RECENT, PENDING] {
+            phys.write_untracked(addr, &vec![0xA5; SIZE as usize]);
+            cache.create_buffer(addr, SIZE, BufferStage::None);
+            cache.synchronize_buffer_range(addr, SIZE);
+            let buf = cache.find_buffer_arc(addr, SIZE).unwrap();
+            cache.expose_buffer_to_bda(&buf);
+        }
+        cache.synchronize_bda_buffers(0);
+
+        // Simulate continuous `writes_raw` frames: `last_bda_write_sync` (500)
+        // stays ahead of `completed_sync` (498), while the buffers' exposure
+        // sync (5) has long retired (`498 >= 5`).
+        ctx.bda_write_epoch.store(1, Ordering::Relaxed);
+        ctx.last_bda_write_sync.store(500, Ordering::Relaxed);
+        renderer.current_sync.store(498, Ordering::Relaxed);
+
+        let modified = cache.find_buffer_arc(STALE_MODIFIED, SIZE).unwrap();
+        renderer.set_buffer_data(modified.handle(), 0, &[0x5A]);
+        phys.write_tracked_resource(PENDING, &[0x5A]);
+        let stale_ref = Arc::downgrade(&cache.find_buffer_arc(STALE_CLEAN, SIZE).unwrap());
+
+        // Before 300 idle frames: nothing trimmed during in-flight `writes_raw`.
+        ctx.frame_number.store(250, Ordering::Relaxed);
+        cache
+            .find_buffer_arc(RECENT, SIZE)
+            .unwrap()
+            .touch_used_frame(250);
+        assert_eq!(cache.trim_stale_exposed_bda_buffers(), 0);
+        assert_eq!(cache.buffer_count(), 4);
+
+        // At frame 301 (300 idle frames since frame 1): ONLY `STALE_CLEAN` is
+        // withdrawn & evicted even while `last_bda_write_sync` is in flight.
+        ctx.frame_number.store(301, Ordering::Relaxed);
+        assert_eq!(cache.trim_stale_exposed_bda_buffers(), 1);
+        assert!(cache.find_buffer_arc(STALE_CLEAN, SIZE).is_none());
+        assert_eq!(stale_ref.strong_count(), 0);
+        assert_eq!(cache.buffer_count(), 3);
+        assert_eq!(cache.eviction_generation(), 1);
+        assert!(cache.find_buffer_arc(STALE_MODIFIED, SIZE).is_some());
+        assert!(cache.find_buffer_arc(RECENT, SIZE).is_some());
+        assert!(cache.find_buffer_arc(PENDING, SIZE).is_some());
+
+        // Recreating and re-exposing the withdrawn range works automatically.
+        cache.create_buffer(STALE_CLEAN, SIZE, BufferStage::None);
+        let reexposed = cache.find_buffer_arc(STALE_CLEAN, SIZE).unwrap();
+        cache.expose_buffer_to_bda(&reexposed);
+        assert!(reexposed.is_bda_exposed());
+    }
+
+    #[test]
+    fn trim_stale_exposed_bda_caps_unmapped_vram_sync_reads_per_trim() {
+        const SIZE: u64 = 0x10_0000; // 1 MiB (eligible under low-pressure <= 1 MiB cap)
+        const LARGE_SIZE: u64 = 0x20_0000; // 2 MiB (skipped while physical_total <= 512 MiB)
+        const BASES: [u64; 5] = [0x10_0000, 0x30_0000, 0x50_0000, 0x70_0000, 0x90_0000];
+        const LARGE_BASE: u64 = 0xB0_0000;
+
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        let (_, phys, _) = make_test_deps(0xE0_0000);
+        let renderer = Arc::new(MockRendererOps::new());
+        let ctx = Arc::new(MockContextOps::new());
+        let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), ctx.clone());
+
+        ctx.frame_number.store(1, Ordering::Relaxed);
+        ctx.sync_number.store(10, Ordering::Relaxed);
+        renderer.current_sync.store(10, Ordering::Relaxed);
+
+        for &base in &BASES {
+            cache.create_buffer(base, SIZE, BufferStage::None);
+            let buf = cache.find_buffer_arc(base, SIZE).unwrap();
+            buf.synchronize_memory(base, SIZE);
+            assert!(buf.is_device_local());
+            cache.expose_buffer_to_bda(&buf);
+        }
+        cache.create_buffer(LARGE_BASE, LARGE_SIZE, BufferStage::None);
+        let large_buf = cache.find_buffer_arc(LARGE_BASE, LARGE_SIZE).unwrap();
+        large_buf.synchronize_memory(LARGE_BASE, LARGE_SIZE);
+        assert!(large_buf.is_device_local());
+        cache.expose_buffer_to_bda(&large_buf);
+        assert_eq!(cache.buffer_count(), 6);
+
+        // Advance past MIN_STALE_EXPOSED_IDLE_FRAMES (300): at most
+        // MAX_STALE_VRAM_SYNC_READS_PER_TRIM (2) unmapped-VRAM reads run per
+        // trim call, and the >1 MiB candidate is skipped under low VRAM pressure.
+        ctx.frame_number.store(301, Ordering::Relaxed);
+        assert_eq!(
+            cache.trim_stale_exposed_bda_buffers(),
+            MAX_STALE_VRAM_SYNC_READS_PER_TRIM
+        );
+        assert_eq!(cache.buffer_count(), 4);
+        assert_eq!(cache.last_stale_bda_trim_frame, Some(301));
+        assert!(cache.find_buffer_arc(LARGE_BASE, LARGE_SIZE).is_some());
+
+        // Cooldown gate suppresses immediate repeat within 30 frames.
+        ctx.frame_number.store(310, Ordering::Relaxed);
+        assert_eq!(cache.trim_stale_exposed_bda_buffers(), 0);
+
+        // Next 30-frame interval trims 2 more (4 total evicted, 1 small + 1 large left).
+        ctx.frame_number.store(331, Ordering::Relaxed);
+        assert_eq!(
+            cache.trim_stale_exposed_bda_buffers(),
+            MAX_STALE_VRAM_SYNC_READS_PER_TRIM
+        );
+        assert_eq!(cache.buffer_count(), 2);
+        assert!(cache.find_buffer_arc(LARGE_BASE, LARGE_SIZE).is_some());
+
+        // Third interval trims the final 1 MiB candidate; the 2 MiB candidate
+        // remains skipped while total physical bytes <= 512 MiB.
+        ctx.frame_number.store(361, Ordering::Relaxed);
+        assert_eq!(cache.trim_stale_exposed_bda_buffers(), 1);
+        assert_eq!(cache.buffer_count(), 1);
+        assert!(cache.find_buffer_arc(LARGE_BASE, LARGE_SIZE).is_some());
     }
 }

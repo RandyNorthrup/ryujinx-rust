@@ -322,6 +322,159 @@ pub fn decode_to_rgba8(
     }
 }
 
+const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+const fn lcm_usize(a: usize, b: usize) -> usize {
+    (a / gcd_usize(a, b)) * b
+}
+
+std::thread_local! {
+    static BC7_SCRATCH_BAND: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Single-threaded ASTC-to-RGBA8 decoder for one 2D slice (`depth = 1`,
+/// `levels = 1`, `layers = 1`), writing directly into `dst` with zero heap
+/// allocations and zero `worker_pool` dispatch.
+///
+/// Returns `true` when every block decoded without error (matching
+/// [`AstcDecoded::success`]), producing bit-for-bit identical output to
+/// `decode_to_rgba8(data, block, width, height, 1, 1, 1)`.
+///
+/// # Panics
+/// Panics if `block.width > 12`, `block.height > 12`, or `dst.len() < width * height * 4`.
+pub fn decode_to_rgba8_single_threaded_into(
+    data: &[u8],
+    dst: &mut [u8],
+    block: BlockSize,
+    width: usize,
+    height: usize,
+) -> bool {
+    let BlockSize {
+        width: block_width,
+        height: block_height,
+    } = block;
+
+    assert!(block_width <= 12, "ASTC block width must be <= 12");
+    assert!(block_height <= 12, "ASTC block height must be <= 12");
+
+    let out_size = width.saturating_mul(height).saturating_mul(4);
+    if out_size == 0 {
+        return true;
+    }
+    assert!(
+        dst.len() >= out_size,
+        "ASTC RGBA8 destination buffer too small: {} < {out_size}",
+        dst.len()
+    );
+
+    let block_count_x = width.div_ceil(block_width);
+    let block_count_y = height.div_ceil(block_height);
+    decode_slice_rows(
+        data,
+        &mut dst[..out_size],
+        0,
+        width,
+        height,
+        block_count_x,
+        0,
+        block_count_y,
+        block_width,
+        block_height,
+    )
+}
+
+/// Single-threaded fused ASTC-to-BC7 Mode 6 transcoder for one 2D slice
+/// (`depth = 1`, `levels = 1`, `layers = 1`), writing directly into `dst` with
+/// zero output `Vec` allocation and zero `worker_pool` dispatch.
+///
+/// Reuses a thread-local L1/L2-resident RGBA8 scratch band and produces
+/// bit-for-bit identical output to `decode_to_bc7(data, block, width, height, 1, 1, 1)`.
+///
+/// # Panics
+/// Panics if `block.width > 12`, `block.height > 12`, or `dst.len()` is smaller
+/// than `bc7::query_encoded_size(width, height, 1, 1, 1)`.
+pub fn decode_to_bc7_single_threaded_into(
+    data: &[u8],
+    dst: &mut [u8],
+    block: BlockSize,
+    width: usize,
+    height: usize,
+) {
+    let BlockSize {
+        width: block_width,
+        height: block_height,
+    } = block;
+
+    assert!(block_width <= 12, "ASTC block width must be <= 12");
+    assert!(block_height <= 12, "ASTC block height must be <= 12");
+
+    let out_size = crate::encoders::bc7::query_encoded_size(width, height, 1, 1, 1);
+    if out_size == 0 {
+        return;
+    }
+    assert!(
+        dst.len() >= out_size,
+        "ASTC BC7 destination buffer too small: {} < {out_size}",
+        dst.len()
+    );
+
+    let band_px_h = lcm_usize(block_height, 4);
+    let astc_rows_per_band = band_px_h / block_height;
+    let block_count_x = width.div_ceil(block_width);
+    let block_count_y = height.div_ceil(block_height);
+    let bc7_bw = width.div_ceil(4);
+    let bc7_row_bytes = bc7_bw * 16;
+
+    BC7_SCRATCH_BAND.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut out_cursor = 0usize;
+        let mut start_by = 0usize;
+        while start_by < block_count_y {
+            let end_by = (start_by + astc_rows_per_band).min(block_count_y);
+            let band_y0 = start_by * block_height;
+            let band_vis_px_h = height.saturating_sub(band_y0).min(band_px_h);
+            let bc7_rows = band_vis_px_h.div_ceil(4);
+            let strip_out_len = bc7_rows * bc7_row_bytes;
+            let needed = width * band_vis_px_h * 4;
+            if scratch.len() < needed {
+                scratch.resize(needed, 0);
+            }
+            let band_rgba = &mut scratch[..needed];
+            let _ = decode_slice_rows(
+                data,
+                band_rgba,
+                0,
+                width,
+                height,
+                block_count_x,
+                start_by,
+                end_by,
+                block_width,
+                block_height,
+            );
+            crate::encoders::bc7::encode_block_rows_band(
+                band_rgba,
+                &mut dst[out_cursor..out_cursor + strip_out_len],
+                width,
+                band_vis_px_h,
+                bc7_bw,
+                bc7_rows,
+            );
+            out_cursor += strip_out_len;
+            start_by = end_by;
+        }
+        debug_assert_eq!(out_cursor, out_size);
+    });
+}
+
 /// Fused ASTC-to-BC7 Mode 6 transcoder.
 ///
 /// Decodes each ASTC block-row strip into a small thread-local L1/L2-resident
@@ -367,19 +520,7 @@ pub fn decode_to_bc7(
         layers,
     );
 
-    const fn gcd(mut a: usize, mut b: usize) -> usize {
-        while b != 0 {
-            let t = b;
-            b = a % b;
-            a = t;
-        }
-        a
-    }
-    const fn lcm(a: usize, b: usize) -> usize {
-        (a / gcd(a, b)) * b
-    }
-
-    let band_px_h = lcm(block_height, 4);
+    let band_px_h = lcm_usize(block_height, 4);
     let astc_rows_per_band = band_px_h / block_height;
 
     struct Bc7StripTask {
@@ -432,12 +573,8 @@ pub fn decode_to_bc7(
     }
     debug_assert_eq!(out_cursor, out_size);
 
-    std::thread_local! {
-        static SCRATCH_BAND: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
     let run_task = |t: &Bc7StripTask, dst: &mut [u8]| {
-        SCRATCH_BAND.with(|cell| {
+        BC7_SCRATCH_BAND.with(|cell| {
             let mut scratch = cell.borrow_mut();
             let needed = t.image_size_x * t.band_vis_px_h * 4;
             if scratch.len() < needed {
@@ -3056,6 +3193,72 @@ mod tests {
                 assert_eq!(
                     fused, reference,
                     "fused ASTC->BC7 diverged for block {bw}x{bh} dims {w}x{h}x{d} m={levels} l={layers}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_threaded_into_decoders_match_reference_bit_for_bit() {
+        let block_sizes = [
+            (4, 4),
+            (5, 4),
+            (5, 5),
+            (6, 5),
+            (6, 6),
+            (8, 5),
+            (8, 6),
+            (8, 8),
+            (10, 5),
+            (10, 6),
+            (10, 8),
+            (10, 10),
+            (12, 10),
+            (12, 12),
+        ];
+        let dims = [(1usize, 1usize), (13, 17), (64, 64), (129, 73), (256, 256)];
+        for &(bw, bh) in &block_sizes {
+            let block = BlockSize {
+                width: bw,
+                height: bh,
+            };
+            for &(w, h) in &dims {
+                let bx = w.div_ceil(bw);
+                let by = h.div_ceil(bh);
+                let total_blocks = bx * by;
+                let mut input = Vec::with_capacity(total_blocks * 16);
+                for i in 0..total_blocks {
+                    let mut blk = [0u8; 16];
+                    blk[0] = 0xFC;
+                    blk[1] = 0xFD;
+                    blk[2..8].fill(0xFF);
+                    let r = (((i * 41 + bw * 19) & 0xFF) as u16) << 8;
+                    let g = (((i * 67 + bh * 23) & 0xFF) as u16) << 8;
+                    let b = (((i * 101 + 7) & 0xFF) as u16) << 8;
+                    let a = (((i * 31 + 190) & 0xFF) as u16) << 8;
+                    blk[8..10].copy_from_slice(&r.to_le_bytes());
+                    blk[10..12].copy_from_slice(&g.to_le_bytes());
+                    blk[12..14].copy_from_slice(&b.to_le_bytes());
+                    blk[14..16].copy_from_slice(&a.to_le_bytes());
+                    input.extend_from_slice(&blk);
+                }
+
+                let ref_rgba = decode_to_rgba8(&input, block, w, h, 1, 1, 1);
+                let mut into_rgba = vec![0xAAu8; w * h * 4];
+                let ok = decode_to_rgba8_single_threaded_into(&input, &mut into_rgba, block, w, h);
+                assert_eq!(ok, ref_rgba.success);
+                assert_eq!(
+                    into_rgba, ref_rgba.data,
+                    "single-threaded RGBA8 mismatch for {bw}x{bh} {w}x{h}"
+                );
+
+                let ref_bc7 = decode_to_bc7(&input, block, w, h, 1, 1, 1);
+                let bc7_len = crate::encoders::bc7::query_encoded_size(w, h, 1, 1, 1);
+                let mut into_bc7 = vec![0x55u8; bc7_len];
+                decode_to_bc7_single_threaded_into(&input, &mut into_bc7, block, w, h);
+                assert_eq!(
+                    into_bc7, ref_bc7,
+                    "single-threaded BC7 mismatch for {bw}x{bh} {w}x{h}"
                 );
             }
         }

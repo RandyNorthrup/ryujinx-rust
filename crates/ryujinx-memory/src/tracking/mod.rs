@@ -27,7 +27,7 @@ mod virtual_region;
 pub use bitmap::BitMap;
 pub use concurrent_bitmap::{BitmapWatcher, ConcurrentBitmap};
 pub use flags::RegionFlags;
-pub use multi_region_handle::MultiRegionHandle;
+pub use multi_region_handle::{FAULT_PAGE_RING_CAP, MultiRegionHandle};
 pub use region_handle::{RegionHandle, SubPageDecision, SubPageEmulateOutcome, SubPageHandler};
 pub use signals::{PreciseRegionSignal, RegionSignal};
 pub use smart_multi_region_handle::SmartMultiRegionHandle;
@@ -240,10 +240,10 @@ pub trait TrackableMemory: Send + Sync {
 /// Most regions that one guest write fault makes writable: the one that was written, and
 /// those behind it (see [`VirtualRegionList::signal_writes_ahead`]).
 ///
-/// On macOS, XNU `mprotect` acquires the process `vm_map` lock and triggers cross-core
-/// TLB shootdowns per call, so batching up to 32 contiguous dirty-ahead regions (128 KiB)
-/// eliminates 4x `mprotect` storms while preserving 8 (32 KiB) on Linux/Windows.
-const MAX_WRITE_FAULT_REGIONS: usize = if cfg!(target_os = "macos") { 32 } else { 8 };
+/// Batching up to 32 contiguous dirty-ahead regions (128 KiB) across macOS, Linux, and
+/// Windows cuts sequential write-fault `mprotect` / `VirtualProtect` syscalls and TLB
+/// shootdowns by up to 4x.
+const MAX_WRITE_FAULT_REGIONS: usize = 32;
 
 /// Most bytes of those regions.
 const MAX_WRITE_FAULT_SIZE: u64 = (MAX_WRITE_FAULT_REGIONS as u64) * 4096;

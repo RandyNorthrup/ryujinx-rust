@@ -65,7 +65,7 @@ struct SyncGenGuard<'a>(&'a AtomicU64);
 
 impl<'a> SyncGenGuard<'a> {
     fn enter(sync_gen: &'a AtomicU64) -> Self {
-        sync_gen.fetch_add(1, Ordering::SeqCst);
+        sync_gen.fetch_add(1, Ordering::AcqRel);
         Self(sync_gen)
     }
 }
@@ -214,21 +214,23 @@ impl SyncptShmFastTable {
         let bytes = u64::from(value).to_le_bytes();
         let offset = 0x40 + id as u64 * 8;
         if n == 1 {
-            let ro_va = self.fast_ro_vas[0].load(Ordering::Acquire);
+            // `fast_ro_count.load(Acquire)` already synchronizes with the
+            // `fast_ro_vas[idx].store(..., Release)` in `register_syncpt_shm`.
+            let ro_va = self.fast_ro_vas[0].load(Ordering::Relaxed);
             if ro_va == 0 {
                 return false;
             }
             self.guest_memory.write(ro_va + offset, &bytes);
         } else {
             for slot in &self.fast_ro_vas[..n] {
-                let ro_va = slot.load(Ordering::Acquire);
+                let ro_va = slot.load(Ordering::Relaxed);
                 if ro_va == 0 {
                     return false;
                 }
                 self.guest_memory.write(ro_va + offset, &bytes);
             }
         }
-        std::sync::atomic::fence(Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::Release);
         self.sync_gen.load(Ordering::Acquire) == gen_before
     }
 }
@@ -327,7 +329,7 @@ impl GsvBridge {
                         .store(FAST_SYNCPT_SHM_OVERFLOW, Ordering::Release);
                 }
             }
-            self.fast_table.sync_gen.fetch_add(2, Ordering::SeqCst);
+            self.fast_table.sync_gen.fetch_add(2, Ordering::Release);
         }
         self.sync_syncpt_shms();
         if let Some(syncpoints) = &self.syncpoints {

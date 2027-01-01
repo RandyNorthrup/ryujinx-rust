@@ -153,6 +153,110 @@ struct TextureParams {
     calculator: OffsetCalculator,
 }
 
+/// Urgency tier for [`DmaReadbackSyncPacer`] after a DMA copy targets a
+/// buffer with prior guest readback history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DmaReadbackUrgency {
+    /// No DMA destination had guest readback history; do not sync.
+    None,
+    /// Destination had historical guest readback, but neither a recent fault
+    /// nor a recent snapshot-served read within the frame window.
+    Stale,
+    /// Destination had a recent guest read (e.g. served cleanly via early
+    /// readback snapshots without faulting).
+    RecentRead,
+    /// Destination had an active guest flush-wait fault within the frame window.
+    UrgentFault,
+}
+
+/// Per-channel rate limiter for eager host sync creation after DMA copies
+/// targeting buffers with prior guest readback.
+///
+/// Always arms `pending_readback_sync` so syncpoints and `wait_sync` flush
+/// immediately on demand, firing immediately on `UrgentFault`, keeping
+/// snapshot-served `RecentRead` readbacks responsive (`>= 250 us` or `>= 8`
+/// copies), and relaxing stale readback buffers (`>= 2 ms` or `>= 32` copies).
+struct DmaReadbackSyncPacer {
+    last_instant: Option<std::time::Instant>,
+    last_frame: u64,
+    last_sync_number: u64,
+    suppressed: u32,
+}
+
+impl DmaReadbackSyncPacer {
+    const RECENT_READ_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(250);
+    const RECENT_READ_MAX_SUPPRESSED: u32 = 8;
+    const STALE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+    const STALE_MAX_SUPPRESSED: u32 = 32;
+
+    const fn new() -> Self {
+        Self {
+            last_instant: None,
+            last_frame: u64::MAX,
+            last_sync_number: u64::MAX,
+            suppressed: 0,
+        }
+    }
+
+    #[inline]
+    fn classify(buf: &crate::memory::Buffer, cur_frame: u64) -> DmaReadbackUrgency {
+        if !buf.had_guest_readback() {
+            return DmaReadbackUrgency::None;
+        }
+        if buf.had_guest_flush_wait() && buf.had_recent_guest_fault(cur_frame, 4) {
+            DmaReadbackUrgency::UrgentFault
+        } else if buf.had_recent_guest_read(cur_frame, 4) {
+            DmaReadbackUrgency::RecentRead
+        } else {
+            DmaReadbackUrgency::Stale
+        }
+    }
+
+    #[inline]
+    fn maybe_sync<R: Renderer + 'static>(
+        &mut self,
+        context: &GpuContext<R>,
+        urgency: DmaReadbackUrgency,
+    ) {
+        if urgency == DmaReadbackUrgency::None {
+            return;
+        }
+        context.set_pending_readback_sync();
+        let cur_frame = context.frame_number();
+        let cur_sync = context.sync_number();
+        if cur_sync != self.last_sync_number && self.last_instant.is_some() {
+            // An intervening sync (e.g. syncpoint / wait_sync / 3D pass)
+            // already flushed earlier DMA work; start a fresh burst window.
+            self.last_sync_number = cur_sync;
+            self.suppressed = 0;
+        }
+        let (min_interval, max_suppressed) = match urgency {
+            DmaReadbackUrgency::None => return,
+            DmaReadbackUrgency::UrgentFault => (std::time::Duration::ZERO, 0),
+            DmaReadbackUrgency::RecentRead => (
+                Self::RECENT_READ_MIN_INTERVAL,
+                Self::RECENT_READ_MAX_SUPPRESSED,
+            ),
+            DmaReadbackUrgency::Stale => (Self::STALE_MIN_INTERVAL, Self::STALE_MAX_SUPPRESSED),
+        };
+        let should_sync = urgency == DmaReadbackUrgency::UrgentFault
+            || cur_frame != self.last_frame
+            || self.suppressed >= max_suppressed
+            || self
+                .last_instant
+                .is_none_or(|t| t.elapsed() >= min_interval);
+        if should_sync {
+            context.create_host_sync_if_needed(crate::synchronization::HostSyncFlags::NONE);
+            self.last_instant = Some(std::time::Instant::now());
+            self.last_frame = cur_frame;
+            self.last_sync_number = context.sync_number();
+            self.suppressed = 0;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+    }
+}
+
 /// DMA copy engine class.
 ///
 /// Handles DMA copy operations between GPU memory regions, supporting
@@ -167,6 +271,8 @@ pub struct DmaClass<R: Renderer> {
     state: DeviceState<DmaClassState>,
     /// Where writes to guest memory are recorded.
     guest_writes: Arc<GuestWriteJournal>,
+    /// Rate limiter for eager readback host syncs after 1D/2D DMA copies.
+    readback_sync: DmaReadbackSyncPacer,
 }
 
 impl<R: Renderer + 'static> DmaClass<R> {
@@ -177,6 +283,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
             channel,
             state: DeviceState::new(),
             guest_writes: Arc::default(),
+            readback_sync: DmaReadbackSyncPacer::new(),
         }
     }
 
@@ -392,7 +499,11 @@ impl<R: Renderer + 'static> DmaClass<R> {
     }
 
     /// Performs the main DMA copy operation.
-    fn dma_copy(&self, argument: i32, caches: Option<(&mut BufferCache, &mut TextureCache<R>)>) {
+    fn dma_copy(
+        &mut self,
+        argument: i32,
+        caches: Option<(&mut BufferCache, &mut TextureCache<R>)>,
+    ) {
         // `LAUNCH_DMA_DATA_TRANSFER_TYPE` (bits 1:0): `0 = NONE` performs only
         // flush / semaphore release without re-executing a stale copy.
         if !Self::has_data_transfer(argument) {
@@ -514,7 +625,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
     /// Performs a 2D (multi-line) DMA copy with optional layout conversion.
     #[allow(clippy::too_many_arguments)]
     fn dma_copy_2d(
-        &self,
+        &mut self,
         mm: &crate::memory::MemoryManager,
         src_gpu_va: u64,
         dst_gpu_va: u64,
@@ -717,10 +828,6 @@ impl<R: Renderer + 'static> DmaClass<R> {
                                             }
                                         });
                                         if copied {
-                                            // `Buffer::signal_modified` already retires prior
-                                            // completed syncs on buffers with `had_guest_wait()`;
-                                            // any future eager DMA readback snapshot hook can
-                                            // attach here once `Buffer` exposes a public query.
                                             dst_buf.signal_modified(
                                                 dst_addr,
                                                 copy_bytes,
@@ -729,6 +836,14 @@ impl<R: Renderer + 'static> DmaClass<R> {
                                             dst_buf.copy_to_dependant_virtual_buffers(
                                                 dst_addr, copy_bytes,
                                             );
+                                            if dst_buf.had_guest_readback() {
+                                                let cur_frame = self.context.frame_number();
+                                                let urgency = DmaReadbackSyncPacer::classify(
+                                                    &dst_buf, cur_frame,
+                                                );
+                                                self.readback_sync
+                                                    .maybe_sync(&self.context, urgency);
+                                            }
                                             return;
                                         }
                                     }
@@ -1730,7 +1845,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
 
     /// Performs a 1D (buffer-to-buffer) DMA copy.
     fn dma_copy_1d(
-        &self,
+        &mut self,
         mm: &crate::memory::MemoryManager,
         src_gpu_va: u64,
         dst_gpu_va: u64,
@@ -1860,11 +1975,17 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 let src_range = translate_range(mm, src_gpu_va, size);
                 let dst_range = translate_range(mm, dst_gpu_va, size);
                 flush_texture_range(&src_range, texture_cache);
-                if src_gpu_va != 0 && dst_gpu_va != 0 {
-                    copy_buffer_ranges(buffer_cache, &src_range, &dst_range);
-                }
+                let cur_frame = self.context.frame_number();
+                let dst_urgency = if src_gpu_va != 0 && dst_gpu_va != 0 {
+                    copy_buffer_ranges(buffer_cache, &src_range, &dst_range, cur_frame)
+                } else {
+                    DmaReadbackUrgency::None
+                };
                 texture_cache.invalidate_sparse_va_range(dst_gpu_va, size);
                 invalidate_texture_range(&dst_range, texture_cache);
+                if dst_urgency != DmaReadbackUrgency::None {
+                    self.readback_sync.maybe_sync(&self.context, dst_urgency);
+                }
                 if let Some(t) = t0 {
                     ryujinx_common::performance_counter::perf_prof::record_dma_1d_copy(
                         u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1936,7 +2057,16 @@ fn translate_range(mm: &crate::memory::MemoryManager, gpu_va: u64, size: u64) ->
 
 /// GPU-side copy between buffers at already translated ranges, otherwise the same
 /// as [`BufferCache::copy_buffer_gpu_va`].
-fn copy_buffer_ranges(buffer_cache: &mut BufferCache, src: &MultiRange, dst: &MultiRange) {
+///
+/// Returns the highest [`DmaReadbackUrgency`] across destination buffers
+/// written by a GPU-modified copy (`None` if no destination has guest readback
+/// history).
+fn copy_buffer_ranges(
+    buffer_cache: &mut BufferCache,
+    src: &MultiRange,
+    dst: &MultiRange,
+    cur_frame: u64,
+) -> DmaReadbackUrgency {
     // All buffers have to exist before copying, as creating one can replace those
     // that it overlaps.
     for range in [src, dst] {
@@ -1958,6 +2088,7 @@ fn copy_buffer_ranges(buffer_cache: &mut BufferCache, src: &MultiRange, dst: &Mu
         }
     }
 
+    let mut max_urgency = DmaReadbackUrgency::None;
     let (mut src_index, mut src_offset) = (0, 0);
     let (mut dst_index, mut dst_offset) = (0, 0);
     while src_index < src.count() && dst_index < dst.count() {
@@ -1965,11 +2096,16 @@ fn copy_buffer_ranges(buffer_cache: &mut BufferCache, src: &MultiRange, dst: &Mu
         let dst_sub = dst.get_sub_range(dst_index);
         let size = (src_sub.size() - src_offset).min(dst_sub.size() - dst_offset);
         if src_sub.address() != PTE_UNMAPPED && dst_sub.address() != PTE_UNMAPPED {
-            buffer_cache.copy_buffer(
-                src_sub.address() + src_offset,
-                dst_sub.address() + dst_offset,
-                size,
-            );
+            let dst_addr = dst_sub.address() + dst_offset;
+            buffer_cache.copy_buffer(src_sub.address() + src_offset, dst_addr, size);
+            if max_urgency < DmaReadbackUrgency::UrgentFault && size != 0 {
+                if let Some(b) = buffer_cache
+                    .find_buffer_arc(dst_addr, size)
+                    .filter(|b| b.had_guest_readback() && b.is_modified(dst_addr, size))
+                {
+                    max_urgency = max_urgency.max(DmaReadbackSyncPacer::classify(&b, cur_frame));
+                }
+            }
         }
 
         src_offset += size;
@@ -1983,6 +2119,7 @@ fn copy_buffer_ranges(buffer_cache: &mut BufferCache, src: &MultiRange, dst: &Mu
             dst_offset = 0;
         }
     }
+    max_urgency
 }
 
 /// GPU-side copy of linear data at a GPU VA to `(layer, level)` of `target`, if the

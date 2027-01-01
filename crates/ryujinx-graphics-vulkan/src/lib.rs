@@ -28,6 +28,7 @@ pub mod effects;
 pub mod format_table;
 mod graphics_prewarm;
 pub mod hud;
+pub mod loading_splash;
 pub mod memory;
 mod msaa_copy;
 pub mod pipeline;
@@ -46,6 +47,10 @@ pub use buffer::VulkanBuffer;
 pub use device::{VulkanDevice, VulkanError};
 pub use driver_cache::prune_stale_pipeline_caches;
 pub use hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
+pub use loading_splash::{
+    LoadingSplashConfig, LoadingSplashOverlay, PROBE_HEIGHT, PROBE_WIDTH, SPLASH_HEIGHT,
+    SPLASH_WIDTH, is_frame_non_blank_rgba,
+};
 pub use pipeline::VulkanPipeline;
 pub use program::VulkanProgram;
 pub use queries::{DrawQuery, VulkanCounters, VulkanQueryPool};

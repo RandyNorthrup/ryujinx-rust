@@ -38,11 +38,16 @@ jobs:
         run: |
           cargo build --release --locked -p ryujinx --bin switchemu
           cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools
-      - name: Package release archive & SPDX 2.3 SBOM
+      - name: Package release archive (with desktop icons) & SPDX 2.3 SBOM
         run: |
-          mkdir -p dist
-          tar -czf dist/switchemu-linux-x86_64.tar.gz \
-            -C target/release switchemu switchemu-shader-tools
+          mkdir -p dist stage/share/applications stage/share/mime/packages
+          cp target/release/switchemu target/release/switchemu-shader-tools LICENSE stage/
+          cp assets/packaging/linux/install-desktop.sh stage/
+          chmod +x stage/install-desktop.sh
+          cp assets/packaging/linux/SwitchEmu.desktop stage/share/applications/
+          cp assets/packaging/linux/mime/SwitchEmu.xml stage/share/mime/packages/
+          cp -r assets/icons/hicolor stage/share/icons/
+          tar -czf dist/switchemu-linux-x86_64.tar.gz -C stage .
           python3 - <<'PY'
           import datetime, json, tomllib
           from pathlib import Path
@@ -98,13 +103,13 @@ jobs:
             dist/SHA256SUMS-linux.txt
           retention-days: 7
 
+  # Builds unsigned Windows binaries and runtime DLLs. Runs repository code and
+  # Rust cache with read-only permissions and zero signing secrets.
   build-windows:
-    name: Build Windows x86_64 Release
+    name: Build Windows x86_64 Release (unsigned)
     runs-on: windows-latest
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install native Windows dependencies (vcpkg + FFmpeg 8.1 LGPL shared)
@@ -140,7 +145,7 @@ jobs:
         shell: pwsh
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Build Windows release binaries (remapped paths)
+      - name: Build Windows release binaries (remapped paths, embedded icon)
         shell: pwsh
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/build"
@@ -152,23 +157,172 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Package self-contained Windows ZIP & verify standalone launch
+
+          foreach ($bin in 'target\release\switchemu.exe', 'target\release\switchemu-shader-tools.exe') {
+            $vi = (Get-Item $bin).VersionInfo
+            if ($vi.ProductName -ne 'SwitchEmu') {
+              throw "$bin missing SwitchEmu VS_VERSION_INFO ProductName (got '$($vi.ProductName)')"
+            }
+            Write-Host "Verified PE resources: $bin -> $($vi.ProductName) $($vi.FileVersion) ($($vi.FileDescription))"
+          }
+      - name: Stage unsigned binaries and runtime DLL bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exes = Join-Path $env:RUNNER_TEMP 'win-exes-unsigned'
+          $runtime = Join-Path $env:RUNNER_TEMP 'win-runtime'
+          New-Item -ItemType Directory -Force -Path $exes, $runtime | Out-Null
+
+          Copy-Item 'target\release\switchemu.exe', 'target\release\switchemu-shader-tools.exe' -Destination $exes
+          Copy-Item 'LICENSE' -Destination $runtime
+          Get-ChildItem (Join-Path $env:FFMPEG_ROOT_DIR 'bin') -Filter '*.dll' | Copy-Item -Destination $runtime
+          $ffmpegLic = Join-Path $env:FFMPEG_ROOT_DIR 'LICENSE.txt'
+          if (Test-Path $ffmpegLic) {
+            Copy-Item $ffmpegLic -Destination (Join-Path $runtime 'FFMPEG-LGPL-LICENSE.txt')
+          }
+          Get-ChildItem $env:VCPKG_BIN_DIR -Filter '*.dll' | Where-Object { $_.Name -notlike 'pkgconf*' } | Copy-Item -Destination $runtime
+      - name: Hand off unsigned Windows binaries for signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows-unsigned-exes
+          path: ${{ runner.temp }}\win-exes-unsigned\*.exe
+          retention-days: 1
+          if-no-files-found: error
+      - name: Hand off Windows runtime DLLs and licenses
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows-runtime
+          path: ${{ runner.temp }}\win-runtime\*
+          retention-days: 1
+          if-no-files-found: error
+
+  # Isolated Authenticode signing job using Azure Artifact Signing via GitHub OIDC
+  # (`CN=Randy Northrup`). No repository checkout, no actions cache restore, only
+  # SHA-pinned actions and strict inline signature verification.
+  sign-windows:
+    name: Sign Windows x86_64 Release (Azure Artifact Signing)
+    needs: [build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - name: Download unsigned Windows binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-windows-unsigned-exes
+          path: ${{ runner.temp }}\win-sign
+
+      - name: Sign in to Azure for code signing (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign switchemu.exe
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://wus.codesigning.azure.net/
+          signing-account-name: scnetsolutions
+          certificate-profile-name: SAKUtility
+          files: ${{ runner.temp }}\win-sign\switchemu.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: SwitchEmu
+          description-url: https://switchemu.dev
+          exclude-environment-credential: true
+          cache-dependencies: false
+
+      - name: Sign switchemu-shader-tools.exe
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://wus.codesigning.azure.net/
+          signing-account-name: scnetsolutions
+          certificate-profile-name: SAKUtility
+          files: ${{ runner.temp }}\win-sign\switchemu-shader-tools.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: SwitchEmu Shader Tools
+          description-url: https://switchemu.dev
+          exclude-environment-credential: true
+          cache-dependencies: false
+
+      - name: Verify Authenticode signatures and timestamps
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($exe in 'switchemu.exe', 'switchemu-shader-tools.exe') {
+            $path = Join-Path $env:RUNNER_TEMP "win-sign\$exe"
+            $sig = Get-AuthenticodeSignature -LiteralPath $path
+            if ($sig.Status -ne 'Valid') {
+              throw "$exe Authenticode signature is $($sig.Status): $($sig.StatusMessage)"
+            }
+            if ($sig.SignerCertificate.Subject -notmatch '^CN=Randy Northrup(,|$)') {
+              throw "$exe signed by unexpected publisher: $($sig.SignerCertificate.Subject)"
+            }
+            if (-not $sig.TimeStamperCertificate) {
+              throw "$exe signature is missing an RFC 3161 timestamp."
+            }
+            Write-Host "$exe verified: $($sig.SignerCertificate.Subject) | timestamped by $($sig.TimeStamperCertificate.Subject)"
+          }
+
+      - name: Hand off signed Windows binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows-signed-exes
+          path: ${{ runner.temp }}\win-sign\*.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  # Outside the `release` environment so Azure does not accept its OIDC token.
+  package-windows:
+    name: Package & Verify Signed Windows x86_64 Release
+    needs: [build-windows, sign-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download signed Windows binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-windows-signed-exes
+          path: ${{ runner.temp }}\win-stage
+
+      - name: Download Windows runtime DLLs and licenses
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-windows-runtime
+          path: ${{ runner.temp }}\win-stage
+
+      - name: Verify signatures, smoke-test standalone launch, and zip
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = Join-Path $env:RUNNER_TEMP 'win-stage'
-          New-Item -ItemType Directory -Force -Path $stage, 'dist' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
 
-          Copy-Item 'target\release\switchemu.exe', 'target\release\switchemu-shader-tools.exe', 'LICENSE' -Destination $stage
-          Get-ChildItem (Join-Path $env:FFMPEG_ROOT_DIR 'bin') -Filter '*.dll' | Copy-Item -Destination $stage
-          $ffmpegLic = Join-Path $env:FFMPEG_ROOT_DIR 'LICENSE.txt'
-          if (Test-Path $ffmpegLic) {
-            Copy-Item $ffmpegLic -Destination (Join-Path $stage 'FFMPEG-LGPL-LICENSE.txt')
+          foreach ($exe in 'switchemu.exe', 'switchemu-shader-tools.exe') {
+            $path = Join-Path $stage $exe
+            $sig = Get-AuthenticodeSignature -LiteralPath $path
+            if ($sig.Status -ne 'Valid') {
+              throw "$exe Authenticode signature is $($sig.Status): $($sig.StatusMessage)"
+            }
+            if ($sig.SignerCertificate.Subject -notmatch '^CN=Randy Northrup(,|$)') {
+              throw "$exe signed by unexpected publisher: $($sig.SignerCertificate.Subject)"
+            }
+            if (-not $sig.TimeStamperCertificate) {
+              throw "$exe signature has no timestamp."
+            }
           }
-          Get-ChildItem $env:VCPKG_BIN_DIR -Filter '*.dll' | Where-Object { $_.Name -notlike 'pkgconf*' } | Copy-Item -Destination $stage
 
-          # Smoke-test the staged binaries with vcpkg/FFmpeg stripped from PATH to guarantee zero missing DLLs.
-          # Capture stdout so PowerShell waits synchronously for the Windows GUI-subsystem binary.
           $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notlike '*vcpkg*') -and ($_ -notlike '*ffmpeg*') }) -join ';'
           $oldPath = $env:PATH
           $env:PATH = $cleanPath
@@ -193,10 +347,12 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
           "$hash  switchemu-windows-x86_64.zip" | Set-Content -Path 'dist\SHA256SUMS-windows.txt' -Encoding ascii
           Get-Content 'dist\SHA256SUMS-windows.txt'
+
       - name: Attest Windows build provenance (Sigstore / GitHub Artifact Attestations)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/switchemu-windows-x86_64.zip"
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -284,21 +440,26 @@ jobs:
         run: |
           cargo build --release --locked -p ryujinx --bin switchemu
           cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools
-      - name: Package macOS ${{ matrix.arch }} archive & verify launch
+      - name: Package macOS ${{ matrix.arch }} SwitchEmu.app bundle & verify launch
         env:
           ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
           ./target/release/switchemu --version
           ./target/release/switchemu-shader-tools --version
-          mkdir -p dist stage
-          cp target/release/switchemu target/release/switchemu-shader-tools LICENSE stage/
+          mkdir -p dist stage/SwitchEmu.app/Contents/MacOS stage/SwitchEmu.app/Contents/Resources
+          cp target/release/switchemu stage/SwitchEmu.app/Contents/MacOS/switchemu
+          cp assets/packaging/macos/Info.plist stage/SwitchEmu.app/Contents/Info.plist
+          cp assets/branding/SwitchEmu.icns stage/SwitchEmu.app/Contents/Resources/SwitchEmu.icns
+          ln -s SwitchEmu.app/Contents/MacOS/switchemu stage/switchemu
+          cp target/release/switchemu-shader-tools LICENSE stage/
           cat <<'EOF' > stage/README-macos.txt
           SwitchEmu macOS Release
           =======================
           Install runtime libraries via Homebrew before launching:
             brew install ffmpeg@8 opus zstd molten-vk
 
-          Then launch with MoltenVK and FFmpeg 8 libraries on the search path:
+          You can launch SwitchEmu.app directly from Finder/Dock, or run from Terminal:
             export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix ffmpeg@8)/lib:$(brew --prefix)/lib:$(brew --prefix)/opt/molten-vk/lib"
             export VK_ICD_FILENAMES="$(brew --prefix)/etc/vulkan/icd.d/MoltenVK_icd.json"
             ./switchemu
@@ -322,7 +483,7 @@ jobs:
 
   publish-release:
     name: Publish Atomic Multi-Platform GitHub Release
-    needs: [build-linux, build-windows, build-macos]
+    needs: [build-linux, package-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

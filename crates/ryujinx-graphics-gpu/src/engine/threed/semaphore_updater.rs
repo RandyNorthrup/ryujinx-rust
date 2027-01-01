@@ -470,6 +470,9 @@ struct LiveCounterDrainStamp {
     resolved_gen: u64,
     immediate_gen: u64,
     remap_gen: u64,
+    last_sync: u64,
+    last_insert_gen: u64,
+    poll_stride: u8,
 }
 
 impl LiveCounterDrainStamp {
@@ -478,7 +481,67 @@ impl LiveCounterDrainStamp {
         resolved_gen: u64::MAX,
         immediate_gen: u64::MAX,
         remap_gen: u64::MAX,
+        last_sync: u64::MAX,
+        last_insert_gen: u64::MAX,
+        poll_stride: 0,
     };
+}
+
+/// Checks the thread-local live-counter drain stamp BEFORE calling
+/// `renderer.update_counters()`, returning `true` only when `update_counters()`
+/// should run (generations disabled, immediate-ready pending, any of
+/// `(resolved_gen, immediate_gen, remap_gen, cur_sync, insert_gen)` changed,
+/// or every 64th call as a periodic timeline-poll backstop).
+#[inline]
+fn should_poll_live_counters(
+    mm_id: u64,
+    resolved_gen: u64,
+    immediate_gen: u64,
+    remap_gen: u64,
+    cur_sync: u64,
+    insert_gen: u64,
+    has_immediate_ready: bool,
+) -> bool {
+    if resolved_gen == u64::MAX || immediate_gen == u64::MAX || has_immediate_ready {
+        return true;
+    }
+    std::thread_local! {
+        static LIVE_POLL_STAMPS: [std::cell::Cell<LiveCounterDrainStamp>; EMPTY_COUNTER_DRAIN_SLOTS] = const {
+            [
+                std::cell::Cell::new(LiveCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(LiveCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(LiveCounterDrainStamp::EMPTY),
+                std::cell::Cell::new(LiveCounterDrainStamp::EMPTY),
+            ]
+        };
+    }
+    let slot = (mm_id as usize) & (EMPTY_COUNTER_DRAIN_SLOTS - 1);
+    LIVE_POLL_STAMPS.with(|stamps| {
+        let cell = &stamps[slot];
+        let mut cur = cell.get();
+        if cur.mm_id == mm_id
+            && cur.resolved_gen == resolved_gen
+            && cur.immediate_gen == immediate_gen
+            && cur.remap_gen == remap_gen
+            && cur.last_sync == cur_sync
+            && cur.last_insert_gen == insert_gen
+        {
+            let next_stride = cur.poll_stride.wrapping_add(1) & 63;
+            cur.poll_stride = next_stride;
+            cell.set(cur);
+            return next_stride == 0;
+        }
+        cell.set(LiveCounterDrainStamp {
+            mm_id,
+            resolved_gen,
+            immediate_gen,
+            remap_gen,
+            last_sync: cur_sync,
+            last_insert_gen: insert_gen,
+            poll_stride: 0,
+        });
+        true
+    })
 }
 
 /// Returns `true` when `has_immediate_ready` is set, at least one of
@@ -528,6 +591,9 @@ fn should_drain_live_counter_writebacks(
                 resolved_gen,
                 immediate_gen,
                 remap_gen,
+                last_sync: 0,
+                last_insert_gen: 0,
+                poll_stride: 0,
             });
             true
         }
@@ -694,32 +760,59 @@ pub fn increment_syncpoint<R: Renderer>(
     let mut wr_ns = 0u64;
     let counter_cache = memory_manager.counter_cache();
     if counter_cache.has_live_events() {
-        context.renderer().update_counters();
-        let resolved_gen = context.renderer().resolved_counter_generation();
-        let immediate_gen = context.renderer().immediate_counter_generation();
-        let t_after_upd = diag.then(std::time::Instant::now);
-        if let (Some(ts), Some(te)) = (t1, t_after_upd) {
-            upd_ns = u64::try_from(te.saturating_duration_since(ts).as_nanos()).unwrap_or(u64::MAX);
-        }
+        let mm_id = memory_manager.id();
+        let remap_gen = memory_manager.remap_generation();
         let notifier = counter_cache.immediate_ready_notifier();
         let has_immediate_ready = !notifier.is_empty() || notifier.has_overflow();
-        if should_drain_live_counter_writebacks(
-            memory_manager.id(),
-            resolved_gen,
-            immediate_gen,
-            memory_manager.remap_generation(),
+        let pre_resolved = context.renderer().resolved_counter_generation();
+        let pre_immediate = context.renderer().immediate_counter_generation();
+        let cur_sync = context.renderer().get_current_sync();
+        let insert_gen = counter_cache.event_insert_gen();
+        if should_poll_live_counters(
+            mm_id,
+            pre_resolved,
+            pre_immediate,
+            remap_gen,
+            cur_sync,
+            insert_gen,
             has_immediate_ready,
         ) {
-            flush_counter_writebacks_to_journal(
-                memory_manager,
-                guest_writes,
+            context.renderer().update_counters();
+            let resolved_gen = if pre_resolved == u64::MAX {
+                u64::MAX
+            } else {
+                context.renderer().resolved_counter_generation()
+            };
+            let immediate_gen = if pre_immediate == u64::MAX {
+                u64::MAX
+            } else {
+                context.renderer().immediate_counter_generation()
+            };
+            let t_after_upd = diag.then(std::time::Instant::now);
+            if let (Some(ts), Some(te)) = (t1, t_after_upd) {
+                upd_ns =
+                    u64::try_from(te.saturating_duration_since(ts).as_nanos()).unwrap_or(u64::MAX);
+            }
+            let has_imm_now =
+                has_immediate_ready || !notifier.is_empty() || notifier.has_overflow();
+            if should_drain_live_counter_writebacks(
+                mm_id,
                 resolved_gen,
                 immediate_gen,
-                diag.then_some(&mut drain_ns),
-            );
-            if let Some(ts) = t_after_upd {
-                let flush_ns = u64::try_from(ts.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                wr_ns = flush_ns.saturating_sub(drain_ns);
+                remap_gen,
+                has_imm_now,
+            ) {
+                flush_counter_writebacks_to_journal(
+                    memory_manager,
+                    guest_writes,
+                    resolved_gen,
+                    immediate_gen,
+                    diag.then_some(&mut drain_ns),
+                );
+                if let Some(ts) = t_after_upd {
+                    let flush_ns = u64::try_from(ts.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    wr_ns = flush_ns.saturating_sub(drain_ns);
+                }
             }
         }
     } else {
@@ -757,6 +850,13 @@ pub fn increment_syncpoint<R: Renderer>(
     }
 }
 
+/// Zero-draw counter bitmask flag for [`CounterType::SamplesPassed`].
+pub(crate) const ZERO_DRAW_SAMPLES_PASSED: u8 = 1 << 0;
+/// Zero-draw counter bitmask flag for [`CounterType::PrimitivesGenerated`].
+pub(crate) const ZERO_DRAW_PRIMITIVES_GENERATED: u8 = 1 << 1;
+/// Zero-draw counter bitmask flag for [`CounterType::TransformFeedbackPrimitivesWritten`].
+pub(crate) const ZERO_DRAW_TRANSFORM_FEEDBACK: u8 = 1 << 2;
+
 /// Writes a GPU counter or semaphore to guest memory.
 ///
 /// `semaphore_address` and `semaphore_payload` come from the 3D class state.
@@ -780,12 +880,14 @@ pub fn report<R: Renderer + 'static>(
         semaphore_address,
         semaphore_payload,
         render_target_scale,
+        0,
     );
 }
 
 /// Like [`report`], using a channel-owned [`ReportPageCache`] instead of TLS.
 #[inline]
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn report_with_cache<R: Renderer + 'static>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
@@ -805,6 +907,35 @@ pub(crate) fn report_with_cache<R: Renderer + 'static>(
         semaphore_address,
         semaphore_payload,
         render_target_scale,
+        0,
+    );
+}
+
+/// Like [`report_with_cache`], short-circuiting hardware counter reports whose
+/// bit in `zero_draw_mask` indicates zero draws since the last counter reset.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report_with_cache_and_zero_draw<R: Renderer + 'static>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: &mut ReportPageCache,
+    argument: i32,
+    semaphore_address: GpuVa,
+    semaphore_payload: i32,
+    render_target_scale: f32,
+    zero_draw_mask: u8,
+) {
+    report_inner(
+        context,
+        memory_manager,
+        guest_writes,
+        Some(page_cache),
+        argument,
+        semaphore_address,
+        semaphore_payload,
+        render_target_scale,
+        zero_draw_mask,
     );
 }
 
@@ -818,6 +949,7 @@ fn report_inner<R: Renderer + 'static>(
     semaphore_address: GpuVa,
     semaphore_payload: i32,
     render_target_scale: f32,
+    zero_draw_mask: u8,
 ) {
     let op = argument & 3;
     let report_type = ((argument >> 23) & 0x1f) as u32;
@@ -848,6 +980,7 @@ fn report_inner<R: Renderer + 'static>(
                 semaphore_address,
                 semaphore_payload,
                 render_target_scale,
+                zero_draw_mask,
             );
         }
         3 => {
@@ -990,12 +1123,14 @@ pub fn report_ampere<R: Renderer + 'static>(
         payload_hi,
         render_target_scale,
         is_compute,
+        0,
     );
 }
 
 /// Like [`report_ampere`], using a channel-owned [`ReportPageCache`] instead of TLS.
 #[inline]
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn report_ampere_with_cache<R: Renderer + 'static>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
@@ -1019,6 +1154,39 @@ pub(crate) fn report_ampere_with_cache<R: Renderer + 'static>(
         payload_hi,
         render_target_scale,
         is_compute,
+        0,
+    );
+}
+
+/// Like [`report_ampere_with_cache`], short-circuiting hardware counter reports
+/// whose bit in `zero_draw_mask` indicates zero draws since the last reset.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report_ampere_with_cache_and_zero_draw<R: Renderer + 'static>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    page_cache: &mut ReportPageCache,
+    execute_word: i32,
+    gpu_va: u64,
+    payload_lo: u32,
+    payload_hi: u32,
+    render_target_scale: f32,
+    is_compute: bool,
+    zero_draw_mask: u8,
+) {
+    report_ampere_inner(
+        context,
+        memory_manager,
+        guest_writes,
+        Some(page_cache),
+        execute_word,
+        gpu_va,
+        payload_lo,
+        payload_hi,
+        render_target_scale,
+        is_compute,
+        zero_draw_mask,
     );
 }
 
@@ -1034,6 +1202,7 @@ fn report_ampere_inner<R: Renderer + 'static>(
     payload_hi: u32,
     render_target_scale: f32,
     is_compute: bool,
+    zero_draw_mask: u8,
 ) {
     let exec = execute_word as u32;
     let op = exec & 0x3;
@@ -1203,6 +1372,7 @@ fn report_ampere_inner<R: Renderer + 'static>(
                 addr,
                 payload_lo as i32,
                 render_target_scale,
+                zero_draw_mask,
             );
         }
         _ => {}
@@ -1271,13 +1441,20 @@ fn report_counter<R: Renderer + 'static>(
     semaphore_address: GpuVa,
     semaphore_payload: i32,
     render_target_scale: f32,
+    zero_draw_mask: u8,
 ) {
     let diag = sem_diag::enabled();
     let t0 = diag.then(std::time::Instant::now);
     let gpu_va = semaphore_address.pack();
+    let zero_draw_hit = match report_type {
+        0x15 => (zero_draw_mask & ZERO_DRAW_SAMPLES_PASSED) != 0,
+        0x12 => (zero_draw_mask & ZERO_DRAW_PRIMITIVES_GENERATED) != 0,
+        0xb => (zero_draw_mask & ZERO_DRAW_TRANSFORM_FEEDBACK) != 0,
+        _ => false,
+    };
     // Sample `remap_generation` BEFORE translating/caching `page_pa` so a
     // concurrent remap cannot pair a pre-remap `page_pa` with a newer `remap_gen`.
-    let remap_gen = if matches!(report_type, 0x15 | 0x12 | 0xb) {
+    let remap_gen = if !zero_draw_hit && matches!(report_type, 0x15 | 0x12 | 0xb) {
         memory_manager.remap_generation()
     } else {
         0
@@ -1285,16 +1462,42 @@ fn report_counter<R: Renderer + 'static>(
     let page_pa = mark_report_page_cached(memory_manager, gpu_va, page_cache);
     let ticks = context.get_timestamp();
 
+    // Zero-draw short-circuit: when `ThreeDClass` saw zero draws since the last
+    // `RESET_COUNTER` for this counter kind, bypass `BatchStream` / backend
+    // query allocation and `CounterCache::register_with_writeback`, cancel any
+    // prior pending event at `gpu_va`, and write `{0, ticks}` directly in the
+    // exact little-endian `CounterData` format.
+    if zero_draw_hit {
+        memory_manager
+            .counter_cache()
+            .clear_event_if_present(gpu_va);
+        write_counter_data(
+            memory_manager,
+            guest_writes,
+            gpu_va,
+            page_pa,
+            CounterData {
+                counter: 0,
+                timestamp: ticks,
+            },
+        );
+        if let Some(t) = t0 {
+            sem_diag::record_counter_other(
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+        return;
+    }
+
     match report_type {
         // Payload -- write immediately, zero-extending 32-bit payload so bit 31
         // does not sign-extend into the upper 32 bits. Clear any prior hardware
-        // counter event at `gpu_va` under a single lock when live events exist.
+        // counter event at `gpu_va` (skips the mutex in one L1 atomic load via
+        // `live_page_bloom` whenever `gpu_va`'s 4 KiB page holds no live events).
         0 => {
-            if memory_manager.counter_cache().has_live_events() {
-                memory_manager
-                    .counter_cache()
-                    .clear_event_if_present(gpu_va);
-            }
+            memory_manager
+                .counter_cache()
+                .clear_event_if_present(gpu_va);
             let data = CounterData {
                 counter: u64::from(semaphore_payload as u32),
                 timestamp: ticks,
@@ -1396,11 +1599,9 @@ fn report_counter<R: Renderer + 'static>(
         // clear any prior counter event and write a 0 counter + live GPU timestamp
         // so guest spin-waits never deadlock.
         _ => {
-            if memory_manager.counter_cache().has_live_events() {
-                memory_manager
-                    .counter_cache()
-                    .clear_event_if_present(gpu_va);
-            }
+            memory_manager
+                .counter_cache()
+                .clear_event_if_present(gpu_va);
             let counter_data = CounterData {
                 counter: 0,
                 timestamp: ticks,
@@ -1528,6 +1729,7 @@ fn write_report_at_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn counter_data_layout() {
@@ -1685,7 +1887,6 @@ mod tests {
         use crate::memory::{PteKind, UnmapEventArgs};
         use ryujinx_common::configuration::DirtyHacks;
         use ryujinx_graphics_gal::CounterEvent;
-        use std::sync::atomic::AtomicU64;
         use std::sync::{Arc, Mutex};
 
         struct TestMem(Mutex<Vec<u8>>);
@@ -1941,5 +2142,182 @@ mod tests {
             6,
             false,
         ));
+    }
+
+    #[test]
+    fn live_counter_poll_cache_skips_unchanged_gens_until_backstop() {
+        let mm_id = 0x8800_0001u64;
+
+        // First observation polls; identical state skips.
+        assert!(should_poll_live_counters(mm_id, 10, 2, 5, 100, 1, false));
+        assert!(!should_poll_live_counters(mm_id, 10, 2, 5, 100, 1, false));
+
+        // Advancing `cur_sync` or `insert_gen` triggers an immediate poll once.
+        assert!(should_poll_live_counters(mm_id, 10, 2, 5, 101, 1, false));
+        assert!(!should_poll_live_counters(mm_id, 10, 2, 5, 101, 1, false));
+        assert!(should_poll_live_counters(mm_id, 10, 2, 5, 101, 2, false));
+        assert!(!should_poll_live_counters(mm_id, 10, 2, 5, 101, 2, false));
+
+        // `has_immediate_ready` always polls.
+        assert!(should_poll_live_counters(mm_id, 10, 2, 5, 101, 2, true));
+
+        // Periodic backstop polls once after 63 consecutive skipped checks.
+        let mut polled = false;
+        for _ in 0..64 {
+            if should_poll_live_counters(mm_id, 10, 2, 5, 101, 2, false) {
+                polled = true;
+                break;
+            }
+        }
+        assert!(polled, "periodic backstop must eventually poll");
+
+        // `u64::MAX` gens always poll.
+        assert!(should_poll_live_counters(
+            mm_id,
+            u64::MAX,
+            2,
+            5,
+            101,
+            2,
+            false,
+        ));
+    }
+
+    #[test]
+    fn zero_draw_counter_report_short_circuits_and_clears_prior_event() {
+        use crate::engine::test_utils::MockRenderer;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::memory::PteKind;
+        use crate::memory::memory_manager::PhysicalMemoryOps;
+        use ryujinx_common::configuration::DirtyHacks;
+        use ryujinx_graphics_gal::CounterEvent;
+        use std::sync::{Arc, Mutex};
+
+        struct TestMem(Mutex<Vec<u8>>);
+        impl PhysicalMemoryOps for TestMem {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                let m = self.0.lock().unwrap();
+                let s = usize::try_from(pa).expect("pa fits usize");
+                data.copy_from_slice(&m[s..s + data.len()]);
+            }
+            fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+                self.read(pa, data);
+            }
+            fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut v = vec![0u8; size];
+                self.read(pa, &mut v);
+                v
+            }
+            fn write(&self, pa: u64, data: &[u8]) {
+                let mut m = self.0.lock().unwrap();
+                let s = usize::try_from(pa).expect("pa fits usize");
+                m[s..s + data.len()].copy_from_slice(data);
+            }
+            fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
+                self.write(pa, data);
+            }
+            fn write_untracked(&self, pa: u64, data: &[u8]) {
+                self.write(pa, data);
+            }
+            fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
+                self.write(pa, data);
+                true
+            }
+            fn is_mapped(&self, _pa: u64) -> bool {
+                true
+            }
+        }
+
+        struct PendingEvent(AtomicBool);
+        impl CounterEvent for PendingEvent {
+            fn invalid(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+            fn set_invalid(&self, value: bool) {
+                self.0.store(value, Ordering::Release);
+            }
+            fn reserve_for_host_access(&self) -> bool {
+                false
+            }
+            fn flush(&self) {}
+            fn poll_result(&self) -> Option<u64> {
+                None
+            }
+        }
+
+        let context = GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        );
+        let mm = MemoryManager::new(Box::new(TestMem(Mutex::new(vec![0xFFu8; 0x1_0000]))));
+        let journal = GuestWriteJournal::default();
+        let mut page_cache = ReportPageCache::new();
+        let va = 0x1000u64;
+        mm.map(0x2000, va, 0x1000, PteKind::Pitch);
+
+        // Seed a live pending counter event at `va`.
+        let prior = Arc::new(PendingEvent(AtomicBool::new(false)));
+        let dyn_prior: Arc<dyn CounterEvent> = Arc::clone(&prior) as Arc<dyn CounterEvent>;
+        mm.counter_cache()
+            .add_or_update(va, Some(Arc::clone(&dyn_prior)));
+        mm.queue_counter_writeback_with_pa(va, 0x2000, mm.remap_generation(), dyn_prior, 42, false);
+        assert!(mm.counter_cache().has_live_events());
+
+        // Maxwell `SamplesPassed` (`report_type = 0x15`, `op = 2`) with
+        // `ZERO_DRAW_SAMPLES_PASSED` must bypass `CounterCache`, cancel the
+        // prior live event, and write `{0, ticks}` directly.
+        let maxwell_arg = 2i32 | (0x15i32 << 23);
+        let addr = GpuVa {
+            high: 0,
+            low: va as u32,
+        };
+        report_with_cache_and_zero_draw(
+            &context,
+            &mm,
+            &journal,
+            &mut page_cache,
+            maxwell_arg,
+            addr,
+            0,
+            1.0,
+            ZERO_DRAW_SAMPLES_PASSED,
+        );
+        assert!(
+            !mm.counter_cache().has_live_events(),
+            "zero-draw short-circuit must cancel prior event and register none"
+        );
+        assert!(prior.invalid());
+        let raw = mm.get_span(va, 16, false);
+        assert_eq!(
+            u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")),
+            0
+        );
+        let ts = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
+        assert_ne!(ts, u64::MAX, "live GPU timestamp must be written");
+
+        // Ampere `PrimitivesGenerated` (`report_type = 0x12`, `op = 2`) with
+        // `ZERO_DRAW_PRIMITIVES_GENERATED` writes `{0, ticks}` directly too.
+        let va2 = 0x1020u64;
+        let ampere_exec = 2i32 | (0x12i32 << 7);
+        report_ampere_with_cache_and_zero_draw(
+            &context,
+            &mm,
+            &journal,
+            &mut page_cache,
+            ampere_exec,
+            va2,
+            0,
+            0,
+            1.0,
+            false,
+            ZERO_DRAW_PRIMITIVES_GENERATED,
+        );
+        assert!(!mm.counter_cache().has_live_events());
+        let raw2 = mm.get_span(va2, 16, false);
+        assert_eq!(
+            u64::from_le_bytes(raw2[0..8].try_into().expect("8 bytes")),
+            0
+        );
     }
 }

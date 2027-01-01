@@ -479,6 +479,10 @@ fn drop_span_chain(mut next: Option<Arc<AsyncCounterSpan>>) {
 /// `vkGetQueryPoolResults` call inside `RegularCounter::try_resolve_pending`.
 const RESOLVE_BATCH_SLOTS: usize = 256;
 
+/// Maximum resolved `Arc<AsyncCounterSpan>` allocations retained per counter
+/// for zero-malloc in-place recycling across consecutive `report_async` calls.
+const MAX_RECYCLABLE_SPANS: usize = 4096;
+
 /// Shared already-resolved zero-value span returned by
 /// `AsyncCounterSpan::resolved_immediate(0)` without per-call heap allocation.
 static RESOLVED_ZERO_SPAN: OnceLock<Arc<AsyncCounterSpan>> = OnceLock::new();
@@ -544,7 +548,6 @@ impl SpanSegments {
 /// Asynchronous GPU counter query span resolved lock-free once its owning
 /// submission fence retires.
 pub(crate) struct AsyncCounterSpan {
-    device: Option<Arc<VulkanDevice>>,
     pool: Option<Arc<VulkanQueryPool>>,
     base_raw: u64,
     segments: SpanSegments,
@@ -582,7 +585,6 @@ impl AsyncCounterSpan {
         if value == 0 {
             return Arc::clone(RESOLVED_ZERO_SPAN.get_or_init(|| {
                 Arc::new(Self {
-                    device: None,
                     pool: None,
                     base_raw: 0,
                     segments: SpanSegments::Empty,
@@ -598,7 +600,6 @@ impl AsyncCounterSpan {
             }));
         }
         Arc::new(Self {
-            device: None,
             pool: None,
             base_raw: 0,
             segments: SpanSegments::Empty,
@@ -611,6 +612,11 @@ impl AsyncCounterSpan {
             reduced_pred_slot: AtomicU32::new(0),
             resolve_lock: parking_lot::Mutex::new(()),
         })
+    }
+
+    #[inline]
+    fn device(&self) -> Option<&VulkanDevice> {
+        self.pool.as_deref().map(|p| p.device.as_ref())
     }
 
     #[inline]
@@ -769,12 +775,12 @@ impl AsyncCounterSpan {
                 }
             };
             drop_span_chain(old_prev);
-            if let Some(device) = self.device.as_ref().filter(|_| newly_resolved) {
+            if let Some(device) = self.device().filter(|_| newly_resolved) {
                 device.note_counter_resolved();
             }
             return Some(val);
         }
-        let device = self.device.as_ref()?;
+        let device = self.device()?;
         if !Self::submission_retired(device, self.submission_id) {
             return None;
         }
@@ -788,7 +794,7 @@ impl AsyncCounterSpan {
             return self.value.load(Ordering::Relaxed);
         }
         if !self.segments.is_empty() {
-            if let Some(device) = &self.device {
+            if let Some(device) = self.device() {
                 if device.retired_submission_id_fast() < self.submission_id {
                     let t0 = qry_diag_enabled().then(std::time::Instant::now);
                     let _ = device.wait_or_flush_submission_tagged(self.submission_id, 6);
@@ -816,7 +822,7 @@ impl AsyncCounterSpan {
         // submission required by this span or any predecessor has not retired yet,
         // no part of the chain can finish resolving.
         if self.max_submission_id > 0 {
-            if let Some(device) = self.device.as_ref() {
+            if let Some(device) = self.device() {
                 if !Self::submission_retired(device, self.max_submission_id) {
                     return None;
                 }
@@ -905,12 +911,12 @@ impl AsyncCounterSpan {
         let mut wait_dev = if self.segments.is_empty() {
             None
         } else {
-            self.device.as_ref()
+            self.device()
         };
         for span in &chain {
             if !span.segments.is_empty() && span.submission_id > max_sub {
                 max_sub = span.submission_id;
-                wait_dev = span.device.as_ref();
+                wait_dev = span.device();
             }
         }
         if max_sub > 0 {
@@ -970,7 +976,7 @@ impl AsyncCounterSpan {
             (total, self.prev.lock().take())
         };
         drop_span_chain(old_prev);
-        if let Some(ref device) = self.device {
+        if let Some(device) = self.device() {
             device.note_counter_resolved();
         }
         total
@@ -1211,6 +1217,9 @@ struct RegularCounter {
     chunk_ready: [bool; QUERY_NUM_CHUNKS],
     /// Outstanding async spans referencing slots in this pool.
     pending_spans: VecDeque<Arc<AsyncCounterSpan>>,
+    /// Bounded freelist of resolved `Arc<AsyncCounterSpan>` allocations owned
+    /// by this counter's pool for zero-malloc, zero-`Arc`-clone reuse.
+    recyclable_spans: VecDeque<Arc<AsyncCounterSpan>>,
     /// Most recently reported span in the current un-reset accumulation chain.
     last_span: Option<Arc<AsyncCounterSpan>>,
     /// Whether `reset()` cleared the accumulation chain before the next report.
@@ -1290,9 +1299,48 @@ impl RegularCounter {
         Some((pool, segs, self.last_draw_sub_id, self.reset_epoch))
     }
 
+    /// Stash a resolved span owned by `self.pool` for in-place reuse once all
+    /// external `VulkanCounterEvent` references drop.
+    fn stash_recyclable(&mut self, span: Arc<AsyncCounterSpan>) {
+        let Some(pool) = self.pool.as_ref() else {
+            return;
+        };
+        if !span.pool.as_ref().is_some_and(|sp| Arc::ptr_eq(sp, pool)) {
+            return;
+        }
+        if self.recyclable_spans.len() >= MAX_RECYCLABLE_SPANS {
+            if self
+                .recyclable_spans
+                .front()
+                .is_some_and(|s| Arc::strong_count(s) > 1)
+            {
+                self.recyclable_spans.pop_front();
+            } else {
+                return;
+            }
+        }
+        self.recyclable_spans.push_back(span);
+    }
+
+    /// Pop an exclusively owned (`Arc::strong_count == 1`) recycled span from
+    /// `self.recyclable_spans`, rotating past at most 8 still-referenced entries.
+    fn take_recycled_span(&mut self) -> Option<Arc<AsyncCounterSpan>> {
+        let probes = self.recyclable_spans.len().min(8);
+        for _ in 0..probes {
+            let mut cand = self.recyclable_spans.pop_front()?;
+            if Arc::get_mut(&mut cand).is_some() {
+                return Some(cand);
+            }
+            self.recyclable_spans.push_back(cand);
+        }
+        None
+    }
+
     fn prune_resolved(&mut self) {
         while self.pending_spans.front().is_some_and(|s| s.is_resolved()) {
-            self.pending_spans.pop_front();
+            if let Some(span) = self.pending_spans.pop_front() {
+                self.stash_recyclable(span);
+            }
         }
     }
 
@@ -1382,6 +1430,9 @@ impl RegularCounter {
             } else {
                 let _ = span.try_resolve();
             }
+            if span.is_resolved() {
+                self.stash_recyclable(span);
+            }
         }
         true
     }
@@ -1406,7 +1457,9 @@ impl RegularCounter {
                 .front()
                 .is_some_and(|s| s.max_submission_id <= retired && s.try_resolve().is_some())
             {
-                self.pending_spans.pop_front();
+                if let Some(span) = self.pending_spans.pop_front() {
+                    self.stash_recyclable(span);
+                }
                 resolved_any = true;
             } else {
                 break;
@@ -1465,7 +1518,7 @@ impl RegularCounter {
     }
 
     /// Seal the current span into an [`AsyncCounterSpan`] without stalling GPU.
-    fn report_async(&mut self, device: &Arc<VulkanDevice>, divisor: f64) -> Arc<AsyncCounterSpan> {
+    fn report_async(&mut self, divisor: f64) -> Arc<AsyncCounterSpan> {
         let tail = (self.write_cursor > self.span_start)
             .then_some((self.span_start, self.write_cursor - self.span_start));
         let segments = SpanSegments::from_open(&mut self.open_segments, tail);
@@ -1500,21 +1553,35 @@ impl RegularCounter {
         });
         let max_submission_id = own_sub.max(prev_max_sub);
 
-        let span = Arc::new(AsyncCounterSpan {
-            device: Some(Arc::clone(device)),
-            pool: self.pool.clone(),
-            base_raw,
-            segments,
-            submission_id: self.last_draw_sub_id,
-            max_submission_id,
-            prev: parking_lot::Mutex::new(prev),
-            divisor,
-            resolved: AtomicBool::new(false),
-            value: AtomicU64::new(0),
-            reduced_pred_slot: AtomicU32::new(0),
-            resolve_lock: parking_lot::Mutex::new(()),
-        });
         self.prune_resolved();
+        let span = if let Some(mut recycled) = self.take_recycled_span() {
+            let inner = Arc::get_mut(&mut recycled).expect("recycled span is uniquely owned");
+            inner.base_raw = base_raw;
+            inner.segments = segments;
+            inner.submission_id = self.last_draw_sub_id;
+            inner.max_submission_id = max_submission_id;
+            let old_prev = std::mem::replace(inner.prev.get_mut(), prev);
+            drop_span_chain(old_prev);
+            inner.divisor = divisor;
+            *inner.resolved.get_mut() = false;
+            *inner.value.get_mut() = 0;
+            *inner.reduced_pred_slot.get_mut() = 0;
+            recycled
+        } else {
+            Arc::new(AsyncCounterSpan {
+                pool: self.pool.clone(),
+                base_raw,
+                segments,
+                submission_id: self.last_draw_sub_id,
+                max_submission_id,
+                prev: parking_lot::Mutex::new(prev),
+                divisor,
+                resolved: AtomicBool::new(false),
+                value: AtomicU64::new(0),
+                reduced_pred_slot: AtomicU32::new(0),
+                resolve_lock: parking_lot::Mutex::new(()),
+            })
+        };
         self.pending_spans.push_back(Arc::clone(&span));
         self.last_span = Some(Arc::clone(&span));
         span
@@ -1567,6 +1634,7 @@ impl VulkanCounters {
                 reset_epoch: 0,
                 chunk_ready: [false; QUERY_NUM_CHUNKS],
                 pending_spans: VecDeque::new(),
+                recyclable_spans: VecDeque::new(),
                 last_span: None,
                 clear_pending: false,
             };
@@ -1833,7 +1901,7 @@ impl VulkanCounters {
         let mut inner = self.inner.lock().expect("counter lock");
         let target = inner.counter_mut(counter_type);
         self.activate_locked(target, counter_type);
-        let span = target.report_async(&self.device, divisor);
+        let span = target.report_async(divisor);
         self.publish_min_pending_sub(&inner);
         drop(inner);
         if !span.is_resolved() {
@@ -2157,7 +2225,6 @@ mod tests {
                     let mut cur: Option<Arc<AsyncCounterSpan>> = None;
                     for _ in 0..n {
                         cur = Some(Arc::new(AsyncCounterSpan {
-                            device: None,
                             pool: None,
                             base_raw: 1,
                             segments: SpanSegments::Empty,
@@ -2213,7 +2280,6 @@ mod tests {
         // Unresolved span returns `None` from `resolved_value()` without
         // mutating state or triggering query readback.
         let pending = AsyncCounterSpan {
-            device: None,
             pool: None,
             base_raw: 77,
             segments: SpanSegments::Empty,
@@ -2236,5 +2302,42 @@ mod tests {
         assert_eq!(pending.finish_readback(10), 87);
         assert!(pending.is_resolved());
         assert_eq!(pending.resolved_value(), Some(87));
+    }
+
+    #[test]
+    fn regular_counter_recycles_resolved_async_counter_spans_in_place() {
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::clone(renderer.device());
+        let counters = VulkanCounters::new(&device).expect("create counters");
+        counters.reset(CounterType::SamplesPassed);
+
+        let first_ptr = {
+            let mut inner = counters.inner.lock().expect("counter lock");
+            inner.occlusion.open_accumulated = 11;
+            let span = inner.occlusion.report_async(1.0);
+            let ptr = Arc::as_ptr(&span).addr();
+            assert_eq!(span.try_resolve(), Some(11));
+            drop(span);
+            inner.occlusion.reset();
+            ptr
+        };
+
+        let second_ptr = {
+            let mut inner = counters.inner.lock().expect("counter lock");
+            inner.occlusion.open_accumulated = 29;
+            let span = inner.occlusion.report_async(1.0);
+            drop(inner);
+            let ptr = Arc::as_ptr(&span).addr();
+            assert_eq!(span.try_resolve(), Some(29));
+            ptr
+        };
+
+        assert_eq!(
+            second_ptr, first_ptr,
+            "resolved AsyncCounterSpan must be recycled in-place without malloc/free"
+        );
     }
 }

@@ -304,6 +304,10 @@ pub enum Sub0AdvanceStep {
     },
 }
 
+/// Number of caller-validated MRU clean pushbuffer pages accepted by
+/// [`FifoEntryFeed::try_advance_sub0_step_same_page`].
+pub(crate) const BURST_PB_CLEAN_PAGES: usize = 8;
+
 /// Stateful cursor over consecutive same-channel command buffers inside
 /// `GPFifoDevice::run_batch`.
 ///
@@ -356,19 +360,21 @@ pub trait FifoEntryFeed {
     }
 
     /// Combined fast-path subchannel-0 advance using a caller-validated
-    /// 2-entry MRU pair of clean pushbuffer pages `[(va_page, host_page_ptr); 2]`.
+    /// 8-entry MRU set of clean pushbuffer pages
+    /// `[(va_page, host_page_ptr); BURST_PB_CLEAN_PAGES]`.
     ///
-    /// If the next queued lazy entry fits completely within either validated
+    /// If the next queued lazy entry fits completely within any validated
     /// 4 KiB page (`host_page_ptr != 0`), is 4-byte aligned, and all
     /// queue/interrupt/urgent/batch guards pass, copies its words directly from
-    /// that page's `host_page_ptr` and returns [`Sub0AdvanceStep::AdvancedSamePage`]
-    /// with the matched index (`0` or `1`) in one call; otherwise behaves like
+    /// that page's `host_page_ptr` (coalescing consecutive contiguous same-page
+    /// micro-entries up to 128 words) and returns [`Sub0AdvanceStep::AdvancedSamePage`]
+    /// with the matched index (`0..8`) in one call; otherwise behaves like
     /// [`Self::try_advance_sub0_step`].
     fn try_advance_sub0_step_same_page(
         &mut self,
         skip_flush: bool,
         min_words: usize,
-        cached_pages: [(u64, usize); 2],
+        cached_pages: [(u64, usize); BURST_PB_CLEAN_PAGES],
     ) -> Sub0AdvanceStep {
         let _ = cached_pages;
         self.try_advance_sub0_step(skip_flush, min_words)
@@ -1347,7 +1353,11 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
 
     #[inline]
     fn try_advance_sub0_step(&mut self, skip_flush: bool, min_words: usize) -> Sub0AdvanceStep {
-        self.try_advance_sub0_step_same_page(skip_flush, min_words, [(u64::MAX, 0); 2])
+        self.try_advance_sub0_step_same_page(
+            skip_flush,
+            min_words,
+            [(u64::MAX, 0); BURST_PB_CLEAN_PAGES],
+        )
     }
 
     #[inline]
@@ -1355,8 +1365,10 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         &mut self,
         skip_flush: bool,
         min_words: usize,
-        cached_pages: [(u64, usize); 2],
+        cached_pages: [(u64, usize); BURST_PB_CLEAN_PAGES],
     ) -> Sub0AdvanceStep {
+        const MAX_COALESCE_WORDS: usize = 128;
+
         if self.pb_trace || self.vdec_trace {
             return Sub0AdvanceStep::Stop;
         }
@@ -1398,6 +1410,18 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                 Some((0u8, cached_pages[0].1))
             } else if cached_pages[1].1 != 0 && entry_page == cached_pages[1].0 {
                 Some((1u8, cached_pages[1].1))
+            } else if cached_pages[2].1 != 0 && entry_page == cached_pages[2].0 {
+                Some((2u8, cached_pages[2].1))
+            } else if cached_pages[3].1 != 0 && entry_page == cached_pages[3].0 {
+                Some((3u8, cached_pages[3].1))
+            } else if cached_pages[4].1 != 0 && entry_page == cached_pages[4].0 {
+                Some((4u8, cached_pages[4].1))
+            } else if cached_pages[5].1 != 0 && entry_page == cached_pages[5].0 {
+                Some((5u8, cached_pages[5].1))
+            } else if cached_pages[6].1 != 0 && entry_page == cached_pages[6].0 {
+                Some((6u8, cached_pages[6].1))
+            } else if cached_pages[7].1 != 0 && entry_page == cached_pages[7].0 {
+                Some((7u8, cached_pages[7].1))
             } else {
                 None
             }
@@ -1424,12 +1448,46 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
             }
             self.any_completed = true;
         }
-        let next = self.queue.pop_front().expect("checked front");
-        let word_count = entry_count as usize;
+        let mut next = self.queue.pop_front().expect("checked front");
+        let mut word_count = entry_count as usize;
         self.entries_in_window += 1;
         self.words_in_window += word_count;
         if is_lazy {
             if let Some((_, cached_host_page_ptr)) = matched_page {
+                // Coalesce consecutive contiguous same-page lazy micro-entries
+                // (up to 128 words / page end, respecting batch window limits)
+                // into a single `scratch_words` fill.
+                if !skip_flush && skips == 0 && hit_same_page.is_some() {
+                    let page_end = entry_page + 0x1000;
+                    let mut cur_end = entry_address + (word_count as u64) * 4;
+                    while word_count < MAX_COALESCE_WORDS
+                        && cur_end < page_end
+                        && self.entries_in_window < MAX_BATCH_ENTRIES
+                        && self.words_in_window < MAX_BATCH_WORDS
+                    {
+                        let Some(peek) = self.queue.front() else {
+                            break;
+                        };
+                        let peek_words = peek.entry_count as usize;
+                        let peek_bytes = u64::from(peek.entry_count) * 4;
+                        if peek.entry_address != cur_end
+                            || peek.processor_id != self.processor_id
+                            || peek.starts_submission.is_some()
+                            || peek.words.is_some()
+                            || cur_end.saturating_add(peek_bytes) > page_end
+                            || word_count + peek_words > MAX_COALESCE_WORDS
+                            || self.words_in_window + peek_words > MAX_BATCH_WORDS
+                        {
+                            break;
+                        }
+                        let _ = self.queue.pop_front();
+                        word_count += peek_words;
+                        cur_end += peek_bytes;
+                        self.entries_in_window += 1;
+                        self.words_in_window += peek_words;
+                    }
+                    next.entry_count = word_count as u32;
+                }
                 if self.scratch_words.len() < word_count {
                     self.scratch_words.resize(word_count, 0);
                 }
@@ -4012,5 +4070,167 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn try_advance_sub0_step_same_page_coalesces_contiguous_micro_entries_identically() {
+        use crate::memory::PteKind;
+        use crate::memory::memory_manager::PhysicalMemoryOps;
+        use std::sync::Arc;
+
+        #[repr(align(4096))]
+        struct AlignedPage([u32; 1024]);
+
+        struct TestBackingMem(Arc<AlignedPage>);
+        impl PhysicalMemoryOps for TestBackingMem {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                let start = usize::try_from(pa).expect("pa fits");
+                // SAFETY: `AlignedPage` is 4096 bytes of initialized `u32`s.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(self.0.0.as_ptr().cast::<u8>(), 4096) };
+                data.copy_from_slice(&bytes[start..start + data.len()]);
+            }
+            fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+                self.read(pa, data);
+            }
+            fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut v = vec![0u8; size];
+                self.read(pa, &mut v);
+                v
+            }
+            fn write(&self, _pa: u64, _data: &[u8]) {}
+            fn write_tracked_resource(&self, _pa: u64, _data: &[u8]) {}
+            fn write_untracked(&self, _pa: u64, _data: &[u8]) {}
+            fn write_with_redundancy_check(&self, _pa: u64, _data: &[u8]) -> bool {
+                true
+            }
+            fn is_mapped(&self, _pa: u64) -> bool {
+                true
+            }
+            fn backing_host_info(&self) -> Option<(usize, usize)> {
+                Some((self.0.0.as_ptr() as usize, 4096))
+            }
+        }
+
+        struct DummyProc {
+            mm: Arc<MemoryManager>,
+        }
+        impl FifoProcessor for DummyProc {
+            fn memory_manager(&self) -> &MemoryManager {
+                &self.mm
+            }
+            fn process(&self, _base_gpu_va: u64, _words: &[i32]) {}
+            fn force_all_dirty(&self) {}
+        }
+
+        let mut page = Box::new(AlignedPage([0u32; 1024]));
+        for (i, slot) in page.0.iter_mut().enumerate() {
+            *slot = (0xA000_0000_u32 + i as u32).to_le();
+        }
+        let page_arc: Arc<AlignedPage> = Arc::from(page);
+        let host_page_ptr = page_arc.0.as_ptr() as usize;
+
+        let mm = Arc::new(MemoryManager::new(Box::new(TestBackingMem(Arc::clone(
+            &page_arc,
+        )))));
+        const VA_PAGE: u64 = 0x10_0000;
+        mm.map(0, VA_PAGE, 0x1000, PteKind::Pitch);
+        let proc: Arc<dyn FifoProcessor> = Arc::new(DummyProc { mm });
+
+        let mut device = GPFifoDevice::new();
+        device.ib_enable = true;
+
+        // Enqueue:
+        //  - 4 contiguous 8-word micro-entries at VA_PAGE + 0x00..0x80 (32 words -> coalesced into 1)
+        //  - 1 non-contiguous entry at VA_PAGE + 0x100 (4 words -> stops coalescing)
+        //  - 1 entry with `starts_submission = Some(...)` at VA_PAGE + 0x110 (stops coalescing)
+        //  - 2 entries totaling > 128 words at VA_PAGE + 0x200 (100 + 40 -> cap at 128 stops 2nd)
+        let make_lazy = |addr: u64, count: u32, starts: Option<SubmissionSerial>| CommandBuffer {
+            processor_id: 0,
+            cb_type: CommandBufferType::Prefetch,
+            words: None,
+            entry_address: addr,
+            entry_count: count,
+            starts_submission: starts,
+        };
+        let mut queue = VecDeque::from([
+            make_lazy(VA_PAGE, 8, None),
+            make_lazy(VA_PAGE + 32, 8, None),
+            make_lazy(VA_PAGE + 64, 8, None),
+            make_lazy(VA_PAGE + 96, 8, None),
+            make_lazy(VA_PAGE + 0x100, 4, None),
+            make_lazy(VA_PAGE + 0x110, 4, Some(SubmissionSerial::next())),
+            make_lazy(VA_PAGE + 0x200, 100, None),
+            make_lazy(VA_PAGE + 0x200 + 400, 40, None),
+        ]);
+        let mut scratch = Vec::new();
+        let mut page_cache = LazyPageCache::new_boxed();
+        let dummy_first = make_lazy(VA_PAGE, 0, None);
+        let mut feed = BatchEntryFeed::new(
+            &device,
+            0,
+            &proc,
+            dummy_first,
+            false,
+            &mut queue,
+            &[],
+            &mut scratch,
+            &mut page_cache,
+        );
+        feed.pending_first = None;
+
+        // Place VA_PAGE in slot 7 (verifies 8-page lookup too!).
+        let cached_pages = [
+            (u64::MAX, 0),
+            (u64::MAX, 0),
+            (u64::MAX, 0),
+            (u64::MAX, 0),
+            (u64::MAX, 0),
+            (u64::MAX, 0),
+            (u64::MAX, 0),
+            (VA_PAGE, host_page_ptr),
+        ];
+
+        // First advance coalesces all 4 contiguous 8-word micro-entries into one 32-word fill.
+        assert!(matches!(
+            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(7)
+        ));
+        let (addr0, words0) = feed.current_words();
+        assert_eq!(addr0, VA_PAGE);
+        assert_eq!(words0.len(), 32);
+        let expected0: Vec<i32> = (0..32u32).map(|i| (0xA000_0000_u32 + i) as i32).collect();
+        assert_eq!(words0, expected0.as_slice());
+        assert_eq!(feed.entries_in_window, 4);
+        assert_eq!(feed.words_in_window, 32);
+
+        // Next advance picks up the non-contiguous 4-word entry at +0x100 and
+        // stops before the `starts_submission.is_some()` entry at +0x110.
+        assert!(matches!(
+            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(7)
+        ));
+        let (addr1, words1) = feed.current_words();
+        assert_eq!(addr1, VA_PAGE + 0x100);
+        assert_eq!(words1.len(), 4);
+        let expected1: Vec<i32> = (64..68u32).map(|i| (0xA000_0000_u32 + i) as i32).collect();
+        assert_eq!(words1, expected1.as_slice());
+
+        // `starts_submission.is_some()` entry refuses sub0 fast advance.
+        assert!(matches!(
+            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
+            Sub0AdvanceStep::Stop
+        ));
+        let _ = feed.queue.pop_front();
+
+        // 100-word entry + 40-word entry exceed 128-word cap -> does NOT coalesce 2nd.
+        assert!(matches!(
+            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(7)
+        ));
+        let (addr2, words2) = feed.current_words();
+        assert_eq!(addr2, VA_PAGE + 0x200);
+        assert_eq!(words2.len(), 100);
+        assert_eq!(feed.queue.len(), 1);
     }
 }

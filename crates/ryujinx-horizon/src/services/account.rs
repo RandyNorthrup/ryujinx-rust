@@ -82,9 +82,8 @@ mod rc {
     pub const MISSING_NETWORK_SERVICE_LICENSE_KIND: u32 = result(124, 400);
 }
 
-/// The default profile nickname Ryujinx registers for the console's user
-/// (C# `AccountManager` `AddUser("RyuPlayer", ...)`).
-const DEFAULT_NICKNAME: &str = "RyuPlayer";
+/// The default profile nickname `SwitchEmu` registers for the console's user.
+const DEFAULT_NICKNAME: &str = "SwitchEmu";
 
 /// The default profile avatar (the JPEG C# embeds and hands to `AddUser`).
 ///

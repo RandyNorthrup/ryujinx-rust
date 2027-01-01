@@ -31,9 +31,18 @@ pub const MIN_GUEST_BYTES: usize = 4096;
 /// huge texture array cannot flush everything else.
 const MAX_ENTRY_FRACTION: usize = 8;
 
-/// Sparse virtual texture tiles may together use at most `1 / MAX_TILE_FRACTION` of
-/// the budget, so streaming a megatexture cannot flush the complete textures.
-const MAX_TILE_FRACTION: usize = 4;
+/// Sparse virtual texture tiles may together use at most `MAX_TILE_PCT`% of
+/// the budget, so streaming a megatexture gets most of the decode cache while
+/// still leaving headroom for complete ASTC textures.
+const MAX_TILE_PCT: usize = 85;
+
+/// Byte ceiling for sparse virtual texture tiles under `max_bytes`.
+#[inline]
+const fn max_tile_bytes(max_bytes: usize) -> usize {
+    (max_bytes / 100)
+        .saturating_mul(MAX_TILE_PCT)
+        .saturating_add(((max_bytes % 100) * MAX_TILE_PCT) / 100)
+}
 
 const MIB: usize = 1024 * 1024;
 const GIB_U64: u64 = 1024 * 1024 * 1024;
@@ -194,7 +203,7 @@ impl HostDataCache {
         if let Some(old) = self.entries.insert(key, Entry { data, stamp }) {
             self.forget_bytes(&key, old.data.len());
         }
-        while self.tile_bytes > self.max_bytes / MAX_TILE_FRACTION {
+        while self.tile_bytes > max_tile_bytes(self.max_bytes) {
             if !self.evict_oldest_record(true) {
                 break;
             }
@@ -260,9 +269,9 @@ fn budget_bytes() -> usize {
 /// Budget for a host with `memory_gib` of RAM. Hosts tight on memory (Switch 2 titles
 /// map up to 12 GiB of guest RAM alongside GPU driver staging/backing allocations) keep
 /// the decode cache compact so guest DRAM is never pushed into swap/zram: `192 MiB` on
-/// 8–14 GiB hosts (e.g. 12 GiB machines), `768 MiB` on 16 GiB nominal hosts, `1280 MiB`
-/// on 18–23 GiB hosts, and `2048 MiB` from 24 GiB upward. A valid `override_mib` takes
-/// precedence.
+/// 8–13 GiB hosts (e.g. 12 GiB machines), `1152 MiB` on 16 GiB nominal hosts
+/// (`14–17 GiB` usable), `1280 MiB` on 18–23 GiB hosts, and `2048 MiB` from 24 GiB
+/// upward. A valid `override_mib` takes precedence.
 fn budget_for(override_mib: Option<&str>, memory_gib: u64) -> usize {
     if let Some(mib) = override_mib.and_then(|v| v.trim().parse::<usize>().ok()) {
         return mib.saturating_mul(MIB);
@@ -271,8 +280,8 @@ fn budget_for(override_mib: Option<&str>, memory_gib: u64) -> usize {
     match memory_gib {
         24.. => 2048 * MIB,
         18..=23 => 1280 * MIB,
-        15..=17 => 768 * MIB,
-        8..=14 => 192 * MIB,
+        14..=17 => 1152 * MIB,
+        8..=13 => 192 * MIB,
         _ => 128 * MIB,
     }
 }
@@ -364,8 +373,8 @@ pub fn take_stats() -> (u64, u64, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        HostDataCache, HostDataKey, MAX_ENTRY_FRACTION, MAX_TILE_FRACTION, MIB, budget_for,
-        get_or_convert_in,
+        HostDataCache, HostDataKey, MAX_ENTRY_FRACTION, MAX_TILE_PCT, MIB, budget_for,
+        get_or_convert_in, max_tile_bytes,
     };
     use crate::image::{FormatInfo, TextureInfo};
     use parking_lot::Mutex;
@@ -433,9 +442,15 @@ mod tests {
         assert_eq!(budget_for(None, 7), 128 * MIB);
         assert_eq!(budget_for(None, 8), 192 * MIB);
         assert_eq!(budget_for(None, 11), 192 * MIB, "12 GiB nominal");
-        assert_eq!(budget_for(None, 14), 192 * MIB);
-        assert_eq!(budget_for(None, 15), 768 * MIB, "16 GiB nominal");
-        assert_eq!(budget_for(None, 17), 768 * MIB);
+        assert_eq!(budget_for(None, 12), 192 * MIB);
+        assert_eq!(budget_for(None, 13), 192 * MIB);
+        assert_eq!(
+            budget_for(None, 14),
+            1152 * MIB,
+            "16 GiB nominal (high reserve)"
+        );
+        assert_eq!(budget_for(None, 15), 1152 * MIB, "16 GiB nominal");
+        assert_eq!(budget_for(None, 17), 1152 * MIB);
         assert_eq!(budget_for(None, 18), 1280 * MIB);
         assert_eq!(budget_for(None, 23), 1280 * MIB);
         assert_eq!(budget_for(None, 24), 2048 * MIB);
@@ -446,7 +461,7 @@ mod tests {
         assert_eq!(budget_for(Some(" 64 "), 128), 64 * MIB);
         assert_eq!(budget_for(Some("0"), 128), 0, "turned off");
         for invalid in ["", "-1", "1G"] {
-            assert_eq!(budget_for(Some(invalid), 16), 768 * MIB);
+            assert_eq!(budget_for(Some(invalid), 16), 1152 * MIB);
         }
     }
 
@@ -475,13 +490,18 @@ mod tests {
 
     #[test]
     fn tiles_are_capped_without_evicting_textures() {
+        assert_eq!(MAX_TILE_PCT, 85);
         let entry_len = 100;
-        let mut cache = HostDataCache::new(entry_len * MAX_ENTRY_FRACTION);
-        let tile_limit = cache.max_bytes / MAX_TILE_FRACTION;
+        // 20 entries total (2,000 bytes; max single entry = 250 >= 100):
+        // 85% tile cap = 1,700 bytes (17 tiles), leaving 300 bytes (3 textures).
+        let total_entries = 20u8;
+        let mut cache = HostDataCache::new(entry_len * usize::from(total_entries));
+        let tile_limit = max_tile_bytes(cache.max_bytes);
         let tiles_that_fit = (tile_limit / entry_len) as u8;
+        assert_eq!(tiles_that_fit, 17);
 
         // The textures are older than every tile and fill the rest of the budget.
-        let textures = MAX_ENTRY_FRACTION as u8 - tiles_that_fit;
+        let textures = total_entries - tiles_that_fit;
         for seed in 0..textures {
             cache.insert(key(seed), Arc::new(vec![seed; entry_len]));
         }

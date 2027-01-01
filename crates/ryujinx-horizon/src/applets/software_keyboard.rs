@@ -23,9 +23,8 @@
 use super::applet::{AppletStateChangedEvent, IApplet, RESULT_SUCCESS};
 use super::session::AppletSession;
 
-/// The default text returned when the host supplies none (upstream's no-UI
-/// fallback).
-const DEFAULT_INPUT_TEXT: &str = "Ryujinx";
+/// The default text returned when the host supplies none.
+const DEFAULT_INPUT_TEXT: &str = "SwitchEmu";
 
 /// Size of `SoftwareKeyboardInitialize`; a config of exactly this size selects
 /// background (inline) mode.
@@ -456,17 +455,17 @@ mod tests {
 
     #[test]
     fn text_is_truncated_to_the_max_length() {
-        // "Ryujinx" truncated to 3 UTF-16 units -> "Ryu".
+        // "SwitchEmu" truncated to 3 UTF-16 units -> "Swi".
         let (response, _, _) = run(None, config(0, 3, true, false));
-        assert_eq!(&response[4..7], b"Ryu");
+        assert_eq!(&response[4..7], b"Swi");
         assert_eq!(&response[7..8], b"\0"); // nothing past the truncation
     }
 
     #[test]
     fn text_is_padded_to_the_min_length() {
-        // "Ryujinx" (7) doubled to meet a minimum of 10 -> "Ryujinx Ryujinx" (15).
+        // "SwitchEmu" (9) doubled to meet a minimum of 10 -> "SwitchEmu SwitchEmu" (19).
         let (response, _, _) = run(None, config(10, 100, true, false));
-        assert_eq!(&response[4..19], b"Ryujinx Ryujinx");
+        assert_eq!(&response[4..23], b"SwitchEmu SwitchEmu");
     }
 
     #[test]

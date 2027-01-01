@@ -784,6 +784,56 @@ const fn image_allocation_name(
     }
 }
 
+/// Whether `(format, usage)` is an attachment-capable depth or HDR float RT
+/// format (`D32Float`, `D16Unorm`, `D32FloatS8Uint`, `R16G16B16A16Float`,
+/// `R11G11B10Float`) whose `>= 8 MiB` images on `> 6 GiB` GPUs should receive
+/// dedicated `VkDeviceMemory` allocations even when `is_sampler_hint == true`,
+/// so evicting or placeholder-stubbing them immediately calls `vkFreeMemory`
+/// instead of pinning a 64-256 MiB suballocator slab.
+const fn is_dedicated_rt_format(format: vk::Format, usage: vk::ImageUsageFlags) -> bool {
+    if !usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        && !usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+    {
+        return false;
+    }
+    matches!(
+        format,
+        vk::Format::D32_SFLOAT
+            | vk::Format::D16_UNORM
+            | vk::Format::D32_SFLOAT_S8_UINT
+            | vk::Format::R16G16B16A16_SFLOAT
+            | vk::Format::B10G11R11_UFLOAT_PACK32
+    )
+}
+
+/// Classification selecting whether an image qualifies for the lowered `8 MiB`
+/// dedicated allocation threshold on `> 6 GiB` GPUs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DedicatedThresholdClass {
+    Standard,
+    AttachmentRtFormat,
+}
+
+/// Dedicated `DEVICE_LOCAL` allocation threshold for an image or buffer.
+const fn image_dedicated_threshold(
+    is_low_vram: bool,
+    max_memory_allocation_count: u32,
+    is_rt_format: bool,
+) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    if is_low_vram {
+        if max_memory_allocation_count >= 4096 {
+            4 * MIB
+        } else {
+            16 * MIB
+        }
+    } else if is_rt_format && max_memory_allocation_count >= 4096 {
+        8 * MIB
+    } else {
+        32 * MIB
+    }
+}
+
 /// Whether an image is a read-only sampled texture eligible for proactive
 /// system-RAM routing on 4 GiB discrete GPUs before VRAM nears full.
 ///
@@ -1103,18 +1153,29 @@ impl Drop for BdaDirectWriteGuard<'_> {
     }
 }
 
-/// Maximum number of `VkBufferView` handles cached device-wide across all live buffers.
-const MAX_CACHED_BUFFER_VIEWS: usize = 16_384;
+/// Maximum number of `VkBufferView` handles cached device-wide on `>= 8 GiB` GPUs.
+const MAX_CACHED_BUFFER_VIEWS: usize = 32_768;
+
+/// Maximum number of `VkBufferView` handles cached device-wide on `~6 GiB` low-VRAM GPUs.
+const MAX_CACHED_BUFFER_VIEWS_MID_VRAM: usize = 16_384;
 
 /// Maximum number of `VkBufferView` handles cached device-wide on `<= 4.5 GiB` discrete GPUs.
 const MAX_CACHED_BUFFER_VIEWS_LOW_VRAM: usize = 8_192;
 
-/// Maximum number of `VkBufferView` handles cached per individual `VkBuffer`.
-const MAX_CACHED_BUFFER_VIEWS_PER_BUFFER: usize = 4_096;
+/// Maximum number of `VkBufferView` handles cached per individual `VkBuffer` on `>= 8 GiB` GPUs.
+const MAX_CACHED_BUFFER_VIEWS_PER_BUFFER: usize = 16_384;
+
+/// Maximum number of `VkBufferView` handles cached per individual `VkBuffer` on
+/// `~6 GiB` low-VRAM GPUs.
+const MAX_CACHED_BUFFER_VIEWS_PER_BUFFER_MID_VRAM: usize = 4_096;
 
 /// Maximum number of `VkBufferView` handles cached per individual `VkBuffer` on
 /// `<= 4.5 GiB` discrete GPUs.
 const MAX_CACHED_BUFFER_VIEWS_PER_BUFFER_LOW_VRAM: usize = 2_048;
+
+/// Minimum frame age (`last_used_frame + 4 < cur_frame`) before a cached
+/// `VkBufferView` is eligible for cold LRU eviction when [`BufferViewCache`] is full.
+const BUFFER_VIEW_COLD_EVICT_FRAMES: u32 = 4;
 
 /// Number of core Vulkan format IDs (`0..=256`) memoized lock-free for texel
 /// buffer format feature queries on [`VulkanDevice`].
@@ -1132,11 +1193,19 @@ const TEXEL_FMT_CACHE_STORAGE: u8 = 1 << 2;
 
 /// Effective `(global, per_buffer)` limits for [`BufferViewCache`].
 #[inline]
-const fn buffer_view_cache_limits(is_very_low_vram_discrete: bool) -> (usize, usize) {
+const fn buffer_view_cache_limits(
+    is_very_low_vram_discrete: bool,
+    is_low_vram: bool,
+) -> (usize, usize) {
     if is_very_low_vram_discrete {
         (
             MAX_CACHED_BUFFER_VIEWS_LOW_VRAM,
             MAX_CACHED_BUFFER_VIEWS_PER_BUFFER_LOW_VRAM,
+        )
+    } else if is_low_vram {
+        (
+            MAX_CACHED_BUFFER_VIEWS_MID_VRAM,
+            MAX_CACHED_BUFFER_VIEWS_PER_BUFFER_MID_VRAM,
         )
     } else {
         (MAX_CACHED_BUFFER_VIEWS, MAX_CACHED_BUFFER_VIEWS_PER_BUFFER)
@@ -1148,24 +1217,39 @@ type BufferViewSubKey = (vk::Format, vk::DeviceSize, vk::DeviceSize);
 
 /// Device-level cache of `VkBufferView` handles grouped by owning `VkBuffer` raw handle.
 ///
-/// Views stay alive until their owning `VkBuffer` is retired or destroyed (or on
-/// [`VulkanDevice::drop`]), eliminating `VkBufferView` churn and cascading
-/// persistent Set-2 descriptor invalidations when TBO offsets/ranges ping-pong
-/// inside ring buffers.
+/// Each entry stores `(view, last_used_frame)` so ring-buffer TBO workloads
+/// that eventually saturate the cap evict bounded batches of cold views
+/// (`last_used_frame + 4 < cur_frame`) via deferred drop instead of falling back
+/// to permanent uncached `VkBufferView` churn.
 #[derive(Default)]
 struct BufferViewCache {
-    by_buffer:
-        std::collections::HashMap<u64, std::collections::HashMap<BufferViewSubKey, vk::BufferView>>,
+    by_buffer: std::collections::HashMap<
+        u64,
+        std::collections::HashMap<BufferViewSubKey, (vk::BufferView, u32)>,
+    >,
     total_views: usize,
 }
 
 impl BufferViewCache {
-    fn get(&self, buffer: vk::Buffer, key: BufferViewSubKey) -> Option<vk::BufferView> {
-        self.by_buffer.get(&buffer.as_raw())?.get(&key).copied()
+    fn get_touch(
+        &mut self,
+        buffer: vk::Buffer,
+        key: BufferViewSubKey,
+        cur_frame: u32,
+    ) -> Option<vk::BufferView> {
+        let (view, last_used) = self.by_buffer.get_mut(&buffer.as_raw())?.get_mut(&key)?;
+        *last_used = cur_frame;
+        Some(*view)
     }
 
-    fn has_capacity_for(&self, buffer: vk::Buffer, is_very_low_vram_discrete: bool) -> bool {
-        let (max_total, max_per_buffer) = buffer_view_cache_limits(is_very_low_vram_discrete);
+    fn has_capacity_for(
+        &self,
+        buffer: vk::Buffer,
+        is_very_low_vram_discrete: bool,
+        is_low_vram: bool,
+    ) -> bool {
+        let (max_total, max_per_buffer) =
+            buffer_view_cache_limits(is_very_low_vram_discrete, is_low_vram);
         self.total_views < max_total
             && self
                 .by_buffer
@@ -1173,19 +1257,82 @@ impl BufferViewCache {
                 .is_none_or(|per_buf| per_buf.len() < max_per_buffer)
     }
 
+    /// Evicts a bounded batch of cold cached `VkBufferView` handles whose
+    /// `last_used_frame + 4 < cur_frame` when either the per-buffer or global
+    /// cache cap is reached, returning the evicted handles for deferred drop.
+    fn evict_cold(
+        &mut self,
+        buffer: vk::Buffer,
+        cur_frame: u32,
+        is_very_low_vram_discrete: bool,
+        is_low_vram: bool,
+    ) -> Vec<vk::BufferView> {
+        let (max_total, max_per_buffer) =
+            buffer_view_cache_limits(is_very_low_vram_discrete, is_low_vram);
+        let is_cold =
+            |last_used: u32| cur_frame.saturating_sub(last_used) > BUFFER_VIEW_COLD_EVICT_FRAMES;
+        let mut evicted = Vec::new();
+
+        // 1. Evict cold views from `buffer` first if the per-buffer cap is hit.
+        let per_buf_target = (max_per_buffer / 8).clamp(64, 1024);
+        if let Some(per_buf) = self
+            .by_buffer
+            .get_mut(&buffer.as_raw())
+            .filter(|per_buf| per_buf.len() >= max_per_buffer)
+        {
+            let mut removed = 0usize;
+            per_buf.retain(|_, &mut (view, last_used)| {
+                if removed < per_buf_target && is_cold(last_used) {
+                    evicted.push(view);
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.total_views = self.total_views.saturating_sub(removed);
+            if per_buf.is_empty() {
+                self.by_buffer.remove(&buffer.as_raw());
+            }
+        }
+
+        // 2. Evict cold views globally if the device-wide cap is still hit.
+        if self.total_views >= max_total {
+            let global_target = (max_total / 8).clamp(64, 2048);
+            let mut removed = 0usize;
+            self.by_buffer.retain(|_, per_buf| {
+                if removed < global_target {
+                    per_buf.retain(|_, &mut (view, last_used)| {
+                        if removed < global_target && is_cold(last_used) {
+                            evicted.push(view);
+                            removed += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                !per_buf.is_empty()
+            });
+            self.total_views = self.total_views.saturating_sub(removed);
+        }
+
+        evicted
+    }
+
     fn take_for_buffer(&mut self, buffer: vk::Buffer) -> Vec<vk::BufferView> {
         let Some(views) = self.by_buffer.remove(&buffer.as_raw()) else {
             return Vec::new();
         };
         self.total_views = self.total_views.saturating_sub(views.len());
-        views.into_values().collect()
+        views.into_values().map(|(view, _)| view).collect()
     }
 
     fn drain_all(&mut self) -> Vec<vk::BufferView> {
         self.total_views = 0;
         self.by_buffer
             .drain()
-            .flat_map(|(_, views)| views.into_values())
+            .flat_map(|(_, views)| views.into_values().map(|(view, _)| view))
             .collect()
     }
 }
@@ -1406,6 +1553,9 @@ pub struct VulkanDevice {
     active_slot_has_work: std::sync::atomic::AtomicBool,
     /// Threads blocked in [`Self::wait_sync`] until the GPU gets there.
     waiting_sync_threads: std::sync::atomic::AtomicU32,
+    /// Presented frame number of the most recent guest sync/readback wait
+    /// (`u32::MAX` when no wait has occurred yet).
+    last_guest_sync_wait_frame: std::sync::atomic::AtomicU32,
     /// Highest unsubmitted submission id urgently awaited by a live `wait_sync` /
     /// `wait_or_flush_submission` caller (`0` = none). Checked lock-free by
     /// `CommandRecorder::note_command` so `gal-render` immediately submits the
@@ -1691,6 +1841,12 @@ pub struct VulkanDevice {
     /// unregistered or invalidated, allowing `VulkanPipeline` to skip per-draw
     /// `live_handles` / `rp_cache` lock acquisitions when render targets are unchanged.
     live_handles_gen: std::sync::atomic::AtomicU64,
+    /// Monotonic frame/present counter incremented on swapchain present (or
+    /// headless present flush) for frame-aged persistent descriptor cold sweeps.
+    frame_number: std::sync::atomic::AtomicU32,
+    /// Set once [`Self::submit_present_pass`] runs so [`Self::flush`] does not
+    /// double-count frames on swapchain paths that flush before acquire.
+    has_seen_present_pass: std::sync::atomic::AtomicBool,
     /// Monotonic generation bumped whenever cached graphics pipelines are evicted
     /// from `pso_cache`, allowing `VulkanPipeline` to reuse its last bound
     /// `VkPipeline` without re-hashing or locking `pso_cache` on consecutive draws.
@@ -2177,6 +2333,51 @@ impl VulkanDevice {
         Self::create(true, checkpoints_requested())
     }
 
+    fn load_vulkan_entry() -> Result<Entry, VulkanError> {
+        // SAFETY: `Entry::load` dynamically loads the system Vulkan loader.
+        match unsafe { Entry::load() } {
+            Ok(entry) => Ok(entry),
+            Err(first_err) => {
+                #[cfg(target_os = "macos")]
+                {
+                    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+                    if let Ok(exe) = std::env::current_exe()
+                        && let Some(dir) = exe.parent()
+                    {
+                        candidates.push(dir.join("libvulkan.1.dylib"));
+                        candidates.push(dir.join("libvulkan.dylib"));
+                        candidates.push(dir.join("libMoltenVK.dylib"));
+                        candidates.push(dir.join("../Frameworks/libvulkan.1.dylib"));
+                        candidates.push(dir.join("../Frameworks/libMoltenVK.dylib"));
+                    }
+                    for path in [
+                        "/opt/homebrew/lib/libvulkan.1.dylib",
+                        "/opt/homebrew/lib/libvulkan.dylib",
+                        "/usr/local/lib/libvulkan.1.dylib",
+                        "/usr/local/lib/libvulkan.dylib",
+                        "/opt/homebrew/lib/libMoltenVK.dylib",
+                        "/usr/local/lib/libMoltenVK.dylib",
+                    ] {
+                        candidates.push(std::path::PathBuf::from(path));
+                    }
+                    for path in candidates {
+                        // SAFETY: `path` is a known Vulkan loader or MoltenVK dylib path.
+                        if path.is_file()
+                            && let Ok(entry) = unsafe { Entry::load_from(&path) }
+                        {
+                            tracing::info!(
+                                path = %path.display(),
+                                "loaded Vulkan loader via macOS fallback path"
+                            );
+                            return Ok(entry);
+                        }
+                    }
+                }
+                Err(VulkanError::Loader(first_err.to_string()))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn create(prefer_present: bool, want_checkpoints: bool) -> Result<Self, VulkanError> {
         #[cfg(target_os = "macos")]
@@ -2193,13 +2394,31 @@ impl VulkanDevice {
                         std::env::set_var("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1");
                     }
                 }
+                if std::env::var_os("VK_DRIVER_FILES").is_none()
+                    && std::env::var_os("VK_ICD_FILENAMES").is_none()
+                {
+                    for icd in [
+                        "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
+                        "/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json",
+                        "/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json",
+                        "/usr/local/share/vulkan/icd.d/MoltenVK_icd.json",
+                    ] {
+                        if std::path::Path::new(icd).is_file() {
+                            // SAFETY: runs once before `Entry::load()` initializes the Vulkan loader.
+                            unsafe {
+                                std::env::set_var("VK_DRIVER_FILES", icd);
+                            }
+                            break;
+                        }
+                    }
+                }
             });
         }
 
         // SAFETY: `Entry::load` dynamically loads the system Vulkan loader; it is
         // unsafe only because it runs the loader's initialization. We hold the
         // returned `Entry` for the whole context lifetime.
-        let entry = unsafe { Entry::load() }.map_err(|e| VulkanError::Loader(e.to_string()))?;
+        let entry = Self::load_vulkan_entry()?;
 
         // Probe loader instance API version and request Vulkan 1.3 when
         // supported (unlocking core `VkFormatProperties3` / `STORAGE_READ_WITHOUT_FORMAT`
@@ -2217,8 +2436,8 @@ impl VulkanDevice {
         };
         let app_info = vk::ApplicationInfo::default()
             .api_version(instance_api_version)
-            .application_name(c"ryujinx-rust")
-            .engine_name(c"ryujinx-rust");
+            .application_name(c"SwitchEmu")
+            .engine_name(c"SwitchEmu");
 
         // Enable `VK_KHR_surface`, `VK_EXT_headless_surface` (CI/headless), and
         // any supported OS window-system surface extensions so the same device
@@ -3329,6 +3548,7 @@ impl VulkanDevice {
             idle_kick_eligible: std::sync::atomic::AtomicBool::new(false),
             active_slot_has_work: std::sync::atomic::AtomicBool::new(false),
             waiting_sync_threads: std::sync::atomic::AtomicU32::new(0),
+            last_guest_sync_wait_frame: std::sync::atomic::AtomicU32::new(u32::MAX),
             urgent_sync_sub: std::sync::atomic::AtomicU64::new(0),
             last_current_sync_poll_us: std::sync::atomic::AtomicU64::new(0),
             buf_resolve_gen_atomic: std::sync::atomic::AtomicU64::new(1),
@@ -3494,6 +3714,8 @@ impl VulkanDevice {
                 std::sync::atomic::AtomicU8::new(0)
             })),
             live_handles_gen: std::sync::atomic::AtomicU64::new(1),
+            frame_number: std::sync::atomic::AtomicU32::new(0),
+            has_seen_present_pass: std::sync::atomic::AtomicBool::new(false),
             pso_evict_gen: std::sync::atomic::AtomicU64::new(1),
             draw_inval_epoch: std::sync::atomic::AtomicU64::new(1),
             supported_sample_counts,
@@ -5364,9 +5586,14 @@ impl VulkanDevice {
         if self.is_shutting_down() {
             return Ok(None);
         }
-        let cached = self.pso_cache().get_compute(key);
-        if let Some(pipeline) = cached {
-            return Ok(Some(pipeline));
+        {
+            let pso_cache = self.pso_cache();
+            if let Some(pipeline) = pso_cache.get_compute(key) {
+                return Ok(Some(pipeline));
+            }
+            if pso_cache.contains_failed_compute(key) {
+                return Ok(None);
+            }
         }
         let _fg_pso = self.begin_foreground_pso_compile();
         let claim_t0 = std::time::Instant::now();
@@ -5389,10 +5616,9 @@ impl VulkanDevice {
             self.compute_prewarm.release(key);
             return Ok(None);
         }
-        let result = self
-            .pso_cache()
-            .get_or_create_compute(self, key, module, uses_subgroups)
-            .map(Some);
+        let result =
+            self.pso_cache()
+                .get_or_create_compute_optional(self, key, module, uses_subgroups);
         self.compute_prewarm.release(key);
         result
     }
@@ -5598,6 +5824,21 @@ impl VulkanDevice {
     pub(crate) fn live_handles_gen(&self) -> u64 {
         self.live_handles_gen
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Current monotonic frame/present counter for frame-aged descriptor sweeps.
+    #[inline]
+    #[must_use]
+    pub(crate) fn frame_number(&self) -> u32 {
+        self.frame_number.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Increment and return the monotonic frame/present counter.
+    #[inline]
+    pub(crate) fn advance_frame_number(&self) -> u32 {
+        self.frame_number
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
     }
 
     /// Current generation of graphics PSO evictions.
@@ -6161,7 +6402,23 @@ impl VulkanDevice {
     /// Count the calling thread as blocked on a guest sync until the result is dropped.
     #[must_use]
     pub(crate) fn enter_sync_wait(&self) -> SyncWaitGuard<'_> {
+        self.last_guest_sync_wait_frame
+            .store(self.frame_number(), std::sync::atomic::Ordering::Relaxed);
         SyncWaitGuard::new(&self.waiting_sync_threads)
+    }
+
+    /// Whether a guest CPU thread is currently blocked on a sync or stalled
+    /// waiting on one within the last 4 presented frames.
+    #[inline]
+    #[must_use]
+    pub(crate) fn had_recent_guest_readback_stall(&self) -> bool {
+        if self.waiting_sync_threads_fast() > 0 {
+            return true;
+        }
+        let last = self
+            .last_guest_sync_wait_frame
+            .load(std::sync::atomic::Ordering::Relaxed);
+        last != u32::MAX && self.frame_number().wrapping_sub(last) <= 4
     }
 
     /// Adjust the lock-free count of guest threads actively waiting in
@@ -6172,6 +6429,8 @@ impl VulkanDevice {
     pub fn note_guest_sync_waiter(&self, delta: i32) {
         match delta.cmp(&0) {
             std::cmp::Ordering::Greater => {
+                self.last_guest_sync_wait_frame
+                    .store(self.frame_number(), std::sync::atomic::Ordering::Relaxed);
                 self.waiting_sync_threads
                     .fetch_add(delta.unsigned_abs(), std::sync::atomic::Ordering::AcqRel);
             }
@@ -6492,7 +6751,17 @@ impl VulkanDevice {
     ///
     /// Returns [`VulkanError`] if submission fails.
     pub(crate) fn flush(&self) -> Result<Option<u64>, VulkanError> {
-        self.recorder.lock().flush(self)
+        let mut rec = self.recorder.lock();
+        let res = rec.flush(self);
+        if !self.headless_surface_supported
+            && !self
+                .has_seen_present_pass
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let frame = self.advance_frame_number();
+            rec.set_frame_number(frame);
+        }
+        res
     }
 
     /// Flush all recorded commands and wait for all in-flight GPU work to finish.
@@ -6960,6 +7229,7 @@ impl VulkanDevice {
         fallback_location: Option<gpu_allocator::MemoryLocation>,
         proactive_routable: bool,
         prefer_system_memory: bool,
+        dedicated_class: DedicatedThresholdClass,
     ) -> Result<crate::memory::Allocation, VulkanError> {
         let mut alloc = self.allocate_resilient_inner(
             name,
@@ -6970,6 +7240,7 @@ impl VulkanDevice {
             fallback_location,
             proactive_routable,
             prefer_system_memory,
+            dedicated_class,
         )?;
         if name == "texture"
             && proactive_routable
@@ -6997,6 +7268,7 @@ impl VulkanDevice {
         fallback_location: Option<gpu_allocator::MemoryLocation>,
         proactive_routable: bool,
         prefer_system_memory: bool,
+        dedicated_class: DedicatedThresholdClass,
     ) -> Result<crate::memory::Allocation, VulkanError> {
         use gpu_allocator::vulkan::{AllocationCreateDesc, AllocationScheme};
 
@@ -7043,18 +7315,19 @@ impl VulkanDevice {
 
         // Allocate large resources directly so they do not fragment or pin
         // oversized suballocator slabs when freed (4 MiB on <= 6 GiB GPUs with
-        // ample allocation limits so 4K/2K textures and RTs return 100% of
-        // their VRAM immediately on eviction; 16 MiB on low-limit <= 6 GiB
-        // GPUs; 32 MiB on > 6 GiB GPUs).
-        let dedicated_threshold = if self.is_low_vram_device() {
-            if self.max_memory_allocation_count >= 4096 {
-                4 * 1024 * 1024
-            } else {
-                16 * 1024 * 1024
-            }
-        } else {
-            32 * 1024 * 1024
-        };
+        // ample allocation limits; 16 MiB on low-limit <= 6 GiB GPUs; 8 MiB on
+        // > 6 GiB GPUs for attachment-capable depth/float RT formats even when
+        // `is_sampler_hint == true`; 32 MiB otherwise on > 6 GiB GPUs).
+        let dedicated_threshold = image_dedicated_threshold(
+            self.is_low_vram_device(),
+            self.max_memory_allocation_count,
+            dedicated_class == DedicatedThresholdClass::AttachmentRtFormat,
+        );
+        let sys_dedicated_threshold = image_dedicated_threshold(
+            self.is_low_vram_device(),
+            self.max_memory_allocation_count,
+            false,
+        );
         let is_high_prio_rt = name == "texture_rt";
         // Tiny targets share blocks like any other small resource.
         let is_dedicated_rt = is_high_prio_rt
@@ -7091,7 +7364,7 @@ impl VulkanDevice {
         if prefer_system_memory && spill_bits != 0 {
             let mut sys_reqs = requirements;
             sys_reqs.memory_type_bits = spill_bits;
-            let sys_alloc = if requirements.size < dedicated_threshold {
+            let sys_alloc = if requirements.size < sys_dedicated_threshold {
                 try_alloc(
                     sys_reqs,
                     gpu_allocator::MemoryLocation::Unknown,
@@ -7630,8 +7903,12 @@ impl VulkanDevice {
     where
         F: FnOnce(&ash::Device, vk::CommandBuffer, vk::DescriptorSet, Option<vk::DescriptorSet>),
     {
+        self.has_seen_present_pass
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let frame = self.advance_frame_number();
         self.save_pipeline_cache_when_settled();
         let mut rec = self.recorder.lock();
+        rec.set_frame_number(frame);
         // Keep any open frame draws and the present pass in a single command
         // buffer submission (1 WDDM `vkQueueSubmit` per frame instead of 2).
         rec.end_render_pass_reason(self, 9);
@@ -10791,6 +11068,11 @@ impl VulkanDevice {
                 is_sampler_hint,
             ),
             prefer_system_memory,
+            if is_dedicated_rt_format(format, usage) {
+                DedicatedThresholdClass::AttachmentRtFormat
+            } else {
+                DedicatedThresholdClass::Standard
+            },
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -13837,15 +14119,37 @@ impl VulkanDevice {
         if aligned_range == 0 {
             return Err(VulkanError::Vk(vk::Result::ERROR_VALIDATION_FAILED_EXT));
         }
-        let is_low_vram = self.is_very_low_vram_discrete();
+        let is_very_low_vram = self.is_very_low_vram_discrete();
+        let is_low_vram = self.is_low_vram_device();
+        let cur_frame = self.frame_number();
         let key = (format, offset, aligned_range);
-        let (existing, can_cache) = {
-            let cache = self.buffer_view_cache.lock();
-            (
-                cache.get(buffer, key),
-                cache.has_capacity_for(buffer, is_low_vram),
-            )
+        let (existing, can_cache, evicted) = {
+            let mut cache = self.buffer_view_cache.lock();
+            let res = cache.get_touch(buffer, key, cur_frame).map_or_else(
+                || {
+                    let evicted = if cache.has_capacity_for(buffer, is_very_low_vram, is_low_vram) {
+                        Vec::new()
+                    } else {
+                        cache.evict_cold(buffer, cur_frame, is_very_low_vram, is_low_vram)
+                    };
+                    let can_cache = cache.has_capacity_for(buffer, is_very_low_vram, is_low_vram);
+                    (None, can_cache, evicted)
+                },
+                |existing| (Some(existing), true, Vec::new()),
+            );
+            drop(cache);
+            res
         };
+        if !evicted.is_empty() {
+            let mut rec = self.recorder.lock();
+            for stale_view in evicted {
+                rec.defer_drop(
+                    self,
+                    crate::cb_pool::DeferredResource::BufferView(stale_view),
+                    0,
+                );
+            }
+        }
         if let Some(existing) = existing {
             return Ok((existing, true));
         }
@@ -13857,15 +14161,15 @@ impl VulkanDevice {
         let mut duplicate = false;
         let result = {
             let mut cache = self.buffer_view_cache.lock();
-            let res = cache.get(buffer, key).map_or_else(
+            let res = cache.get_touch(buffer, key, cur_frame).map_or_else(
                 || {
                     self.live_handles.lock().buffer_views.insert(view.as_raw());
-                    if cache.has_capacity_for(buffer, is_low_vram) {
+                    if cache.has_capacity_for(buffer, is_very_low_vram, is_low_vram) {
                         cache
                             .by_buffer
                             .entry(buffer.as_raw())
                             .or_default()
-                            .insert(key, view);
+                            .insert(key, (view, cur_frame));
                         cache.total_views += 1;
                         (view, true)
                     } else {
@@ -13978,6 +14282,7 @@ impl VulkanDevice {
             fallback,
             false,
             false,
+            DedicatedThresholdClass::Standard,
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -17787,8 +18092,9 @@ mod tests {
         use super::{BufferViewCache, buffer_view_cache_limits};
         use ash::vk::{self, Handle as _};
 
-        assert_eq!(buffer_view_cache_limits(true), (8_192, 2_048));
-        assert_eq!(buffer_view_cache_limits(false), (16_384, 4_096));
+        assert_eq!(buffer_view_cache_limits(true, true), (8_192, 2_048));
+        assert_eq!(buffer_view_cache_limits(false, true), (16_384, 4_096));
+        assert_eq!(buffer_view_cache_limits(false, false), (32_768, 16_384));
 
         let mut cache = BufferViewCache::default();
         let buf_a = vk::Buffer::from_raw(0x100);
@@ -17797,24 +18103,76 @@ mod tests {
         for i in 0..2_048u64 {
             per_buf.insert(
                 (vk::Format::R32G32B32A32_SFLOAT, i * 16, 16),
-                vk::BufferView::from_raw(i + 1),
+                (vk::BufferView::from_raw(i + 1), 1),
             );
         }
         cache.total_views = 2_048;
 
-        // Per-buffer low-VRAM cap reached for `buf_a`, still open for `buf_b` and high-VRAM.
-        assert!(!cache.has_capacity_for(buf_a, true));
-        assert!(cache.has_capacity_for(buf_b, true));
-        assert!(cache.has_capacity_for(buf_a, false));
+        // Per-buffer very-low-VRAM cap reached for `buf_a`, still open for `buf_b` and >= 6 GiB.
+        assert!(!cache.has_capacity_for(buf_a, true, true));
+        assert!(cache.has_capacity_for(buf_b, true, true));
+        assert!(cache.has_capacity_for(buf_a, false, true));
+        assert!(cache.has_capacity_for(buf_a, false, false));
 
-        // Global low-VRAM cap reached at 8,192, still open on high-VRAM GPUs.
+        // Global very-low-VRAM cap reached at 8,192, still open on >= 6 GiB GPUs.
         cache.total_views = 8_192;
-        assert!(!cache.has_capacity_for(buf_b, true));
-        assert!(cache.has_capacity_for(buf_b, false));
+        assert!(!cache.has_capacity_for(buf_b, true, true));
+        assert!(cache.has_capacity_for(buf_b, false, true));
+        assert!(cache.has_capacity_for(buf_b, false, false));
 
-        // Global high-VRAM cap reached at 16,384.
+        // Global mid-VRAM (<= 6 GiB) cap reached at 16,384, still open on >= 8 GiB GPUs.
         cache.total_views = 16_384;
-        assert!(!cache.has_capacity_for(buf_b, false));
+        assert!(!cache.has_capacity_for(buf_b, false, true));
+        assert!(cache.has_capacity_for(buf_b, false, false));
+
+        // Global high-VRAM (>= 8 GiB) cap reached at 32,768.
+        cache.total_views = 32_768;
+        assert!(!cache.has_capacity_for(buf_b, false, false));
+    }
+
+    #[test]
+    fn buffer_view_cache_evicts_cold_views_when_full_and_preserves_hot_views() {
+        use super::BufferViewCache;
+        use ash::vk::{self, Handle as _};
+
+        let mut cache = BufferViewCache::default();
+        let buf = vk::Buffer::from_raw(0x100);
+        let per_buf = cache.by_buffer.entry(buf.as_raw()).or_default();
+        // Fill up to the very-low-VRAM per-buffer cap (2,048): 1,900 cold views
+        // (last used on frame 1) + 148 hot views (last used on frame 10).
+        for i in 0..2_048u64 {
+            let last_frame = if i < 1_900 { 1 } else { 10 };
+            per_buf.insert(
+                (vk::Format::R32G32B32A32_SFLOAT, i * 16, 16),
+                (vk::BufferView::from_raw(i + 1), last_frame),
+            );
+        }
+        cache.total_views = 2_048;
+        assert!(!cache.has_capacity_for(buf, true, true));
+
+        // Touch view #0 on frame 10 so it becomes hot before eviction on frame 12.
+        let hot_key = (vk::Format::R32G32B32A32_SFLOAT, 0, 16);
+        assert_eq!(
+            cache.get_touch(buf, hot_key, 10),
+            Some(vk::BufferView::from_raw(1))
+        );
+
+        // On frame 12: views from frame 1 (`12 - 1 = 11 > 4`) are cold, while
+        // frame 10 views (`12 - 10 = 2 <= 4`) are hot and MUST stay cached.
+        let evicted = cache.evict_cold(buf, 12, true, true);
+        assert_eq!(evicted.len(), 256, "bounded 1/8 batch evicted");
+        assert_eq!(cache.total_views, 2_048 - 256);
+        assert!(cache.has_capacity_for(buf, true, true));
+        assert!(
+            !evicted.contains(&vk::BufferView::from_raw(1)),
+            "touched view must not be evicted"
+        );
+        for i in 1_900..2_048u64 {
+            assert!(
+                !evicted.contains(&vk::BufferView::from_raw(i + 1)),
+                "hot view {i} must not be evicted"
+            );
+        }
     }
 
     #[test]
@@ -17875,5 +18233,55 @@ mod tests {
             dev.supports_uniform_texel_buffer_format(ext_fmt),
             expected_ext
         );
+    }
+
+    #[test]
+    fn dedicated_rt_format_threshold_prevents_slab_pinning_on_large_gpus() {
+        use super::{image_dedicated_threshold, is_dedicated_rt_format};
+        use ash::vk;
+
+        const MIB: u64 = 1024 * 1024;
+        let color_att = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        let depth_att =
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        let sampled_only = vk::ImageUsageFlags::SAMPLED;
+
+        // Attachment-capable depth and HDR float RT formats qualify.
+        for (fmt, usage) in [
+            (vk::Format::D32_SFLOAT, depth_att),
+            (vk::Format::D16_UNORM, depth_att),
+            (vk::Format::D32_SFLOAT_S8_UINT, depth_att),
+            (vk::Format::R16G16B16A16_SFLOAT, color_att),
+            (vk::Format::B10G11R11_UFLOAT_PACK32, color_att),
+        ] {
+            assert!(
+                is_dedicated_rt_format(fmt, usage),
+                "attachment-capable {fmt:?} must qualify for 8 MiB dedicated threshold"
+            );
+            assert!(
+                !is_dedicated_rt_format(fmt, sampled_only),
+                "non-attachment {fmt:?} must not qualify"
+            );
+        }
+        // Standard LDR color and compressed formats keep the 32 MiB threshold.
+        assert!(!is_dedicated_rt_format(
+            vk::Format::R8G8B8A8_UNORM,
+            color_att
+        ));
+        assert!(!is_dedicated_rt_format(
+            vk::Format::BC7_UNORM_BLOCK,
+            sampled_only
+        ));
+
+        // > 6 GiB GPU with `max_memory_allocation_count >= 4096`:
+        // 8 MiB for attachment-capable depth/float RTs, 32 MiB otherwise.
+        assert_eq!(image_dedicated_threshold(false, 4096, true), 8 * MIB);
+        assert_eq!(image_dedicated_threshold(false, 4096, false), 32 * MIB);
+        assert_eq!(image_dedicated_threshold(false, 2048, true), 32 * MIB);
+
+        // <= 6 GiB GPU preserves 4 MiB (>= 4096) / 16 MiB (< 4096).
+        assert_eq!(image_dedicated_threshold(true, 4096, true), 4 * MIB);
+        assert_eq!(image_dedicated_threshold(true, 4096, false), 4 * MIB);
+        assert_eq!(image_dedicated_threshold(true, 2048, true), 16 * MIB);
     }
 }

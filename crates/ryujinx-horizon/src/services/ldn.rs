@@ -175,7 +175,7 @@ impl Default for NetworkInfo {
             scene_id: 0,
             session_id: [0; 16],
             mac_address: [0x02, 0x00, 0x52, 0x59, 0x55, 0x01],
-            ssid: b"RyujinxLDN".to_vec(),
+            ssid: b"SwitchEmuLDN".to_vec(),
             channel: 6,
             security_parameter: [0; 16],
             security_mode: 1,
