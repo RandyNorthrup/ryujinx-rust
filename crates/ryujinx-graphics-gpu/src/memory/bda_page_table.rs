@@ -138,6 +138,105 @@ const LINUX_HOLE_SKIP_PITCH_MEM_FLOOR_BYTES: u64 = 2560 * 1024 * 1024;
 /// containing sparse holes is refused before `create_buffer_from_host_memory`.
 #[cfg(target_os = "linux")]
 const LINUX_SPARSE_SLAB_HARD_MEM_FLOOR_BYTES: u64 = 1536 * 1024 * 1024;
+/// Maximum Linux guest DRAM slabs tracked in the lock-free skipped-hole
+/// wake bitmap (`4096 * 4 MiB = 16 GiB`).
+#[cfg(target_os = "linux")]
+const LINUX_SKIPPED_HOLE_MAX_SLABS: usize = 4096;
+
+/// Fast-path flag indicating whether any Linux BDA page table has skipped
+/// all-hole `0x06` slabs so untracked writes (`write_untracked`) only touch
+/// the slab bitmap when needed.
+#[cfg(target_os = "linux")]
+static LINUX_SKIPPED_HOLE_SLAB_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Lock-free bitmap of 4 MiB backing slabs currently skipped as all-hole by
+/// any Linux BDA page table.
+#[cfg(target_os = "linux")]
+static LINUX_SKIPPED_HOLE_SLAB_BITS: [std::sync::atomic::AtomicU64;
+    LINUX_SKIPPED_HOLE_MAX_SLABS / 64] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; LINUX_SKIPPED_HOLE_MAX_SLABS / 64];
+
+/// Monotonic generation bumped whenever an untracked write (`write_untracked`,
+/// DMA, 2D copy, buffer readback) lands on a skipped Linux all-hole slab.
+#[cfg(target_os = "linux")]
+static LINUX_UNTRACKED_HOLE_WAKE_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic process-wide generation bumped whenever ANY skipped Linux
+/// all-hole slab wakes (via CPU write-watch OR untracked write), captured in
+/// `ComputeClass::BdaSyncKey` and `StateUpdater::BdaSyncKey` so cached BDA
+/// fast paths never miss newly populated slabs.
+#[cfg(target_os = "linux")]
+static LINUX_HOLE_SLAB_DIRTY_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Current Linux skipped-hole slab wake generation (always `0` on non-Linux).
+#[inline]
+#[must_use]
+pub fn linux_hole_slab_dirty_gen() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        LINUX_HOLE_SLAB_DIRTY_GEN.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Fast lock-free check for whether any Linux BDA page table currently has
+/// skipped all-hole slabs that untracked writes must wake.
+#[inline]
+#[must_use]
+pub fn has_linux_skipped_hole_slabs() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        LINUX_SKIPPED_HOLE_SLAB_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Notifies Linux BDA page tables that an untracked write (bypassing
+/// `mprotect(PROT_READ)` write-watches) wrote `[backing_pa, backing_pa + len)`.
+#[inline]
+pub fn notify_linux_untracked_backing_write(backing_pa: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        if len == 0 || !LINUX_SKIPPED_HOLE_SLAB_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let end = backing_pa.saturating_add(len as u64);
+        if end <= backing_pa {
+            return;
+        }
+        let first_slab = (backing_pa as usize) / HOST_SLAB_BYTES;
+        let last_slab = ((end - 1) as usize) / HOST_SLAB_BYTES;
+        let mut woke = false;
+        for slab in first_slab..=last_slab.min(LINUX_SKIPPED_HOLE_MAX_SLABS - 1) {
+            let word = slab / 64;
+            let bit = 1u64 << (slab % 64);
+            let slot = &LINUX_SKIPPED_HOLE_SLAB_BITS[word];
+            if (slot.load(std::sync::atomic::Ordering::Acquire) & bit) != 0
+                && (slot.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel) & bit) != 0
+            {
+                woke = true;
+            }
+        }
+        if woke {
+            LINUX_UNTRACKED_HOLE_WAKE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            LINUX_HOLE_SLAB_DIRTY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (backing_pa, len);
+    }
+}
+
 /// Maximum size of one fallback auto-created backing chunk when host import is unavailable.
 const AUTO_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 /// Safety ceiling on fallback auto-created backing bytes when host import is unavailable (1 GiB).
@@ -477,6 +576,9 @@ pub struct BdaPageTable {
     /// that must be materialized before a raw GPU write (`writes_raw == true`).
     #[cfg(target_os = "linux")]
     has_skipped_hole_slabs: bool,
+    /// Last processed [`LINUX_UNTRACKED_HOLE_WAKE_GEN`] value.
+    #[cfg(target_os = "linux")]
+    last_untracked_hole_wake_gen: u64,
     /// Records whether the most recent `sync` bumped `BDA_UNOVERLAID_GEN_BY_MM`.
     #[cfg(test)]
     last_sync_bumped_unoverlaid_gen: bool,
@@ -548,6 +650,8 @@ impl BdaPageTable {
             dirty_hole_l0s: Arc::new(parking_lot::Mutex::new(Vec::new())),
             #[cfg(target_os = "linux")]
             has_skipped_hole_slabs: false,
+            #[cfg(target_os = "linux")]
+            last_untracked_hole_wake_gen: 0,
             #[cfg(test)]
             last_sync_bumped_unoverlaid_gen: false,
         }
@@ -679,18 +783,28 @@ impl BdaPageTable {
         let promote_for_write = writes_raw && self.has_unoverlaid_buffers;
         let prune_slabs = self.is_slab_prune_due(cur_frame, promote_for_write);
         #[cfg(target_os = "linux")]
-        let (cur_hole_dirty_gen, hole_slabs_dirty, promote_holes_for_write) = {
+        let (
+            cur_hole_dirty_gen,
+            hole_slabs_dirty,
+            cur_untracked_wake_gen,
+            untracked_holes_woke,
+            promote_holes_for_write,
+        ) = {
             let g = self
                 .hole_slab_dirty_gen
                 .load(std::sync::atomic::Ordering::Acquire);
+            let ug = LINUX_UNTRACKED_HOLE_WAKE_GEN.load(std::sync::atomic::Ordering::Acquire);
             (
                 g,
                 g != self.last_hole_slab_dirty_gen,
+                ug,
+                self.has_skipped_hole_slabs && ug != self.last_untracked_hole_wake_gen,
                 writes_raw && self.has_skipped_hole_slabs,
             )
         };
         #[cfg(not(target_os = "linux"))]
-        let (hole_slabs_dirty, promote_holes_for_write) = (false, false);
+        let (hole_slabs_dirty, untracked_holes_woke, promote_holes_for_write) =
+            (false, false, false);
         #[cfg(test)]
         {
             self.last_sync_bumped_unoverlaid_gen = false;
@@ -703,6 +817,7 @@ impl BdaPageTable {
             || self.overlay_queue.has_pending()
             || promote_for_write
             || hole_slabs_dirty
+            || untracked_holes_woke
             || promote_holes_for_write
         {
             let t0 = std::time::Instant::now();
@@ -747,7 +862,10 @@ impl BdaPageTable {
                         }
                     }
                 }
-                if promote_holes_for_write {
+                if untracked_holes_woke {
+                    self.last_untracked_hole_wake_gen = cur_untracked_wake_gen;
+                }
+                if promote_holes_for_write || untracked_holes_woke {
                     for (&l0, table) in &self.l2_tables {
                         if !table.hole_watch_handles.is_empty() && !dirty_l0.contains(&l0) {
                             dirty_l0.push(l0);
@@ -1194,6 +1312,10 @@ impl BdaPageTable {
                                     if !was_initialized {
                                         cold_candidate_slabs.insert(slab_idx);
                                     }
+                                    #[cfg_attr(
+                                        not(target_os = "linux"),
+                                        allow(clippy::redundant_else)
+                                    )]
                                     if skip_hole {
                                         #[cfg(target_os = "linux")]
                                         {
@@ -1846,6 +1968,8 @@ impl BdaPageTable {
             self.last_hole_slab_dirty_gen = self
                 .hole_slab_dirty_gen
                 .load(std::sync::atomic::Ordering::Acquire);
+            self.last_untracked_hole_wake_gen =
+                LINUX_UNTRACKED_HOLE_WAKE_GEN.load(std::sync::atomic::Ordering::Acquire);
         }
         self.initialized = false;
         #[cfg(test)]
@@ -2558,6 +2682,7 @@ fn arm_hole_write_watches(
                         }
                     }
                     dirty_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    LINUX_HOLE_SLAB_DIRTY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }));
             handle.reprotect(false);
@@ -2570,6 +2695,20 @@ fn arm_hole_write_watches(
     // next sync.
     if !out_handles.is_empty() && !skipped_pa_ranges.is_empty() {
         merge_ranges(skipped_pa_ranges);
+        for &(pa_start, pa_end) in skipped_pa_ranges.iter() {
+            if pa_end <= pa_start {
+                continue;
+            }
+            let first_slab = (pa_start as usize) / HOST_SLAB_BYTES;
+            let last_slab = ((pa_end - 1) as usize) / HOST_SLAB_BYTES;
+            for slab in first_slab..=last_slab.min(LINUX_SKIPPED_HOLE_MAX_SLABS - 1) {
+                let word = slab / 64;
+                let bit = 1u64 << (slab % 64);
+                LINUX_SKIPPED_HOLE_SLAB_BITS[word]
+                    .fetch_or(bit, std::sync::atomic::Ordering::Release);
+            }
+        }
+        LINUX_SKIPPED_HOLE_SLAB_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         let raced = skipped_pa_ranges.iter().any(|&(pa_start, pa_end)| {
             let pa_len = usize::try_from(pa_end.saturating_sub(pa_start)).unwrap_or(0);
             pa_len > 0 && phys.backing_range_has_data(pa_start, pa_len)
@@ -2582,6 +2721,7 @@ fn arm_hole_write_watches(
                 }
             }
             hole_slab_dirty_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+            LINUX_HOLE_SLAB_DIRTY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 }

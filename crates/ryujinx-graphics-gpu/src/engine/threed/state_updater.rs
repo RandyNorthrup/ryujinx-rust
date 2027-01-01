@@ -961,6 +961,7 @@ struct BdaSyncKey {
     frame_bucket: u64,
     divergence_gen: u64,
     bda_evict_gen: u64,
+    hole_slab_dirty_gen: u64,
 }
 
 impl BdaSyncKey {
@@ -979,6 +980,7 @@ impl BdaSyncKey {
             frame_bucket: deps.context.frame_number() >> 6,
             divergence_gen: crate::memory::buffer::global_gpu_divergence_gen(),
             bda_evict_gen: deps.support_buffer_updater.bda_evict_generation(),
+            hole_slab_dirty_gen: crate::memory::bda_page_table::linux_hole_slab_dirty_gen(),
         }
     }
 }

@@ -977,9 +977,37 @@ impl PhysicalMemory {
         self.cpu_memory.write_untracked(address, data);
     }
 
+    /// Notifies Linux BDA page tables if an untracked write touches any
+    /// skipped all-hole DRAM slab (1-cycle fast exit when no slabs are skipped).
+    #[inline]
+    fn notify_linux_bda_untracked_write(&self, address: u64, len: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            if len == 0 || !super::bda_page_table::has_linux_skipped_hole_slabs() {
+                return;
+            }
+            let page_size = PAGE_MASK + 1;
+            let mut off = 0usize;
+            while off < len {
+                let va = address.wrapping_add(off as u64);
+                let in_page = (va & PAGE_MASK) as usize;
+                let step = (len - off).min((page_size as usize) - in_page);
+                if let Some(pa) = self.cpu_memory.translate_to_backing_pa(va) {
+                    super::bda_page_table::notify_linux_untracked_backing_write(pa, step);
+                }
+                off += step;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (address, len);
+        }
+    }
+
     /// Writes data to physical memory without write tracking.
     pub fn write_untracked(&self, address: u64, data: &[u8]) {
         self.cpu_memory.write_untracked(address, data);
+        self.notify_linux_bda_untracked_write(address, data.len());
         self.code_writes.note_write(address, data.len());
     }
 
@@ -1033,6 +1061,7 @@ impl PhysicalMemory {
                 // host DRAM backing page owned by `self.cpu_memory`, and
                 // `page_off + len <= 4096`.
                 unsafe { write_report_bytes_direct(cached_ptr + page_off, data) };
+                self.notify_linux_bda_untracked_write(pa, len);
                 if self.code_writes.has_any_in_range(pa, len) {
                     self.code_writes.note_write_locked(pa, len);
                 }
@@ -1062,6 +1091,7 @@ impl PhysicalMemory {
                         // unprotected linear DRAM backing view, and
                         // `page_off + len <= 4096`.
                         unsafe { write_report_bytes_direct(host_page_ptr + page_off, data) };
+                        self.notify_linux_bda_untracked_write(pa, len);
                         if self.code_writes.has_any_in_range(pa, len) {
                             self.code_writes.note_write_locked(pa, len);
                         }
@@ -1070,6 +1100,7 @@ impl PhysicalMemory {
                 }
             }
             self.cpu_memory.write_untracked(pa, data);
+            self.notify_linux_bda_untracked_write(pa, len);
             if self.code_writes.has_any_in_range(pa, len) {
                 self.code_writes.note_write_locked(pa, len);
             }
@@ -1080,6 +1111,7 @@ impl PhysicalMemory {
     pub fn write_untracked_multi(&self, range: &MultiRange, data: &[u8]) {
         Self::write_impl(&*self.cpu_memory, range, data, |m, a, d| {
             m.write_untracked(a, d);
+            self.notify_linux_bda_untracked_write(a, d.len());
             self.code_writes.note_write(a, d.len());
         });
     }

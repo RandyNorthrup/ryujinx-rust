@@ -1322,6 +1322,15 @@ struct HostReservation {
     /// (Linux `memfd` file offset is shared across threads).
     #[cfg(target_os = "linux")]
     backing_seek_lock: parking_lot::Mutex<()>,
+    /// Lock-free bitmap of 4 MiB host DRAM slabs imported by GPU zero-copy BDA
+    /// (`VK_EXT_external_memory_host`, signaled via `commit_backing_range`).
+    ///
+    /// `decommit_physical` MUST zero pages in-place rather than calling
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE)` on pinned slabs because punching a hole
+    /// evicts `memfd` folios and permanently orphans the physical pages still
+    /// pinned in NVIDIA's GMMU via `pin_user_pages(FOLL_WRITE)`.
+    #[cfg(target_os = "linux")]
+    gpu_pinned_slabs: Box<[AtomicU64]>,
     /// Current host protection of every page, readable without any lock.
     prot_table: AtomicProtTable,
     /// Serializes protection changes to the same `1 MiB` slot of guest VA, so
@@ -1453,6 +1462,11 @@ impl HostReservation {
             )),
             #[cfg(target_os = "linux")]
             backing_seek_lock: parking_lot::Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            gpu_pinned_slabs: (0..total_backing.div_ceil(4 * 1024 * 1024).div_ceil(64).max(1))
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             prot_table: AtomicProtTable::new(size),
             prot_stripes: std::array::from_fn(|_| parking_lot::Mutex::new(())),
             backing_size: total_backing,
@@ -2175,9 +2189,41 @@ impl HostReservation {
         not(target_os = "linux"),
         allow(clippy::unused_self, clippy::missing_const_for_fn)
     )]
+    #[cfg(target_os = "linux")]
+    fn mark_gpu_pinned_range(&self, backing_offset: usize, len: usize) {
+        const SLAB_BYTES: usize = 4 * 1024 * 1024;
+        if len == 0 {
+            return;
+        }
+        let end = backing_offset.saturating_add(len).min(self.backing_size);
+        if end <= backing_offset {
+            return;
+        }
+        let first_slab = backing_offset / SLAB_BYTES;
+        let last_slab = (end - 1) / SLAB_BYTES;
+        for slab in first_slab..=last_slab {
+            let word = slab / 64;
+            let bit = 1u64 << (slab % 64);
+            if let Some(slot) = self.gpu_pinned_slabs.get(word) {
+                slot.fetch_or(bit, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn is_gpu_pinned_slab(&self, slab_idx: usize) -> bool {
+        let word = slab_idx / 64;
+        let bit = 1u64 << (slab_idx % 64);
+        self.gpu_pinned_slabs
+            .get(word)
+            .is_some_and(|slot| (slot.load(Ordering::Acquire) & bit) != 0)
+    }
+
     fn decommit_physical(&self, pa: u64, pages_count: u64) {
         #[cfg(target_os = "linux")]
         {
+            const SLAB_BYTES_U64: u64 = 4 * 1024 * 1024;
             let Some(byte_len) = pages_count.checked_mul(PAGE_SIZE) else {
                 return;
             };
@@ -2187,19 +2233,36 @@ impl HostReservation {
             if byte_len == 0 || end > self.backing_size as u64 {
                 return;
             }
-            if let (Ok(off), Ok(len)) = (libc::off_t::try_from(pa), libc::off_t::try_from(byte_len))
-            {
-                // SAFETY: `self.backing_fd` is a valid anonymous `memfd` sized to
-                // `self.backing_size` and `[off, off + len)` is within bounds and
-                // unreferenced by any guest mapping.
-                unsafe {
-                    libc::fallocate(
-                        self.backing_fd,
-                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                        off,
-                        len,
-                    );
+            let mut cur = pa;
+            while cur < end {
+                let slab_idx = (cur / SLAB_BYTES_U64) as usize;
+                let next_slab_boundary = ((slab_idx as u64) + 1).saturating_mul(SLAB_BYTES_U64);
+                let sub_end = end.min(next_slab_boundary);
+                let sub_len = (sub_end - cur) as usize;
+                if self.is_gpu_pinned_slab(slab_idx) {
+                    // SAFETY: `[backing_base + cur, +sub_len)` lies inside the
+                    // mapped RW `memfd` alias and is unreferenced by guest VAs.
+                    // Zeroing in-place preserves the exact physical folios pinned
+                    // in NVIDIA's GMMU by `VK_EXT_external_memory_host`.
+                    unsafe {
+                        std::ptr::write_bytes(self.backing_base.add(cur as usize), 0, sub_len);
+                    }
+                } else if let (Ok(off), Ok(len)) =
+                    (libc::off_t::try_from(cur), libc::off_t::try_from(sub_len))
+                {
+                    // SAFETY: `self.backing_fd` is a valid anonymous `memfd` sized
+                    // to `self.backing_size`, `[off, off + len)` is within bounds,
+                    // unreferenced by any guest mapping, and never imported by GPU.
+                    unsafe {
+                        libc::fallocate(
+                            self.backing_fd,
+                            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                            off,
+                            len,
+                        );
+                    }
                 }
+                cur = sub_end;
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -4053,6 +4116,7 @@ impl HostReservation {
     /// faults even on `PAGE_NOACCESS` pages; unmapped pages read as zeros.
     /// Completely lock-free and zero-allocation via `backing_table`.
     #[inline]
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::missing_const_for_fn))]
     fn copy_backing_run(&self, run_pa: u64, dst: &mut [u8]) {
         #[cfg(target_os = "linux")]
         {
@@ -4220,6 +4284,7 @@ impl HostReservation {
     /// sparse holes are skipped so GPU zero-writebacks and buffer clears do not
     /// fault untouched holes into `Shmem`.
     #[inline]
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::missing_const_for_fn))]
     fn write_backing_run(&self, run_pa: u64, src: &[u8]) {
         #[cfg(target_os = "linux")]
         if src.len() >= 16 * 1024
@@ -4547,7 +4612,12 @@ impl GuestMemoryView {
             let committed = unsafe { VirtualAlloc(ptr.cast(), len, MEM_COMMIT, PAGE_READWRITE) };
             !committed.is_null()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.reservation.mark_gpu_pinned_range(backing_offset, len);
+            true
+        }
+        #[cfg(all(not(windows), not(target_os = "linux")))]
         {
             true
         }
@@ -7121,6 +7191,72 @@ mod tests {
         assert!(
             check.iter().all(|&b| b == 0),
             "punched memfd page must zero-fill on next access"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decommit_physical_zeroes_gpu_pinned_slab_without_punching_hole() {
+        use super::KPageList;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let base_va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let pinned_pa = 0x8000_0000u64;
+        let unpinned_pa = 0x8100_0000u64; // Distinct 4 MiB slab, never GPU-pinned.
+        let pages = 256u64; // 1 MiB
+        let byte_len = usize::try_from(pages * PAGE_SIZE).unwrap();
+
+        let mut list1 = KPageList::new();
+        list1.add_range(pinned_pa, pages);
+        space
+            .page_table_mut()
+            .map_physical_memory(base_va, pages * PAGE_SIZE, &list1)
+            .expect("map pinned 1 MiB");
+
+        let second_guest_va = base_va + 0x0040_0000;
+        let mut list2 = KPageList::new();
+        list2.add_range(unpinned_pa, pages);
+        space
+            .page_table_mut()
+            .map_physical_memory(second_guest_va, pages * PAGE_SIZE, &list2)
+            .expect("map unpinned 1 MiB");
+
+        let payload = vec![0xA5u8; byte_len];
+        space.write_bytes(base_va, &payload);
+        space.write_bytes(second_guest_va, &payload);
+
+        // Pin only the first 4 MiB slab (simulating Vulkan external host-memory import).
+        let view = space.memory_view();
+        assert!(view.commit_backing_range(usize::try_from(pinned_pa).unwrap(), byte_len));
+
+        let blocks_of = |fd: libc::c_int| -> i64 {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::fstat(fd, &raw mut st) };
+            assert_eq!(rc, 0);
+            st.st_blocks
+        };
+        let before = blocks_of(space.reservation.backing_fd);
+
+        let cb = space.decommit_physical_callback();
+        cb(pinned_pa, pages);
+        let after_pinned = blocks_of(space.reservation.backing_fd);
+        assert_eq!(
+            after_pinned, before,
+            "GPU-pinned slab must zero in-place without punching a memfd hole (before={before}, after={after_pinned})"
+        );
+        let mut check = vec![0xFFu8; 4096];
+        space.read_bytes(base_va, &mut check);
+        assert!(
+            check.iter().all(|&b| b == 0),
+            "GPU-pinned slab pages must be zeroed in-place"
+        );
+
+        // Unpinned slab must still punch holes to release Shmem RAM.
+        cb(unpinned_pa, pages);
+        let after_unpinned = blocks_of(space.reservation.backing_fd);
+        assert!(
+            after_unpinned < after_pinned,
+            "unpinned slab must still punch memfd holes (before={after_pinned}, after={after_unpinned})"
         );
     }
 

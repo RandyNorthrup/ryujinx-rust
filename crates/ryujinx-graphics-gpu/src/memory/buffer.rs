@@ -4822,6 +4822,7 @@ pub struct Buffer {
     /// linear-DRAM backing was verified free of Linux `memfd` sparse holes (`0`
     /// if unchecked or containing holes), avoiding repeated `lseek(SEEK_HOLE)`
     /// syscalls and `backing_seek_lock` contention across `BdaHashPool` workers.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     backing_resident_gen: AtomicU64,
 
     // -- Memory tracking --
@@ -13540,21 +13541,14 @@ impl Buffer {
             return;
         }
         let sealed_bda_epoch = self.bda_epoch_of_sync(completed_sync);
-        let bda_epoch = if may_lift || !self.host_backed.load(Ordering::Acquire) {
-            let last_sig = self.last_signal_bda_epoch.load(Ordering::Acquire);
-            // `write_back_current` is not going to accept the data, so there is no point in
-            // reading it. As in there, writes after the completed sync do not matter.
-            if self.may_have_bda_writes_since_at(last_sig, sealed_bda_epoch) {
-                return;
-            }
-            last_sig
-        } else {
-            // `get_buffer_data_synced` reads post-`completed_sync` host memory
-            // (which already includes all GPU + BDA writes `<= completed_sync`),
-            // and `!may_lift` keeps pages `PROT_NONE` so any post-`completed_sync`
-            // BDA write remains trapped.
-            sealed_bda_epoch
-        };
+        let bda_epoch = self.last_signal_bda_epoch.load(Ordering::Acquire);
+        // `write_back_current` is not going to accept the data, so there is no point in
+        // reading it. Even when `!may_lift`, draining and removing `modified_ranges`
+        // while a post-`completed_sync` BDA write is in flight would let a subsequent
+        // `external_flush` see an empty modified list and lift `PROT_NONE` early.
+        if self.may_have_bda_writes_since_at(bda_epoch, sealed_bda_epoch) {
+            return;
+        }
         let raw_spans = ranges.completed_spans(address, size, completed_sync);
         if raw_spans.is_empty() {
             if whole_buffer {
@@ -23982,11 +23976,11 @@ pub(crate) mod tests {
         assert!(f.buf.is_modified(0x1000, 0x100));
         assert!(f.is_armed(0));
 
-        // `may_lift = false` reads post-`completed_sync` host memory directly and
-        // drains sync 1's retired bytes into guest RAM while keeping page 0 `PROT_NONE`.
+        // `may_lift = false` must ALSO remain conservative under BDA epoch advance
+        // so `modified_ranges` is not cleared while a post-`completed_sync` BDA write
+        // may still be in flight.
         f.buf.write_back_retired_at(0x1000, 0x100, false, 1);
-        assert!(!f.buf.is_modified(0x1000, 0x100));
-        assert_eq!(f.guest(0x1000, 0x100), [0x5A; 0x100]);
+        assert!(f.buf.is_modified(0x1000, 0x100));
         assert!(f.is_armed(0));
     }
 
