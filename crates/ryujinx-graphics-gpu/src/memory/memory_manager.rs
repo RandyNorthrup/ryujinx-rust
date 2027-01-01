@@ -137,6 +137,17 @@ pub trait PhysicalMemoryOps: Send + Sync {
         None
     }
 
+    /// Optional translation of `[cva, cva + len)` to a contiguous linear DRAM
+    /// backing run `(dram_pa, contig_bytes)` where `1 <= contig_bytes <= len`
+    /// and every page in `[cva, cva + contig_bytes)` maps linearly to
+    /// `[dram_pa, dram_pa + contig_bytes)`.
+    ///
+    /// Defaults to `None` so mock backends without contiguous-run support fall
+    /// back cleanly to per-page [`Self::translate_to_backing_pa`].
+    fn translate_contiguous_backing_run(&self, _cva: u64, _len: u64) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Ensures a linear DRAM backing slice is OS-committed for external GPU import.
     fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
         false
@@ -231,6 +242,9 @@ impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
     }
     fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
         (**self).translate_to_backing_pa(pa)
+    }
+    fn translate_contiguous_backing_run(&self, cva: u64, len: u64) -> Option<(u64, u64)> {
+        (**self).translate_contiguous_backing_run(cva, len)
     }
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         (**self).commit_backing_range(backing_offset, len)

@@ -895,6 +895,10 @@ struct BatchEntryFeed<'a> {
     released_urgent: bool,
     scratch_words: &'a mut Vec<i32>,
     page_cache: &'a mut LazyPageCache,
+    /// Compact 4-entry MRU `(va_page, remap_gen, host_page_ptr)` cache for
+    /// `skip_flush == true` (`AdvanceSplit`) indirect-args entries, eliminating
+    /// repeated `LazyPageCache` probes and `mm.translate()` page-table walks.
+    split_pages: [(u64, u64, usize); 4],
     pending_first: Option<(CommandBuffer, bool)>,
     current: Option<CommandBuffer>,
     current_lazy_len: usize,
@@ -952,6 +956,7 @@ impl<'a> BatchEntryFeed<'a> {
             released_urgent: false,
             scratch_words,
             page_cache,
+            split_pages: [(u64::MAX, u64::MAX, 0); 4],
             pending_first: Some((first, force_first_sem)),
             current: None,
             current_lazy_len: 0,
@@ -970,6 +975,35 @@ impl<'a> BatchEntryFeed<'a> {
         self.released_urgent
             || self.has_non_sem_urgent
             || (self.has_sem_blocked && self.blocked.iter().any(BlockedChannel::is_urgent))
+    }
+
+    /// Resolves `va_page` to a validated 4 KiB linear-DRAM backing page pointer
+    /// using the 4-entry inline `split_pages` MRU cache before falling back to
+    /// `LazyPageCache` / `mm.translate()`, returning `0` if unmapped or non-linear.
+    #[inline]
+    fn resolve_split_host_page(&mut self, va_page: u64, remap_gen: u64) -> usize {
+        if self.split_pages[0].0 == va_page && self.split_pages[0].1 == remap_gen {
+            return self.split_pages[0].2;
+        }
+        for i in 1..self.split_pages.len() {
+            if self.split_pages[i].0 == va_page && self.split_pages[i].1 == remap_gen {
+                let hit = self.split_pages[i];
+                self.split_pages[..=i].rotate_right(1);
+                return hit.2;
+            }
+        }
+        let pa_page = self.page_cache.translate_page(self.mm, va_page, remap_gen);
+        if pa_page == crate::memory::PTE_UNMAPPED {
+            return 0;
+        }
+        let host_page =
+            self.page_cache
+                .backing_page_ptr(self.backing_host, self.mm, pa_page, remap_gen);
+        if host_page != 0 {
+            self.split_pages.rotate_right(1);
+            self.split_pages[0] = (va_page, remap_gen, host_page);
+        }
+        host_page
     }
 
     /// Copies `dst.len()` 32-bit little-endian pushbuffer words from a
@@ -1374,7 +1408,20 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         min_words: usize,
         cached_pages: [(u64, usize); BURST_PB_CLEAN_PAGES],
     ) -> Sub0AdvanceStep {
-        const MAX_COALESCE_WORDS: usize = 128;
+        const MAX_COALESCE_WORDS: usize = 1024;
+
+        #[inline]
+        fn find_cached_page(
+            cached_pages: &[(u64, usize); BURST_PB_CLEAN_PAGES],
+            target_page: u64,
+        ) -> Option<(u8, usize)> {
+            for (i, &(va, host)) in cached_pages.iter().enumerate() {
+                if host != 0 && va == target_page {
+                    return Some((i as u8, host));
+                }
+            }
+            None
+        }
 
         if self.pb_trace || self.vdec_trace {
             return Sub0AdvanceStep::Stop;
@@ -1410,27 +1457,22 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         let entry_count = front.entry_count;
         let off = entry_address & 0xFFF;
         let entry_page = entry_address & !0xFFF;
-        let aligned_single_page =
-            is_lazy && off.trailing_zeros() >= 2 && off + u64::from(entry_count) * 4 <= 0x1000;
+        let end_in_page = off + u64::from(entry_count) * 4;
+        let aligned = is_lazy && off.trailing_zeros() >= 2;
+        let aligned_single_page = aligned && end_in_page <= 0x1000;
+        let aligned_two_page = aligned && end_in_page > 0x1000 && end_in_page <= 0x2000;
         let matched_page = if aligned_single_page {
-            if cached_pages[0].1 != 0 && entry_page == cached_pages[0].0 {
-                Some((0u8, cached_pages[0].1))
-            } else if cached_pages[1].1 != 0 && entry_page == cached_pages[1].0 {
-                Some((1u8, cached_pages[1].1))
-            } else if cached_pages[2].1 != 0 && entry_page == cached_pages[2].0 {
-                Some((2u8, cached_pages[2].1))
-            } else if cached_pages[3].1 != 0 && entry_page == cached_pages[3].0 {
-                Some((3u8, cached_pages[3].1))
-            } else if cached_pages[4].1 != 0 && entry_page == cached_pages[4].0 {
-                Some((4u8, cached_pages[4].1))
-            } else if cached_pages[5].1 != 0 && entry_page == cached_pages[5].0 {
-                Some((5u8, cached_pages[5].1))
-            } else if cached_pages[6].1 != 0 && entry_page == cached_pages[6].0 {
-                Some((6u8, cached_pages[6].1))
-            } else if cached_pages[7].1 != 0 && entry_page == cached_pages[7].0 {
-                Some((7u8, cached_pages[7].1))
-            } else {
-                None
+            find_cached_page(&cached_pages, entry_page)
+        } else {
+            None
+        };
+        let matched_two_page = if aligned_two_page {
+            match (
+                find_cached_page(&cached_pages, entry_page),
+                find_cached_page(&cached_pages, entry_page.wrapping_add(0x1000)),
+            ) {
+                (Some((_, host0)), Some((idx1, host1))) => Some((idx1, host0, host1)),
+                _ => None,
             }
         } else {
             None
@@ -1438,13 +1480,16 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         let mut hit_same_page: Option<u8> = None;
         if is_lazy && !skip_flush {
             if skips == 0 {
-                let Some((page_idx, _)) = matched_page else {
+                if let Some((page_idx, _)) = matched_page {
+                    hit_same_page = Some(page_idx);
+                } else if let Some((page1_idx, _, _)) = matched_two_page {
+                    hit_same_page = Some(page1_idx);
+                } else {
                     return Sub0AdvanceStep::NeedsCleanCheck {
                         entry_address,
                         entry_count,
                     };
-                };
-                hit_same_page = Some(page_idx);
+                }
             } else {
                 self.device.flush_skips.fetch_sub(1, Ordering::AcqRel);
             }
@@ -1463,7 +1508,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         if is_lazy {
             if let Some((_, cached_host_page_ptr)) = matched_page {
                 // Coalesce consecutive contiguous same-page `Prefetch` lazy
-                // micro-entries (up to 128 words / page end, respecting batch
+                // micro-entries (up to 1024 words / page end, respecting batch
                 // window limits) into a single `scratch_words` fill. Never
                 // coalesce across `CommandBufferType::NoPrefetch` (`Entry1Sync::Wait`)
                 // boundaries, and record each merged follow-up entry so a
@@ -1526,6 +1571,93 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                     }
                 }
                 self.current_lazy_len = word_count;
+            } else if let Some((_, host0, host1)) = matched_two_page {
+                if self.scratch_words.len() < word_count {
+                    self.scratch_words.resize(word_count, 0);
+                }
+                if word_count != 0 {
+                    let words = &mut self.scratch_words[..word_count];
+                    if host0.checked_add(0x1000) == Some(host1) {
+                        // SAFETY: Caller verified `host0` and `host1` are contiguous
+                        // live 4-byte-aligned 4 KiB linear-DRAM backing pages,
+                        // `(off & 3) == 0`, and `off + word_count * 4 <= 0x2000`.
+                        unsafe {
+                            Self::copy_words_from_backing_ptr(host0 + (off as usize), words);
+                        }
+                    } else {
+                        let first_words = ((0x1000 - off) as usize) / 4;
+                        let (w0, w1) = words.split_at_mut(first_words);
+                        // SAFETY: Caller verified `host0` and `host1` are live
+                        // 4-byte-aligned 4 KiB linear-DRAM backing pages, `(off & 3) == 0`,
+                        // `off + first_words * 4 == 0x1000`, and `w1.len() * 4 <= 0x1000`.
+                        unsafe {
+                            Self::copy_words_from_backing_ptr(host0 + (off as usize), w0);
+                            Self::copy_words_from_backing_ptr(host1, w1);
+                        }
+                    }
+                }
+                self.current_lazy_len = word_count;
+            } else if skip_flush && (aligned_single_page || aligned_two_page) {
+                let remap_gen = self.mm.remap_generation();
+                if aligned_single_page {
+                    let host0 = self.resolve_split_host_page(entry_page, remap_gen);
+                    if host0 != 0 {
+                        if self.scratch_words.len() < word_count {
+                            self.scratch_words.resize(word_count, 0);
+                        }
+                        if word_count != 0 {
+                            let words = &mut self.scratch_words[..word_count];
+                            // SAFETY: `host0` is a validated 4-byte-aligned 4 KiB
+                            // linear-DRAM backing page, `(off & 3) == 0`, and
+                            // `off + word_count * 4 <= 0x1000`.
+                            unsafe {
+                                Self::copy_words_from_backing_ptr(host0 + (off as usize), words);
+                            }
+                        }
+                        self.current_lazy_len = word_count;
+                    } else {
+                        self.read_lazy_untracked(entry_address, entry_count);
+                    }
+                } else {
+                    let host0 = self.resolve_split_host_page(entry_page, remap_gen);
+                    let host1 = if host0 != 0 {
+                        self.resolve_split_host_page(entry_page.wrapping_add(0x1000), remap_gen)
+                    } else {
+                        0
+                    };
+                    if host0 != 0 && host1 != 0 {
+                        if self.scratch_words.len() < word_count {
+                            self.scratch_words.resize(word_count, 0);
+                        }
+                        if word_count != 0 {
+                            let words = &mut self.scratch_words[..word_count];
+                            if host0.checked_add(0x1000) == Some(host1) {
+                                // SAFETY: `host0` and `host1` are contiguous validated
+                                // 4 KiB backing pages, `(off & 3) == 0`, and
+                                // `off + word_count * 4 <= 0x2000`.
+                                unsafe {
+                                    Self::copy_words_from_backing_ptr(
+                                        host0 + (off as usize),
+                                        words,
+                                    );
+                                }
+                            } else {
+                                let first_words = ((0x1000 - off) as usize) / 4;
+                                let (w0, w1) = words.split_at_mut(first_words);
+                                // SAFETY: `host0` and `host1` are validated 4 KiB
+                                // backing pages, `(off & 3) == 0`, `off + first_words * 4 == 0x1000`,
+                                // and `w1.len() * 4 <= 0x1000`.
+                                unsafe {
+                                    Self::copy_words_from_backing_ptr(host0 + (off as usize), w0);
+                                    Self::copy_words_from_backing_ptr(host1, w1);
+                                }
+                            }
+                        }
+                        self.current_lazy_len = word_count;
+                    } else {
+                        self.read_lazy_untracked(entry_address, entry_count);
+                    }
+                }
             } else {
                 self.read_lazy_untracked(entry_address, entry_count);
             }
@@ -4239,6 +4371,7 @@ mod tests {
             make_lazy(VA_PAGE + 0x110, 4, Some(SubmissionSerial::next())),
             make_lazy(VA_PAGE + 0x200, 100, None),
             make_lazy(VA_PAGE + 0x200 + 400, 40, None),
+            make_lazy(VA_PAGE + 0x200 + 560, 900, None),
         ]);
         let mut scratch = Vec::new();
         let mut page_cache = LazyPageCache::new_boxed();
@@ -4300,14 +4433,15 @@ mod tests {
         ));
         let _ = feed.queue.pop_front();
 
-        // 100-word entry + 40-word entry exceed 128-word cap -> does NOT coalesce 2nd.
+        // 100-word + 40-word entries coalesce within the 1024-word cap (`140 <= 1024`),
+        // while adding the trailing 900-word entry (`1040 > 1024`) stays queued.
         assert!(matches!(
             feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
             Sub0AdvanceStep::AdvancedSamePage(7)
         ));
         let (addr2, words2) = feed.current_words();
         assert_eq!(addr2, VA_PAGE + 0x200);
-        assert_eq!(words2.len(), 100);
+        assert_eq!(words2.len(), 140);
         assert_eq!(feed.queue.len(), 1);
 
         // Verify `CommandBufferType::NoPrefetch` entries are never coalesced as
@@ -4328,6 +4462,7 @@ mod tests {
         feed.queue.push_back(make_lazy(VA_PAGE + 32, 8, None));
         feed.queue.push_back(make_noprefetch(VA_PAGE + 64, 8));
 
+        // NoPrefetch head does NOT absorb the following contiguous Prefetch entry.
         assert!(matches!(
             feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
             Sub0AdvanceStep::AdvancedSamePage(7)
@@ -4335,6 +4470,7 @@ mod tests {
         assert_eq!(feed.current_words().1.len(), 8);
         assert_eq!(feed.queue.len(), 2);
 
+        // Prefetch head does NOT absorb the following contiguous NoPrefetch entry.
         assert!(matches!(
             feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
             Sub0AdvanceStep::AdvancedSamePage(7)
@@ -4343,6 +4479,9 @@ mod tests {
         assert_eq!(feed.queue.len(), 1);
         let _ = feed.queue.pop_front();
 
+        // Coalesce 3 contiguous Prefetch entries [0..8, 8..16, 16..24], then
+        // yield at word 3 (inside entry 0): tail holds ONLY entry 0's remaining
+        // 5 words, while entries 1 & 2 are restored lazily (`words: None`) in FIFO order.
         feed.queue.push_back(make_lazy(VA_PAGE, 8, None));
         feed.queue.push_back(make_lazy(VA_PAGE + 32, 8, None));
         feed.queue.push_back(make_lazy(VA_PAGE + 64, 8, None));

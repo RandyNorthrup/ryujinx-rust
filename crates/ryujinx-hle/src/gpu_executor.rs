@@ -671,6 +671,9 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                             // Polling a blocked channel issues no commands, other
                             // than those that `on_blocked` flushes by itself.
                             if progressed {
+                                if context.has_pending_readback_sync() {
+                                    context.create_host_sync_if_needed(HostSyncFlags::NONE);
+                                }
                                 context.renderer().flush_commands();
                             }
                             if let Some(t0) = t_disp {

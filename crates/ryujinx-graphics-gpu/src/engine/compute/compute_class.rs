@@ -423,8 +423,8 @@ const CP_SB_NONCONTIG_SLOTS: usize = 256;
 /// NVN compute SSBOs that miss `sb_snap_table` or `BufferManager::cp_sb_pool`.
 const CP_SB_VA_CACHE_SETS: usize = 1024;
 
-/// Number of 2-way sets in the compute SSBO descriptor snapshot cache (`512` shaders).
-const SB_SNAP_SETS: usize = 256;
+/// Number of 2-way sets in the compute SSBO descriptor snapshot cache (`2048` entries).
+const SB_SNAP_SETS: usize = 1024;
 
 /// Associativity (ways per set) of `sb_snap_table`.
 const SB_SNAP_WAYS: usize = 2;
@@ -441,7 +441,7 @@ const CP_KNOWN_SHADER_MAX_VARIANTS: usize = 8;
 #[inline]
 const fn sb_snap_set_idx(prog_ptr: usize) -> usize {
     let h = (prog_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    ((h >> 56) as usize) & (SB_SNAP_SETS - 1)
+    ((h >> 54) as usize) & (SB_SNAP_SETS - 1)
 }
 
 /// Computes a fast non-zero 64-bit hash over `cur_valid_mask` and the active
@@ -1219,10 +1219,14 @@ pub struct ComputeClass<R: Renderer> {
     cp_ssbo_slot_size: [u64; TOTAL_CP_STORAGE_BUFFERS],
     /// `BufferCache::removal_generation()` corresponding to `cp_ssbo_slot_cache`.
     cp_ssbo_cache_buf_gen: u64,
-    /// 128-set × 4-way (`512`-shader) compute SSBO descriptor & decoded-slot
-    /// snapshot cache, enabling O(4) whole-shader hits, zero-decode fast slot
+    /// 1024-set × 2-way (`2048`-entry) compute SSBO descriptor & decoded-slot
+    /// snapshot cache, enabling O(2) whole-shader hits, zero-decode fast slot
     /// rebinds across multi-pass compute chains, and in-place updates on partial diffs.
     sb_snap_table: Box<[[SbSnapWay; SB_SNAP_WAYS]; SB_SNAP_SETS]>,
+    /// 256-set × 2-way (`512`-entry) 2-hit filter tracking recurring `in_place_only`
+    /// `(cs_ptr, quick_desc_hash)` variants so 1-2-slot ping-pong variants promote
+    /// into `keyed_set_idx` on their 2nd occurrence without polluting on one-shots.
+    sb_snap_in_place_seen: Box<[[u64; 2]; 256]>,
     /// Reusable per-dispatch 16-byte SSBO descriptor scratch (zero stack memset).
     scratch_sb_descs: [[u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
     /// Reusable per-dispatch decoded SSBO slot scratch paired with `scratch_sb_descs`.
@@ -1283,6 +1287,11 @@ pub struct ComputeClass<R: Renderer> {
     last_rel_pages: Box<[CachedPageOverlap; CACHED_PAGE_SLOTS]>,
     /// 4-way MRU weak cache of the physical buffer backing recent `QMDv3` semaphore releases.
     last_rel_bufs: [CachedQmdBuf; 4],
+    /// 4-way MRU cache of recent `SingleBufPa` semaphore inline-dirty spans
+    /// `(buf_uid, fdg, unmapped_seq, pa_start, pa_end)` used to elide redundant
+    /// `Buffer::precise_action` / global FDG bumps when the exact range is still
+    /// covered in `buf`'s inline dirty span and `!buf.is_bda_exposed()`.
+    last_rel_dirty_spans: [CachedRelDirtySpan; 4],
     /// Last `(shader_gpu_va, remap_gen)` verified mapped (`get_mapped_size >= 8`).
     last_valid_shader_va: (u64, u64),
     /// Last BDA page-table sync snapshot allowing consecutive BDA compute
@@ -1361,6 +1370,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 .try_into()
                 .ok()
                 .expect("SB_SNAP_SETS"),
+            sb_snap_in_place_seen: Box::new([[0u64; 2]; 256]),
             scratch_sb_descs: [[0u8; 16]; TOTAL_CP_STORAGE_BUFFERS],
             scratch_sb_slots: [const { SbSnapSlot::EMPTY }; TOTAL_CP_STORAGE_BUFFERS],
             scratch_sb_bulk: Box::new([0u8; BULK_CB_CAP]),
@@ -1408,6 +1418,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 CachedQmdBuf::empty(),
                 CachedQmdBuf::empty(),
             ],
+            last_rel_dirty_spans: [CachedRelDirtySpan::EMPTY; 4],
             last_valid_shader_va: (0, u64::MAX),
             last_bda_sync_key: None,
             last_bda_writes_raw: false,
@@ -1436,12 +1447,36 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
     }
 
+    /// Tracks recurring `(cs_ptr, quick_desc_hash)` variants taking the
+    /// `in_place_only` partial-diff path; returns `true` on the 2nd+ occurrence
+    /// so recurring 1-2-slot ping-pong variants promote into `keyed_set_idx`.
+    #[inline]
+    fn note_sb_snap_in_place_hash(&mut self, cs_ptr: usize, quick_desc_hash: u64) -> bool {
+        let mut key = (cs_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ quick_desc_hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if key == 0 {
+            key = 1;
+        }
+        let set = ((key ^ (key >> 32)) as usize) & 255;
+        let ways = &mut self.sb_snap_in_place_seen[set];
+        if ways[0] == key {
+            return true;
+        }
+        if ways[1] == key {
+            ways.swap(0, 1);
+            return true;
+        }
+        ways[1] = ways[0];
+        ways[0] = key;
+        false
+    }
+
     /// Rate-limits readback host sync creation on `QMDv3` semaphore releases
     /// when this channel has pending readback work and `pending_readback_sync`
-    /// is armed: `150 us / 4` suppressed releases when `urgent` (a compute-written
-    /// or BDA-exposed buffer stalled within 4 frames), or `4 ms / 128` suppressed
-    /// releases when non-urgent (always syncing on frame change), cutting
-    /// redundant release sync storms on non-stalling compute channels.
+    /// is armed: immediate (`0 / 0`) when `urgent` (a recent compute or guest
+    /// readback stall occurred within 4 frames), or `500 us / 16` suppressed
+    /// releases when non-urgent (always syncing on frame change), preventing
+    /// guest readback stalls while bounding redundant release sync storms.
     #[inline]
     fn maybe_sync_readback_on_release(&mut self, context: &GpuContext<R>, urgent: bool) {
         const URGENT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(150);
@@ -2848,8 +2883,9 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 .any(|&(base, max_id)| addr_in_descriptor_pool(rel.address, base, max_id));
         if self.has_pending_writable_dispatch && deps.context.has_pending_readback_sync() {
             const STALL_URGENCY_FRAME_WINDOW: u64 = 4;
+            let cur_frame = deps.context.frame_number();
             let compute_stall_urgent = crate::memory::buffer::had_recent_compute_readback_stall(
-                deps.context.frame_number(),
+                cur_frame,
                 STALL_URGENCY_FRAME_WINDOW,
             );
             if !overlaps_buf || compute_stall_urgent {
@@ -2884,6 +2920,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             deps.guest_writes,
             rel,
             write_mode,
+            Some(&mut self.last_rel_dirty_spans),
         );
     }
 
@@ -4777,6 +4814,53 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                             }
                             if can_snap && in_place_only {
                                 self.sb_snap_table[base_set_idx][0].desc_hash = quick_desc_hash;
+                                if keyed_set_idx != base_set_idx
+                                    && self.note_sb_snap_in_place_hash(
+                                        cs_ptr as usize,
+                                        quick_desc_hash,
+                                    )
+                                {
+                                    // Promote recurring 1-2-slot ping-pong variants into
+                                    // `keyed_set_idx` on their 2nd occurrence so subsequent
+                                    // dispatches hit `keyed_set_idx` in O(1).
+                                    let keyed_existing =
+                                        self.sb_snap_table[keyed_set_idx].iter().position(|w| {
+                                            w.stamp == sb_stamp
+                                                && w.desc_hash == quick_desc_hash
+                                                && w.program.as_ref().is_some_and(|prev| {
+                                                    prev.strong_count() > 0
+                                                        && std::ptr::eq(prev.as_ptr(), cs_ptr)
+                                                })
+                                        });
+                                    promote_sb_snap_way(
+                                        &mut self.sb_snap_table[keyed_set_idx],
+                                        keyed_existing.unwrap_or(SB_SNAP_WAYS - 1),
+                                    );
+                                    let (src_valid_mask, src_has_dup, src_has_wide, src_descs) = {
+                                        let base = &self.sb_snap_table[base_set_idx][0];
+                                        for k in 0..desc_count {
+                                            self.scratch_sb_slots[k] = base.slots[k].clone();
+                                        }
+                                        (
+                                            base.valid_mask,
+                                            base.has_dup_slot,
+                                            base.has_wide_slot,
+                                            base.descs,
+                                        )
+                                    };
+                                    let w = &mut self.sb_snap_table[keyed_set_idx][0];
+                                    if keyed_existing.is_none() {
+                                        w.program = Some(Arc::downgrade(&cs));
+                                    }
+                                    w.stamp = sb_stamp;
+                                    w.desc_hash = quick_desc_hash;
+                                    w.valid_mask = src_valid_mask;
+                                    w.has_dup_slot = src_has_dup;
+                                    w.has_wide_slot = src_has_wide;
+                                    w.descs[..desc_count].copy_from_slice(&src_descs[..desc_count]);
+                                    w.slots[..desc_count]
+                                        .clone_from_slice(&self.scratch_sb_slots[..desc_count]);
+                                }
                             } else if can_snap {
                                 let (has_dup_slot, has_wide_slot) = if in_place_way {
                                     let base = &mut self.sb_snap_table[base_set_idx][0];
@@ -6246,6 +6330,58 @@ const fn compute_cbuf_backing_tlb_set(cpu_va_page: u64) -> usize {
     (((cpu_va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
 }
 
+/// Number of direct-mapped contiguous multi-page VA span entries in
+/// [`PersistentComputeCbufPageCache::multi_page_spans`].
+const COMPUTE_CBUF_MULTI_PAGE_SPAN_LEN: usize = 256;
+/// Number of MRU `slot_gen`-independent contiguous linear-DRAM backing spans in
+/// [`PersistentComputeCbufPageCache::linear_spans`] for dynamic ring-buffer compute CBs.
+const COMPUTE_CBUF_LINEAR_SPAN_WAYS: usize = 32;
+
+#[inline]
+const fn compute_cbuf_multi_page_span_slot(first_va_page: u64) -> usize {
+    const { assert!(COMPUTE_CBUF_MULTI_PAGE_SPAN_LEN == 256) };
+    (((first_va_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize
+}
+
+/// Verified contiguous linear-DRAM CPU-VA backing span `[va_start, va_end)` ->
+/// `[host_base, host_base + (va_end - va_start))` valid for
+/// [`PersistentComputeCbufPageCache::cpu_remap_gen`], automatically coalesced as
+/// dynamic ring-buffer compute CBs advance across consecutive 4 KiB pages.
+#[derive(Clone, Copy)]
+struct ComputeLinearCbufSpan {
+    va_start: u64,
+    va_end: u64,
+    host_base: usize,
+}
+
+impl ComputeLinearCbufSpan {
+    const EMPTY: Self = Self {
+        va_start: 0,
+        va_end: 0,
+        host_base: 0,
+    };
+}
+
+/// Verified contiguous multi-page linear-DRAM backing span
+/// `[first_va_page, first_va_page + num_pages * COMPUTE_CBUF_PAGE_SIZE)`, keyed
+/// by `(first_va_page, num_pages, remap_gen)`.
+#[derive(Clone, Copy)]
+struct ComputeMultiPageSpanEntry {
+    first_va_page: u64,
+    remap_gen: u64,
+    first_page_host_addr: usize,
+    num_pages: u8,
+}
+
+impl ComputeMultiPageSpanEntry {
+    const EMPTY: Self = Self {
+        first_va_page: u64::MAX,
+        remap_gen: 0,
+        first_page_host_addr: 0,
+        num_pages: 0,
+    };
+}
+
 /// Page-keyed `(cpu_va_page -> page_host_addr)` TLB entry valid for
 /// [`PersistentComputeCbufPageCache::cpu_remap_gen`].
 #[derive(Clone, Copy)]
@@ -6261,9 +6397,145 @@ impl ComputeCbufBackingTlbEntry {
     };
 }
 
+#[inline]
+fn lookup_compute_linear_span_cells(
+    spans: &[std::cell::Cell<ComputeLinearCbufSpan>],
+    cpu_va_start: u64,
+    cpu_va_end: u64,
+) -> usize {
+    let s0 = spans[0].get();
+    if s0.host_base != 0 && cpu_va_start >= s0.va_start && cpu_va_end <= s0.va_end {
+        return s0
+            .host_base
+            .wrapping_add((cpu_va_start - s0.va_start) as usize);
+    }
+    for i in 1..spans.len() {
+        let s = spans[i].get();
+        if s.host_base == 0 {
+            break;
+        }
+        if cpu_va_start >= s.va_start && cpu_va_end <= s.va_end {
+            let mut prev = s;
+            for cell in &spans[..=i] {
+                prev = cell.replace(prev);
+            }
+            return s
+                .host_base
+                .wrapping_add((cpu_va_start - s.va_start) as usize);
+        }
+    }
+    0
+}
+
+#[inline]
+fn record_compute_linear_span_cells(
+    spans: &[std::cell::Cell<ComputeLinearCbufSpan>],
+    va_start: u64,
+    byte_len: u64,
+    host_base: usize,
+) {
+    if host_base == 0 || byte_len == 0 {
+        return;
+    }
+    let Some(va_end) = va_start.checked_add(byte_len) else {
+        return;
+    };
+    let mut merged_idx: Option<usize> = None;
+    let mut merged_span = ComputeLinearCbufSpan {
+        va_start,
+        va_end,
+        host_base,
+    };
+    let mut i = 0usize;
+    while i < spans.len() {
+        let s = spans[i].get();
+        if s.host_base == 0 {
+            if merged_idx.is_none() {
+                spans[i].set(merged_span);
+                if i != 0 {
+                    let mut prev = merged_span;
+                    for c in &spans[..=i] {
+                        prev = c.replace(prev);
+                    }
+                }
+                return;
+            }
+            break;
+        }
+        if merged_idx.is_none() && va_start >= s.va_start && va_end <= s.va_end {
+            return;
+        }
+        let s_len = (s.va_end - s.va_start) as usize;
+        let cur_len = (merged_span.va_end - merged_span.va_start) as usize;
+        let extends_right = s.va_end == merged_span.va_start
+            && s.host_base.wrapping_add(s_len) == merged_span.host_base;
+        let extends_left = merged_span.va_end == s.va_start
+            && merged_span.host_base.wrapping_add(cur_len) == s.host_base;
+        let overlaps_linear = merged_span.va_start <= s.va_end
+            && s.va_start <= merged_span.va_end
+            && if merged_span.va_start >= s.va_start {
+                s.host_base
+                    .wrapping_add((merged_span.va_start - s.va_start) as usize)
+                    == merged_span.host_base
+            } else {
+                merged_span
+                    .host_base
+                    .wrapping_add((s.va_start - merged_span.va_start) as usize)
+                    == s.host_base
+            };
+        if extends_right || extends_left || overlaps_linear {
+            let new_start = s.va_start.min(merged_span.va_start);
+            let new_end = s.va_end.max(merged_span.va_end);
+            let new_host = if s.va_start <= merged_span.va_start {
+                s.host_base
+            } else {
+                merged_span.host_base
+            };
+            merged_span = ComputeLinearCbufSpan {
+                va_start: new_start,
+                va_end: new_end,
+                host_base: new_host,
+            };
+            if let Some(first_i) = merged_idx {
+                spans[first_i].set(merged_span);
+                let mut j = i;
+                while j + 1 < spans.len() {
+                    let next = spans[j + 1].get();
+                    spans[j].set(next);
+                    if next.host_base == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j + 1 == spans.len() {
+                    spans[j].set(ComputeLinearCbufSpan::EMPTY);
+                }
+                continue;
+            }
+            spans[i].set(merged_span);
+            merged_idx = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(idx) = merged_idx {
+        if idx != 0 {
+            let mut prev = merged_span;
+            for c in &spans[..=idx] {
+                prev = c.replace(prev);
+            }
+        }
+        return;
+    }
+    let mut prev = merged_span;
+    for c in spans {
+        prev = c.replace(prev);
+    }
+}
+
 /// Persistent 8-slot host-mapped 4 KiB page cache + 128-entry 2-way
-/// `CbufBackingTlb` (`2 KiB`) owned by [`ComputeClass`] and borrowed into
-/// [`ComputeCbufReader`] (and `QMDv3` SSBO descriptor reads) per dispatch,
+/// `CbufBackingTlb` (`2 KiB`) + 256-entry `multi_page_spans` + 32-way coalesced
+/// `slot_gen`-independent `linear_spans` owned by [`ComputeClass`] and borrowed
+/// into [`ComputeCbufReader`] (and `QMDv3` SSBO descriptor reads) per dispatch,
 /// keyed by `(compute_uniform_slot_generation(slot), cpu_remap_gen)`.
 struct PersistentComputeCbufPageCache {
     mm_id: u64,
@@ -6274,11 +6546,13 @@ struct PersistentComputeCbufPageCache {
     entries: [PersistentComputeCbufPage; COMPUTE_CBUF_PERSISTENT_SLOTS],
     tlb: [[ComputeCbufBackingTlbEntry; COMPUTE_CBUF_BACKING_TLB_WAYS];
         COMPUTE_CBUF_BACKING_TLB_SETS],
+    multi_page_spans: Box<[ComputeMultiPageSpanEntry; COMPUTE_CBUF_MULTI_PAGE_SPAN_LEN]>,
+    linear_spans: [ComputeLinearCbufSpan; COMPUTE_CBUF_LINEAR_SPAN_WAYS],
     next_evict: u8,
 }
 
 impl PersistentComputeCbufPageCache {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             mm_id: 0,
             bm_ptr: 0,
@@ -6288,6 +6562,10 @@ impl PersistentComputeCbufPageCache {
             entries: [PersistentComputeCbufPage::EMPTY; COMPUTE_CBUF_PERSISTENT_SLOTS],
             tlb: [[ComputeCbufBackingTlbEntry::EMPTY; COMPUTE_CBUF_BACKING_TLB_WAYS];
                 COMPUTE_CBUF_BACKING_TLB_SETS],
+            multi_page_spans: Box::new(
+                [ComputeMultiPageSpanEntry::EMPTY; COMPUTE_CBUF_MULTI_PAGE_SPAN_LEN],
+            ),
+            linear_spans: [ComputeLinearCbufSpan::EMPTY; COMPUTE_CBUF_LINEAR_SPAN_WAYS],
             next_evict: 0,
         }
     }
@@ -6318,6 +6596,8 @@ impl PersistentComputeCbufPageCache {
             self.entries = [PersistentComputeCbufPage::EMPTY; COMPUTE_CBUF_PERSISTENT_SLOTS];
             self.tlb
                 .fill([ComputeCbufBackingTlbEntry::EMPTY; COMPUTE_CBUF_BACKING_TLB_WAYS]);
+            self.multi_page_spans.fill(ComputeMultiPageSpanEntry::EMPTY);
+            self.linear_spans.fill(ComputeLinearCbufSpan::EMPTY);
             self.next_evict = 0;
             self.mm_id = mm_id;
             self.bm_ptr = bm_ptr;
@@ -6328,8 +6608,8 @@ impl PersistentComputeCbufPageCache {
     }
 
     /// Looks up or translates a 4 KiB CPU-VA page into a linear DRAM backing
-    /// host base pointer, caching the mapping in `self.tlb` for the current
-    /// `(mm_id, cpu_remap_gen, backing_host)`.
+    /// host base pointer, caching the mapping in `self.tlb` and coalescing into
+    /// `self.linear_spans` for the current `(mm_id, cpu_remap_gen, backing_host)`.
     #[inline]
     fn resolve_page_host_addr(
         &mut self,
@@ -6365,13 +6645,24 @@ impl PersistentComputeCbufPageCache {
             cpu_va_page,
             page_host_addr,
         };
+        if self.cpu_remap_gen != 0 {
+            let spans =
+                std::cell::Cell::from_mut(self.linear_spans.as_mut_slice()).as_slice_of_cells();
+            record_compute_linear_span_cells(
+                spans,
+                cpu_va_page,
+                COMPUTE_CBUF_PAGE_SIZE,
+                page_host_addr,
+            );
+        }
         Some(page_host_addr)
     }
 
     /// Resolves `[cpu_va, cpu_va + len)` to a direct contiguous host address
-    /// inside `backing_host` using `self.tlb`, returning `Some(host_addr)` when
-    /// all covered 4 KiB pages are contiguous in linear DRAM (or `None` if
-    /// `backing_host` is unavailable or multi-page non-contiguous).
+    /// inside `backing_host` using `linear_spans`, `multi_page_spans`, and
+    /// `self.tlb`, returning `Some(host_addr)` when all covered 4 KiB pages are
+    /// contiguous in linear DRAM (or `None` if `backing_host` is unavailable or
+    /// multi-page non-contiguous).
     #[inline]
     fn resolve_contiguous_span(
         &mut self,
@@ -6385,6 +6676,14 @@ impl PersistentComputeCbufPageCache {
             return None;
         }
         let end_va = cpu_va.checked_add(len as u64)?;
+        if self.cpu_remap_gen != 0 {
+            let spans =
+                std::cell::Cell::from_mut(self.linear_spans.as_mut_slice()).as_slice_of_cells();
+            let hit = lookup_compute_linear_span_cells(spans, cpu_va, end_va);
+            if hit != 0 {
+                return Some(hit);
+            }
+        }
         let first_va_page = cpu_va & !(COMPUTE_CBUF_PAGE_SIZE - 1);
         let last_va_page = (end_va - 1) & !(COMPUTE_CBUF_PAGE_SIZE - 1);
         let start_page_off = (cpu_va & (COMPUTE_CBUF_PAGE_SIZE - 1)) as usize;
@@ -6401,21 +6700,68 @@ impl PersistentComputeCbufPageCache {
         if num_pages > 16 {
             return None;
         }
-        let first_page_host_addr =
-            self.resolve_page_host_addr(memory_manager, first_va_page, backing_base, backing_size)?;
-        for p in 1..num_pages {
-            let page_host_addr = self.resolve_page_host_addr(
+        let num_pages_u8 = num_pages as u8;
+        let first_page_host_addr = if self.cpu_remap_gen != 0 {
+            let slot = compute_cbuf_multi_page_span_slot(first_va_page);
+            let entry = self.multi_page_spans[slot];
+            if entry.first_va_page == first_va_page
+                && entry.remap_gen == self.cpu_remap_gen
+                && entry.num_pages >= num_pages_u8
+            {
+                entry.first_page_host_addr
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let first_page_host_addr = if first_page_host_addr != 0 {
+            first_page_host_addr
+        } else {
+            let first = self.resolve_page_host_addr(
                 memory_manager,
-                first_va_page + p * COMPUTE_CBUF_PAGE_SIZE,
+                first_va_page,
                 backing_base,
                 backing_size,
             )?;
-            let expected = first_page_host_addr
-                .checked_add((p as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize))?;
-            if page_host_addr != expected {
-                return None;
+            for p in 1..num_pages {
+                let page_host_addr = self.resolve_page_host_addr(
+                    memory_manager,
+                    first_va_page + p * COMPUTE_CBUF_PAGE_SIZE,
+                    backing_base,
+                    backing_size,
+                )?;
+                let expected =
+                    first.checked_add((p as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize))?;
+                if page_host_addr != expected {
+                    return None;
+                }
             }
-        }
+            if self.cpu_remap_gen != 0 {
+                let slot = compute_cbuf_multi_page_span_slot(first_va_page);
+                let prev = self.multi_page_spans[slot];
+                if !(prev.first_va_page == first_va_page
+                    && prev.remap_gen == self.cpu_remap_gen
+                    && prev.num_pages >= num_pages_u8)
+                {
+                    self.multi_page_spans[slot] = ComputeMultiPageSpanEntry {
+                        first_va_page,
+                        remap_gen: self.cpu_remap_gen,
+                        first_page_host_addr: first,
+                        num_pages: num_pages_u8,
+                    };
+                }
+                let spans =
+                    std::cell::Cell::from_mut(self.linear_spans.as_mut_slice()).as_slice_of_cells();
+                record_compute_linear_span_cells(
+                    spans,
+                    first_va_page,
+                    num_pages * COMPUTE_CBUF_PAGE_SIZE,
+                    first,
+                );
+            }
+            first
+        };
         let host_addr = first_page_host_addr.checked_add(start_page_off)?;
         let rel = host_addr.checked_sub(backing_base)?;
         if rel.checked_add(len).is_none_or(|e| e > backing_size) {
@@ -6488,6 +6834,14 @@ struct ComputeCbufReader<'a> {
     /// from `ComputeClass::cp_cbuf_page_cache`.
     backing_tlb:
         &'a [std::cell::Cell<[ComputeCbufBackingTlbEntry; COMPUTE_CBUF_BACKING_TLB_WAYS]>],
+    /// 256-entry verified multi-page contiguous VA span cache borrowed from
+    /// `ComputeClass::cp_cbuf_page_cache`.
+    multi_page_spans: &'a [std::cell::Cell<ComputeMultiPageSpanEntry>],
+    /// 32-entry `slot_gen`-independent contiguous linear-DRAM span cache borrowed
+    /// from `ComputeClass::cp_cbuf_page_cache` for dynamic ring-buffer compute CBs.
+    linear_spans: &'a [std::cell::Cell<ComputeLinearCbufSpan>],
+    /// Validated `cpu_remap_gen` from `PersistentComputeCbufPageCache` (`0` when unavailable).
+    cached_remap_gen: u64,
     /// Round-robin eviction cursor (`0..8`).
     next_evict: &'a std::cell::Cell<u8>,
     /// Lazy query state for `memory_manager.physical().backing_host_info()`.
@@ -6495,6 +6849,9 @@ struct ComputeCbufReader<'a> {
     /// Cached linear DRAM backing `(base_ptr, size)` when `backing_state == AVAILABLE`.
     backing_base: std::cell::Cell<usize>,
     backing_size: std::cell::Cell<usize>,
+    /// 1-entry cached `(cbuf_slot, sub_addr, sub_size)` for single-range dynamic-CB
+    /// reads within this dispatch (`cbuf_slot == u16::MAX` when empty).
+    last_slot_bounds: std::cell::Cell<(u16, u64, u64)>,
 }
 
 impl<'a> ComputeCbufReader<'a> {
@@ -6516,6 +6873,7 @@ impl<'a> ComputeCbufReader<'a> {
             Some((base, size)) => (COMPUTE_BACKING_AVAILABLE, base, size),
             None => (COMPUTE_BACKING_UNQUERIED, 0, 0),
         };
+        let cached_remap_gen = page_cache.cpu_remap_gen;
         Self {
             buffer_manager,
             memory_manager,
@@ -6526,10 +6884,16 @@ impl<'a> ComputeCbufReader<'a> {
                 .as_slice_of_cells(),
             backing_tlb: std::cell::Cell::from_mut(page_cache.tlb.as_mut_slice())
                 .as_slice_of_cells(),
+            multi_page_spans: std::cell::Cell::from_mut(&mut page_cache.multi_page_spans[..])
+                .as_slice_of_cells(),
+            linear_spans: std::cell::Cell::from_mut(page_cache.linear_spans.as_mut_slice())
+                .as_slice_of_cells(),
+            cached_remap_gen,
             next_evict: std::cell::Cell::from_mut(&mut page_cache.next_evict),
             backing_state: std::cell::Cell::new(state),
             backing_base: std::cell::Cell::new(base),
             backing_size: std::cell::Cell::new(size),
+            last_slot_bounds: std::cell::Cell::new((u16::MAX, 0, 0)),
         }
     }
 
@@ -6547,6 +6911,7 @@ impl<'a> ComputeCbufReader<'a> {
             Some((base, size)) => (COMPUTE_BACKING_AVAILABLE, base, size),
             None => (COMPUTE_BACKING_UNAVAILABLE, 0, 0),
         };
+        let cached_remap_gen = page_cache.cpu_remap_gen;
         Self {
             buffer_manager,
             memory_manager,
@@ -6557,10 +6922,107 @@ impl<'a> ComputeCbufReader<'a> {
                 .as_slice_of_cells(),
             backing_tlb: std::cell::Cell::from_mut(page_cache.tlb.as_mut_slice())
                 .as_slice_of_cells(),
+            multi_page_spans: std::cell::Cell::from_mut(&mut page_cache.multi_page_spans[..])
+                .as_slice_of_cells(),
+            linear_spans: std::cell::Cell::from_mut(page_cache.linear_spans.as_mut_slice())
+                .as_slice_of_cells(),
+            cached_remap_gen,
             next_evict: std::cell::Cell::from_mut(&mut page_cache.next_evict),
             backing_state: std::cell::Cell::new(state),
             backing_base: std::cell::Cell::new(base),
             backing_size: std::cell::Cell::new(size),
+            last_slot_bounds: std::cell::Cell::new((u16::MAX, 0, 0)),
+        }
+    }
+
+    #[inline]
+    fn lookup_linear_span(&self, cpu_va_start: u64, cpu_va_end: u64) -> usize {
+        if self.cached_remap_gen == 0 {
+            return 0;
+        }
+        lookup_compute_linear_span_cells(self.linear_spans, cpu_va_start, cpu_va_end)
+    }
+
+    #[inline]
+    fn record_linear_span(&self, va_start: u64, byte_len: u64, host_base: usize) {
+        if self.cached_remap_gen == 0 {
+            return;
+        }
+        record_compute_linear_span_cells(self.linear_spans, va_start, byte_len, host_base);
+    }
+
+    #[inline]
+    fn lookup_multi_page_span(&self, first_va_page: u64, num_pages: u8) -> usize {
+        let remap_gen = self.cached_remap_gen;
+        if remap_gen == 0 {
+            return 0;
+        }
+        let entry = self.multi_page_spans[compute_cbuf_multi_page_span_slot(first_va_page)].get();
+        if entry.first_va_page == first_va_page
+            && entry.remap_gen == remap_gen
+            && entry.num_pages >= num_pages
+        {
+            entry.first_page_host_addr
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn insert_multi_page_span(
+        &self,
+        first_va_page: u64,
+        num_pages: u8,
+        first_page_host_addr: usize,
+    ) {
+        let remap_gen = self.cached_remap_gen;
+        if remap_gen == 0 {
+            return;
+        }
+        let slot = compute_cbuf_multi_page_span_slot(first_va_page);
+        let prev = self.multi_page_spans[slot].get();
+        if !(prev.first_va_page == first_va_page
+            && prev.remap_gen == remap_gen
+            && prev.num_pages >= num_pages)
+        {
+            self.multi_page_spans[slot].set(ComputeMultiPageSpanEntry {
+                first_va_page,
+                remap_gen,
+                first_page_host_addr,
+                num_pages,
+            });
+        }
+        self.record_linear_span(
+            first_va_page,
+            u64::from(num_pages) * COMPUTE_CBUF_PAGE_SIZE,
+            first_page_host_addr,
+        );
+    }
+
+    #[inline]
+    fn single_range_slot_bounds(&self, cbuf_slot: usize, tag: u16) -> (u64, u64) {
+        let cached = self.last_slot_bounds.get();
+        if cached.0 == tag {
+            return (cached.1, cached.2);
+        }
+        if (self.buffer_manager.get_compute_uniform_buffer_use_mask() & (1u32 << cbuf_slot)) == 0 {
+            return (PTE_UNMAPPED, 0);
+        }
+        let bounds = self
+            .buffer_manager
+            .get_uniform_buffer_bounds(true, 0, cbuf_slot);
+        if bounds.range.count() == 1 {
+            let sub = bounds.range.get_sub_range(0);
+            let addr = sub.address();
+            let sz = sub.size();
+            if addr == PTE_UNMAPPED {
+                (PTE_UNMAPPED, 0)
+            } else {
+                self.last_slot_bounds.set((tag, addr, sz));
+                (addr, sz)
+            }
+        } else {
+            (PTE_UNMAPPED, 0)
         }
     }
 
@@ -6591,6 +7053,7 @@ impl<'a> ComputeCbufReader<'a> {
         } else {
             self.backing_tlb[set].set([entry, ways[0]]);
         }
+        self.record_linear_span(cpu_va_page, COMPUTE_CBUF_PAGE_SIZE, page_host_addr);
     }
 
     #[inline]
@@ -6827,42 +7290,50 @@ impl<'a> ComputeCbufReader<'a> {
             return None;
         }
 
-        let mut first_page_host_addr = 0usize;
-        for p in 0..num_pages {
-            let va_page = first_va_page + p * COMPUTE_CBUF_PAGE_SIZE;
-            let page_host_addr = {
-                let tlb_addr = self.lookup_page_tlb(va_page);
-                if tlb_addr == 0 {
-                    let page_pa = self
-                        .memory_manager
-                        .physical()
-                        .translate_to_backing_pa(va_page)
-                        .filter(|&pa| {
-                            (pa & (COMPUTE_CBUF_PAGE_SIZE - 1)) == 0
-                                && usize::try_from(pa)
-                                    .ok()
-                                    .and_then(|off| {
-                                        off.checked_add(COMPUTE_CBUF_PAGE_SIZE as usize)
-                                    })
-                                    .is_some_and(|end| end <= backing_size)
-                        })?;
-                    let addr = backing_base.wrapping_add(page_pa as usize);
-                    self.insert_page_tlb(va_page, addr);
-                    addr
+        let num_pages_u8 = num_pages as u8;
+        let cached_first_host = self.lookup_multi_page_span(first_va_page, num_pages_u8);
+        let first_page_host_addr = if cached_first_host != 0 {
+            cached_first_host
+        } else {
+            let mut first_host = 0usize;
+            for p in 0..num_pages {
+                let va_page = first_va_page + p * COMPUTE_CBUF_PAGE_SIZE;
+                let page_host_addr = {
+                    let tlb_addr = self.lookup_page_tlb(va_page);
+                    if tlb_addr == 0 {
+                        let page_pa = self
+                            .memory_manager
+                            .physical()
+                            .translate_to_backing_pa(va_page)
+                            .filter(|&pa| {
+                                (pa & (COMPUTE_CBUF_PAGE_SIZE - 1)) == 0
+                                    && usize::try_from(pa)
+                                        .ok()
+                                        .and_then(|off| {
+                                            off.checked_add(COMPUTE_CBUF_PAGE_SIZE as usize)
+                                        })
+                                        .is_some_and(|end| end <= backing_size)
+                            })?;
+                        let addr = backing_base.wrapping_add(page_pa as usize);
+                        self.insert_page_tlb(va_page, addr);
+                        addr
+                    } else {
+                        tlb_addr
+                    }
+                };
+                if p == 0 {
+                    first_host = page_host_addr;
                 } else {
-                    tlb_addr
-                }
-            };
-            if p == 0 {
-                first_page_host_addr = page_host_addr;
-            } else {
-                let expected = first_page_host_addr
-                    .checked_add((p as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize))?;
-                if page_host_addr != expected {
-                    return None;
+                    let expected =
+                        first_host.checked_add((p as usize) * (COMPUTE_CBUF_PAGE_SIZE as usize))?;
+                    if page_host_addr != expected {
+                        return None;
+                    }
                 }
             }
-        }
+            self.insert_multi_page_span(first_va_page, num_pages_u8, first_host);
+            first_host
+        };
 
         let start_page_off = (cpu_va_start & (COMPUTE_CBUF_PAGE_SIZE - 1)) as usize;
         let host_addr = first_page_host_addr.checked_add(start_page_off)?;
@@ -7041,20 +7512,46 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
         let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
         let min_off = u64::from(min_word as u32) * 4;
         let max_off = u64::from(max_word as u32) * 4;
-        let page = self
-            .lookup_cached_page(tag, slot_gen, min_off)
-            .or_else(|| {
-                let (backing_base, backing_size) = self.backing_host()?;
-                let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
-                self.resolve_and_cache_page(
-                    tag,
-                    slot_gen,
-                    bounds,
-                    min_off,
-                    backing_base,
-                    backing_size,
-                )
-            })?;
+        let page = if let Some(cached) = self.lookup_cached_page(tag, slot_gen, min_off) {
+            cached
+        } else {
+            if self.cached_remap_gen != 0 {
+                let (sub_addr, sub_size) = self.single_range_slot_bounds(slot, tag);
+                if sub_addr != PTE_UNMAPPED {
+                    if let Some(max_end) = max_off.checked_add(4) {
+                        if max_end <= sub_size {
+                            if let (Some(cpu_va_start), Some(cpu_va_end)) =
+                                (sub_addr.checked_add(min_off), sub_addr.checked_add(max_end))
+                            {
+                                let host_addr = self.lookup_linear_span(cpu_va_start, cpu_va_end);
+                                if host_addr != 0 && (host_addr & 3) == 0 {
+                                    let span_bytes = (max_end - min_off) as usize;
+                                    let word_count = span_bytes >> 2;
+                                    if (max_word.wrapping_sub(min_word) as usize) < word_count {
+                                        // SAFETY: `lookup_linear_span` guarantees
+                                        // `[host_addr, host_addr + span_bytes)` lies inside
+                                        // verified contiguous committed linear DRAM pages
+                                        // valid for `(mm_id, cpu_remap_gen)` outliving `&self`.
+                                        #[allow(clippy::cast_ptr_alignment)]
+                                        let slice = unsafe {
+                                            std::slice::from_raw_parts(
+                                                (host_addr as *const u8)
+                                                    .cast::<std::sync::atomic::AtomicU32>(),
+                                                word_count,
+                                            )
+                                        };
+                                        return Some(CbufHostWindow::Dram(slice, min_word));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (backing_base, backing_size) = self.backing_host()?;
+            let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
+            self.resolve_and_cache_page(tag, slot_gen, bounds, min_off, backing_base, backing_size)?
+        };
         if min_off < page.cbuf_min_off
             || max_off < page.cbuf_min_off
             || (page.host_addr & 3) != 0
@@ -7098,20 +7595,51 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
         let tag = cbuf_slot as u16;
         let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
         let byte_off = u64::try_from(word_off).ok()?.checked_mul(4)?;
-        let page = self
-            .lookup_cached_page(tag, slot_gen, byte_off)
-            .or_else(|| {
-                let (backing_base, backing_size) = self.backing_host()?;
-                let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
-                self.resolve_and_cache_page(
-                    tag,
-                    slot_gen,
-                    bounds,
-                    byte_off,
-                    backing_base,
-                    backing_size,
-                )
-            })?;
+        let page = if let Some(cached) = self.lookup_cached_page(tag, slot_gen, byte_off) {
+            cached
+        } else {
+            if self.cached_remap_gen != 0 {
+                let (sub_addr, sub_size) = self.single_range_slot_bounds(slot, tag);
+                if sub_addr != PTE_UNMAPPED {
+                    if let Some(byte_end) = byte_off.checked_add(4) {
+                        if byte_end <= sub_size {
+                            if let (Some(cpu_va), Some(cpu_va_end)) = (
+                                sub_addr.checked_add(byte_off),
+                                sub_addr.checked_add(byte_end),
+                            ) {
+                                let host_addr = self.lookup_linear_span(cpu_va, cpu_va_end);
+                                if host_addr != 0 && (host_addr & 3) == 0 {
+                                    if let Ok(base_word) = i32::try_from(word_off) {
+                                        // SAFETY: `lookup_linear_span` guarantees
+                                        // `[host_addr, host_addr + 4)` lies inside a verified
+                                        // committed linear DRAM page outliving `&self`.
+                                        #[allow(clippy::cast_ptr_alignment)]
+                                        let slice = unsafe {
+                                            std::slice::from_raw_parts(
+                                                (host_addr as *const u8)
+                                                    .cast::<std::sync::atomic::AtomicU32>(),
+                                                1,
+                                            )
+                                        };
+                                        return Some(CbufHostWindow::Dram(slice, base_word));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (backing_base, backing_size) = self.backing_host()?;
+            let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
+            self.resolve_and_cache_page(
+                tag,
+                slot_gen,
+                bounds,
+                byte_off,
+                backing_base,
+                backing_size,
+            )?
+        };
         if byte_off < page.cbuf_min_off || (page.host_addr & 3) != 0 || (page.cbuf_min_off & 3) != 0
         {
             return None;
@@ -7151,6 +7679,28 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
             return unsafe {
                 read_le_i32_from_compute_host_ptr((page.host_addr as *const u8).add(delta))
             };
+        }
+        if self.cached_remap_gen != 0 {
+            let (sub_addr, sub_size) = self.single_range_slot_bounds(slot, tag);
+            if sub_addr != PTE_UNMAPPED {
+                if let Some(byte_end) = byte_off.checked_add(4) {
+                    if byte_end <= sub_size {
+                        if let (Some(cpu_va), Some(cpu_va_end)) = (
+                            sub_addr.checked_add(byte_off),
+                            sub_addr.checked_add(byte_end),
+                        ) {
+                            let host_addr = self.lookup_linear_span(cpu_va, cpu_va_end);
+                            if host_addr != 0 {
+                                // SAFETY: `lookup_linear_span` validated `[host_addr, +4)`
+                                // inside a committed linear DRAM backing page.
+                                return unsafe {
+                                    read_le_i32_from_compute_host_ptr(host_addr as *const u8)
+                                };
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.read_word_slow(slot, tag, slot_gen, byte_off)
     }
@@ -7466,6 +8016,7 @@ fn release_qmd_v3_semaphore<R: Renderer>(
         guest_writes,
         rel,
         QmdV3ReleaseWriteMode::Tracked,
+        None,
     );
 }
 
@@ -7481,6 +8032,29 @@ const fn qmd_v3_release_len(rel: super::compute_qmd::QmdV3Release) -> u64 {
             _ => 4,
         }
     }
+}
+
+/// Cached record of a `SingleBufPa` semaphore write that landed inside a
+/// buffer's inline dirty span, allowing repeat releases to `[pa_start, pa_end)`
+/// to skip `Buffer::precise_action` and redundant global FDG bumps while that
+/// exact span remains pending in inline dirty and `!buf.is_bda_exposed()`.
+#[derive(Clone, Copy)]
+struct CachedRelDirtySpan {
+    buf_uid: u64,
+    fdg: u64,
+    unmapped_seq: i32,
+    pa_start: u64,
+    pa_end: u64,
+}
+
+impl CachedRelDirtySpan {
+    const EMPTY: Self = Self {
+        buf_uid: 0,
+        fdg: u64::MAX,
+        unmapped_seq: 0,
+        pa_start: 0,
+        pa_end: 0,
+    };
 }
 
 /// Writeback strategy chosen by [`ComputeClass::release_qmd_v3_semaphore_cached`].
@@ -7505,18 +8079,69 @@ fn release_qmd_v3_semaphore_write<R: Renderer>(
     guest_writes: &GuestWriteJournal,
     rel: super::compute_qmd::QmdV3Release,
     write_mode: QmdV3ReleaseWriteMode,
+    mut last_rel_dirty_spans: Option<&mut [CachedRelDirtySpan; 4]>,
 ) {
     let written_len = qmd_v3_release_len(rel);
-    let write_sem = |data: &[u8]| match &write_mode {
+    let mut write_sem = |data: &[u8]| match &write_mode {
         QmdV3ReleaseWriteMode::UntrackedPa(pa) => {
             memory_manager.physical().write_report_pa(*pa, data);
         }
         QmdV3ReleaseWriteMode::SingleBufPa(pa, buf) => {
-            let pa_end = pa.saturating_add(data.len() as u64);
+            let len = data.len() as u64;
+            let pa_end = pa.saturating_add(len);
             if buf.address() <= *pa && buf.end_address() >= pa_end {
                 memory_manager.physical().write_report_pa(*pa, data);
-                if !buf.precise_action(*pa, data.len() as u64, true) {
-                    memory_manager.write_tracked_resource(rel.address, data);
+                // Fast exit when the buffer has no GPU-modified range overlapping
+                // `[pa, pa_end)` (single Acquire check on `has_modified_ranges`),
+                // is not BDA-exposed, and `[pa, pa_end)` is already proven covered
+                // by a live pending inline dirty span at unchanged `(fdg, unmapped_seq)`:
+                // skips `ranges.clear` and redundant global FDG bumps.
+                let already_covered = len > 0
+                    && !buf.is_bda_exposed()
+                    && !buf.is_modified(*pa, len)
+                    && last_rel_dirty_spans.as_deref().is_some_and(|spans| {
+                        let uid = buf.uid();
+                        let cur_fdg = buf.force_dirty_gen();
+                        let cur_unmapped = buf.unmapped_sequence();
+                        buf.synced_fdg() != cur_fdg
+                            && spans.iter().any(|s| {
+                                s.buf_uid == uid
+                                    && s.fdg == cur_fdg
+                                    && s.unmapped_seq == cur_unmapped
+                                    && s.pa_start <= *pa
+                                    && s.pa_end >= pa_end
+                            })
+                            && buf.has_inline_dirty_overlapping(*pa, 1)
+                            && (len == 1 || buf.has_inline_dirty_overlapping(pa_end - 1, 1))
+                    });
+                if !already_covered {
+                    if !buf.precise_action(*pa, len, true) {
+                        memory_manager.write_tracked_resource(rel.address, data);
+                    } else if len > 0
+                        && !buf.is_bda_exposed()
+                        && buf.has_inline_dirty_overlapping(*pa, 1)
+                        && (len == 1 || buf.has_inline_dirty_overlapping(pa_end - 1, 1))
+                    {
+                        if let Some(spans) = last_rel_dirty_spans.as_deref_mut() {
+                            let entry = CachedRelDirtySpan {
+                                buf_uid: buf.uid(),
+                                fdg: buf.force_dirty_gen(),
+                                unmapped_seq: buf.unmapped_sequence(),
+                                pa_start: *pa,
+                                pa_end,
+                            };
+                            let pos = spans
+                                .iter()
+                                .position(|s| {
+                                    s.buf_uid == entry.buf_uid
+                                        && s.pa_start == entry.pa_start
+                                        && s.pa_end == entry.pa_end
+                                })
+                                .unwrap_or(spans.len() - 1);
+                            spans[..=pos].rotate_right(1);
+                            spans[0] = entry;
+                        }
+                    }
                 }
             } else {
                 memory_manager.write_tracked_resource(rel.address, data);

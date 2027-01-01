@@ -290,6 +290,49 @@ struct AsyncGraphicsProgram {
     to_save: Option<ProgramToSave>,
 }
 
+/// Everything besides guest memory that the translation of an Ampere Task +
+/// Mesh program depends on.
+struct AmpereMeshTranslation {
+    capabilities: Capabilities,
+    pool_state: GpuChannelPoolState,
+    graphics_state: GpuChannelGraphicsState,
+    key: AmpereMeshKey,
+    sampler_pool_maximum_id: i32,
+    pipeline: Option<ProgramPipelineState>,
+    /// Copy of the uniform buffer bindings.
+    buffer_manager: Arc<BufferManager>,
+    ampere_root_table: Option<Arc<[u8; AMPERE_ROOT_TABLE_BYTES]>>,
+}
+
+/// An Ampere Task + Mesh program that is translated while the draws that need
+/// it are skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AsyncMeshKey {
+    key: AmpereMeshKey,
+    /// Hash of the state that programs are specialized for.
+    spec_hash: u64,
+}
+
+/// Work for an async Ampere Task + Mesh translation thread.
+struct AsyncMeshJob {
+    key: AsyncMeshKey,
+    input: AmpereMeshTranslation,
+    memory: GraphicsMemorySnapshot,
+}
+
+/// Outcome of an [`AsyncMeshJob`].
+struct AsyncMeshResult {
+    key: AsyncMeshKey,
+    /// `None` if the program has to be compiled synchronously after all.
+    program: Option<Arc<CachedShaderProgram>>,
+}
+
+/// Unified work item dispatched on [`AsyncGraphicsPool`].
+enum AsyncPoolJob {
+    Graphics(AsyncGraphicsJob),
+    AmpereMesh(AsyncMeshJob),
+}
+
 /// Guest memory that the translation of a graphics program can depend on.
 ///
 /// The guest goes on while the program is being translated. It may reuse the
@@ -332,13 +375,51 @@ impl GraphicsMemorySnapshot {
         memory_manager: &MemoryManager,
         texture_pool: &mut Option<Arc<Vec<u8>>>,
     ) -> Option<Self> {
+        let addrs = input.addresses.as_array();
+        Self::capture_for_code_addrs(
+            &addrs,
+            input.pool_state,
+            &input.buffer_manager,
+            memory_manager,
+            texture_pool,
+        )
+    }
+
+    /// Copies the memory that translating an Ampere Task + Mesh program is
+    /// expected to read, or returns `None` if there is no code.
+    fn capture_ampere_mesh(
+        input: &AmpereMeshTranslation,
+        memory_manager: &MemoryManager,
+        texture_pool: &mut Option<Arc<Vec<u8>>>,
+    ) -> Option<Self> {
+        let addrs = [
+            input.key.task_va,
+            input.key.mesh_va,
+            input.key.gs_sph_va,
+            input.key.frag_va,
+        ];
+        Self::capture_for_code_addrs(
+            &addrs,
+            input.pool_state,
+            &input.buffer_manager,
+            memory_manager,
+            texture_pool,
+        )
+    }
+
+    fn capture_for_code_addrs(
+        code_addrs: &[u64],
+        pool_state: GpuChannelPoolState,
+        buffer_manager: &BufferManager,
+        memory_manager: &MemoryManager,
+        texture_pool: &mut Option<Arc<Vec<u8>>>,
+    ) -> Option<Self> {
         let mut snapshot = Self::default();
 
         // Stages are often close to each other.
-        let mut windows: Vec<(u64, u64)> = input
-            .addresses
-            .as_array()
-            .into_iter()
+        let mut windows: Vec<(u64, u64)> = code_addrs
+            .iter()
+            .copied()
             .filter(|&address| address != 0)
             .map(|address| {
                 let start = address & !PAGE_MASK;
@@ -367,8 +448,8 @@ impl GraphicsMemorySnapshot {
             snapshot.add_virtual_region(Arc::new(code));
         }
 
-        let pool_va = input.pool_state.texture_pool_gpu_va;
-        let pool_entries = u64::try_from(input.pool_state.texture_pool_maximum_id).map(|id| id + 1);
+        let pool_va = pool_state.texture_pool_gpu_va;
+        let pool_entries = u64::try_from(pool_state.texture_pool_maximum_id).map(|id| id + 1);
         if let (Ok(entries), true) = (pool_entries, pool_va != 0 && pool_va < Self::VA_END) {
             let start = pool_va & !PAGE_MASK;
             let end = ((pool_va + entries * 32 + PAGE_MASK) & !PAGE_MASK).min(Self::VA_END);
@@ -382,7 +463,7 @@ impl GraphicsMemorySnapshot {
             snapshot.add_virtual_region(data);
         }
 
-        snapshot.copy_constant_buffers(&input.buffer_manager, memory_manager);
+        snapshot.copy_constant_buffers(buffer_manager, memory_manager);
         snapshot
             .regions
             .sort_unstable_by_key(|&(address, _)| address);
@@ -570,21 +651,21 @@ impl PhysicalMemoryOps for SnapshotMemory {
 }
 
 /// Low-priority threads that translate and compile graphics programs.
-struct AsyncGraphicsPool {
+struct AsyncGraphicsPool<J: Send + 'static = AsyncGraphicsJob> {
     /// `None` once the pool is stopping.
-    jobs: Option<mpsc::SyncSender<AsyncGraphicsJob>>,
+    jobs: Option<mpsc::SyncSender<J>>,
     cancel: Arc<AtomicBool>,
     /// Number of threads that did not exit yet.
     running: Arc<(Mutex<usize>, Condvar)>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
-impl AsyncGraphicsPool {
+impl<J: Send + 'static> AsyncGraphicsPool<J> {
     /// Starts the threads, which pass every job to `run` together with the flag
     /// telling that the result is not needed anymore.
     ///
     /// Returns `None` if there is no thread to do so.
-    fn new(run: impl Fn(AsyncGraphicsJob, &AtomicBool) + Send + Sync + 'static) -> Option<Self> {
+    fn new(run: impl Fn(J, &AtomicBool) + Send + Sync + 'static) -> Option<Self> {
         struct RunningGuard(Arc<(Mutex<usize>, Condvar)>);
         impl Drop for RunningGuard {
             fn drop(&mut self) {
@@ -595,7 +676,7 @@ impl AsyncGraphicsPool {
         }
 
         let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-        let (jobs, queue) = mpsc::sync_channel::<AsyncGraphicsJob>(ASYNC_GRAPHICS_QUEUE_CAPACITY);
+        let (jobs, queue) = mpsc::sync_channel::<J>(ASYNC_GRAPHICS_QUEUE_CAPACITY);
         let queue = Arc::new(Mutex::new(queue));
         let run = Arc::new(run);
         let mut pool = Self {
@@ -639,7 +720,7 @@ impl AsyncGraphicsPool {
 
     /// Queues `job`, or returns it if the queue is full.
     #[allow(clippy::result_large_err)]
-    fn submit(&self, job: AsyncGraphicsJob) -> Result<(), AsyncGraphicsJob> {
+    fn submit(&self, job: J) -> Result<(), J> {
         let Some(jobs) = &self.jobs else {
             return Err(job);
         };
@@ -649,7 +730,7 @@ impl AsyncGraphicsPool {
     }
 }
 
-impl Drop for AsyncGraphicsPool {
+impl<J: Send + 'static> Drop for AsyncGraphicsPool<J> {
     /// Drops the jobs that were not started and waits for the others, which can
     /// only be canceled between translating and compiling.
     fn drop(&mut self) {
@@ -731,16 +812,23 @@ pub struct ShaderCache<R: Renderer> {
     bg_prewarm_done: Arc<(Mutex<bool>, Condvar)>,
     bg_prewarm_worker: Option<std::thread::JoinHandle<()>>,
     /// Async translation threads, started when they are needed for the first time.
-    async_pool: Option<AsyncGraphicsPool>,
+    async_pool: Option<AsyncGraphicsPool<AsyncPoolJob>>,
     /// Graphics programs that `async_pool` is working on.
     async_in_flight: HashSet<AsyncGraphicsKey>,
     /// Graphics programs that `async_pool` is done with. Those without a program
     /// have to be compiled synchronously.
     async_finished: HashMap<AsyncGraphicsKey, Option<Arc<CachedShaderProgram>>>,
-    /// Whether `async_ready` has anything in it.
+    /// Ampere Task + Mesh programs that `async_pool` is working on.
+    async_mesh_in_flight: HashSet<AsyncMeshKey>,
+    /// Ampere Task + Mesh programs that `async_pool` is done with. Those without
+    /// a program have to be compiled synchronously.
+    async_mesh_finished: HashMap<AsyncMeshKey, Option<Arc<CachedShaderProgram>>>,
+    /// Whether `async_ready` or `async_mesh_ready` has anything in it.
     async_ready_flag: Arc<AtomicBool>,
     /// Results that were not added to the cache yet.
     async_ready: Arc<Mutex<Vec<AsyncGraphicsResult>>>,
+    /// Ampere Task + Mesh results that were not added to the cache yet.
+    async_mesh_ready: Arc<Mutex<Vec<AsyncMeshResult>>>,
     /// Texture pool of the program that was passed to `async_pool` last.
     async_texture_pool: Option<Arc<Vec<u8>>>,
     /// Callback fired on shader cache state changes.
@@ -791,8 +879,11 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             async_pool: None,
             async_in_flight: HashSet::new(),
             async_finished: HashMap::new(),
+            async_mesh_in_flight: HashSet::new(),
+            async_mesh_finished: HashMap::new(),
             async_ready_flag: Arc::new(AtomicBool::new(false)),
             async_ready: Arc::new(Mutex::new(Vec::new())),
+            async_mesh_ready: Arc::new(Mutex::new(Vec::new())),
             async_texture_pool: None,
             state_change_callback: None,
         }
@@ -1546,30 +1637,111 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         else {
             return Err(input);
         };
-        pool.submit(AsyncGraphicsJob { key, input, memory })
-            .map_err(|job| job.input)?;
+        pool.submit(AsyncPoolJob::Graphics(AsyncGraphicsJob {
+            key,
+            input,
+            memory,
+        }))
+        .map_err(|job| match job {
+            AsyncPoolJob::Graphics(job) => job.input,
+            AsyncPoolJob::AmpereMesh(_) => unreachable!("submitted Graphics job"),
+        })?;
         self.async_in_flight.insert(key);
         Ok(())
     }
 
+    /// Passes an Ampere Task + Mesh `input` to the async translation threads, or
+    /// returns it if they cannot take it.
+    #[allow(clippy::result_large_err)]
+    fn queue_async_mesh(
+        &mut self,
+        key: AsyncMeshKey,
+        input: AmpereMeshTranslation,
+        memory_manager: &MemoryManager,
+    ) -> Result<(), AmpereMeshTranslation> {
+        if self.async_pool.is_none() {
+            self.async_pool = self.start_async_graphics_pool();
+        }
+        let Some(pool) = &self.async_pool else {
+            return Err(input);
+        };
+        let Some(memory) = GraphicsMemorySnapshot::capture_ampere_mesh(
+            &input,
+            memory_manager,
+            &mut self.async_texture_pool,
+        ) else {
+            return Err(input);
+        };
+        pool.submit(AsyncPoolJob::AmpereMesh(AsyncMeshJob {
+            key,
+            input,
+            memory,
+        }))
+        .map_err(|job| match job {
+            AsyncPoolJob::AmpereMesh(job) => job.input,
+            AsyncPoolJob::Graphics(_) => unreachable!("submitted AmpereMesh job"),
+        })?;
+        self.async_mesh_in_flight.insert(key);
+        Ok(())
+    }
+
     /// Starts the async translation threads.
-    fn start_async_graphics_pool(&self) -> Option<AsyncGraphicsPool> {
+    fn start_async_graphics_pool(&self) -> Option<AsyncGraphicsPool<AsyncPoolJob>> {
         let renderer = Arc::clone(&self.renderer);
         let ready = Arc::clone(&self.async_ready);
+        let mesh_ready = Arc::clone(&self.async_mesh_ready);
         let ready_flag = Arc::clone(&self.async_ready_flag);
         let save = self.disk_cache_host_storage.cache_enabled();
-        AsyncGraphicsPool::new(move |job, cancel| {
-            let key = job.key;
-            // Whatever happens, the key must not stay in flight. Release builds
-            // abort on panics, as they would if the GPU thread translated this.
-            let program = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Self::run_async_graphics_job(&*renderer, job, save, cancel)
-            }))
-            .unwrap_or_default();
-            let mut ready = ready.lock();
-            ready.push(AsyncGraphicsResult { key, program });
-            ready_flag.store(true, Ordering::Release);
+        AsyncGraphicsPool::new(move |job, cancel| match job {
+            AsyncPoolJob::Graphics(job) => {
+                let key = job.key;
+                // Whatever happens, the key must not stay in flight. Release builds
+                // abort on panics, as they would if the GPU thread translated this.
+                let program = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Self::run_async_graphics_job(&*renderer, job, save, cancel)
+                }))
+                .unwrap_or_default();
+                let mut ready = ready.lock();
+                ready.push(AsyncGraphicsResult { key, program });
+                ready_flag.store(true, Ordering::Release);
+            }
+            AsyncPoolJob::AmpereMesh(job) => {
+                let key = job.key;
+                let program = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Self::run_async_ampere_mesh_job(&*renderer, job, cancel)
+                }))
+                .unwrap_or_default();
+                let mut mesh_ready = mesh_ready.lock();
+                mesh_ready.push(AsyncMeshResult { key, program });
+                ready_flag.store(true, Ordering::Release);
+            }
         })
+    }
+
+    /// Translates and compiles an Ampere Task + Mesh program on an async worker
+    /// thread, returning `None` if it read memory outside the snapshot or was
+    /// canceled.
+    fn run_async_ampere_mesh_job(
+        renderer: &R,
+        job: AsyncMeshJob,
+        cancel: &AtomicBool,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        let AsyncMeshJob { input, memory, .. } = job;
+        let (memory_manager, incomplete) = memory.into_memory_manager();
+        let must_stop = || incomplete.load(Ordering::Relaxed) || cancel.load(Ordering::Acquire);
+
+        let program =
+            Self::compile_ampere_mesh_shader_inner(renderer, &input, &memory_manager, &must_stop)?;
+        if must_stop() {
+            return None;
+        }
+        if !cancel.load(Ordering::Acquire) {
+            let samples = input
+                .pipeline
+                .map_or(1, |pipeline| pipeline.samples_count.max(1) as u32);
+            program.host_program.prewarm_graphics_pipeline(samples);
+        }
+        Some(program)
     }
 
     /// Translates and compiles the program of `job`, including the parts of the
@@ -1609,21 +1781,35 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         Some(AsyncGraphicsProgram { program, to_save })
     }
 
-    /// Adds the graphics programs that were compiled on other threads since the
-    /// last call to the cache.
+    /// Adds the graphics and Ampere mesh programs that were compiled on other
+    /// threads since the last call to the cache.
     pub fn absorb_async_graphics(&mut self) {
         if !self.async_ready_flag.load(Ordering::Acquire) {
             return;
         }
-        let results = {
+        let (results, mesh_results) = {
             let mut ready = self.async_ready.lock();
+            let mut mesh_ready = self.async_mesh_ready.lock();
             self.async_ready_flag.store(false, Ordering::Release);
-            std::mem::take(&mut *ready)
+            (
+                std::mem::take(&mut *ready),
+                std::mem::take(&mut *mesh_ready),
+            )
         };
         for AsyncGraphicsResult { key, program } in results {
             self.async_in_flight.remove(&key);
             let program = program.map(|compiled| self.add_async_graphics(key.addresses, compiled));
             self.async_finished.insert(key, program);
+        }
+        for AsyncMeshResult { key, program } in mesh_results {
+            self.async_mesh_in_flight.remove(&key);
+            let program = program.inspect(|compiled| {
+                Self::insert_unique_variant(
+                    self.mesh_programs.entry(key.key).or_default(),
+                    Arc::clone(compiled),
+                );
+            });
+            self.async_mesh_finished.insert(key, program);
         }
     }
 
@@ -2191,9 +2377,86 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             .cloned()
     }
 
+    /// Gets an Ampere (`NVC797`) Task + Mesh shader program from the cache, or
+    /// returns `None` while it is being translated and compiled on another thread.
+    ///
+    /// Mirrors [`Self::try_get_graphics_shader_async`]: `spec_hash` covers all
+    /// specialization state; programs that cannot be compiled asynchronously or
+    /// exceed `MAX_ASYNC_GRAPHICS_VARIANTS` fall back to synchronous compilation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_get_ampere_mesh_shader_async(
+        &mut self,
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        key: AmpereMeshKey,
+        spec_hash: u64,
+        sampler_pool_maximum_id: i32,
+        pipeline: Option<ProgramPipelineState>,
+        buffer_manager: &BufferManager,
+        memory_manager: &Arc<MemoryManager>,
+        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+        ampere_root_table: Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>>,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        self.absorb_async_graphics();
+
+        let async_key = AsyncMeshKey { key, spec_hash };
+        if self.async_mesh_in_flight.contains(&async_key) {
+            return None;
+        }
+
+        if let Some(program) = self.find_used_ampere_mesh_shader(
+            capabilities,
+            pool_state,
+            graphics_state,
+            &key,
+            cb_use_mask_provider,
+        ) {
+            return Some(program);
+        }
+
+        let finished = self.async_mesh_finished.get(&async_key);
+        if let Some(Some(program)) = finished {
+            return Some(Arc::clone(program));
+        }
+        let failed = finished.is_some();
+
+        let input = AmpereMeshTranslation {
+            capabilities: capabilities.clone(),
+            pool_state: *pool_state,
+            graphics_state: *graphics_state,
+            key,
+            sampler_pool_maximum_id,
+            pipeline,
+            buffer_manager: Arc::new(buffer_manager.clone_uniform_binding_state()),
+            ampere_root_table,
+        };
+        let variants = self.mesh_programs.get(&key).map_or(0, Vec::len);
+        let input = if failed || variants >= MAX_ASYNC_GRAPHICS_VARIANTS {
+            input
+        } else {
+            match self.queue_async_mesh(async_key, input, memory_manager) {
+                Ok(()) => return None,
+                Err(input) => input,
+            }
+        };
+        let cached = Self::compile_ampere_mesh_shader_inner(
+            self.context.renderer(),
+            &input,
+            memory_manager,
+            &|| false,
+        )
+        .expect("synchronous Ampere mesh compilation cannot cancel");
+        Self::insert_unique_variant(
+            self.mesh_programs.entry(key).or_default(),
+            Arc::clone(&cached),
+        );
+        Some(cached)
+    }
+
     /// Gets (or compiles) a compute-emulated Ampere (`NVC797`) Task + Mesh
     /// shader pipeline paired with its passthrough VS + Fragment graphics program.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn get_ampere_mesh_shader(
         &mut self,
         capabilities: &Capabilities,
@@ -2207,13 +2470,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
         ampere_root_table: Option<Arc<[u8; crate::constants::AMPERE_ROOT_TABLE_BYTES]>>,
     ) -> Arc<CachedShaderProgram> {
-        use ryujinx_graphics_gal::PrimitiveTopology;
-        use ryujinx_graphics_shader::translation::mesh_emulation::{
-            AmpereMeshStageKind, MeshRecordLayout, compute_stage_memory_layout,
-        };
-        use ryujinx_graphics_shader::translation::resource_reservations::ResourceReservations;
-        use ryujinx_graphics_shader::translation::shader_header::ShaderHeader;
-
+        self.absorb_async_graphics();
         if let Some(program) = self.find_used_ampere_mesh_shader(
             capabilities,
             pool_state,
@@ -2223,9 +2480,50 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         ) {
             return program;
         }
-        let mesh_graphics_state = Self::mesh_graphics_state(graphics_state);
+        let input = AmpereMeshTranslation {
+            capabilities: capabilities.clone(),
+            pool_state: *pool_state,
+            graphics_state: *graphics_state,
+            key,
+            sampler_pool_maximum_id,
+            pipeline,
+            buffer_manager: Arc::new(buffer_manager.clone_uniform_binding_state()),
+            ampere_root_table,
+        };
+        let cached = Self::compile_ampere_mesh_shader_inner(
+            self.context.renderer(),
+            &input,
+            memory_manager,
+            &|| false,
+        )
+        .expect("synchronous Ampere mesh compilation cannot cancel");
+        Self::insert_unique_variant(
+            self.mesh_programs.entry(key).or_default(),
+            Arc::clone(&cached),
+        );
+        cached
+    }
 
-        let buffer_manager = Arc::new(buffer_manager.clone_uniform_binding_state());
+    /// Translates and compiles a compute-emulated Ampere (`NVC797`) Task + Mesh
+    /// shader pipeline, returning `None` if `must_stop()` becomes `true`.
+    #[allow(clippy::too_many_lines)]
+    fn compile_ampere_mesh_shader_inner(
+        renderer: &R,
+        input: &AmpereMeshTranslation,
+        memory_manager: &Arc<MemoryManager>,
+        must_stop: &dyn Fn() -> bool,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        use ryujinx_graphics_gal::PrimitiveTopology;
+        use ryujinx_graphics_shader::translation::mesh_emulation::{
+            AmpereMeshStageKind, MeshRecordLayout, compute_stage_memory_layout,
+        };
+        use ryujinx_graphics_shader::translation::resource_reservations::ResourceReservations;
+        use ryujinx_graphics_shader::translation::shader_header::ShaderHeader;
+
+        let capabilities = &input.capabilities;
+        let key = input.key;
+        let mesh_graphics_state = Self::mesh_graphics_state(&input.graphics_state);
+        let buffer_manager = Arc::clone(&input.buffer_manager);
         let api = capabilities.api;
         let base_flags = DEFAULT_FLAGS | TranslationFlags::AMPERE;
         let has_task = key.task_va != 0;
@@ -2252,18 +2550,18 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 
         let spec_state_arc = Arc::new(Mutex::new(ShaderSpecializationState::new_graphics(
             &mesh_graphics_state,
-            pipeline,
+            input.pipeline,
             None,
         )));
         let mut shared_accessor_state = GpuAccessorState::new(
-            sampler_pool_maximum_id,
-            *pool_state,
+            input.sampler_pool_maximum_id,
+            input.pool_state,
             GpuChannelComputeState::default(),
             mesh_graphics_state,
             Some(Arc::clone(&spec_state_arc)),
             None,
         );
-        shared_accessor_state.ampere_root_table = ampere_root_table;
+        shared_accessor_state.ampere_root_table = input.ampere_root_table.clone();
         // Reserve CB 1 + SB 0/1/2 + BufferTextures matching VtgAsCompute layout.
         shared_accessor_state
             .resource_counts
@@ -2286,6 +2584,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             Vec::new()
         };
         drop(probe_acc);
+        if must_stop() {
+            return None;
+        }
 
         let record = MeshRecordLayout::build(
             &vertex_comps,
@@ -2319,6 +2620,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             .with_ampere_stage_memory(task_layout.offsets);
             let mut task_ctx =
                 Self::decode_graphics_shader(Box::new(task_acc), api, base_flags, key.task_va);
+            if must_stop() {
+                return None;
+            }
             if task_ctx.uses_ampere_lds_sts() {
                 task_layout = compute_stage_memory_layout(&task_cfg, true);
                 let task_acc2 = GpuAccessor::new_graphics(
@@ -2332,9 +2636,15 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 .with_ampere_stage_memory(task_layout.offsets);
                 task_ctx =
                     Self::decode_graphics_shader(Box::new(task_acc2), api, base_flags, key.task_va);
+                if must_stop() {
+                    return None;
+                }
             }
             task_ctx.definitions_mut().stage = ShaderStage::Vertex;
             let task_prog = task_ctx.translate_ampere_mesh(&task_cfg, &task_layout, None);
+            if must_stop() {
+                return None;
+            }
             task_smem_total = task_layout.total_smem_bytes;
             payload_stride_words = task_layout.payload_words.max(32);
 
@@ -2360,11 +2670,8 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 false,
                 false,
             );
-            let task_host = Arc::new(
-                self.context
-                    .renderer()
-                    .create_program(&[task_src], task_info),
-            ) as Arc<dyn Program>;
+            let task_host =
+                Arc::new(renderer.create_program(&[task_src], task_info)) as Arc<dyn Program>;
             task_as_compute = Some(ShaderAsCompute::new(
                 task_host,
                 task_prog.info,
@@ -2402,6 +2709,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         .with_ampere_stage_memory(mesh_layout.offsets);
         let mut mesh_ctx =
             Self::decode_graphics_shader(Box::new(mesh_acc), api, base_flags, key.mesh_va);
+        if must_stop() {
+            return None;
+        }
         if mesh_ctx.uses_ampere_lds_sts() {
             mesh_layout = compute_stage_memory_layout(&mesh_cfg, true);
             let mesh_acc2 = GpuAccessor::new_graphics(
@@ -2415,9 +2725,15 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             .with_ampere_stage_memory(mesh_layout.offsets);
             mesh_ctx =
                 Self::decode_graphics_shader(Box::new(mesh_acc2), api, base_flags, key.mesh_va);
+            if must_stop() {
+                return None;
+            }
         }
         mesh_ctx.definitions_mut().stage = mesh_stage_enum;
         let mesh_prog = mesh_ctx.translate_ampere_mesh(&mesh_cfg, &mesh_layout, Some(&record));
+        if must_stop() {
+            return None;
+        }
 
         let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(mesh_stage_idx, 1);
         let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, mesh_ctx.cb1_data_size());
@@ -2441,11 +2757,8 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             false,
             false,
         );
-        let mesh_host = Arc::new(
-            self.context
-                .renderer()
-                .create_program(&[mesh_src], mesh_info),
-        ) as Arc<dyn Program>;
+        let mesh_host =
+            Arc::new(renderer.create_program(&[mesh_src], mesh_info)) as Arc<dyn Program>;
         let mesh_as_compute = ShaderAsCompute::new(
             mesh_host,
             mesh_prog.info,
@@ -2472,7 +2785,13 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             );
             let mut fs_ctx =
                 Self::decode_graphics_shader(Box::new(fs_acc), api, base_flags, key.frag_va);
+            if must_stop() {
+                return None;
+            }
             let fs_prog = fs_ctx.translate(false);
+            if must_stop() {
+                return None;
+            }
             let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(4, 1);
             let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, fs_ctx.cb1_data_size());
             let code =
@@ -2487,23 +2806,24 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         }
 
         drop(shared_accessor_state);
+        if must_stop() {
+            return None;
+        }
         let spec_state = Arc::try_unwrap(spec_state_arc)
             .expect("mesh spec state still shared")
             .into_inner();
 
         let host_program = Arc::new(
-            self.context
-                .renderer()
-                .create_program(&shader_sources, info_builder.build(pipeline, false)),
+            renderer.create_program(&shader_sources, info_builder.build(input.pipeline, false)),
         ) as Arc<dyn Program>;
 
         if std::env::var_os("RYUJINX_GTS_TRACE").is_some() {
             let cbm = [
-                cb_use_mask_provider(false, 0),
-                cb_use_mask_provider(false, 1),
-                cb_use_mask_provider(false, 2),
-                cb_use_mask_provider(false, 3),
-                cb_use_mask_provider(false, 4),
+                buffer_manager.get_graphics_uniform_buffer_use_mask(0),
+                buffer_manager.get_graphics_uniform_buffer_use_mask(1),
+                buffer_manager.get_graphics_uniform_buffer_use_mask(2),
+                buffer_manager.get_graphics_uniform_buffer_use_mask(3),
+                buffer_manager.get_graphics_uniform_buffer_use_mask(4),
             ];
             eprintln!(
                 "[ampere-mesh] task={:#x} mesh={:#x} gs_sph={:#x} fs={:#x} regs=({:#x},{:#x},{:#x}) topo={out_topology:?} max_v={max_vertices} max_p={max_primitives} thr=({task_threads},{mesh_threads}) comps=({},{}) rec_w={} smem=({},{}) cbm={cbm:#x?}",
@@ -2535,17 +2855,12 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             uses_rt_layer: record.uses_rt_layer,
         };
 
-        let cached = Arc::new(CachedShaderProgram::with_ampere_mesh(
+        Some(Arc::new(CachedShaderProgram::with_ampere_mesh(
             host_program,
             ampere_mesh,
             spec_state,
             shaders,
-        ));
-        self.mesh_programs
-            .entry(key)
-            .or_default()
-            .push(Arc::clone(&cached));
-        cached
+        )))
     }
 
     // -----------------------------------------------------------------------
@@ -3899,7 +4214,7 @@ mod tests {
     fn async_pool_runs_every_job() {
         let fx = AsyncFixture::new();
         let (done, finished) = mpsc::channel();
-        let pool = AsyncGraphicsPool::new(move |job, _| {
+        let pool = AsyncGraphicsPool::new(move |job: AsyncGraphicsJob, _| {
             let _ = done.send(job.key.spec_hash);
         })
         .unwrap();

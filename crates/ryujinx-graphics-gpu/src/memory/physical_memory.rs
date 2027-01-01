@@ -473,6 +473,94 @@ impl ReportPageCache {
 thread_local! {
     /// Per-thread cache of verified untracked report/semaphore host DRAM page pointers.
     static REPORT_PAGE_CACHE: ReportPageCache = const { ReportPageCache::new() };
+    /// Per-thread cache of verified contiguous linear-DRAM backing runs keyed by
+    /// `(pm_id, remap_gen)` so back-to-back BDA Step 1b -> Step 1c and repeat
+    /// range lookups skip per-page `translate_to_backing_pa` loops.
+    static CONTIG_RUN_CACHE: ContigRunCache = const { ContigRunCache::new() };
+}
+
+const CONTIG_RUN_CACHE_SIZE: usize = 64;
+const CONTIG_RUN_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ContigRunCacheEntry {
+    pm_id: u64,
+    remap_gen: u64,
+    cva_start: u64,
+    cva_end: u64,
+    pa_start: u64,
+}
+
+impl ContigRunCacheEntry {
+    const EMPTY: Self = Self {
+        pm_id: 0,
+        remap_gen: 0,
+        cva_start: 0,
+        cva_end: 0,
+        pa_start: 0,
+    };
+
+    #[inline]
+    const fn lookup_span(
+        self,
+        pm_id: u64,
+        remap_gen: u64,
+        cva: u64,
+        len: u64,
+    ) -> Option<(u64, u64)> {
+        if self.pm_id == pm_id
+            && self.remap_gen == remap_gen
+            && cva >= self.cva_start
+            && cva < self.cva_end
+        {
+            let off = cva - self.cva_start;
+            let rem = self.cva_end - cva;
+            let avail = if rem < len { rem } else { len };
+            Some((self.pa_start.wrapping_add(off), avail))
+        } else {
+            None
+        }
+    }
+}
+
+struct ContigRunCache {
+    mru: Cell<ContigRunCacheEntry>,
+    entries: [Cell<ContigRunCacheEntry>; CONTIG_RUN_CACHE_SIZE],
+}
+
+impl ContigRunCache {
+    const fn new() -> Self {
+        Self {
+            mru: Cell::new(ContigRunCacheEntry::EMPTY),
+            entries: [const { Cell::new(ContigRunCacheEntry::EMPTY) }; CONTIG_RUN_CACHE_SIZE],
+        }
+    }
+
+    #[inline]
+    const fn slot_index(cva: u64) -> usize {
+        let chunk = cva >> 22;
+        ((chunk ^ (chunk >> 6)) as usize) & (CONTIG_RUN_CACHE_SIZE - 1)
+    }
+
+    #[inline]
+    fn lookup(&self, pm_id: u64, remap_gen: u64, cva: u64, len: u64) -> Option<(u64, u64)> {
+        let mru = self.mru.get();
+        if let Some(hit) = mru.lookup_span(pm_id, remap_gen, cva, len) {
+            return Some(hit);
+        }
+        let entry = self.entries[Self::slot_index(cva)].get();
+        if let Some(hit) = entry.lookup_span(pm_id, remap_gen, cva, len) {
+            self.mru.set(entry);
+            return Some(hit);
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&self, entry: ContigRunCacheEntry) {
+        self.mru.set(entry);
+        self.entries[Self::slot_index(entry.cva_start)].set(entry);
+    }
 }
 
 /// Writes `data` directly to a verified live host DRAM backing address using
@@ -769,6 +857,71 @@ impl PhysicalMemory {
     #[must_use]
     pub fn backing_range_has_data(&self, backing_pa: u64, size: usize) -> bool {
         self.cpu_memory.backing_range_has_data(backing_pa, size)
+    }
+
+    /// Translates `[cva, cva + len)` to the longest contiguous linear DRAM
+    /// backing run `(dram_pa, contig_bytes)` up to `min(len, 4 MiB)` and within
+    /// the linear backing bounds, caching verified runs per thread against
+    /// `cpu_remap_generation()`.
+    #[must_use]
+    pub fn translate_contiguous_backing_run(&self, cva: u64, len: u64) -> Option<(u64, u64)> {
+        if len == 0 {
+            return None;
+        }
+        let (base, backing_size) = self.cpu_memory.backing_host_info()?;
+        if base == 0 || backing_size == 0 {
+            return None;
+        }
+        let remap_gen = self.cpu_memory.cpu_remap_generation();
+        if remap_gen != 0 {
+            if let Some(hit) =
+                CONTIG_RUN_CACHE.with(|cache| cache.lookup(self.id, remap_gen, cva, len))
+            {
+                return Some(hit);
+            }
+        }
+        let first_pa = self.cpu_memory.translate_to_backing_pa(cva)?;
+        let first_pa_usize = usize::try_from(first_pa).ok()?;
+        if first_pa_usize >= backing_size {
+            return None;
+        }
+        let max_by_backing = (backing_size - first_pa_usize) as u64;
+        let max_len = len.min(CONTIG_RUN_MAX_BYTES).min(max_by_backing);
+        if max_len == 0 {
+            return None;
+        }
+        let page_size = PAGE_MASK + 1;
+        let first_page_rem = (page_size - (cva & PAGE_MASK)).min(max_len);
+        let mut contig = first_page_rem;
+        while contig < max_len {
+            let Some(next_cva) = cva.checked_add(contig) else {
+                break;
+            };
+            let Some(expected_pa) = first_pa.checked_add(contig) else {
+                break;
+            };
+            if self.cpu_memory.translate_to_backing_pa(next_cva) != Some(expected_pa) {
+                break;
+            }
+            contig = contig.saturating_add(page_size).min(max_len);
+        }
+        if remap_gen != 0
+            && contig >= page_size
+            && self.cpu_memory.cpu_remap_generation() == remap_gen
+        {
+            if let Some(cva_end) = cva.checked_add(contig) {
+                CONTIG_RUN_CACHE.with(|cache| {
+                    cache.insert(ContigRunCacheEntry {
+                        pm_id: self.id,
+                        remap_gen,
+                        cva_start: cva,
+                        cva_end,
+                        pa_start: first_pa,
+                    });
+                });
+            }
+        }
+        Some((first_pa, contig))
     }
 
     /// Returns `true` when `[backing_pa, backing_pa + size)` in the linear
@@ -1384,6 +1537,10 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
 
     fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
         self.cpu_memory.translate_to_backing_pa(pa)
+    }
+
+    fn translate_contiguous_backing_run(&self, cva: u64, len: u64) -> Option<(u64, u64)> {
+        self.translate_contiguous_backing_run(cva, len)
     }
 
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
@@ -2136,6 +2293,41 @@ pub(crate) mod tests {
         assert_eq!(
             pm.get_span(0x1FFC, 8, false),
             [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18]
+        );
+    }
+
+    #[test]
+    fn translate_contiguous_backing_run_splits_discontinuities_and_respects_bounds() {
+        use super::super::memory_manager::PhysicalMemoryOps;
+
+        // Pages 0..2 are contiguous at backing pages 2..4, page 2 jumps to backing 0,
+        // page 3 is unmapped, page 4 is backing 1, page 5 is out-of-bounds backing 4.
+        let words = (0..4 * 0x200).map(AtomicU64::new).collect();
+        let pages = vec![Some(2), Some(3), Some(0), None, Some(1), Some(4)];
+        let pm = PhysicalMemory::new(Box::new(MockCpuMemory {
+            backing: Some((words, pages)),
+            ..MockCpuMemory::new(0x6000)
+        }));
+
+        assert_eq!(
+            PhysicalMemoryOps::translate_contiguous_backing_run(&pm, 0x0, 0x5000),
+            Some((0x2000, 0x2000))
+        );
+        assert_eq!(
+            PhysicalMemoryOps::translate_contiguous_backing_run(&pm, 0x2000, 0x3000),
+            Some((0x0, 0x1000))
+        );
+        assert_eq!(
+            PhysicalMemoryOps::translate_contiguous_backing_run(&pm, 0x3000, 0x2000),
+            None
+        );
+        assert_eq!(
+            PhysicalMemoryOps::translate_contiguous_backing_run(&pm, 0x4000, 0x2000),
+            Some((0x1000, 0x1000))
+        );
+        assert_eq!(
+            PhysicalMemoryOps::translate_contiguous_backing_run(&pm, 0x5000, 0x1000),
+            None
         );
     }
 }
