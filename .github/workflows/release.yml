@@ -28,7 +28,25 @@ jobs:
             echo "::error::Release ref ${GITHUB_REF} (${GITHUB_SHA}) is not an ancestor of protected origin/main"
             exit 1
           fi
-          echo "Verified ${GITHUB_REF} (${GITHUB_SHA}) is an ancestor of origin/main"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            MAIN_SHA="$(git rev-parse refs/remotes/origin/main)"
+            if [ "${GITHUB_SHA}" != "${MAIN_SHA}" ]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) must point to current protected origin/main (${MAIN_SHA}) to prevent historical rollback signing"
+              exit 1
+            fi
+            CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            case "${GITHUB_REF_NAME}" in
+              "v${CARGO_VERSION}"|"v${CARGO_VERSION}"-*)
+                echo "Verified tag ${GITHUB_REF_NAME} matches Cargo.toml workspace version ${CARGO_VERSION} at origin/main (${MAIN_SHA})"
+                ;;
+              *)
+                echo "::error::Release tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version v${CARGO_VERSION}"
+                exit 1
+                ;;
+            esac
+          else
+            echo "Verified ${GITHUB_REF} (${GITHUB_SHA}) is an ancestor of origin/main"
+          fi
 
   build-linux:
     name: Build Linux x86_64 Release & SBOM
