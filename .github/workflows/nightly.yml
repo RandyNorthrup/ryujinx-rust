@@ -150,6 +150,9 @@ jobs:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/build"
           CARGO_PROFILE_RELEASE_LTO: "thin"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          SWITCHEMU_BUILD_CHANNEL: "nightly"
+          SWITCHEMU_NIGHTLY_TAG: ${{ needs.sync-nightly-branch.outputs.tag }}
+          SWITCHEMU_GIT_SHA: ${{ needs.sync-nightly-branch.outputs.short_sha }}
         run: |
           cargo build --release --locked -p ryujinx --bin switchemu
           cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools
@@ -288,6 +291,9 @@ jobs:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/build"
           CARGO_PROFILE_RELEASE_LTO: "thin"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          SWITCHEMU_BUILD_CHANNEL: "nightly"
+          SWITCHEMU_NIGHTLY_TAG: ${{ needs.sync-nightly-branch.outputs.tag }}
+          SWITCHEMU_GIT_SHA: ${{ needs.sync-nightly-branch.outputs.short_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --release --locked -p ryujinx --bin switchemu
@@ -593,6 +599,9 @@ jobs:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/build"
           CARGO_PROFILE_RELEASE_LTO: "thin"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          SWITCHEMU_BUILD_CHANNEL: "nightly"
+          SWITCHEMU_NIGHTLY_TAG: ${{ needs.sync-nightly-branch.outputs.tag }}
+          SWITCHEMU_GIT_SHA: ${{ needs.sync-nightly-branch.outputs.short_sha }}
         run: |
           cargo build --release --locked -p ryujinx --bin switchemu
           cargo build --release --locked -p ryujinx-shader-tools --bin switchemu-shader-tools

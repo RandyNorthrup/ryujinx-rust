@@ -16,6 +16,8 @@ use ryujinx_common::configuration::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use crate::updater::UpdateChannel;
+
 /// Minimum supported internal resolution scale (`0.5x` handheld/low-power).
 pub const MIN_RES_SCALE: f32 = 0.5;
 /// Maximum supported internal resolution scale (`8.0x` 8K+ supersampling).
@@ -248,6 +250,9 @@ pub struct EmulatorConfig {
     /// Automatically check GitHub (with Forgejo fallback) for newer `SwitchEmu` releases on startup.
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
+    /// Update release channel (`"stable"` default, `"nightly"` opt-in pre-releases).
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
     /// Dark vs Light desktop theme (`true` = Dark, `false` = Light).
     pub dark_theme: bool,
     /// Library view layout (`true` = Grid cards, `false` = Detailed list).
@@ -365,6 +370,7 @@ impl Default for EmulatorConfig {
             dsu_slot: 0,
             enable_discord_rpc: false,
             check_updates_on_startup: true,
+            update_channel: UpdateChannel::Stable,
             dark_theme: true,
             library_grid_view: false,
             active_profile: "Player 1".to_owned(),
@@ -887,6 +893,20 @@ impl EmulatorConfig {
             .and_then(serde_json::Value::as_str)
         {
             s.clone_into(&mut cfg.system_time_zone);
+        }
+        if let Some(b) = val
+            .get("check_updates_on_startup")
+            .and_then(serde_json::Value::as_bool)
+        {
+            cfg.check_updates_on_startup = b;
+        }
+        if let Some(s) = val
+            .get("update_channel")
+            .and_then(serde_json::Value::as_str)
+        {
+            if let Ok(channel) = s.parse::<UpdateChannel>() {
+                cfg.update_channel = channel;
+            }
         }
         cfg
     }
@@ -1550,6 +1570,64 @@ mod tests {
                 .is_file()
         );
         assert!(dir.join("mods/exefs_patches/s2_fps/1.0.0.pchtxt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_channel_config_default_round_trip_and_migration() {
+        use super::UpdateChannel;
+
+        let dir =
+            std::env::temp_dir().join(format!("switchemu_update_chan_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            EmulatorConfig::default().update_channel,
+            UpdateChannel::Stable
+        );
+
+        // Legacy Config.json without `update_channel` defaults cleanly to Stable.
+        std::fs::write(dir.join("Config.json"), r#"{"version": 58}"#).unwrap();
+        let legacy =
+            EmulatorConfig::load_or_create(&dir, LaunchMode::Custom).expect("load legacy config");
+        assert_eq!(legacy.update_channel, UpdateChannel::Stable);
+
+        // Saving Nightly persists `"update_channel": "nightly"` and round-trips cleanly.
+        let nightly_cfg = EmulatorConfig {
+            update_channel: UpdateChannel::Nightly,
+            ..EmulatorConfig::default()
+        };
+        nightly_cfg.save(&dir).expect("save nightly config");
+        let raw_saved = std::fs::read_to_string(dir.join("Config.json")).expect("read saved");
+        assert!(
+            raw_saved.contains("\"update_channel\": \"nightly\""),
+            "unexpected serialized JSON: {raw_saved}"
+        );
+        let reloaded =
+            EmulatorConfig::load_or_create(&dir, LaunchMode::Custom).expect("reload nightly");
+        assert_eq!(reloaded.update_channel, UpdateChannel::Nightly);
+
+        // Migration preserves valid `"nightly"` and falls back to Stable on unknown/missing values.
+        let migrated_nightly = EmulatorConfig::migrate_from_value(&serde_json::json!({
+            "version": 58,
+            "check_updates_on_startup": false,
+            "update_channel": "nightly"
+        }));
+        assert!(!migrated_nightly.check_updates_on_startup);
+        assert_eq!(migrated_nightly.update_channel, UpdateChannel::Nightly);
+
+        let migrated_unknown = EmulatorConfig::migrate_from_value(&serde_json::json!({
+            "version": 58,
+            "update_channel": "canary"
+        }));
+        assert_eq!(migrated_unknown.update_channel, UpdateChannel::Stable);
+
+        let migrated_missing = EmulatorConfig::migrate_from_value(&serde_json::json!({
+            "version": 58
+        }));
+        assert_eq!(migrated_missing.update_channel, UpdateChannel::Stable);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
