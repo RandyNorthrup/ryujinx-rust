@@ -36,7 +36,7 @@ use crate::renderer::parameter::{
 };
 use crate::renderer::server::behaviour::BehaviourInfo;
 use crate::renderer::server::splitter::{DestinationLayout, SplitterContext};
-use crate::renderer::server::voice::WAVE_BUFFER_COUNT;
+use crate::renderer::server::voice::{VoiceChannelResource, WAVE_BUFFER_COUNT};
 use crate::renderer::server::{
     EffectServerState, MemoryPoolState, MixServerState, VoiceServerState,
 };
@@ -158,7 +158,7 @@ struct MixRegion {
 /// the channel resources, the splitter graph, and the mix layout (for resolving
 /// a splitter destination's target mix region).
 struct RenderRouting<'a> {
-    channel_resources: &'a [VoiceChannelResourceInParameter],
+    channel_resources: &'a [VoiceChannelResource],
     splitter_context: &'a mut SplitterContext,
     mixes: &'a [MixServerState],
     buffer_offsets: &'a [usize],
@@ -1379,7 +1379,7 @@ pub struct AudioRenderSystem {
     sink_count: usize,
     memory_pool_count: usize,
     memory_pools: Vec<MemoryPoolState>,
-    voice_channel_resources: Vec<VoiceChannelResourceInParameter>,
+    voice_channel_resources: Vec<VoiceChannelResource>,
     voices: Vec<VoiceServerState>,
     mixes: Vec<MixServerState>,
     effects: Vec<EffectServerState>,
@@ -1424,7 +1424,7 @@ impl AudioRenderSystem {
             sink_count,
             memory_pool_count,
             memory_pools: vec![MemoryPoolState::new(); memory_pool_count],
-            voice_channel_resources: vec![VoiceChannelResourceInParameter::default(); voice_count],
+            voice_channel_resources: vec![VoiceChannelResource::default(); voice_count],
             voices: vec![VoiceServerState::default(); voice_count],
             mixes: vec![MixServerState::default(); mix_count],
             effects: vec![EffectServerState::default(); effect_count],
@@ -1719,8 +1719,9 @@ impl AudioRenderSystem {
                 *in_off += VoiceChannelResourceInParameter::SIZE;
                 continue;
             }
-            *resource = VoiceChannelResourceInParameter::from_bytes(slice)
+            let param = VoiceChannelResourceInParameter::from_bytes(slice)
                 .ok_or(UpdateError::InvalidUpdateInfo)?;
+            resource.update(&param);
             *in_off += VoiceChannelResourceInParameter::SIZE;
         }
         Ok(())
@@ -1774,7 +1775,19 @@ impl AudioRenderSystem {
                 VoiceInParameter::from_bytes(slice)
             }
             .ok_or(UpdateError::InvalidUpdateInfo)?;
-            voice.update(&param);
+            if voice.update(&param) {
+                let active_channels = usize::try_from(voice.channel_count)
+                    .unwrap_or(0)
+                    .min(voice.channel_resource_ids.len());
+                for &id in &voice.channel_resource_ids[..active_channels] {
+                    if let Some(resource) = usize::try_from(id)
+                        .ok()
+                        .and_then(|id| self.voice_channel_resources.get_mut(id))
+                    {
+                        resource.volume_initialized = false;
+                    }
+                }
+            }
             writer.put(&voice.out_status().to_bytes())?;
             *in_off += elem_size;
         }
@@ -2083,19 +2096,15 @@ impl AudioRenderSystem {
                     mix_buffers,
                 );
             } else {
-                // Drain any pending stop/pause depop decay into the voice's target mix.
+                // Drain any pending stop/pause depop decay along the voice's route.
                 let ch_count = usize::try_from(voice.channel_count)
                     .unwrap_or(1)
                     .clamp(1, voice.pending_depop.len());
-                for (ch, slot) in voice.pending_depop.iter_mut().enumerate().take(ch_count) {
-                    let amp = *slot;
+                for ch in 0..ch_count {
+                    let amp = voice.pending_depop[ch];
                     if amp.abs() > DEPOP_THRESHOLD {
-                        *slot = 0.0;
-                        if ch < region.count {
-                            if let Some(buf) = mix_buffers.get_mut(region.offset + ch) {
-                                apply_depop_decay(buf, amp);
-                            }
-                        }
+                        voice.pending_depop[ch] = 0.0;
+                        route_depop(voice, ch, ch_count, amp, region, &routing, mix_buffers);
                     }
                 }
             }
@@ -2137,6 +2146,9 @@ impl AudioRenderSystem {
             }
         }
         self.splitter_context.commit_prev_volumes();
+        for resource in &mut self.voice_channel_resources {
+            resource.commit_prev_volumes();
+        }
         self.elapsed_frame_count = self.elapsed_frame_count.wrapping_add(1);
     }
 
@@ -2971,12 +2983,7 @@ fn render_voice(
             let amp = voice.last_output_sample[ch] + voice.pending_depop[ch];
             voice.last_output_sample[ch] = 0.0;
             voice.pending_depop[ch] = 0.0;
-            if amp.abs() > DEPOP_THRESHOLD && ch < region.count {
-                let dest = region.offset + ch;
-                if let Some(buf) = mix_buffers.get_mut(dest) {
-                    apply_depop_decay(buf, amp);
-                }
-            }
+            route_depop(voice, ch, ch_count, amp, region, routing, mix_buffers);
         }
         return;
     }
@@ -3132,7 +3139,7 @@ fn render_voice(
 fn route_channel(
     channel: usize,
     output: &[f32],
-    resource: Option<&VoiceChannelResourceInParameter>,
+    resource: Option<&VoiceChannelResource>,
     region: MixRegion,
     mix_buffers: &mut [Vec<f32>],
 ) {
@@ -3140,7 +3147,7 @@ fn route_channel(
         Some(resource) if resource.is_used => {
             for (j, &volume) in resource.mix.iter().take(region.count).enumerate() {
                 if let Some(buffer) = mix_buffers.get_mut(region.offset + j) {
-                    mix_add_ramped(buffer, output, volume, volume);
+                    mix_add_ramped(buffer, output, resource.prev_volume_at(j), volume);
                 }
             }
         }
@@ -3156,9 +3163,85 @@ fn route_channel(
     }
 }
 
+/// Decays `amplitude`, the last sample one of `voice`'s channels played, into
+/// every mix buffer that heard it, at the volume it was heard with.
+///
+/// Follows the routes of [`fan_out_to_splitter`] and [`route_channel`] with the
+/// previous frame's volumes: the ones in this update may already belong to
+/// whatever plays next.
+fn route_depop(
+    voice: &VoiceServerState,
+    channel: usize,
+    channel_count: usize,
+    amplitude: f32,
+    region: MixRegion,
+    routing: &RenderRouting<'_>,
+    mix_buffers: &mut [Vec<f32>],
+) {
+    let mut decay = |index: usize, volume: f32| {
+        if let Some(buffer) = mix_buffers.get_mut(index) {
+            apply_depop_decay(buffer, amplitude * volume);
+        }
+    };
+    let splitter = (voice.splitter_id != u32::MAX)
+        .then(|| {
+            routing
+                .splitter_context
+                .splitter(usize_from(voice.splitter_id))
+        })
+        .flatten();
+    if let Some(splitter) = splitter {
+        for &id in splitter
+            .destination_ids
+            .iter()
+            .skip(channel)
+            .step_by(channel_count)
+        {
+            let Some(destination) = routing.splitter_context.destination(id) else {
+                continue;
+            };
+            let Ok(mix_id) = usize::try_from(destination.destination_mix_id) else {
+                continue;
+            };
+            // A destination that has not rendered yet never played the sample.
+            if !destination.is_used || !destination.volume_initialized {
+                continue;
+            }
+            let (Some(mix), Some(&offset)) = (
+                routing.mixes.get(mix_id),
+                routing.buffer_offsets.get(mix_id),
+            ) else {
+                continue;
+            };
+            let volumes = destination.prev_mix_volume.iter().enumerate();
+            for (j, &volume) in volumes.take(usize_from(mix.buffer_count)) {
+                decay(offset + j, volume);
+            }
+        }
+        return;
+    }
+    let resource = usize::try_from(voice.channel_resource_ids[channel])
+        .ok()
+        .and_then(|id| routing.channel_resources.get(id));
+    match resource {
+        // Games release a voice's resources in the update that stops it, so
+        // having rendered last frame matters here, not being in use now.
+        Some(resource) if resource.is_used || resource.volume_initialized => {
+            for j in 0..region.count.min(resource.mix.len()) {
+                decay(region.offset + j, resource.prev_volume_at(j));
+            }
+        }
+        _ => {
+            if channel < region.count {
+                decay(region.offset + channel, 1.0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AudioRenderSystem, RenderOrder, RenderScratch, SinkServerState};
+    use super::{AudioRenderSystem, OutputWriter, RenderOrder, RenderScratch, SinkServerState};
     use crate::integration::AudioMemoryManager;
     use crate::renderer::dsp::BiquadState;
     use crate::renderer::parameter::{
@@ -3171,6 +3254,7 @@ mod tests {
     use crate::renderer::server::behaviour::BehaviourInfo;
     use crate::renderer::server::mix::MIX_BUFFER_COUNT_MAX;
     use crate::renderer::server::splitter::{DestinationLayout, SplitterContext};
+    use crate::renderer::server::voice::VoiceChannelResource;
     use crate::renderer::server::{EffectServerState, MixServerState, VoiceServerState};
 
     /// A flat guest-memory region starting at `base`.
@@ -3684,8 +3768,6 @@ mod tests {
 
     #[test]
     fn render_routes_a_mono_voice_through_its_mix_matrix() {
-        use crate::renderer::parameter::VoiceChannelResourceInParameter;
-
         let mut system = render_system();
         let mut data = vec![0u8; 0x2000];
         data[0x1000..0x1002].copy_from_slice(&100i16.to_le_bytes());
@@ -3695,10 +3777,10 @@ mod tests {
         let mut mix = [0.0f32; 24];
         mix[0] = 0.5;
         mix[1] = 0.5;
-        system.voice_channel_resources[0] = VoiceChannelResourceInParameter {
-            id: 0,
+        system.voice_channel_resources[0] = VoiceChannelResource {
             mix,
             is_used: true,
+            ..VoiceChannelResource::default()
         };
 
         let mut wave_buffers = [WaveBufferInternal::default(); 4];
@@ -3729,6 +3811,334 @@ mod tests {
         // The mono sample 100 is split: round(100 * 0.5) = 50 into each of mix 0/1.
         approx(mix_out[0][0], 50.0);
         approx(mix_out[1][0], 50.0);
+    }
+
+    /// The level of [`tone_memory`]'s constant PCM16 tone.
+    const TONE: f32 = 8000.0;
+
+    /// Eight frames (240 samples each) of a constant mono PCM16 tone at `0x1000`.
+    fn tone_memory() -> MockMemory {
+        let data = std::iter::repeat_n(8000i16.to_le_bytes(), 8 * 240);
+        MockMemory {
+            base: 0x1000,
+            data: data.flatten().collect(),
+        }
+    }
+
+    /// A new voice playing `frames` frames of [`tone_memory`] through channel
+    /// resource 0.
+    fn tone_voice(frames: u32) -> VoiceInParameter {
+        let mut param = VoiceInParameter {
+            in_use: true,
+            is_new: true,
+            play_state: PlayState::Start,
+            sample_format: SampleFormat::PcmInt16,
+            sample_rate: 48_000,
+            channel_count: 1,
+            pitch: 1.0,
+            volume: 1.0,
+            mix_id: 0,
+            splitter_id: u32::MAX,
+            wave_buffers_count: 1,
+            channel_resource_ids: [0, -1, -1, -1, -1, -1],
+            ..VoiceInParameter::default()
+        };
+        param.wave_buffers[0] = WaveBufferInternal {
+            address: 0x1000,
+            size: u64::from(frames) * 480,
+            end_sample_offset: frames * 240,
+            ..WaveBufferInternal::default()
+        };
+        param
+    }
+
+    /// A channel-resource parameter sending to mix buffers 0 and 1.
+    fn volumes(left: f32, right: f32) -> VoiceChannelResourceInParameter {
+        let mut mix = [0.0; MIX_BUFFER_COUNT_MAX];
+        (mix[0], mix[1]) = (left, right);
+        VoiceChannelResourceInParameter {
+            id: 0,
+            mix,
+            is_used: true,
+        }
+    }
+
+    /// Runs the resource and voice sections of a `RequestUpdate`.
+    fn update_tone(
+        system: &mut AudioRenderSystem,
+        resource: VoiceChannelResourceInParameter,
+        voice: &VoiceInParameter,
+    ) {
+        let mut header = UpdateDataHeader::new(BehaviourInfo::revision_magic(15));
+        header.voice_resources_size = u32::try_from(VoiceChannelResourceInParameter::SIZE).unwrap();
+        header.voices_size = u32::try_from(VoiceInParameter::SIZE_V2).unwrap();
+        system
+            .behaviour
+            .set_user_revision(BehaviourInfo::revision_magic(15));
+        system
+            .update_voice_resources(&resource.to_bytes(), &header, &mut 0)
+            .unwrap();
+        let mut output = [0; VoiceOutStatus::SIZE];
+        system
+            .update_voices(
+                &voice.to_bytes_v2(),
+                &header,
+                &mut 0,
+                &mut OutputWriter {
+                    output: &mut output,
+                    offset: 0,
+                },
+                &mut UpdateDataHeader::new(0),
+            )
+            .unwrap();
+    }
+
+    /// The largest jump between neighbouring samples.
+    fn max_delta(samples: &[f32]) -> f32 {
+        samples
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn channel_volume_changes_ramp_across_the_frame() {
+        let memory = tone_memory();
+        let mut system = render_system();
+        let mut voice = tone_voice(8);
+        update_tone(&mut system, volumes(1.0, 0.0), &voice);
+        voice.is_new = false;
+        voice.wave_buffers[0].sent_to_server = true;
+
+        let mut left = system.render(&memory)[0].clone();
+        // No fade-in: a new voice starts at its first volumes.
+        assert!(left.iter().all(|&s| s == TONE));
+
+        // Pan hard right within one 5 ms frame, then hold.
+        update_tone(&mut system, volumes(0.0, 1.0), &voice);
+        let panned = system.render(&memory).to_vec();
+        left.extend_from_slice(&panned[0]);
+        let mut right = vec![0.0; 240];
+        right.extend_from_slice(&panned[1]);
+        let held = system.render(&memory);
+        left.extend_from_slice(&held[0]);
+        right.extend_from_slice(&held[1]);
+
+        // 8000 over 240 samples is 33.3 per sample, plus rounding.
+        let limit = TONE / 240.0 + 1.0;
+        assert!(max_delta(&left) <= limit, "left {}", max_delta(&left));
+        assert!(max_delta(&right) <= limit, "right {}", max_delta(&right));
+        // The ramp is over once its frame is.
+        assert!(left[480..].iter().all(|&s| s == 0.0));
+        assert!(right[480..].iter().all(|&s| s == TONE));
+    }
+
+    #[test]
+    fn volumes_of_several_updates_ramp_from_the_last_rendered_frame() {
+        let memory = tone_memory();
+        let mut system = render_system();
+        let mut voice = tone_voice(8);
+        update_tone(&mut system, volumes(1.0, 0.0), &voice);
+        voice.is_new = false;
+        voice.wave_buffers[0].sent_to_server = true;
+        system.render(&memory);
+
+        update_tone(&mut system, volumes(0.25, 0.0), &voice);
+        update_tone(&mut system, volumes(0.5, 0.0), &voice);
+        let ramp = system.render(&memory)[0].clone();
+        assert_eq!(ramp[0], TONE);
+        assert!(ramp.iter().all(|&s| s >= TONE * 0.5));
+        assert!(max_delta(&ramp) <= TONE * 0.5 / 240.0 + 1.0);
+    }
+
+    #[test]
+    fn starting_new_voice_does_not_reset_unrelated_zero_channel_resource() {
+        let memory = tone_memory();
+        let mut cfg = config();
+        cfg.voice_count = 2;
+        let mut system = AudioRenderSystem::new(&cfg);
+        system.mixes[0] = MixServerState {
+            is_used: true,
+            volume: 1.0,
+            sample_rate: 48000,
+            buffer_count: 2,
+            ..MixServerState::default()
+        };
+        system
+            .behaviour
+            .set_user_revision(BehaviourInfo::revision_magic(15));
+
+        let mut header = UpdateDataHeader::new(BehaviourInfo::revision_magic(15));
+        header.voice_resources_size =
+            u32::try_from(2 * VoiceChannelResourceInParameter::SIZE).unwrap();
+        header.voices_size = u32::try_from(2 * VoiceInParameter::SIZE_V2).unwrap();
+
+        let update_pair = |system: &mut AudioRenderSystem,
+                           res0: VoiceChannelResourceInParameter,
+                           mut res1: VoiceChannelResourceInParameter,
+                           v0: &VoiceInParameter,
+                           v1: &VoiceInParameter| {
+            res1.id = 1;
+            let mut res_bytes = Vec::new();
+            res_bytes.extend_from_slice(&res0.to_bytes());
+            res_bytes.extend_from_slice(&res1.to_bytes());
+            system
+                .update_voice_resources(&res_bytes, &header, &mut 0)
+                .unwrap();
+
+            let mut voice_bytes = Vec::new();
+            voice_bytes.extend_from_slice(&v0.to_bytes_v2());
+            voice_bytes.extend_from_slice(&v1.to_bytes_v2());
+            let mut output = [0; 2 * VoiceOutStatus::SIZE];
+            system
+                .update_voices(
+                    &voice_bytes,
+                    &header,
+                    &mut 0,
+                    &mut OutputWriter {
+                        output: &mut output,
+                        offset: 0,
+                    },
+                    &mut UpdateDataHeader::new(0),
+                )
+                .unwrap();
+        };
+
+        // Start mono voice 0 on channel resource 0 at left=1.0, right=0.0.
+        let mut v0 = tone_voice(8);
+        v0.channel_count = 1;
+        v0.channel_resource_ids = [0, 0, 0, 0, 0, 0];
+        let mut v1 = VoiceInParameter::default();
+        update_pair(&mut system, volumes(1.0, 0.0), volumes(0.0, 0.0), &v0, &v1);
+        system.render(&memory);
+
+        // Next frame: voice 0 pans hard right while a brand-new mono voice 1
+        // starts on resource 1 with zero-initialized unused slots `[1, 0, 0, 0, 0, 0]`.
+        // Resource 0 belongs to voice 0 and must keep its volume ramp history.
+        v0.is_new = false;
+        v0.wave_buffers[0].sent_to_server = true;
+        v1 = tone_voice(8);
+        v1.channel_count = 1;
+        v1.channel_resource_ids = [1, 0, 0, 0, 0, 0];
+        v1.volume = 0.0;
+        update_pair(&mut system, volumes(0.0, 1.0), volumes(0.0, 0.0), &v0, &v1);
+
+        let panned = system.render(&memory);
+        let limit = TONE / 240.0 + 1.0;
+        assert!(
+            panned[0][0] > TONE * 0.9,
+            "voice 0 must ramp from previous volume, got {}",
+            panned[0][0]
+        );
+        assert!(max_delta(&panned[0]) <= limit);
+        assert!(max_delta(&panned[1]) <= limit);
+    }
+
+    #[test]
+    fn a_reused_voice_slot_starts_at_its_own_volumes() {
+        let memory = tone_memory();
+        // A new voice, and a stopped one that restarts without `is_new`.
+        for is_new in [true, false] {
+            let mut system = render_system();
+            let mut voice = tone_voice(1);
+            update_tone(&mut system, volumes(0.0, 1.0), &voice);
+            system.render(&memory);
+            voice.is_new = false;
+            voice.play_state = PlayState::Stop;
+            update_tone(&mut system, volumes(0.0, 1.0), &voice);
+            system.render(&memory);
+
+            voice.is_new = is_new;
+            voice.play_state = PlayState::Start;
+            update_tone(&mut system, volumes(1.0, 0.0), &voice);
+            let mix = system.render(&memory);
+            assert!(mix[0].iter().all(|&s| s == TONE), "is_new {is_new}");
+            assert!(mix[1].iter().all(|&s| s == 0.0), "is_new {is_new}");
+        }
+    }
+
+    #[test]
+    fn a_resource_coming_back_into_use_starts_at_its_new_volumes() {
+        let mut resource = VoiceChannelResource::default();
+        resource.update(&volumes(1.0, 0.0));
+        resource.commit_prev_volumes();
+        resource.update(&VoiceChannelResourceInParameter {
+            is_used: false,
+            ..volumes(0.0, 0.0)
+        });
+        // The frame that stops the voice still knows how loud it was.
+        assert_eq!(resource.prev_volume_at(0), 1.0);
+        resource.commit_prev_volumes();
+
+        resource.update(&volumes(0.5, 0.25));
+        assert_eq!(resource.prev_volume_at(0), 0.5);
+        assert_eq!(resource.prev_volume_at(1), 0.25);
+    }
+
+    #[test]
+    fn depop_follows_the_channel_volumes() {
+        let memory = tone_memory();
+        let release = VoiceChannelResourceInParameter::default();
+        // The guest stops the voice, stops it and frees its channel resource in
+        // the same update, or lets it run dry.
+        for (stop, resource) in [
+            (true, volumes(0.0, 0.25)),
+            (true, release),
+            (false, volumes(0.0, 0.25)),
+        ] {
+            let mut system = render_system();
+            let mut voice = tone_voice(1);
+            update_tone(&mut system, volumes(0.0, 0.25), &voice);
+            let played = system.render(&memory)[1].clone();
+            assert_eq!(played[239], TONE * 0.25);
+
+            voice.is_new = false;
+            voice.wave_buffers[0].sent_to_server = true;
+            if stop {
+                voice.play_state = PlayState::Stop;
+            }
+            update_tone(&mut system, resource, &voice);
+            let tail = system.render(&memory);
+            // Silent in the buffer the voice never reached, continuous in the
+            // one it did.
+            assert!(tail[0].iter().all(|&s| s == 0.0));
+            let step = (tail[1][0] - played[239]).abs();
+            assert!(step <= TONE * 0.25 * 0.065, "step {step}");
+            assert!(tail[1][0] > 0.0);
+            assert_eq!(tail[1][239], 0.0);
+        }
+    }
+
+    #[test]
+    fn depop_follows_the_splitter_destinations() {
+        let memory = tone_memory();
+        let mut system = render_system();
+        system.splitter_context = SplitterContext::new(1, 2);
+        system
+            .splitter_context
+            .update(&splitter_section(), DestinationLayout::new(true, true));
+        system
+            .splitter_context
+            .destination_mut(0)
+            .unwrap()
+            .mix_volume[..2]
+            .copy_from_slice(&[0.0, 0.5]);
+        let mut voice = tone_voice(2);
+        voice.splitter_id = 0;
+        voice.mix_id = -1;
+        update_tone(&mut system, volumes(1.0, 1.0), &voice);
+        // The destination ramps to the volumes set above first.
+        system.render(&memory);
+        let played = system.render(&memory)[1][239];
+        assert_eq!(played, TONE * 0.5);
+
+        voice.is_new = false;
+        voice.play_state = PlayState::Stop;
+        update_tone(&mut system, volumes(1.0, 1.0), &voice);
+        let tail = system.render(&memory);
+        assert!(tail[0].iter().all(|&s| s == 0.0));
+        assert!((tail[1][0] - played).abs() <= TONE * 0.5 * 0.065);
+        assert_eq!(tail[1][239], 0.0);
     }
 
     /// Builds a splitter section (REV15 / V2b layout): splitter 0 fans out to two

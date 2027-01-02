@@ -16,7 +16,7 @@ const BUFFER_SIZE: u32 = 8;
 pub struct H264BitStreamWriter {
     data: Vec<u8>,
     /// The current partial byte (only the low [`BUFFER_SIZE`] bits are used).
-    buffer: u32,
+    buffer: u64,
     /// Number of bits filled in [`Self::buffer`] (`0..=BUFFER_SIZE`).
     buffer_pos: u32,
 }
@@ -33,11 +33,11 @@ impl H264BitStreamWriter {
 
     /// Writes a single bit.
     pub fn write_bit(&mut self, value: bool) {
-        self.write_bits(u32::from(value), 1);
+        self.write_bits(u64::from(value), 1);
     }
 
     /// Writes the low `value_size` bits of `value`, MSB-first.
-    pub fn write_bits(&mut self, value: u32, value_size: u32) {
+    fn write_bits(&mut self, value: u64, value_size: u32) {
         let mut value_pos = 0;
         let mut remaining = value_size;
 
@@ -45,7 +45,7 @@ impl H264BitStreamWriter {
             let free = self.free_buffer_bits();
             let copy_size = remaining.min(free);
 
-            let mask = (1u32 << copy_size) - 1;
+            let mask = (1u64 << copy_size) - 1;
             let src_shift = (value_size - value_pos) - copy_size;
             let dst_shift = (BUFFER_SIZE - self.buffer_pos) - copy_size;
 
@@ -59,21 +59,28 @@ impl H264BitStreamWriter {
 
     /// Writes `value` as an unsigned value in `value_size` bits (`u(n)`).
     pub fn write_u(&mut self, value: u32, value_size: u32) {
-        self.write_bits(value, value_size);
+        self.write_bits(u64::from(value), value_size);
     }
 
     /// Writes `value` as an unsigned Exp-Golomb code (`ue(v)`).
     pub fn write_ue(&mut self, value: u32) {
-        let size = u32::BITS - (value + 1).leading_zeros();
-        self.write_bits(1, size);
-        let value = value - ((1u32 << (size - 1)) - 1);
-        self.write_bits(value, size - 1);
+        self.write_exp_golomb(u64::from(value));
     }
 
     /// Writes `value` as a signed Exp-Golomb code (`se(v)`).
     pub fn write_se(&mut self, value: i32) {
-        let sign = u32::from(value > 0);
-        self.write_ue((value.unsigned_abs() << 1) - sign);
+        let sign = u64::from(value > 0);
+        self.write_exp_golomb((u64::from(value.unsigned_abs()) << 1) - sign);
+    }
+
+    /// Writes the Exp-Golomb code for `code_num`: `code_num + 1` preceded by one
+    /// zero per bit after its leading one. 64-bit, because both the `+ 1` and a
+    /// signed value's code number can exceed `u32::MAX`.
+    fn write_exp_golomb(&mut self, code_num: u64) {
+        let code = code_num + 1;
+        let size = u64::BITS - code.leading_zeros();
+        self.write_bits(0, size - 1);
+        self.write_bits(code, size);
     }
 
     /// Writes the RBSP stop bit (`1`) and byte-aligns.
@@ -112,19 +119,19 @@ mod tests {
     use super::H264BitStreamWriter;
 
     /// Reads `bits` MSB-first from `data` starting at bit `pos`, advancing `pos`.
-    fn read_bits(data: &[u8], pos: &mut usize, bits: usize) -> u32 {
-        let mut value = 0u32;
+    fn read_bits(data: &[u8], pos: &mut usize, bits: usize) -> u64 {
+        let mut value = 0u64;
         for _ in 0..bits {
             let byte = data[*pos / 8];
             let bit = (byte >> (7 - (*pos % 8))) & 1;
-            value = (value << 1) | u32::from(bit);
+            value = (value << 1) | u64::from(bit);
             *pos += 1;
         }
         value
     }
 
     /// Reads an unsigned Exp-Golomb code, advancing `pos`.
-    fn read_ue(data: &[u8], pos: &mut usize) -> u32 {
+    fn read_ue(data: &[u8], pos: &mut usize) -> u64 {
         let mut zeros = 0;
         while read_bits(data, pos, 1) == 0 {
             zeros += 1;
@@ -132,13 +139,13 @@ mod tests {
         if zeros == 0 {
             return 0;
         }
-        (1u32 << zeros) - 1 + read_bits(data, pos, zeros)
+        (1u64 << zeros) - 1 + read_bits(data, pos, zeros)
     }
 
     /// Reads a signed Exp-Golomb code, advancing `pos`.
-    fn read_se(data: &[u8], pos: &mut usize) -> i32 {
+    fn read_se(data: &[u8], pos: &mut usize) -> i64 {
         let code = read_ue(data, pos);
-        let magnitude = i32::try_from(code.div_ceil(2)).unwrap();
+        let magnitude = i64::try_from(code.div_ceil(2)).unwrap();
         if code % 2 == 0 { -magnitude } else { magnitude }
     }
 
@@ -167,8 +174,8 @@ mod tests {
 
     #[test]
     fn exp_golomb_round_trips() {
-        let unsigned = [0u32, 1, 2, 3, 16, 255, 1000];
-        let signed = [0i32, 1, -1, 3, -3, -26, 127];
+        let unsigned = [0u32, 1, 2, 3, 16, 255, 1000, u32::MAX - 1, u32::MAX];
+        let signed = [0i32, 1, -1, 3, -3, -26, 127, i32::MAX, i32::MIN];
 
         let mut w = H264BitStreamWriter::new();
         for &v in &unsigned {
@@ -182,10 +189,19 @@ mod tests {
 
         let mut pos = 0;
         for &v in &unsigned {
-            assert_eq!(read_ue(&data, &mut pos), v, "ue({v})");
+            assert_eq!(read_ue(&data, &mut pos), u64::from(v), "ue({v})");
         }
         for &v in &signed {
-            assert_eq!(read_se(&data, &mut pos), v, "se({v})");
+            assert_eq!(read_se(&data, &mut pos), i64::from(v), "se({v})");
         }
+    }
+
+    #[test]
+    fn largest_unsigned_code_is_32_zeros_then_33_bits() {
+        let mut w = H264BitStreamWriter::new();
+        w.write_ue(u32::MAX);
+        w.end();
+        // 32 zeros, a one, 32 zeros (`2^32`), then the stop bit.
+        assert_eq!(w.into_bytes(), [0, 0, 0, 0, 0x80, 0, 0, 0, 0x40]);
     }
 }

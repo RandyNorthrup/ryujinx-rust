@@ -21,7 +21,7 @@ pub enum NpdmError {
     /// The data ended before a required structure could be read.
     #[error("NPDM data is truncated")]
     Truncated,
-    /// A section magic (`META`/`ACI0`/`ACID`) was wrong.
+    /// A section magic (`META`/`ACI0`) was wrong.
     #[error("NPDM has a bad magic")]
     BadMagic,
 }
@@ -85,8 +85,8 @@ pub struct Npdm {
     pub title_name: String,
     /// Granted capabilities.
     pub aci0: Aci0,
-    /// Signed allowed capabilities.
-    pub acid: Acid,
+    /// `ACID` section, or `None` if it could not be read.
+    pub acid: Option<Acid>,
 }
 
 /// Reads a NUL-trimmed fixed-length ASCII field.
@@ -148,9 +148,13 @@ fn sub_region(
 impl Npdm {
     /// Parses an NPDM from the start of `data`.
     ///
+    /// Only `ACI0` grants capabilities, so an unreadable `ACID` leaves
+    /// [`Self::acid`] empty instead of failing the whole file.
+    ///
     /// # Errors
     ///
-    /// Returns an [`NpdmError`] if a magic is wrong or the data is truncated.
+    /// Returns an [`NpdmError`] if the `META` or `ACI0` magic is wrong or their
+    /// data is truncated.
     // `aci0`/`acid` are the format's own section names and unavoidably similar.
     #[allow(clippy::similar_names)]
     pub fn read(data: &[u8]) -> Result<Self, NpdmError> {
@@ -169,7 +173,9 @@ impl Npdm {
         let acid_off = read_u32(data, 0x78).ok_or(NpdmError::Truncated)? as usize;
 
         let aci0 = Self::read_aci0(data, aci0_off)?;
-        let acid = Self::read_acid(data, acid_off)?;
+        let acid = Self::read_acid(data, acid_off)
+            .inspect_err(|error| tracing::warn!(%error, "ignoring unreadable NPDM ACID section"))
+            .ok();
 
         Ok(Self {
             is_64bit: flags & 0x01 != 0,
@@ -372,9 +378,43 @@ mod tests {
             vec![0x0000_0007, 0x07FF_FFFF]
         );
 
-        assert_eq!(npdm.acid.program_id_min, 0x0100_0000_0000_0000);
-        assert_eq!(npdm.acid.program_id_max, 0x01ff_ffff_ffff_ffff);
-        assert_eq!(npdm.acid.service_access.len(), 2);
+        let acid = npdm.acid.unwrap();
+        assert_eq!(acid.program_id_min, 0x0100_0000_0000_0000);
+        assert_eq!(acid.program_id_max, 0x01ff_ffff_ffff_ffff);
+        assert_eq!(acid.service_access.len(), 2);
+    }
+
+    #[test]
+    fn corrupt_acid_keeps_aci0() {
+        let good = Npdm::read(&build_npdm()).unwrap();
+        let acid_off = u32::from_le_bytes(build_npdm()[0x78..0x7C].try_into().unwrap()) as usize;
+
+        let mut bad_magic = build_npdm();
+        bad_magic[acid_off + 0x200] = b'X';
+        let mut bad_offset = build_npdm();
+        put(&mut bad_offset, 0x78, &u32::MAX.to_le_bytes());
+        for raw in [bad_magic, bad_offset] {
+            let npdm = Npdm::read(&raw).unwrap();
+            assert_eq!(npdm.acid, None);
+            assert_eq!(npdm.aci0, good.aci0);
+            assert_eq!(npdm.main_thread_stack_size, good.main_thread_stack_size);
+        }
+    }
+
+    #[test]
+    fn corrupt_aci0_is_an_error() {
+        let mut bad_magic = build_npdm();
+        bad_magic[0x80] = b'X';
+        assert_eq!(
+            Npdm::read(&bad_magic).unwrap_err(),
+            super::NpdmError::BadMagic
+        );
+        let mut bad_offset = build_npdm();
+        put(&mut bad_offset, 0x70, &u32::MAX.to_le_bytes());
+        assert_eq!(
+            Npdm::read(&bad_offset).unwrap_err(),
+            super::NpdmError::Truncated
+        );
     }
 
     #[test]

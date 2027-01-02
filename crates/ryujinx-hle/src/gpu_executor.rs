@@ -1106,6 +1106,10 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         self.host1x.map_buffer(cpu_va, size)
     }
 
+    fn unmap_host1x_buffer(&self, dma_va: u32) {
+        self.host1x.unmap_buffer(dma_va);
+    }
+
     fn create_host1x_context(&self) -> i64 {
         self.host1x.create_context()
     }

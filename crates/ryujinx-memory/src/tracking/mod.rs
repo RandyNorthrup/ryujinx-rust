@@ -35,6 +35,7 @@ pub use smart_multi_region_handle::SmartMultiRegionHandle;
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard, RwLock};
 use std::cell::{Cell, RefCell};
 use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -868,7 +869,146 @@ impl VirtualRegionList {
 
         result
     }
+
+    /// [`Self::get_or_add_regions`] for many ranges at once, in one pass over the
+    /// span of the list that they cover and with a single splice, rather than
+    /// shifting the rest of the list for each new region.
+    ///
+    /// `ranges` are `(address, size)` pairs in ascending order of both their start
+    /// and end, which may overlap but must not leave any gap in between. The list
+    /// ends up the same as if each of them had been added in turn.
+    fn get_or_add_regions_bulk(&mut self, ranges: &[(u64, u64)], guest: bool) -> BulkRegions {
+        let (Some(&(start_address, _)), Some(&(last_address, last_size))) =
+            (ranges.first(), ranges.last())
+        else {
+            return BulkRegions::default();
+        };
+        let end_address = last_address + last_size;
+        debug_assert!(ranges.windows(2).all(|pair| {
+            let ((a, a_size), (b, b_size)) = (pair[0], pair[1]);
+            a <= b && b <= a + a_size && a + a_size <= b + b_size
+        }));
+
+        // Each range has to start and end on a region boundary.
+        let mut cuts: Vec<u64> = ranges
+            .iter()
+            .flat_map(|&(address, size)| [address, address + size])
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        // The first cut past `address`, which must be below `end_address` and not
+        // less than in the previous call.
+        let mut next_cut = 0;
+        let mut cut_after = |address: u64| {
+            while cuts[next_cut] <= address {
+                next_cut += 1;
+            }
+            cuts[next_cut]
+        };
+
+        let start = self
+            .regions
+            .partition_point(|r| r.end_address() <= start_address);
+        let end = self.regions.partition_point(|r| r.address() < end_address);
+
+        let mut regions = Vec::with_capacity(ranges.len() + (end - start));
+        // Halves of the overlaps that protrude past either end.
+        let mut before = None;
+        let mut after = None;
+        let mut covered = start_address;
+
+        for overlap in &self.regions[start..end] {
+            let mut current = Arc::clone(overlap);
+            if current.address() < start_address {
+                let high = current.split(start_address);
+                before = Some(std::mem::replace(&mut current, high));
+            }
+            while covered < current.address() {
+                // There is a gap between this region and the last. We need to
+                // fill it.
+                let fill_end = cut_after(covered).min(current.address());
+                regions.push(Arc::new(VirtualRegion::new(
+                    covered,
+                    fill_end - covered,
+                    guest,
+                )));
+                covered = fill_end;
+            }
+            while covered < end_address {
+                let cut = cut_after(covered);
+                if cut >= current.end_address() {
+                    break;
+                }
+                let high = current.split(cut);
+                regions.push(std::mem::replace(&mut current, high));
+                covered = cut;
+            }
+            if covered < end_address {
+                covered = current.end_address();
+                regions.push(current);
+            } else {
+                after = Some(current);
+            }
+        }
+        while covered < end_address {
+            // There is a gap between the last region and the end. We need to
+            // fill it.
+            let fill_end = cut_after(covered);
+            regions.push(Arc::new(VirtualRegion::new(
+                covered,
+                fill_end - covered,
+                guest,
+            )));
+            covered = fill_end;
+        }
+
+        self.regions.splice(
+            start..end,
+            before
+                .into_iter()
+                .chain(regions.iter().cloned())
+                .chain(after),
+        );
+
+        let (mut first, mut last) = (0, 0);
+        let spans = ranges
+            .iter()
+            .map(|&(address, size)| {
+                while regions[first].address() < address {
+                    first += 1;
+                }
+                while regions
+                    .get(last)
+                    .is_some_and(|r| r.address() < address + size)
+                {
+                    last += 1;
+                }
+                first..last
+            })
+            .collect();
+        BulkRegions { regions, spans }
+    }
 }
+
+/// Regions covering many ranges (see [`VirtualRegionList::get_or_add_regions_bulk`]).
+#[derive(Default)]
+pub(crate) struct BulkRegions {
+    /// Regions covering all of the ranges, sorted by address.
+    regions: Vec<Arc<VirtualRegion>>,
+    /// Span of `regions` that covers each range exactly.
+    spans: Vec<Range<usize>>,
+}
+
+impl BulkRegions {
+    /// The regions covering the range at `index`.
+    pub(crate) fn covering(&self, index: usize) -> &[Arc<VirtualRegion>] {
+        &self.regions[self.spans[index].clone()]
+    }
+}
+
+/// Number of handles that [`MemoryTracking::begin_tracking_bitmap_bulk`] registers
+/// before it releases the tracking lock for a moment (1 MiB of 4 KiB pages).
+const BULK_TRACKING_CHUNK: usize = 256;
 
 /// Largest gap of already-protected guest pages that a coalesced reprotect may
 /// span (1 MiB).
@@ -1981,6 +2121,33 @@ impl MemoryTrackingInner {
         }
     }
 
+    /// [`Self::get_virtual_regions_for_handle`] for many handles, taking the list
+    /// lock once (see [`VirtualRegionList::get_or_add_regions_bulk`] for what
+    /// `ranges` has to look like).
+    pub(crate) fn get_virtual_regions_for_handles(
+        &self,
+        ranges: &[(u64, u64)],
+        guest: bool,
+    ) -> BulkRegions {
+        let (Some(&(va, _)), Some(&(last_va, last_size))) = (ranges.first(), ranges.last()) else {
+            return BulkRegions::default();
+        };
+        let size = last_va + last_size - va;
+        // Publish the presence bits of all ranges BEFORE inserting any region, for
+        // the same reasons as above.
+        self.tracked_coarse_bitmap.set_range(va, size);
+        if guest {
+            self.guest_virtual_regions
+                .write()
+                .get_or_add_regions_bulk(ranges, true)
+        } else {
+            let mut list = self.virtual_regions.write();
+            let _gen_guard = HostRegionsGenGuard::enter(&self.host_regions_gen);
+            self.host_region_pages.set_range(va, size);
+            list.get_or_add_regions_bulk(ranges, false)
+        }
+    }
+
     /// Clears any 64 MiB coarse bitmap slots covered by `[va, va + size)` that
     /// no longer overlap any tracked host or guest virtual region.
     ///
@@ -2261,8 +2428,8 @@ impl MemoryTracking {
         // GPU-tracked virtual region. Checking the sorted region lists under
         // their shared read lock avoids stalling `shared.kernel.lock()` behind
         // `tracking_lock` while the GPU thread is flushing or uploading.
-        // Linearizable with `RegionHandle::new_impl`, which re-checks
-        // `is_range_mapped` after publishing its regions.
+        // Linearizable with `RegionHandle::new` and `new_bulk`, which re-check
+        // `is_range_mapped` after publishing their regions.
         if !self.inner.virtual_regions.read().has_overlap(va, size)
             && !self
                 .inner
@@ -2371,33 +2538,52 @@ impl MemoryTracking {
         )
     }
 
-    /// Begin tracking with a shared bitmap for the dirty flag.
+    /// Begin tracking with a shared bitmap for the dirty flags of many handles.
     ///
-    /// Mirrors C# `MemoryTracking.BeginTrackingBitmap`.
-    pub(crate) fn begin_tracking_bitmap(
+    /// The handle of each of the `bits` tracks the `granularity` bytes at
+    /// `address + bit * granularity`. They are passed to `add` in order, along with
+    /// their bit.
+    ///
+    /// The tracking lock is released after every [`BULK_TRACKING_CHUNK`] handles, so
+    /// that a large range does not hold up write faults until all of it is tracked.
+    ///
+    /// Mirrors a loop of C# `MemoryTracking.BeginTrackingBitmap`.
+    #[allow(clippy::too_many_arguments, clippy::significant_drop_tightening)]
+    pub(crate) fn begin_tracking_bitmap_bulk(
         &self,
         address: u64,
-        size: u64,
-        bitmap: Arc<ConcurrentBitmap>,
-        bit: usize,
+        granularity: u64,
+        bitmap: &Arc<ConcurrentBitmap>,
+        bits: Range<usize>,
         id: i32,
         flags: RegionFlags,
-    ) -> RegionHandle {
-        let (pa_address, pa_size) = self.page_align(address, size);
-        let _lock = self.inner.tracking_lock.lock();
-        let mapped = self.inner.memory_manager.is_range_mapped(address, size);
-        RegionHandle::new_with_bitmap(
-            Arc::clone(&self.inner),
-            pa_address,
-            pa_size,
-            address,
-            size,
-            bitmap,
-            bit,
-            id,
-            flags,
-            mapped,
-        )
+        mut add: impl FnMut(RegionHandle, usize),
+    ) {
+        let mut start = bits.start;
+        while start < bits.end {
+            let end = bits.end.min(start + BULK_TRACKING_CHUNK);
+            let ranges: Vec<(u64, u64)> = (start..end)
+                .map(|bit| self.page_align(address + bit as u64 * granularity, granularity))
+                .collect();
+            let lock = self.inner.tracking_lock.lock();
+            let handles = RegionHandle::new_bulk(
+                &self.inner,
+                &ranges,
+                address + start as u64 * granularity,
+                granularity,
+                bitmap,
+                start,
+                id,
+                flags,
+            );
+            // Without this, the next chunk would usually get the lock again before
+            // any thread that waits for it.
+            ReentrantMutexGuard::unlock_fair(lock);
+            for (bit, handle) in (start..end).zip(handles) {
+                add(handle, bit);
+            }
+            start = end;
+        }
     }
 
     /// Begin granular tracking using a [`MultiRegionHandle`].
@@ -5898,5 +6084,442 @@ mod tests {
         }
         drop(boundary_handles);
         drop(handles);
+    }
+
+    /// Address, size, permission and handle IDs of a region.
+    type RegionSnapshot = (u64, u64, MemoryPermission, Vec<i32>);
+
+    /// Every host and guest region, after checking that both lists are sorted,
+    /// without overlaps, and that the presence bits match them.
+    fn region_snapshot(tracking: &MemoryTracking, pages: Range<u64>) -> [Vec<RegionSnapshot>; 2] {
+        let inner = tracking.inner();
+        let snapshot = [&inner.virtual_regions, &inner.guest_virtual_regions].map(|list| {
+            let list = list.read();
+            for pair in list.regions.windows(2) {
+                assert!(pair[0].end_address() <= pair[1].address());
+            }
+            list.regions
+                .iter()
+                .map(|region| {
+                    assert!(
+                        inner
+                            .tracked_coarse_bitmap
+                            .has_any(region.address(), region.size())
+                    );
+                    (
+                        region.address(),
+                        region.size(),
+                        region.last_permission(),
+                        region.handles_snapshot().iter().map(|h| h.id()).collect(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        for page in pages {
+            let tracked = snapshot[0]
+                .iter()
+                .any(|&(address, size, ..)| (address..address + size).contains(&(page * 0x1000)));
+            assert_eq!(
+                tracking.has_host_region(page * 0x1000, 0x1000),
+                tracked,
+                "presence bit of page {page:#x}"
+            );
+        }
+        snapshot
+    }
+
+    /// Pages `(start, count)` tracked before the pages in `BULK_PAGES`. They touch,
+    /// protrude past, lie within, and overlap each other within those.
+    const EXISTING_PAGES: [(u64, u64); 9] = [
+        (0xF0, 4),
+        (0xFE, 5),
+        (0x108, 1),
+        (0x10A, 0x40),
+        (0x120, 0x10),
+        (0x1FF, 2),
+        (0x280, 0x100),
+        (0x2FF, 0x20),
+        (0x395, 9),
+    ];
+
+    /// 664 pages, which take three chunks.
+    const BULK_PAGES: Range<u64> = 0x100..0x398;
+
+    #[test]
+    fn bulk_registration_matches_registering_one_page_at_a_time() {
+        let checked_pages = 0xE0..0x3C0;
+        for (single_byte, flags) in [
+            (false, RegionFlags::NONE),
+            (true, RegionFlags::UNALIGNED_ACCESS),
+        ] {
+            let setup = || {
+                let mock = MockMemory::new();
+                let tracking = MemoryTracking::new(Box::new(mock.clone()), 4096, single_byte);
+                let existing: Vec<RegionHandle> = (100..)
+                    .zip(EXISTING_PAGES)
+                    .map(|(id, (page, count))| {
+                        let handle =
+                            tracking.begin_tracking(page * 0x1000, count * 0x1000, id, flags);
+                        handle.reprotect(id % 2 == 0);
+                        handle
+                    })
+                    .collect();
+                (tracking, mock, existing)
+            };
+            let (single_tracking, single_mock, single_existing) = setup();
+            let (bulk_tracking, bulk_mock, bulk_existing) = setup();
+            let before = region_snapshot(&single_tracking, checked_pages.clone());
+            assert_eq!(
+                region_snapshot(&bulk_tracking, checked_pages.clone()),
+                before
+            );
+
+            let single: Vec<RegionHandle> = BULK_PAGES
+                .map(|page| single_tracking.begin_tracking(page * 0x1000, 0x1000, 7, flags))
+                .collect();
+            let bulk = bulk_tracking.begin_granular_tracking(
+                BULK_PAGES.start * 0x1000,
+                (BULK_PAGES.end - BULK_PAGES.start) * 0x1000,
+                None,
+                0x1000,
+                7,
+                flags,
+            );
+            assert_eq!(bulk.handles().len(), single.len());
+            let registered = region_snapshot(&single_tracking, checked_pages.clone());
+            assert_eq!(
+                region_snapshot(&bulk_tracking, checked_pages.clone()),
+                registered
+            );
+            assert_ne!(registered, before);
+            for (a, b) in single.iter().zip(bulk.handles()) {
+                assert_eq!((a.address(), a.size()), (b.address(), b.size()));
+                assert!(a.dirty() && b.dirty());
+            }
+
+            // Protecting the pages and then writing to some of them has to have the
+            // same effect on the new handles as well as the existing ones.
+            for (a, b) in single.iter().zip(bulk.handles()) {
+                a.reprotect(false);
+                b.reprotect(false);
+            }
+            for handle in single_existing.iter().chain(&bulk_existing) {
+                handle.reprotect(false);
+            }
+            for (page, guest) in [0xFE, 0x100, 0x108, 0x12F, 0x1FF, 0x200, 0x397, 0x39A]
+                .into_iter()
+                .flat_map(|page| [(page, false), (page + 3, true)])
+            {
+                assert_eq!(
+                    single_tracking.virtual_memory_event(
+                        page * 0x1000,
+                        4,
+                        true,
+                        false,
+                        None,
+                        guest
+                    ),
+                    bulk_tracking.virtual_memory_event(page * 0x1000, 4, true, false, None, guest),
+                );
+                for (a, b) in single.iter().zip(bulk.handles()) {
+                    assert_eq!(a.dirty(), b.dirty(), "page {:#x}", a.address() / 0x1000);
+                }
+                for (a, b) in single_existing.iter().zip(&bulk_existing) {
+                    assert_eq!(a.dirty(), b.dirty(), "existing handle {}", a.id());
+                }
+            }
+            assert!(single.iter().any(RegionHandle::dirty));
+            assert!(!single.iter().all(RegionHandle::dirty));
+            for page in checked_pages.clone() {
+                let address = page * 0x1000;
+                assert_eq!(
+                    (
+                        single_mock.last_protection_at(address),
+                        single_mock.last_guest_protection_at(address),
+                    ),
+                    (
+                        bulk_mock.last_protection_at(address),
+                        bulk_mock.last_guest_protection_at(address),
+                    ),
+                    "protection of page {page:#x}"
+                );
+            }
+
+            drop(single);
+            drop(bulk);
+            assert_eq!(
+                region_snapshot(&bulk_tracking, checked_pages.clone()),
+                region_snapshot(&single_tracking, checked_pages.clone())
+            );
+            drop(single_existing);
+            drop(bulk_existing);
+            assert_eq!(
+                region_snapshot(&bulk_tracking, checked_pages.clone()),
+                [vec![], vec![]]
+            );
+            assert!(
+                !bulk_tracking
+                    .inner()
+                    .tracked_coarse_bitmap
+                    .has_any(0, 0x40_0000)
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_registration_covers_ranges_that_share_pages() {
+        // Handles that are not a multiple of the page size start and end on the same
+        // pages as their neighbors.
+        for granularity in [0x800_u64, 0x1800] {
+            let (single_tracking, _) = make_tracking();
+            let (bulk_tracking, _) = make_tracking();
+            let size = 0x12_0000_u64;
+            let _single: Vec<RegionHandle> = (0..size / granularity)
+                .map(|i| {
+                    single_tracking.begin_tracking(
+                        0x4000 + i * granularity,
+                        granularity,
+                        0,
+                        RegionFlags::NONE,
+                    )
+                })
+                .collect();
+            let _bulk = bulk_tracking.begin_granular_tracking(
+                0x4000,
+                size,
+                None,
+                granularity,
+                0,
+                RegionFlags::NONE,
+            );
+            assert_eq!(
+                region_snapshot(&bulk_tracking, 0..0x140),
+                region_snapshot(&single_tracking, 0..0x140)
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_registration_inherits_around_existing_handles() {
+        let (tracking, _) = make_tracking();
+        let fired = Arc::new(AtomicU32::new(0));
+
+        // A matching page, and a larger clean handle with an action, both of them
+        // with more than a chunk of new pages around.
+        let page = tracking.begin_tracking(0x12C * 0x1000, 0x1000, 1, RegionFlags::NONE);
+        page.reprotect(false);
+        let large = tracking.begin_tracking(0x280 * 0x1000, 0x180 * 0x1000, 2, RegionFlags::NONE);
+        large.reprotect(false);
+        let counter = Arc::clone(&fired);
+        large.register_action(Box::new(move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let multi = tracking.begin_granular_tracking(
+            0,
+            0x600 * 0x1000,
+            Some(vec![page, large]),
+            0x1000,
+            0,
+            RegionFlags::NONE,
+        );
+        assert_eq!(multi.handles().len(), 0x600);
+        for (i, handle) in multi.handles().iter().enumerate() {
+            assert_eq!(handle.address(), i as u64 * 0x1000);
+            assert_eq!(handle.size(), 0x1000);
+            let inherited_clean = i == 0x12C || (0x280..0x400).contains(&i);
+            assert_eq!(handle.dirty(), !inherited_clean, "page {i:#x}");
+        }
+        let [host, guest] = region_snapshot(&tracking, 0..0x610);
+        for regions in [host, guest] {
+            assert_eq!(regions.len(), 0x600);
+            assert!(regions.iter().all(|(_, size, _, ids)| {
+                // The larger handle is gone from all of its pages.
+                *size == 0x1000 && ids.len() == 1 && ids[0] != 2
+            }));
+        }
+
+        assert!(write_event(&tracking, 0x27F * 0x1000, 4));
+        assert_eq!(fired.load(Ordering::Relaxed), 0);
+        assert!(write_event(&tracking, 0x3FF * 0x1000, 4));
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+        assert!(multi.handles()[0x3FF].dirty());
+
+        drop(multi);
+        assert_eq!(region_snapshot(&tracking, 0..0x610), [vec![], vec![]]);
+    }
+
+    /// Mock where the mapping of one page changes right after it was queried a
+    /// number of times, like by another thread in the middle of a registration.
+    struct RemappingMemory {
+        page: u64,
+        mapped: AtomicBool,
+        queries_left: AtomicU32,
+    }
+
+    impl TrackableMemory for RemappingMemory {
+        fn is_range_mapped(&self, va: u64, size: u64) -> bool {
+            if !(va..va + size).contains(&(self.page * 0x1000)) {
+                return true;
+            }
+            let mapped = self.mapped.load(Ordering::Relaxed);
+            if self.queries_left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                self.mapped.store(!mapped, Ordering::Relaxed);
+            }
+            mapped
+        }
+        fn tracking_reprotect(&self, _: u64, _: u64, _: MemoryPermission, _: bool) {}
+    }
+
+    #[test]
+    fn bulk_registration_notices_mapping_changes_in_the_meantime() {
+        // Queries before publishing: one for the whole chunk, and one more for each
+        // page if that is not entirely mapped.
+        for (mapped_before, queries) in [(true, 1), (false, 2)] {
+            let page = 300;
+            let tracking = MemoryTracking::new(
+                Box::new(RemappingMemory {
+                    page,
+                    mapped: AtomicBool::new(mapped_before),
+                    queries_left: AtomicU32::new(queries),
+                }),
+                4096,
+                false,
+            );
+            let multi = tracking.begin_granular_tracking(
+                0,
+                600 * 0x1000,
+                None,
+                0x1000,
+                0,
+                RegionFlags::NONE,
+            );
+            for (i, handle) in multi.handles().iter().enumerate() {
+                let unmapped = mapped_before && i as u64 == page;
+                assert_eq!(handle.unmapped(), unmapped, "page {i}");
+                assert!(handle.dirty(), "page {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_registration_keeps_unmapped_pages_clean() {
+        let (tracking, mock) = make_tracking();
+        mock.mapped.store(false, Ordering::Relaxed);
+        let multi =
+            tracking.begin_granular_tracking(0, 600 * 0x1000, None, 0x1000, 0, RegionFlags::NONE);
+        assert!(multi.handles().iter().all(|h| h.unmapped() && !h.dirty()));
+
+        mock.mapped.store(true, Ordering::Relaxed);
+        tracking.map(0, 600 * 0x1000);
+        assert!(multi.handles().iter().all(|h| !h.unmapped() && !h.dirty()));
+        for page in [0, 255, 256, 599] {
+            assert!(write_event(&tracking, page * 0x1000, 4));
+            assert!(multi.handles()[usize::try_from(page).unwrap()].dirty());
+        }
+    }
+
+    #[test]
+    fn write_faults_during_bulk_registration_are_not_lost() {
+        const PAGES: u64 = 0x800;
+
+        let (tracking, _) = make_tracking();
+        let existing: Vec<RegionHandle> = (0..PAGES / 8)
+            .map(|i| tracking.begin_tracking(i * 0x8000, 0x3000, 1, RegionFlags::NONE))
+            .collect();
+        for _ in 0..8 {
+            for handle in &existing {
+                handle.reprotect(false);
+            }
+            let start = std::sync::Barrier::new(3);
+            let multi = std::thread::scope(|scope| {
+                for guest in [false, true] {
+                    let (tracking, start) = (&tracking, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        for i in 0..PAGES / 8 {
+                            // Hits an existing handle, which has to be consumed
+                            // no matter how far the registration is.
+                            let address = i * 0x8000 + u64::from(guest) * 0x1000;
+                            assert!(
+                                tracking.virtual_memory_event(address, 4, true, false, None, guest)
+                            );
+                        }
+                    });
+                }
+                start.wait();
+                tracking.begin_granular_tracking(
+                    0,
+                    PAGES * 0x1000,
+                    None,
+                    0x1000,
+                    0,
+                    RegionFlags::NONE,
+                )
+            });
+            assert!(existing.iter().all(RegionHandle::dirty));
+            assert!(multi.handles().iter().all(|h| h.dirty()));
+
+            let [host, guest] = region_snapshot(&tracking, 0..PAGES + 8);
+            for regions in [host, guest] {
+                assert_eq!(regions.len() as u64, PAGES);
+                for (page, (address, size, _, ids)) in regions.into_iter().enumerate() {
+                    assert_eq!((address, size), (page as u64 * 0x1000, 0x1000));
+                    let expected: &[i32] = if page % 8 < 3 { &[1, 0] } else { &[0] };
+                    assert_eq!(ids, expected, "page {page:#x}");
+                }
+            }
+        }
+    }
+
+    /// Mock that takes a while to check whether a range is mapped.
+    struct SlowMemory {
+        queries: Arc<AtomicU32>,
+    }
+
+    impl TrackableMemory for SlowMemory {
+        fn is_range_mapped(&self, _: u64, _: u64) -> bool {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            true
+        }
+        fn tracking_reprotect(&self, _: u64, _: u64, _: MemoryPermission, _: bool) {}
+    }
+
+    #[test]
+    fn bulk_registration_lets_waiting_threads_in_between_chunks() {
+        const CHUNKS: u32 = 64;
+
+        let queries = Arc::new(AtomicU32::new(0));
+        let tracking = MemoryTracking::new(
+            Box::new(SlowMemory {
+                queries: Arc::clone(&queries),
+            }),
+            4096,
+            false,
+        );
+        let multi = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while queries.load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                let _lock = tracking.inner().tracking_lock.lock();
+                assert!(
+                    queries.load(Ordering::SeqCst) < CHUNKS * 2,
+                    "had to wait for the whole registration"
+                );
+            });
+            tracking.begin_granular_tracking(
+                0,
+                u64::from(CHUNKS) * BULK_TRACKING_CHUNK as u64 * 0x1000,
+                None,
+                0x1000,
+                0,
+                RegionFlags::NONE,
+            )
+        });
+        // One query for each chunk before and after publishing it.
+        assert_eq!(queries.load(Ordering::SeqCst), CHUNKS * 2);
+        assert_eq!(multi.handles().len(), CHUNKS as usize * BULK_TRACKING_CHUNK);
     }
 }

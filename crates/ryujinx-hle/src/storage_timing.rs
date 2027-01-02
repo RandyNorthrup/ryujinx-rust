@@ -27,6 +27,13 @@ use ryujinx_common::performance_counter::PerformanceCounter;
 /// twice as fast; all media of the first Switch are slower.
 pub const STORAGE_BYTES_PER_SECOND: u64 = 400_000_000;
 
+/// Bytes per second that the internal storage of a Switch 2 delivers.
+pub const SWITCH2_STORAGE_BYTES_PER_SECOND: u64 = 800_000_000;
+
+/// Environment variable that overrides the speed of the medium, in MB/s. `0` lifts
+/// the limit.
+const LIMIT_VARIABLE: &str = "SWITCHEMU_STORAGE_LIMIT_MBPS";
+
 /// Delays below this are carried over to the next read instead, as putting a thread
 /// to sleep takes a similar time. Small scattered reads never wait this way unless
 /// they add up.
@@ -90,6 +97,21 @@ pub fn take_read_span() -> Option<(u64, u64)> {
     })
 }
 
+/// The bytes per second that `limit` (in MB/s) asks for, or `default` if it is not set
+/// or not a number.
+fn limit_or(limit: Option<&str>, default: u64) -> u64 {
+    let Some(limit) = limit else {
+        return default;
+    };
+    limit.trim().parse::<u64>().map_or_else(
+        |_| {
+            tracing::warn!(limit, "{LIMIT_VARIABLE} is not a number of MB/s; ignored");
+            default
+        },
+        |mbps| mbps.saturating_mul(1_000_000),
+    )
+}
+
 /// The emulated medium, which serves one read after the other.
 #[derive(Debug)]
 pub struct StorageTiming {
@@ -100,8 +122,20 @@ pub struct StorageTiming {
 
 impl StorageTiming {
     /// A medium that delivers `bytes_per_second`, or everything at once if that is 0.
+    /// The `SWITCHEMU_STORAGE_LIMIT_MBPS` environment variable takes precedence.
     #[must_use]
-    pub const fn new(bytes_per_second: u64) -> Self {
+    pub fn new(bytes_per_second: u64) -> Self {
+        let limit = std::env::var(LIMIT_VARIABLE).ok();
+        Self::with_rate(limit_or(limit.as_deref(), bytes_per_second))
+    }
+
+    /// The internal storage of a Switch 2, subject to the same override as [`Self::new`].
+    #[must_use]
+    pub fn switch2() -> Self {
+        Self::new(SWITCH2_STORAGE_BYTES_PER_SECOND)
+    }
+
+    const fn with_rate(bytes_per_second: u64) -> Self {
         Self {
             bytes_per_second,
             busy_until_ns: Mutex::new(0),
@@ -138,7 +172,7 @@ mod tests {
 
     /// A medium that takes 1 ms for 100 kB.
     fn medium() -> StorageTiming {
-        StorageTiming::new(100_000_000)
+        StorageTiming::with_rate(100_000_000)
     }
 
     #[test]
@@ -230,14 +264,48 @@ mod tests {
             10 * MS - READ_AHEAD_NS,
             "requests without reads leave the medium idle"
         );
-        assert_eq!(StorageTiming::new(0).reply_delay(MS, MS, u64::MAX), 0);
+        assert_eq!(StorageTiming::with_rate(0).reply_delay(MS, MS, u64::MAX), 0);
     }
 
     #[test]
     fn absurd_sizes_saturate() {
-        let medium = StorageTiming::new(1);
+        let medium = StorageTiming::with_rate(1);
         assert_eq!(medium.reply_delay(MS, 0, u64::MAX), u64::MAX);
         assert_eq!(medium.reply_delay(MS, 0, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn the_limit_variable_overrides_the_default_rate() {
+        let default = STORAGE_BYTES_PER_SECOND;
+        assert_eq!(limit_or(None, default), default);
+        assert_eq!(limit_or(Some("800"), default), 800_000_000);
+        assert_eq!(limit_or(Some(" 95 "), default), 95_000_000);
+        assert_eq!(limit_or(Some("0"), default), 0, "0 lifts the limit");
+        for malformed in ["", "fast", "-1", "1.5"] {
+            assert_eq!(limit_or(Some(malformed), default), default, "{malformed:?}");
+        }
+        assert_eq!(limit_or(Some("18446744073709551615"), default), u64::MAX);
+    }
+
+    #[test]
+    fn switch2_storage_is_twice_as_fast() {
+        let now = 50 * MS;
+        let delay = |rate| StorageTiming::with_rate(rate).reply_delay(now, now, 8_000_000);
+        assert_eq!(delay(STORAGE_BYTES_PER_SECOND), 20 * MS - READ_AHEAD_NS);
+        assert_eq!(
+            delay(SWITCH2_STORAGE_BYTES_PER_SECOND),
+            10 * MS - READ_AHEAD_NS
+        );
+        if std::env::var_os(LIMIT_VARIABLE).is_none() {
+            assert_eq!(
+                StorageTiming::new(STORAGE_BYTES_PER_SECOND).bytes_per_second,
+                STORAGE_BYTES_PER_SECOND
+            );
+            assert_eq!(
+                StorageTiming::switch2().bytes_per_second,
+                SWITCH2_STORAGE_BYTES_PER_SECOND
+            );
+        }
     }
 
     #[test]

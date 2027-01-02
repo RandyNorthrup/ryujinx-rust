@@ -347,12 +347,47 @@ pub unsafe extern "C" fn x86_sha256_rnds2(
 // PCLMULQDQ & CRC32C helpers
 // =========================================================================
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+unsafe fn hw_pclmulqdq(out: *mut u8, a: *const u8, b: *const u8, imm: u32) {
+    use core::arch::x86_64::{_mm_clmulepi64_si128, _mm_loadu_si128, _mm_storeu_si128};
+    // SAFETY: Caller guarantees valid 16-byte buffers; `pclmulqdq` feature verified.
+    unsafe {
+        let a = _mm_loadu_si128(a.cast());
+        let b = _mm_loadu_si128(b.cast());
+        // The lane selects are encoded in the instruction, so each needs its own.
+        let res = match imm & 0x11 {
+            0x00 => _mm_clmulepi64_si128::<0x00>(a, b),
+            0x01 => _mm_clmulepi64_si128::<0x01>(a, b),
+            0x10 => _mm_clmulepi64_si128::<0x10>(a, b),
+            _ => _mm_clmulepi64_si128::<0x11>(a, b),
+        };
+        _mm_storeu_si128(out.cast(), res);
+    }
+}
+
 /// Intel `PCLMULQDQ(a, b, imm8)`: 64x64->128 carry-less multiply.
 ///
 /// # Safety
 ///
 /// `out`, `a`, and `b` must each point to 16 valid bytes.
 pub unsafe extern "C" fn x86_pclmulqdq(out: *mut u8, a: *const u8, b: *const u8, imm: u32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("pclmulqdq") {
+        // SAFETY: PCLMULQDQ verified by CPUID; caller guarantees valid 16-byte buffers.
+        unsafe { hw_pclmulqdq(out, a, b, imm) };
+        return;
+    }
+    // SAFETY: Caller guarantees valid 16-byte buffers.
+    unsafe { soft_pclmulqdq(out, a, b, imm) };
+}
+
+/// Portable version of [`x86_pclmulqdq`].
+///
+/// # Safety
+///
+/// `out`, `a`, and `b` must each point to 16 valid bytes.
+unsafe fn soft_pclmulqdq(out: *mut u8, a: *const u8, b: *const u8, imm: u32) {
     // SAFETY: Caller guarantees valid 16-byte buffers.
     let va = unsafe { read_v128(a) };
     // SAFETY: Caller guarantees valid 16-byte buffers.
@@ -651,4 +686,50 @@ pub unsafe extern "C" fn x86_vcvtps2ph(out: *mut u8, src: *const u8, imm: u32) {
     }
     // SAFETY: Caller guarantees valid 16-byte buffers.
     unsafe { write_v128(out, res) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pclmulqdq_matches_the_portable_version_for_every_lane_select() {
+        type Helper = unsafe extern "C" fn(*mut u8, *const u8, *const u8, u32);
+        unsafe extern "C" fn soft(out: *mut u8, a: *const u8, b: *const u8, imm: u32) {
+            // SAFETY: same contract.
+            unsafe { soft_pclmulqdq(out, a, b, imm) };
+        }
+        let run = |f: Helper, a: (u64, u64), b: (u64, u64), imm| {
+            let (a, b) = (V128::from_u64(a.0, a.1), V128::from_u64(b.0, b.1));
+            let mut out = V128::ZERO;
+            // SAFETY: all three point to 16-byte vectors.
+            unsafe {
+                f(
+                    (&raw mut out).cast(),
+                    (&raw const a).cast(),
+                    (&raw const b).cast(),
+                    imm,
+                );
+            }
+            (out.extract_u64(0), out.extract_u64(1))
+        };
+        let values = [
+            (0, 0),
+            (1, u64::MAX),
+            (u64::MAX, 1),
+            (1 << 63, 1 << 63),
+            (0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
+            (0xDEAD_BEEF_CAFE_BABE, 0x8000_0000_0000_0001),
+        ];
+        for a in values {
+            for b in values {
+                for imm in [0x00, 0x01, 0x10, 0x11] {
+                    assert_eq!(run(x86_pclmulqdq, a, b, imm), run(soft, a, b, imm));
+                }
+            }
+        }
+        // (x^63)^2 = x^126.
+        let top = (1 << 63, 0);
+        assert_eq!(run(x86_pclmulqdq, top, top, 0), (0, 1 << 62));
+    }
 }

@@ -18,4 +18,4 @@ pub mod jit_cache_invalidation;
 
 pub use cache_entry::CacheEntry;
 pub use cache_memory_allocator::CacheMemoryAllocator;
-pub use jit_cache::JitCache;
+pub use jit_cache::{JitCache, JitCacheError};

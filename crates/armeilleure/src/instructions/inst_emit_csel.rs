@@ -5,7 +5,9 @@
 //!
 //! This mirrors the C# `ARMeilleure.Instructions.InstEmit` (Csel portion).
 
-use crate::decoders::OpCode;
+use crate::decoders::{Condition, OpCode};
+use crate::intermediate_repr::OperandType;
+use crate::state::RegisterConsts;
 use crate::translation::ArmEmitterContext;
 
 use super::inst_emit_flow_helper::get_cond_true;
@@ -57,6 +59,26 @@ fn emit_csel_inner(ctx: &mut ArmEmitterContext, csel_op: &CselOperation) {
         .as_ref()
         .expect("no current opcode")
         .operand_type();
+
+    // `CSET` / `CSETM`: both sources are the zero register, so the result is the
+    // inverted condition itself. AL and NV both mean "always", so inverting them
+    // does not negate them; they take the general path.
+    let zr = RegisterConsts::ZERO_INDEX as u32;
+    if rn == zr && rm == zr && !matches!(cond, Condition::Al | Condition::Nv) {
+        let is_mask = matches!(csel_op, CselOperation::Invert);
+        if is_mask || matches!(csel_op, CselOperation::Increment) {
+            let mut d = get_cond_true(ctx, cond.inverse());
+            if op_type == OperandType::I64 {
+                d = ctx.ctx.zero_extend32(OperandType::I64, d);
+            }
+            if is_mask {
+                d = ctx.ctx.negate(d);
+            }
+            #[allow(clippy::cast_possible_wrap)]
+            set_int_or_zr(ctx, rd as i32, d);
+            return;
+        }
+    }
 
     #[allow(clippy::cast_possible_wrap)]
     let n = get_int_or_zr(ctx, rn as i32);

@@ -101,7 +101,11 @@ fn emit_crc32_call(ctx: &mut ArmEmitterContext, size: u32, castagnoli: bool) {
     let rd = v.alu.rd;
 
     #[allow(clippy::cast_possible_wrap)]
-    let n = get_int_or_zr(ctx, rn as i32);
+    let mut n = get_int_or_zr(ctx, rn as i32);
+    if size == DWORD_SIZE_LOG2 {
+        // The X forms read the accumulator as Wn; the upper half of Xn is ignored.
+        n = ctx.ctx.convert_i64_to_i32(n);
+    }
     #[allow(clippy::cast_possible_wrap)]
     let m = get_int_or_zr(ctx, rm as i32);
 

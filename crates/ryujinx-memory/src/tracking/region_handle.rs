@@ -305,7 +305,7 @@ impl PreActionSlot {
 }
 
 /// Immutable initial [`VirtualRegion`]s populated once in
-/// [`RegionHandle::new_impl`]. Granular 4 KiB handles cover exactly 2 regions
+/// [`RegionHandle::with_regions`]. Granular 4 KiB handles cover exactly 2 regions
 /// (1 host + 1 guest) and store them inline with zero heap allocation or mutex
 /// acquisition on the hot arm/reprotect walk.
 enum InitialRegions {
@@ -318,6 +318,16 @@ impl InitialRegions {
         match <[Arc<VirtualRegion>; 2]>::try_from(regions) {
             Ok(arr) => Self::Inline(arr),
             Err(vec) => Self::Heap(vec.into_boxed_slice()),
+        }
+    }
+
+    /// [`Self::from_vec`] of the `host` regions followed by the `guest` regions,
+    /// without a heap allocation if there is just one of each.
+    fn from_slices(host: &[Arc<VirtualRegion>], guest: &[Arc<VirtualRegion>]) -> Self {
+        if let ([host], [guest]) = (host, guest) {
+            Self::Inline([Arc::clone(host), Arc::clone(guest)])
+        } else {
+            Self::from_vec([host, guest].concat())
         }
     }
 
@@ -451,7 +461,7 @@ pub struct RegionHandleState {
     /// Mirrors C# `Parent?.SignalWrite()` (invoked on every write signal).
     parent_signal: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 
-    /// Immutable initial virtual regions populated once in [`RegionHandle::new_impl`].
+    /// Immutable initial virtual regions populated once in [`RegionHandle::with_regions`].
     /// Read lock-free on every arm/reprotect walk without taking a per-page mutex.
     initial_regions: InitialRegions,
     /// Overflow regions added after construction by [`VirtualRegion::split`]
@@ -1477,7 +1487,10 @@ impl RegionHandle {
     /// The handle is registered with the given tracking object and will be
     /// notified of any changes to the specified region.
     ///
-    /// Mirrors the C# `RegionHandle` constructor without a shared bitmap.
+    /// Mirrors the C# `RegionHandle` constructor without a shared bitmap,
+    /// including its tail:
+    /// `_regions = tracking.GetVirtualRegionsForHandle(...)`,
+    /// `_guestRegions = GetGuestRegions(...)` and `InitializeRegions()`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         tracking: Arc<MemoryTrackingInner>,
@@ -1490,73 +1503,6 @@ impl RegionHandle {
         mapped: bool,
     ) -> Self {
         let bitmap = Arc::new(ConcurrentBitmap::new(1, mapped));
-        Self::new_impl(
-            tracking,
-            address,
-            size,
-            real_address,
-            real_size,
-            bitmap,
-            0,
-            id,
-            flags,
-            mapped,
-        )
-    }
-
-    /// Create a new region handle backed by a shared bitmap.
-    ///
-    /// Mirrors the C# `RegionHandle` constructor taking a `ConcurrentBitmap`
-    /// and bit index (used by `MultiRegionHandle`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_bitmap(
-        tracking: Arc<MemoryTrackingInner>,
-        address: u64,
-        size: u64,
-        real_address: u64,
-        real_size: u64,
-        bitmap: Arc<ConcurrentBitmap>,
-        bit: usize,
-        id: i32,
-        flags: RegionFlags,
-        mapped: bool,
-    ) -> Self {
-        Self::new_impl(
-            tracking,
-            address,
-            size,
-            real_address,
-            real_size,
-            bitmap,
-            bit,
-            id,
-            flags,
-            mapped,
-        )
-    }
-
-    /// Shared constructor body: builds the state and registers it on the
-    /// covered virtual regions.
-    ///
-    /// Mirrors the tail of both C# constructors:
-    /// `_regions = tracking.GetVirtualRegionsForHandle(...)`,
-    /// `_guestRegions = GetGuestRegions(...)` and `InitializeRegions()`.
-    #[allow(clippy::too_many_arguments)]
-    fn new_impl(
-        tracking: Arc<MemoryTrackingInner>,
-        address: u64,
-        size: u64,
-        real_address: u64,
-        real_size: u64,
-        bitmap: Arc<ConcurrentBitmap>,
-        bit: usize,
-        id: i32,
-        flags: RegionFlags,
-        mapped: bool,
-    ) -> Self {
-        // Mirrors C# `Dirty = mapped` in the bitmap-based constructor (the
-        // freshly created single-bit bitmap is already seeded).
-        bitmap.set(bit, mapped);
 
         // Mirrors C# `GetVirtualRegionsForHandle` (host regions) plus
         // `GetGuestRegions` (guest regions, possibly widened for unaligned
@@ -1573,8 +1519,117 @@ impl RegionHandle {
             guest_size,
             true,
         ));
-        let initial_regions = InitialRegions::from_vec(all_regions);
 
+        let handle = Self::with_regions(
+            tracking,
+            address,
+            size,
+            real_address,
+            real_size,
+            bitmap,
+            0,
+            id,
+            mapped,
+            InitialRegions::from_vec(all_regions),
+        );
+        handle.recheck_mapped(mapped);
+        handle
+    }
+
+    /// Create new region handles backed by a shared bitmap, registering all of
+    /// them on the covered virtual regions in one pass.
+    ///
+    /// The handle at index `i` tracks the `real_size` bytes at
+    /// `real_address + i * real_size` with bit `first_bit + i`, and `ranges[i]` is
+    /// that range aligned to pages.
+    ///
+    /// Caller MUST hold `tracking_lock`.
+    ///
+    /// Mirrors a loop of the C# `RegionHandle` constructor taking a
+    /// `ConcurrentBitmap` and bit index (used by `MultiRegionHandle`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_bulk(
+        tracking: &Arc<MemoryTrackingInner>,
+        ranges: &[(u64, u64)],
+        real_address: u64,
+        real_size: u64,
+        bitmap: &Arc<ConcurrentBitmap>,
+        first_bit: usize,
+        id: i32,
+        flags: RegionFlags,
+    ) -> Vec<Self> {
+        let memory_manager = &tracking.memory_manager;
+        let total_size = ranges.len() as u64 * real_size;
+        let real_address_of = |index: usize| real_address + index as u64 * real_size;
+
+        // Almost always the whole range is mapped, which takes a single check.
+        let all_mapped = memory_manager.is_range_mapped(real_address, total_size);
+        let mapped: Vec<bool> = (0..ranges.len())
+            .map(|i| all_mapped || memory_manager.is_range_mapped(real_address_of(i), real_size))
+            .collect();
+        // Mirrors C# `Dirty = mapped` in the bitmap-based constructor.
+        for (i, &mapped) in mapped.iter().enumerate() {
+            bitmap.set(first_bit + i, mapped);
+        }
+
+        let host_regions = tracking.get_virtual_regions_for_handles(ranges, false);
+        let guest_regions = if flags.contains(RegionFlags::UNALIGNED_ACCESS) {
+            let guest_ranges: Vec<(u64, u64)> = ranges
+                .iter()
+                .map(|&(address, size)| tracking.get_unaligned_safe_region(address, size))
+                .collect();
+            tracking.get_virtual_regions_for_handles(&guest_ranges, true)
+        } else {
+            tracking.get_virtual_regions_for_handles(ranges, true)
+        };
+
+        let handles: Vec<Self> = ranges
+            .iter()
+            .zip(&mapped)
+            .enumerate()
+            .map(|(i, (&(address, size), &mapped))| {
+                Self::with_regions(
+                    Arc::clone(tracking),
+                    address,
+                    size,
+                    real_address_of(i),
+                    real_size,
+                    Arc::clone(bitmap),
+                    first_bit + i,
+                    id,
+                    mapped,
+                    InitialRegions::from_slices(
+                        host_regions.covering(i),
+                        guest_regions.covering(i),
+                    ),
+                )
+            })
+            .collect();
+
+        // Nothing changed for any of them if all were mapped, and still are.
+        if !all_mapped || !memory_manager.is_range_mapped(real_address, total_size) {
+            for (handle, &mapped) in handles.iter().zip(&mapped) {
+                handle.recheck_mapped(mapped);
+            }
+        }
+        handles
+    }
+
+    /// Shared constructor body: builds the state and registers it on the
+    /// covered virtual regions. Has to be followed by [`Self::recheck_mapped`].
+    #[allow(clippy::too_many_arguments)]
+    fn with_regions(
+        tracking: Arc<MemoryTrackingInner>,
+        address: u64,
+        size: u64,
+        real_address: u64,
+        real_size: u64,
+        bitmap: Arc<ConcurrentBitmap>,
+        bit: usize,
+        id: i32,
+        mapped: bool,
+        initial_regions: InitialRegions,
+    ) -> Self {
         let state = Arc::new(RegionHandleState {
             address,
             size,
@@ -1618,26 +1673,29 @@ impl RegionHandle {
             unlinked: AtomicBool::new(false),
             tracking,
         });
-        let tracking = &state.tracking;
 
         for region in state.initial_regions.as_slice() {
             region.add_handle(Arc::clone(&state));
         }
 
-        // Re-check mapping state after publishing to `virtual_regions` so a
-        // concurrent lock-free `MemoryTracking::map`/`unmap` fast-path cannot
-        // slip past this handle unnoticed.
-        let mapped_now = tracking
+        Self { state }
+    }
+
+    /// Re-check mapping state after publishing to `virtual_regions` so a
+    /// concurrent lock-free `MemoryTracking::map`/`unmap` fast-path cannot
+    /// slip past this handle unnoticed. `mapped` is the state it was built with.
+    fn recheck_mapped(&self, mapped: bool) {
+        let state = &self.state;
+        let mapped_now = state
+            .tracking
             .memory_manager
-            .is_range_mapped(real_address, real_size);
+            .is_range_mapped(state.real_address, state.real_size);
         if mapped_now != mapped {
             state.unmapped.store(!mapped_now, Ordering::Relaxed);
             if mapped_now {
                 state.set_dirty(true);
             }
         }
-
-        Self { state }
     }
 
     /// Handle ID. Mirrors C# `Id`.

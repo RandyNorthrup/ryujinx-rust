@@ -301,9 +301,6 @@ mod tests {
 
         const MUTEX: u64 = 0x8000_0000;
         const HAS_LISTENERS: u32 = 0x4000_0000;
-        // A's and B's mutex tags (their thread handles, as written into the word).
-        const A_TAG: u32 = 0x2000_0011;
-        const B_TAG: u32 = 0x2000_0021;
         // SVC #0x1A (ArbitrateLock): 0xD400_0001 | (0x1A << 5) = 0xD400_0341
         // SVC #0x1B (ArbitrateUnlock): 0xD400_0001 | (0x1B << 5) = 0xD400_0361
         const LOCK: [u32; 1] = [0xD400_0341];
@@ -319,6 +316,19 @@ mod tests {
         let tid_b = kernel.create_thread(pid, "B", 0x8001_0000, 0, 0x9001_0000, 44, 0);
         kernel.start_thread(tid_a);
         kernel.start_thread(tid_b);
+        // A's and B's mutex tags (their live thread handles, as written into the word).
+        let a_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, tid_a)
+                .expect("handle A")
+                .to_ne_bytes(),
+        );
+        let b_tag = u32::from_ne_bytes(
+            kernel
+                .generate_thread_handle(pid, tid_b)
+                .expect("handle B")
+                .to_ne_bytes(),
+        );
 
         let ctx = NativeContext::new();
         let mut mem = FlatAddressSpace::new(0x8000_0000, 0x1000);
@@ -356,9 +366,9 @@ mod tests {
         //    retry its userspace CAS. (The old kernel-owned model blocked here,
         //    which froze the boot.) --
         mem.write_u32(MUTEX, 0);
-        ctx.set_x(0, u64::from(A_TAG));
+        ctx.set_x(0, u64::from(a_tag));
         ctx.set_x(1, MUTEX);
-        ctx.set_x(2, u64::from(B_TAG));
+        ctx.set_x(2, u64::from(b_tag));
         run_svc(0x1000, &LOCK, tid_b);
         assert_eq!(
             kernel.thread(tid_b).expect("B").sched_state,
@@ -367,12 +377,12 @@ mod tests {
         );
 
         // -- Contended case: A holds the mutex and B's failed userspace CAS set
-        //    the has-listeners bit, so the word is `A_TAG | HasListeners`. B's
+        //    the has-listeners bit, so the word is `a_tag | HasListeners`. B's
         //    ArbitrateLock now blocks. --
-        mem.write_u32(MUTEX, A_TAG | HAS_LISTENERS);
-        ctx.set_x(0, u64::from(A_TAG));
+        mem.write_u32(MUTEX, a_tag | HAS_LISTENERS);
+        ctx.set_x(0, u64::from(a_tag));
         ctx.set_x(1, MUTEX);
-        ctx.set_x(2, u64::from(B_TAG));
+        ctx.set_x(2, u64::from(b_tag));
         run_svc(0x1000, &LOCK, tid_b);
         assert_eq!(
             kernel.thread(tid_b).expect("B").sched_state,
@@ -392,7 +402,7 @@ mod tests {
         );
         assert_eq!(
             mem.read_u32(MUTEX),
-            B_TAG,
+            b_tag,
             "the kernel wrote B's tag into the guest lock word on handoff"
         );
     }

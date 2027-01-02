@@ -526,18 +526,28 @@ fn emit_fp_compare_set_nzcv(
     signal_nans: bool,
 ) {
     let _ = signal_nans;
-    let is_fp32 = (size & 1) == 0;
+    // Halves (`ftype` 11) are compared as singles, which hold them exactly.
+    let is_fp16 = size == 3;
+    let is_fp32 = is_fp16 || (size & 1) == 0;
     let intr = if is_fp32 {
         Intrinsic::ARM64_FCMP_S
     } else {
         Intrinsic::from_raw(Intrinsic::ARM64_FCMP_S.raw() | (1 << Intrinsic::ARM64_V_SIZE_SHIFT))
     };
 
-    let n_vec = get_vec(ctx, rn as i32);
+    let operand = |ctx: &mut ArmEmitterContext, reg: u32| {
+        let value = get_vec(ctx, reg as i32);
+        if is_fp16 {
+            ctx.ctx.add_intrinsic(Intrinsic::X86_VCVTPH2PS, &[value])
+        } else {
+            value
+        }
+    };
+    let n_vec = operand(ctx, rn);
     let m_arg = if cmp_with_zero {
         ctx.ctx.const_i32(0)
     } else {
-        get_vec(ctx, rm as i32)
+        operand(ctx, rm)
     };
 
     // `ARM64_FCMP_S` returns NZCV in bits 31..28; shift right by 28 to form
