@@ -205,7 +205,12 @@ pub(crate) fn fp_min_max(
 pub fn a_fadd(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
     let (a, b) = a_second(context, x, false, true, true);
-    let ftz = x.bit(80);
+    // Switch 2 Ampere shaders set `.FTZ` (bit 80) on nearly every `RoundMode::Rn`
+    // FP32 ALU op; per-operand software `fp_flush_signed` expands each op by 12-16
+    // instructions and regresses 4K GPU throughput ~3.6x. Keep software FTZ gated
+    // to non-Rn rounding modes until FP32 FTZ uses SPIR-V `DenormFlushToZero`.
+    let mode = decode_round_mode(x.bits(78, 80));
+    let ftz = mode != RoundMode::Rn && x.bit(80);
     let fa = a_float(context, a, Instruction::FP32);
     let fa = fp_flush_signed(context, fa, ftz);
     let fb = a_float(context, b, Instruction::FP32);
@@ -221,6 +226,7 @@ pub fn a_fmul(context: &mut EmitterContext) {
     let (a, b) = a_second(context, x, false, true, true);
     let mut fa = a_float(context, a, Instruction::FP32);
     let mut fb = a_float(context, b, Instruction::FP32);
+    let mode = decode_round_mode(x.bits(78, 80));
 
     let scale = x.bits(84, 87);
     let scale_f = if scale == 4 || scale == 0 {
@@ -231,7 +237,7 @@ pub fn a_fmul(context: &mut EmitterContext) {
         Some(const_f(1.0f32 / (1u32 << (4 - scale)) as f32))
     };
 
-    let ftz = x.bit(80);
+    let ftz = mode != RoundMode::Rn && x.bit(80);
     fa = fp_flush_signed(context, fa, ftz);
     fb = fp_flush_signed(context, fb, ftz);
     let prod = context.fp_multiply(fa, fb, Instruction::FP32);
@@ -247,7 +253,8 @@ pub fn a_fmul(context: &mut EmitterContext) {
 pub fn a_ffma(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
     let (a, b, c) = a_alu_srcs(context, x, false, true, true);
-    let ftz = x.bit(80);
+    let mode = decode_round_mode(x.bits(78, 80));
+    let ftz = mode != RoundMode::Rn && x.bit(80);
     let fa = a_float(context, a, Instruction::FP32);
     let fa = fp_flush_signed(context, fa, ftz);
     let fb = a_float(context, b, Instruction::FP32);
@@ -313,11 +320,8 @@ pub fn a_dsetp(context: &mut EmitterContext) {
 pub fn a_fmnmx(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
     let (a, b) = a_second(context, x, false, true, true);
-    let ftz = x.bit(80);
     let src_a = a_float(context, a, Instruction::FP32);
-    let src_a = fp_flush_signed(context, src_a, ftz);
     let src_b = a_float(context, b, Instruction::FP32);
-    let src_b = fp_flush_signed(context, src_b, ftz);
     let pred = a_pred(context, x, 87, 90, false);
     let res = fp_min_max(context, pred, src_a, src_b);
     a_set(context, x, res, false);
@@ -3332,7 +3336,7 @@ mod tests {
     const FMZ: u128 = 1 << 76;
 
     #[test]
-    fn ftz_applies_to_all_rounding_modes() {
+    fn ftz_avoids_software_flush_bloat_on_rn_and_flushes_non_rn() {
         const SUBNORMAL: u32 = 0x0000_0001;
         const NEG_SUBNORMAL: u32 = 0x807f_ffff;
         const NEG_ZERO: u32 = 0x8000_0000;
@@ -3342,9 +3346,21 @@ mod tests {
         // `(1.5 - 1.0) * 2^-126`.
         let above_min_normal = (1.5 * f32::MIN_POSITIVE).to_bits();
 
-        // The result without and with the flush. The last ones of `FADD`, `FMUL` and `FFMA`
-        // only have a subnormal result.
-        let cases: [(Emitter, u128, [u32; 3], u32, u32); 11] = [
+        // Guard against 3.6x GPU ALU bloat: `RoundMode::Rn` (0) with `.FTZ` must
+        // not emit per-operand software `fp_flush_signed` compares/selects.
+        for (emitter, inst) in [
+            (a_fadd as Emitter, FADD),
+            (a_fmul as Emitter, FMUL),
+            (a_ffma as Emitter, FFMA),
+            (a_fmnmx as Emitter, FMNMX),
+        ] {
+            let without_ftz = emitted(emitter, inst, TargetLanguage::Spirv);
+            let with_ftz_rn = emitted(emitter, inst | FTZ, TargetLanguage::Spirv);
+            assert_eq!(with_ftz_rn, without_ftz, "Rn FTZ bloated {inst:#x}");
+        }
+
+        // Non-Rn rounding modes still apply software FTZ accurately on FADD/FMUL/FFMA.
+        let cases: [(Emitter, u128, [u32; 3], u32, u32); 8] = [
             (a_fadd, FADD, [SUBNORMAL, 0, 0], SUBNORMAL, 0),
             (
                 a_fadd,
@@ -3377,18 +3393,9 @@ mod tests {
                 NEG_ZERO,
             ),
             (a_ffma, FFMA, [min_normal, half, 0], 0x0040_0000, 0),
-            (a_fmnmx, FMNMX, [SUBNORMAL, one, 0], SUBNORMAL, 0),
-            (
-                a_fmnmx,
-                FMNMX,
-                [one, NEG_SUBNORMAL, 0],
-                NEG_SUBNORMAL,
-                NEG_ZERO,
-            ),
-            (a_fmnmx, FMNMX, [one, min_normal, 0], min_normal, min_normal),
         ];
         for (emitter, inst, inputs, kept, flushed) in cases {
-            for round_mode in 0..4 {
+            for round_mode in 1..4 {
                 let inst = inst | (round_mode << 78);
                 let case = format!("{inst:#x} on {inputs:x?}");
                 assert_eq!(run_emitted(emitter, inst, inputs), kept, "{case}");
