@@ -18,7 +18,7 @@ use ryujinx_libhac::fs::PartitionFileSystem;
 use ryujinx_libhac::nca::{FsType, Nca};
 use ryujinx_libhac::npdm::Npdm;
 use ryujinx_libhac::nro::Nro;
-use ryujinx_libhac::nso::Nso;
+use ryujinx_libhac::nso::{MAX_IMAGE_SIZE, Nso};
 
 use crate::mods::apply_ips;
 
@@ -51,6 +51,12 @@ pub enum LoaderError {
     /// An `NSO` module failed to parse.
     #[error("NSO parse failed: {0}")]
     Nso(String),
+    /// The modules together span more than [`MAX_IMAGE_SIZE`].
+    #[error("program image is too large")]
+    ImageTooLarge,
+    /// The `ExeFS` has a `main.npdm`, but it is invalid.
+    #[error("main.npdm parse failed: {0}")]
+    Npdm(String),
 }
 
 /// The role of a laid-out segment, with its intended guest permission.
@@ -337,7 +343,7 @@ impl ProgramImage {
     /// # Errors
     ///
     /// Returns a [`LoaderError`] if the NCA has no `ExeFS`, it cannot be
-    /// decrypted/parsed, or no `NSO` module is present.
+    /// decrypted/parsed, no `NSO` module is present, or `main.npdm` is invalid.
     pub fn from_program_nca(nca: &Nca, data: &[u8], base: u64) -> Result<Self, LoaderError> {
         Self::from_program_nca_with_ips(nca, data, base, &[])
     }
@@ -348,7 +354,7 @@ impl ProgramImage {
     /// # Errors
     ///
     /// Returns a [`LoaderError`] if the NCA has no `ExeFS`, it cannot be
-    /// decrypted/parsed, or no `NSO` module is present.
+    /// decrypted/parsed, no `NSO` module is present, or `main.npdm` is invalid.
     pub fn from_program_nca_with_ips(
         nca: &Nca,
         data: &[u8],
@@ -370,7 +376,8 @@ impl ProgramImage {
     ///
     /// # Errors
     ///
-    /// Returns a [`LoaderError`] if the `ExeFS` cannot be parsed or has no NSO.
+    /// Returns a [`LoaderError`] if the `ExeFS` cannot be parsed, has no NSO, or
+    /// has an invalid `main.npdm`.
     pub fn from_exefs_bytes(
         exefs_bytes: &[u8],
         base: u64,
@@ -386,8 +393,8 @@ impl ProgramImage {
     ///
     /// # Errors
     ///
-    /// Returns a [`LoaderError`] if no `NSO` module is present or an `NSO`
-    /// fails to parse.
+    /// Returns a [`LoaderError`] if no `NSO` module is present, or an `NSO` or
+    /// `main.npdm` fails to parse.
     pub fn from_exefs_entries(
         entries: &[(String, Vec<u8>)],
         base: u64,
@@ -433,6 +440,9 @@ impl ProgramImage {
                 );
             }
             let mod_start = usize::try_from(module_base - base).unwrap_or(0);
+            if mod_start.saturating_add(nso.image_size()) > MAX_IMAGE_SIZE {
+                return Err(LoaderError::ImageTooLarge);
+            }
             place_module(&nso, base, module_base, &mut bytes, &mut segments);
             // Apply any IPS patches targeting this module name (e.g. "main").
             for &(target_mod, patch_bytes) in ips_patches {
@@ -460,13 +470,12 @@ impl ProgramImage {
         if modules == 0 {
             return Err(LoaderError::NoModule);
         }
-        let npdm = open("main.npdm").and_then(|npdm_bytes| match Npdm::read(npdm_bytes) {
-            Ok(parsed) => Some(parsed),
-            Err(err) => {
-                tracing::warn!(error = ?err, len = npdm_bytes.len(), "failed to parse main.npdm");
-                None
-            }
-        });
+        // Homebrew may ship without a manifest and runs with defaults. A broken
+        // one means the title's identity and capabilities are unknown.
+        let npdm = open("main.npdm")
+            .map(Npdm::read)
+            .transpose()
+            .map_err(|e| LoaderError::Npdm(e.to_string()))?;
         let main_thread_stack_size = npdm.as_ref().map_or(0, |n| n.main_thread_stack_size);
         let main_thread_priority = npdm.as_ref().map_or(0, |n| n.main_thread_priority);
         let main_thread_core = npdm.as_ref().map_or(0, |n| n.main_thread_core);
@@ -543,7 +552,7 @@ fn place_module(
 
 #[cfg(test)]
 mod tests {
-    use super::{ProgramImage, SegmentKind};
+    use super::{LoaderError, ProgramImage, SegmentKind};
     use ryujinx_kernel::memory::KMemoryPermission;
     use ryujinx_libhac::nso::Nso;
 
@@ -603,5 +612,85 @@ mod tests {
         // A bare NSO carries no manifest, so no kernel capabilities -- the
         // executor falls back to a permissive default for it.
         assert_eq!(img.kernel_capabilities, [] as [u32; 0]);
+    }
+
+    /// Builds a minimal NPDM for `program_id`, with a valid or corrupt `ACID`.
+    fn build_npdm(program_id: u64, valid_acid: bool) -> Vec<u8> {
+        let (aci0_pos, desc_pos) = (0x80usize, 0xC0usize);
+        let mut buf = vec![0u8; desc_pos + 0x240];
+        buf[0..4].copy_from_slice(b"META");
+        buf[0x0C] = 1; // 64-bit
+        buf[0x0E] = 40; // main thread priority
+        buf[0x1C..0x20].copy_from_slice(&0x4000u32.to_le_bytes());
+        buf[0x70..0x74].copy_from_slice(&u32::try_from(aci0_pos).unwrap().to_le_bytes());
+        buf[0x78..0x7C].copy_from_slice(&u32::try_from(desc_pos).unwrap().to_le_bytes());
+        buf[aci0_pos..aci0_pos + 4].copy_from_slice(b"ACI0");
+        buf[aci0_pos + 0x10..aci0_pos + 0x18].copy_from_slice(&program_id.to_le_bytes());
+        if valid_acid {
+            buf[desc_pos + 0x200..desc_pos + 0x204].copy_from_slice(b"ACID");
+        }
+        buf
+    }
+
+    fn load_exefs(entries: &[(&str, Vec<u8>)]) -> Result<ProgramImage, LoaderError> {
+        let entries: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .map(|(name, bytes)| ((*name).to_owned(), bytes.clone()))
+            .collect();
+        ProgramImage::from_exefs_entries(&entries, 0x8000, &[])
+    }
+
+    #[test]
+    fn corrupt_acid_keeps_the_manifest() {
+        const TITLE: u64 = 0x0100_1234_5678_0000;
+        for valid_acid in [true, false] {
+            let img = load_exefs(&[
+                ("main", build_nso(&[0; 4])),
+                ("main.npdm", build_npdm(TITLE, valid_acid)),
+            ])
+            .expect("load");
+            assert_eq!(img.title_id, TITLE);
+            assert_eq!(img.main_thread_priority, 40);
+            assert_eq!(img.main_thread_stack_size, 0x4000);
+        }
+    }
+
+    #[test]
+    fn invalid_npdm_is_an_error_and_a_missing_one_uses_defaults() {
+        let main = || ("main", build_nso(&[0; 4]));
+        let mut bad_meta = build_npdm(1, true);
+        bad_meta[0] = b'X';
+        let mut bad_aci0 = build_npdm(1, true);
+        bad_aci0[0x80] = b'X';
+        for npdm in [bad_meta, bad_aci0, Vec::new()] {
+            assert!(matches!(
+                load_exefs(&[main(), ("main.npdm", npdm)]),
+                Err(LoaderError::Npdm(_))
+            ));
+        }
+
+        let img = load_exefs(&[main()]).expect("homebrew without a manifest");
+        assert!(img.is_64bit);
+        assert_eq!(img.title_id, 0);
+        assert_eq!(img.address_space_type, 3);
+    }
+
+    #[test]
+    fn rejects_modules_that_together_exceed_the_image_limit() {
+        // Valid on its own, but not once it follows another module.
+        let mut large = build_nso(&[0; 4]);
+        large[0x3C..0x40].copy_from_slice(&(0x8000_0000u32 - 0x2000).to_le_bytes());
+        assert!(Nso::read(&large).is_ok());
+        assert!(matches!(
+            load_exefs(&[("rtld", build_nso(&[0; 4])), ("main", large)]),
+            Err(LoaderError::ImageTooLarge)
+        ));
+
+        let mut oversized = build_nso(&[0; 4]);
+        oversized[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            load_exefs(&[("main", oversized)]),
+            Err(LoaderError::Nso(_))
+        ));
     }
 }

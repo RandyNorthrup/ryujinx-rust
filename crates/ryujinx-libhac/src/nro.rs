@@ -10,6 +10,7 @@
 //! `Ryujinx.HLE.Loaders.Executables.NroExecutable`.
 
 use crate::fs::{read_u32, read_u64};
+use crate::nso::{MAX_IMAGE_SIZE, image_extent};
 
 const MAGIC: &[u8; 4] = b"NRO0";
 const ASET_MAGIC: &[u8; 4] = b"ASET";
@@ -35,6 +36,9 @@ pub enum NroError {
     /// The magic at offset 0x10 was not `NRO0`.
     #[error("not an NRO (bad magic)")]
     BadMagic,
+    /// The segments and `.bss` span more than [`MAX_IMAGE_SIZE`].
+    #[error("NRO image is too large")]
+    ImageTooLarge,
 }
 
 /// One NRO segment.
@@ -83,7 +87,8 @@ impl Nro {
     ///
     /// # Errors
     ///
-    /// Returns an [`NroError`] if the magic is wrong or the data is truncated.
+    /// Returns an [`NroError`] if the magic is wrong, the data is truncated, or
+    /// the image would exceed [`MAX_IMAGE_SIZE`].
     pub fn read(data: &[u8]) -> Result<Self, NroError> {
         if data.len() < HEADER_SIZE {
             return Err(NroError::Truncated);
@@ -102,28 +107,41 @@ impl Nro {
             .and_then(|s| s.try_into().ok())
             .ok_or(NroError::Truncated)?;
 
-        Ok(Self {
+        let nro = Self {
             module_id,
             size,
             text,
             rodata,
             data: segdata,
             bss_size,
-        })
+        };
+        if nro.image_size() > MAX_IMAGE_SIZE {
+            return Err(NroError::ImageTooLarge);
+        }
+        Ok(nro)
+    }
+
+    /// Size in bytes of [`Self::image`]: the furthest segment end, including
+    /// `.bss`. At most [`MAX_IMAGE_SIZE`] for an NRO from [`Self::read`].
+    #[must_use]
+    pub fn image_size(&self) -> usize {
+        let extent = |seg: &NroSegment| (seg.memory_offset, seg.data.len());
+        image_extent(
+            extent(&self.text),
+            extent(&self.rodata),
+            extent(&self.data),
+            self.bss_size,
+        )
     }
 
     /// Lays the segments out at their memory offsets followed by zeroed `.bss`,
     /// producing the loadable image.
     #[must_use]
     pub fn image(&self) -> Vec<u8> {
-        let data_end = self.data.memory_offset as usize + self.data.data.len();
-        let total = data_end + self.bss_size as usize;
-        let mut image = vec![0u8; total];
+        let mut image = vec![0u8; self.image_size()];
         for seg in [&self.text, &self.rodata, &self.data] {
             let start = seg.memory_offset as usize;
-            if let Some(dst) = image.get_mut(start..start + seg.data.len()) {
-                dst.copy_from_slice(&seg.data);
-            }
+            image[start..start + seg.data.len()].copy_from_slice(&seg.data);
         }
         image
     }
@@ -204,6 +222,34 @@ mod tests {
         assert_eq!(&image[0x80..0x80 + 12], b"text-segment");
         assert_eq!(&image[0x80 + 12..0x80 + 18], b"rodata");
         assert_eq!(image.len(), 0x80 + 12 + 6 + 5 + 0x200);
+    }
+
+    #[test]
+    fn image_keeps_segments_placed_after_data() {
+        // Swap the .text and .data headers, leaving .data first in the image.
+        let mut raw = build_nro();
+        let (text, data) = (raw[0x20..0x28].to_vec(), raw[0x30..0x38].to_vec());
+        raw[0x20..0x28].copy_from_slice(&data);
+        raw[0x30..0x38].copy_from_slice(&text);
+        raw[0x38..0x3C].copy_from_slice(&0u32.to_le_bytes());
+
+        let nro = Nro::read(&raw).unwrap();
+        let image = nro.image();
+        assert_eq!(image.len(), nro.image_size());
+        assert_eq!(&image[0x80..], b"text-segmentrodatadata!");
+    }
+
+    #[test]
+    fn rejects_images_over_the_size_limit() {
+        for bss in [0x8000_0000u32, u32::MAX] {
+            let mut raw = build_nro();
+            raw[0x38..0x3C].copy_from_slice(&bss.to_le_bytes());
+            assert_eq!(Nro::read(&raw).unwrap_err(), NroError::ImageTooLarge);
+        }
+        // Segments are stored uncompressed, so their sizes are bounded by the file.
+        let mut raw = build_nro();
+        raw[0x20..0x24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(Nro::read(&raw).unwrap_err(), NroError::Truncated);
     }
 
     #[test]
