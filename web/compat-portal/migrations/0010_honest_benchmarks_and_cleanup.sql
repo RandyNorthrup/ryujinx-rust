@@ -31,10 +31,10 @@ INSERT OR REPLACE INTO game_benchmarks (
 ('s2-fast-gtx1080ti-4k', '040041e0212ae000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 83.18, 11.96, 13.31, 69.95, 4467, 4792, 1, 1, 0, 0, '60 Hz, 30 Hz', '0.5.0-nightly', 'Anti-gravity native 4K live racing (69.95 1% low, 1.99 ms jitter, 0 clips/NaNs)', '2027-01-01 02:00:00'),
 ('s2-fe-gtx1080ti-4k', '04007ef01f8ae000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 78.07, 11.87, 17.27, 56.08, 4756, 4033, 1, 1, 0, 0, '60 Hz, 30 Hz', '0.5.0-nightly', 'Tactical arena native 4K live 3D (56.08 1% low, 2.22 ms jitter, 0 clips/NaNs)', '2027-01-01 02:00:00'),
 ('s2-splatoon-gtx1080ti-4k', '0400380020056000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 64.59, 15.48, 17.64, 52.15, 7531, 3671, 1, 1, 0, 0, '60 Hz, 30 Hz', '0.5.0-nightly', 'Spirhalite Island native 4K live 3D (52.15 1% low, 1.75 ms jitter, 0 clips/NaNs)', '2027-01-01 02:00:00'),
-('s2-yoshi-gtx1080ti-4k', '0400245021d2c000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 59.48, 16.72, 18.76, 48.73, 6762, 5194, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Stage 1-1 live native 4K storybook platforming (Ampere BRX fix, 48.73 1% low, 1.35 ms jitter)', '2027-01-01 03:12:00'),
-('s2-welcome-gtx1080ti-4k', '040057c02159a000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 58.92, 16.29, 19.95, 43.78, 6827, 2533, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Area A interactive tour native 4K live 3D (43.78 1% low, 2,533 MiB VRAM, 0 clips/NaNs)', '2027-01-01 02:00:00'),
-('s2-hw-gtx1080ti-4k', '04003f40232de000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 58.56, 16.66, 17.86, 48.53, 7108, 2717, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Ancient Hyrule forest exploration native 4K live 3D (48.53 1% low, 2,717 MiB VRAM)', '2027-01-01 02:00:00'),
-('s2-pokopia-gtx1080ti-4k', '0400a3a01ee4c000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 58.14, 16.72, 18.94, 39.79, 6349, 2239, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Cave exploration native 4K live 3D (39.79 1% low, 2,239 MiB VRAM, 0 clips/NaNs)', '2027-01-01 02:00:00'),
+('s2-yoshi-gtx1080ti-4k', '0400245021d2c000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 59.48, 16.72, 18.76, 48.73, 6762, 5194, 1, 1, 0, 0, '60 Hz, 30 Hz', '0.5.0-nightly', 'Stage 1-1 live native 4K storybook platforming (Ampere BRX fix, 48.73 1% low, 1.35 ms jitter)', '2027-01-01 03:12:00'),
+('s2-welcome-gtx1080ti-4k', '040057c02159a000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 58.92, 16.29, 19.95, 43.78, 6827, 2533, 1, 1, 0, 0, '60 Hz, 30 Hz', '0.5.0-nightly', 'Area A interactive tour native 4K live 3D (43.78 1% low, 2,533 MiB VRAM, 0 clips/NaNs)', '2027-01-01 02:00:00'),
+('s2-hw-gtx1080ti-4k', '04003f40232de000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 58.56, 16.66, 17.86, 48.53, 7108, 2717, 1, 1, 0, 0, '60 Hz, 30 Hz', '0.5.0-nightly', 'Ancient Hyrule forest exploration native 4K live 3D (48.53 1% low, 2,717 MiB VRAM)', '2027-01-01 02:00:00'),
+('s2-pokopia-gtx1080ti-4k', '0400a3a01ee4c000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 58.14, 16.72, 18.94, 39.79, 6349, 2239, 1, 1, 0, 0, '60 Hz, 30 Hz', '0.5.0-nightly', 'Cave exploration native 4K live 3D (39.79 1% low, 2,239 MiB VRAM, 0 clips/NaNs)', '2027-01-01 02:00:00'),
 ('s2-sports-gtx1080ti-4k', '04008e001f098000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 54.58, 18.26, 20.37, 43.09, 2774, 6131, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Spocco Square doubles tennis native 4K live 3D (43.09 1% low, 1.65 ms jitter, 0 clips/NaNs)', '2027-01-01 02:00:00'),
 ('s2-tennis-gtx1080ti-4k', '0400d4201c6ea000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 51.52, 17.53, 26.86, 17.27, 2821, 2841, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Mushroom Kingdom Stadium native 4K rally (17.53 ms p50, 2,841 MiB VRAM, 0 shadow boxes)', '2027-01-01 02:00:00'),
 ('s2-kirby-gtx1080ti-4k', '040077201be50000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 48.70, 17.16, 31.34, 23.82, 10705, 3426, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Floria Fields unpaused live Lap 2/3 Warp Star racing native 4K (23.82 1% low, 3,426 MiB VRAM)', '2027-01-01 04:13:00'),
@@ -47,7 +47,7 @@ INSERT OR REPLACE INTO game_benchmarks (
 ('s2-mkw-gtx1080ti-4k-canyon', '0400c3f00006e000', 'NVIDIA GeForce GTX 1080 Ti (11 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 31.50, 30.27, 40.51, 15.47, 11517, 7434, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Open canyon & water jet-ski Free Roam native 4K (Wave 21.81 Pass 1, 0 OOMs/clips/NaNs)', '2027-01-01 16:32:00'),
 
 -- Updated GTX 1650 (4 GiB VRAM, Linux) Native 4K Wave 21.81 runs (0 OOMs/clips/NaNs)
-('s2-sports-gtx1650-4k', '04008e001f098000', 'NVIDIA GeForce GTX 1650 (4 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 29.25, 34.15, 34.80, 27.94, 1462, 3136, 0, 0, 0, 0, '', '0.5.0-nightly', 'Spocco Square doubles tennis native 4K live 3D (Wave 21.81, 1.27 ms jitter, 3,136 MiB VRAM, 0 OOMs)', '2027-01-01 16:51:00'),
+('s2-sports-gtx1650-4k', '04008e001f098000', 'NVIDIA GeForce GTX 1650 (4 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 29.25, 34.15, 34.80, 27.94, 1462, 3136, 1, 0, 0, 0, '30 Hz', '0.5.0-nightly', 'Spocco Square doubles tennis native 4K live 3D (Wave 21.81, 1.27 ms jitter, 3,136 MiB VRAM, 0 OOMs)', '2027-01-01 16:51:00'),
 ('s2-totk-gtx1650-4k', '0400f2c0115b6001', 'NVIDIA GeForce GTX 1650 (4 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 26.37, 34.12, 51.62, 11.41, 5996, 1987, 0, 0, 0, 0, '', '0.5.0-nightly', 'Beneath Hyrule Castle cave climbing native 4K (Wave 21.81, 1,987 MiB VRAM, 0 OOMs/clips/NaNs)', '2027-01-01 16:42:00'),
 ('s2-mkw-gtx1650-4k', '0400c3f00006e000', 'NVIDIA GeForce GTX 1650 (4 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 19.27, 49.29, 66.13, 9.90, 11295, 3589, 0, 0, 0, 0, '', '0.5.0-nightly', 'Mario Bros. Circuit Free Roam native 4K (Wave 21.81, +40% vs W21.80, 3,589 MiB VRAM, 0 OOMs)', '2027-01-01 16:38:00'),
 ('s2-oot-gtx1650-4k', '0400486024dec000', 'NVIDIA GeForce GTX 1650 (4 GiB)', 'NVIDIA', 'Linux', '4K', '3840x2160', 1, 2.0, 1, 0, 48.73, 12.92, NULL, 14.17, 6036, 780, 1, 0, 0, 0, '30 Hz', '0.5.0', 'Early indoor/treehouse area native 4K (heavy outdoor Kokiri Forest is 26.72 FPS on GTX 1080 Ti)', '2026-12-25 16:00:00'),
@@ -612,3 +612,17 @@ INSERT OR REPLACE INTO reports (
 UPDATE reports SET
     notes = 'Early indoor/treehouse native 4K capture (62.72 FPS); superseded by Wave 21.81 outdoor Kokiri Forest benchmark (26.72 FPS steady warm).'
 WHERE id = 'w2166-gtx1080ti-oot';
+
+-- Enforce 95% refresh-target threshold parity with meetsRefreshTarget() across every game_benchmarks row
+UPDATE game_benchmarks SET
+    target_30hz_pass = CASE WHEN avg_fps >= 28.5 THEN 1 ELSE 0 END,
+    target_60hz_pass = CASE WHEN avg_fps >= 57.0 THEN 1 ELSE 0 END,
+    target_120hz_pass = CASE WHEN avg_fps >= 114.0 THEN 1 ELSE 0 END,
+    target_144hz_pass = CASE WHEN avg_fps >= 136.8 THEN 1 ELSE 0 END,
+    recommended_for_hz = CASE
+        WHEN avg_fps >= 136.8 THEN '144 Hz, 120 Hz, 60 Hz, 30 Hz'
+        WHEN avg_fps >= 114.0 THEN '120 Hz, 60 Hz, 30 Hz'
+        WHEN avg_fps >= 57.0 THEN '60 Hz, 30 Hz'
+        WHEN avg_fps >= 28.5 THEN '30 Hz'
+        ELSE ''
+    END;
