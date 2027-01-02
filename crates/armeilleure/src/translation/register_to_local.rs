@@ -28,7 +28,7 @@ pub fn rename(cfg: &mut ControlFlowGraph) {
         let mut op_id = cfg.block(block_id).operations_first;
         while !op_id.is_none() {
             // Process sources.
-            let source_ids: Vec<OperandId> = cfg.operation(op_id).sources.clone();
+            let source_ids = cfg.operation(op_id).sources.clone();
             for (idx, &src_id) in source_ids.iter().enumerate() {
                 if src_id.is_none() {
                     continue;
@@ -40,7 +40,7 @@ pub fn rename(cfg: &mut ControlFlowGraph) {
             }
 
             // Process destinations.
-            let dest_ids: Vec<OperandId> = cfg.operation(op_id).destinations.clone();
+            let dest_ids = cfg.operation(op_id).destinations.clone();
             for (idx, &dst_id) in dest_ids.iter().enumerate() {
                 if dst_id.is_none() {
                     continue;
@@ -95,8 +95,8 @@ mod tests {
 
         let operations = vec![OperationData {
             instruction: Instruction::Copy,
-            sources: vec![OperandId::new(0)],
-            destinations: vec![OperandId::new(1)],
+            sources: [OperandId::new(0)].into(),
+            destinations: [OperandId::new(1)].into(),
             ..OperationData::default()
         }];
 

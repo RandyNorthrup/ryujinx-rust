@@ -20,6 +20,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use ryujinx_audio::integration::HardwareDeviceDriver;
 use ryujinx_graphics_gal::{ScreenCaptureImageInfo, Window as GalWindow};
 use ryujinx_graphics_vulkan::{LoadingSplashConfig, VulkanWindow};
+use ryujinx_hle::exec::ExitReason;
 use ryujinx_horizon::services::am::{OperationMode, SharedApplet};
 use ryujinx_horizon::services::amiibo::{AmiiboTag, SharedAmiiboBridge};
 use ryujinx_horizon::services::display::{CompositorControl, SharedDisplay};
@@ -85,7 +86,7 @@ fn decode_splash_artwork(bytes: &[u8], target_dim: u32) -> Option<(u32, u32, Vec
 }
 
 use crate::config::EmulatorConfig;
-use crate::emulator::{LaunchOptions, PreparedSession, RunReport};
+use crate::emulator::{LaunchOptions, PreparedSession, RunReport, SESSION_STOP_TIMEOUT};
 use crate::test_harness::{
     InputSampler, RECORD_CONTROL_ENV, RecordControlCommand, SharedInputRecorder,
     default_replay_filename, poll_record_control_command, replays_dir, sample_player1_from_hid,
@@ -100,10 +101,11 @@ const SWITCH2_MOUSE_W: f64 = 1920.0;
 /// Switch 2 Joy-Con 2 Optical Mouse (`Nmouse`) logical height.
 const SWITCH2_MOUSE_H: f64 = 1080.0;
 
-/// Longest interval between host input polls, for titles running at up to 60 Hz.
+/// Longest interval between window polls, for titles running at up to 60 Hz.
 const MAX_INPUT_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
-/// How often to poll host input: once per display refresh above 60 Hz.
+/// How often to do the per-poll work of the window: once per display refresh above
+/// 60 Hz.
 fn input_poll_interval(control: &CompositorControl) -> Duration {
     let (_, refresh_ns) = control.effective_pacing();
     Duration::from_nanos(refresh_ns).min(MAX_INPUT_POLL_INTERVAL)
@@ -122,12 +124,116 @@ fn due_input_poll(last: Instant, now: Instant, interval: Duration) -> Option<Ins
     }
 }
 
+/// How often to check whether a session that was told to stop has exited.
+const SESSION_STOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// What follows once the emulation thread of a stopped session has exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterStop {
+    /// Leave the event loop.
+    Exit,
+    /// Start the given sub-program of the title in the same window.
+    Restart(u8),
+}
+
+/// What to do now about a session that was told to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopStep {
+    /// Its thread is still saving caches and shutting down.
+    Wait,
+    /// Go ahead with what was asked for.
+    Proceed(AfterStop),
+    /// It did not exit in time, and nothing may be started next to it.
+    GiveUp,
+}
+
+/// A session that was told to stop.
+#[derive(Debug, Clone, Copy)]
+struct StoppingSession {
+    then: AfterStop,
+    deadline: Instant,
+}
+
+impl StoppingSession {
+    /// Decides what to do at `now`, given whether the emulation thread has exited.
+    /// A restart never overlaps the old session: both would write the same saves
+    /// and caches. Leaving does not need to wait for a session that hangs.
+    fn next_step(&self, exited: bool, now: Instant) -> StopStep {
+        if exited {
+            StopStep::Proceed(self.then)
+        } else if now < self.deadline {
+            StopStep::Wait
+        } else if self.then == AfterStop::Exit {
+            StopStep::Proceed(AfterStop::Exit)
+        } else {
+            StopStep::GiveUp
+        }
+    }
+}
+
+/// Takes the result of the thread in `slot` if it has finished. Returns whether no
+/// thread is running anymore, with its result if it was this call that took it.
+fn reap_finished<T>(slot: &mut Option<JoinHandle<T>>) -> (bool, Option<std::thread::Result<T>>) {
+    if slot.as_ref().is_some_and(|thread| !thread.is_finished()) {
+        return (false, None);
+    }
+    (true, slot.take().map(JoinHandle::join))
+}
+
+/// Describes why the guest went down by itself, or `None` for a normal exit.
+fn guest_failure(report: &RunReport) -> Option<anyhow::Error> {
+    match report.exit_reason {
+        ExitReason::Break(_) | ExitReason::SvcError(..) | ExitReason::TranslateError(..) => {
+            Some(anyhow::anyhow!(
+                "{} ({:016x}) stopped unexpectedly: {:?}",
+                report.title_name,
+                report.title_id,
+                report.exit_reason
+            ))
+        }
+        ExitReason::ProcessExited(_) | ExitReason::Returned | ExitReason::BudgetExhausted => None,
+    }
+}
+
+/// The output volume for the volume setting and the mute and pause toggles.
+const fn effective_volume(volume: f32, muted: bool, paused: bool) -> f32 {
+    if muted || paused { 0.0 } else { volume }
+}
+
+/// Puts `hid` into the mouse mode the window is in.
+#[allow(clippy::cast_possible_truncation)]
+fn apply_mouse_mode(hid: &mut HidState, mouse_panning: bool, joycon2_mouse_mode: bool) {
+    hid.mouse_panning_enabled = mouse_panning;
+    if !mouse_panning {
+        hid.reset_mouse_panning();
+    }
+    if joycon2_mouse_mode {
+        hid.mouse.position = (
+            (SWITCH2_MOUSE_W * 0.5) as f32,
+            (SWITCH2_MOUSE_H * 0.5) as f32,
+        );
+    }
+}
+
+/// Feeds the input the guest last saw to a running recording.
+///
+/// The window only updates the host side of [`HidState`]. Publishing it is up to the
+/// 200 Hz service tick of the session: every sample stands for 5 ms of motion, so
+/// publishing more of them from here would turn motion controls too far.
+fn record_input(recorder: &SharedInputRecorder, hid: &Mutex<HidState>) {
+    if recorder.is_recording() {
+        let sample = sample_player1_from_hid(&hid.lock());
+        recorder.record_sample(sample);
+    }
+}
+
 /// Launches `opts` in a live native OS window and blocks until the window is
 /// closed or the guest exits.
 ///
 /// # Errors
 ///
-/// Returns an error if session preparation or window event-loop creation fails.
+/// Returns an error if session preparation or window event-loop creation fails, or
+/// if the session crashed or could not be restarted.
 pub fn run_windowed(
     opts: &LaunchOptions,
     config: &EmulatorConfig,
@@ -146,7 +252,10 @@ pub fn run_windowed(
     event_loop
         .run_app(&mut runner)
         .context("run winit event loop")?;
-    Ok(runner.final_report.take())
+    runner
+        .failure
+        .take()
+        .map_or_else(|| Ok(runner.final_report.take()), Err)
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -188,6 +297,8 @@ struct WindowRunner {
     data_dir: PathBuf,
     pending_session: Option<PreparedSession>,
     emu_thread: Option<JoinHandle<RunReport>>,
+    /// Set from when the session is told to stop until its thread has exited.
+    stopping: Option<StoppingSession>,
     window: Option<Window>,
     cursor_pos: (f64, f64),
     left_mouse_down: bool,
@@ -196,6 +307,8 @@ struct WindowRunner {
     last_frame_count: u64,
     last_fps: f64,
     final_report: Option<RunReport>,
+    /// Why the window had to be closed, unless the user or the guest wanted it.
+    failure: Option<anyhow::Error>,
 }
 
 impl WindowRunner {
@@ -250,6 +363,7 @@ impl WindowRunner {
             data_dir,
             pending_session: Some(session),
             emu_thread: None,
+            stopping: None,
             window: None,
             cursor_pos: (0.0, 0.0),
             left_mouse_down: false,
@@ -258,6 +372,7 @@ impl WindowRunner {
             last_frame_count: 0,
             last_fps: 0.0,
             final_report: None,
+            failure: None,
         }
     }
 
@@ -360,12 +475,7 @@ impl WindowRunner {
         self.paused = !self.paused;
         self.pause.store(self.paused, Ordering::Release);
         self.compositor_control.set_paused(self.paused);
-        let effective_vol = if self.paused || self.muted {
-            0.0
-        } else {
-            self.volume
-        };
-        self.audio_driver.set_volume(effective_vol);
+        self.apply_volume();
         tracing::info!(paused = self.paused, "toggled Pause/Resume (F5)");
         self.sync_hud_metadata();
         self.refresh_title(self.gpu.presented_frames());
@@ -386,13 +496,7 @@ impl WindowRunner {
             self.set_joycon2_mouse_mode(false);
         }
         self.mouse_panning = enabled;
-        {
-            let mut hid = self.hid_state.lock();
-            hid.mouse_panning_enabled = enabled;
-            if !enabled {
-                hid.reset_mouse_panning();
-            }
-        }
+        apply_mouse_mode(&mut self.hid_state.lock(), enabled, false);
         if let Some(ref win) = self.window {
             if enabled {
                 let grabbed = win
@@ -416,15 +520,7 @@ impl WindowRunner {
             self.set_mouse_panning(false);
         }
         self.joycon2_mouse_mode = enabled;
-        if enabled {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                self.hid_state.lock().mouse.position = (
-                    (SWITCH2_MOUSE_W * 0.5) as f32,
-                    (SWITCH2_MOUSE_H * 0.5) as f32,
-                );
-            }
-        }
+        apply_mouse_mode(&mut self.hid_state.lock(), self.mouse_panning, enabled);
         if let Some(ref win) = self.window {
             if enabled {
                 let grabbed = win
@@ -449,89 +545,83 @@ impl WindowRunner {
         self.refresh_title(self.gpu.presented_frames());
     }
 
-    fn restart_session(&mut self, program_index: u8) -> bool {
+    /// Starts sub-program `program_index` in place of the previous session, whose
+    /// thread must have exited.
+    fn start_next_session(&mut self, program_index: u8) -> Result<()> {
         let keep_hud = self
             .vulkan_window
             .as_ref()
             .is_some_and(|vw| vw.hud_enabled());
-        self.paused = false;
-        self.pause.store(false, Ordering::Release);
-        self.compositor_control.set_paused(false);
-        self.shutdown_surface();
-        match PreparedSession::prepare_with_program_index(
+        let session = PreparedSession::prepare_with_program_index(
             &self.launch_opts,
             &self.emulator_config,
             &self.data_dir,
             program_index,
             Arc::clone(&self.user_channel),
-        ) {
-            Ok(session) => {
-                self.title_id = session.title_id;
-                self.title_name.clone_from(&session.title_name);
-                self.display_version.clone_from(&session.display_version);
-                self.is_switch2 = session.is_switch2;
-                self.icon_jpeg.clone_from(&session.icon_jpeg);
-                self.backend_name.clone_from(&session.backend_name);
-                self.docked = session.docked;
-                self.res_scale = session.res_scale;
-                self.compositor_control = Arc::clone(&session.compositor_control);
-                self.pause = Arc::clone(&session.pause);
-                self.hid_state = Arc::clone(&session.hid_state);
-                self.input_recorder = session.input_recorder.clone();
-                self.displays = Arc::clone(&session.displays);
-                self.amiibo = Arc::clone(&session.amiibo);
-                self.default_amiibo = session.default_amiibo.clone();
-                self.applet = Arc::clone(&session.applet);
-                self.audio_driver = Arc::clone(&session.audio_driver);
-                self.cheats.clone_from(&session.cheats);
-                self.gpu = Arc::clone(&session.gpu);
-                self.vulkan_window.clone_from(&session.vulkan_window);
-                self.stop = Arc::clone(&session.stop);
-                self.last_frame_count = 0;
-                if let Some(ref vw) = self.vulkan_window {
-                    if keep_hud {
-                        vw.set_hud_enabled(true);
-                    }
-                }
-                if let (Some(win), Some(vw)) = (&self.window, &self.vulkan_window) {
-                    let size = win.inner_size();
-                    if let (Ok(dh), Ok(wh)) = (win.display_handle(), win.window_handle()) {
-                        #[allow(unsafe_code)]
-                        // SAFETY: `win` outlives the surface detached in `shutdown_surface`.
-                        let res = unsafe {
-                            vw.attach_surface(
-                                dh.as_raw(),
-                                wh.as_raw(),
-                                size.width.max(1),
-                                size.height.max(1),
-                            )
-                        };
-                        if let Err(err) = res {
-                            tracing::warn!(error = %err, "failed to re-attach Vulkan surface on restart");
-                        } else {
-                            vw.configure_loading_splash(self.build_loading_splash_config());
-                            vw.present_loading_splash_if_active();
-                        }
-                    }
-                }
-                self.sync_hud_metadata();
-                self.refresh_title(0);
-                match session.spawn(InputSampler::Window) {
-                    Ok(handle) => {
-                        self.emu_thread = Some(handle);
-                        true
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to spawn restarted emulation thread");
-                        false
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::error!(error = %err, program_index, "failed to prepare restarted session");
-                false
+        )
+        .with_context(|| format!("prepare restarted session (program {program_index})"))?;
+        self.title_id = session.title_id;
+        self.title_name.clone_from(&session.title_name);
+        self.display_version.clone_from(&session.display_version);
+        self.is_switch2 = session.is_switch2;
+        self.icon_jpeg.clone_from(&session.icon_jpeg);
+        self.backend_name.clone_from(&session.backend_name);
+        self.docked = session.docked;
+        self.res_scale = session.res_scale;
+        self.compositor_control = Arc::clone(&session.compositor_control);
+        self.pause = Arc::clone(&session.pause);
+        self.hid_state = Arc::clone(&session.hid_state);
+        self.input_recorder = session.input_recorder.clone();
+        self.displays = Arc::clone(&session.displays);
+        self.amiibo = Arc::clone(&session.amiibo);
+        self.default_amiibo = session.default_amiibo.clone();
+        self.applet = Arc::clone(&session.applet);
+        self.audio_driver = Arc::clone(&session.audio_driver);
+        self.apply_volume();
+        apply_mouse_mode(
+            &mut self.hid_state.lock(),
+            self.mouse_panning,
+            self.joycon2_mouse_mode,
+        );
+        self.cheats.clone_from(&session.cheats);
+        self.gpu = Arc::clone(&session.gpu);
+        self.vulkan_window.clone_from(&session.vulkan_window);
+        self.stop = Arc::clone(&session.stop);
+        self.last_frame_count = 0;
+        // Key releases were not looked at while the old session stopped.
+        self.ctrl_held = false;
+        self.shift_held = false;
+        self.left_mouse_down = false;
+        if let Some(ref vw) = self.vulkan_window {
+            if keep_hud {
+                vw.set_hud_enabled(true);
             }
         }
+        if let (Some(win), Some(vw)) = (&self.window, &self.vulkan_window) {
+            let size = win.inner_size();
+            if let (Ok(dh), Ok(wh)) = (win.display_handle(), win.window_handle()) {
+                #[allow(unsafe_code)]
+                // SAFETY: `win` outlives the surface detached in `signal_stop`.
+                let res = unsafe {
+                    vw.attach_surface(
+                        dh.as_raw(),
+                        wh.as_raw(),
+                        size.width.max(1),
+                        size.height.max(1),
+                    )
+                };
+                if let Err(err) = res {
+                    tracing::warn!(error = %err, "failed to re-attach Vulkan surface on restart");
+                } else {
+                    vw.configure_loading_splash(self.build_loading_splash_config());
+                    vw.present_loading_splash_if_active();
+                }
+            }
+        }
+        self.sync_hud_metadata();
+        self.refresh_title(0);
+        self.emu_thread = Some(session.spawn(InputSampler::Window)?);
+        Ok(())
     }
 
     fn toggle_docked(&mut self) {
@@ -607,13 +697,13 @@ impl WindowRunner {
 
     fn toggle_mute(&mut self) {
         self.muted = !self.muted;
-        let effective = if self.muted || self.paused {
-            0.0
-        } else {
-            self.volume
-        };
-        self.audio_driver.set_volume(effective);
+        self.apply_volume();
         self.refresh_title(self.gpu.presented_frames());
+    }
+
+    fn apply_volume(&self) {
+        self.audio_driver
+            .set_volume(effective_volume(self.volume, self.muted, self.paused));
     }
 
     fn refresh_title(&self, frames: u64) {
@@ -674,35 +764,115 @@ impl WindowRunner {
             } else {
                 ""
             };
+            let compile_tag = if self
+                .vulkan_window
+                .as_ref()
+                .is_some_and(|vw| vw.compile_stall_overlay_active())
+            {
+                " [Compiling shaders...]"
+            } else {
+                ""
+            };
             win.set_title(&format!(
-                "SwitchEmu - {}{state_tag}{pan_tag}{rec_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full F12:JC2Mouse Ctrl+R:Reset Ctrl+Shift+R:Rec]",
+                "SwitchEmu - {}{state_tag}{pan_tag}{rec_tag}{compile_tag} | {:.1} FPS ({:.1} ms) | {} {:.2}x | {} | {vsync} | Vol {vol} | {frames}f [F1:VSync F3:HUD F4:Turbo F5:Pause F7:Pan F8:Shot F9:Dock F10:Mute F11:Full F12:JC2Mouse Ctrl+R:Reset Ctrl+Shift+R:Rec]",
                 self.title_name, self.last_fps, ms, self.backend_name, self.res_scale, mode
             ));
         }
     }
 
-    fn shutdown_surface(&mut self) {
+    /// Tells the session to stop, and takes the surface of the window away from it.
+    /// Does not wait for it, and does nothing if it was already told.
+    fn signal_stop(&mut self) {
         self.flush_input_recording();
         if let Some(ref ctl) = self.record_control_file {
             let _ = std::fs::remove_file(ctl);
         }
         self.stop.store(true, Ordering::Release);
+        // A paused session has to run again to get to its end.
+        self.paused = false;
+        self.pause.store(false, Ordering::Release);
+        self.compositor_control.set_paused(false);
         self.cheats = None;
         if let Some(ref vw) = self.vulkan_window {
             vw.detach_surface();
         }
-        self.gpu.stop();
-        if let Some(handle) = self.emu_thread.take() {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !handle.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if handle.is_finished() {
-                if let Ok(report) = handle.join() {
-                    self.final_report = Some(report);
+    }
+
+    /// Tells the session to stop. [`poll_stopping_session`](Self::poll_stopping_session)
+    /// does what comes `then`, so that the window keeps responding in the meantime.
+    fn stop_session(&mut self, then: AfterStop) {
+        // Closing the window while it restarts does not prolong the wait.
+        let deadline = self.stopping.map_or_else(
+            || Instant::now() + SESSION_STOP_TIMEOUT,
+            |stopping| stopping.deadline,
+        );
+        self.stopping = Some(StoppingSession { then, deadline });
+        if let Some(ref win) = self.window {
+            match then {
+                // Saving the caches can take a while. Nobody needs to watch that.
+                AfterStop::Exit => win.set_visible(false),
+                AfterStop::Restart(_) => {
+                    win.set_title(&format!("SwitchEmu - {} | Restarting...", self.title_name));
                 }
             }
         }
+        self.signal_stop();
+        if then == AfterStop::Exit {
+            self.window = None;
+        }
+    }
+
+    /// Takes the report of the emulation thread if it has exited. Returns whether no
+    /// session is running anymore.
+    fn reap_emulation_thread(&mut self) -> bool {
+        let (exited, result) = reap_finished(&mut self.emu_thread);
+        match result {
+            Some(Ok(report)) => self.final_report = Some(report),
+            Some(Err(_)) => {
+                self.final_report = None;
+                self.failure = Some(anyhow::anyhow!("the emulation thread panicked"));
+            }
+            None => {}
+        }
+        exited
+    }
+
+    /// Goes on with what was to follow the stopped session, once it has exited.
+    fn poll_stopping_session(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(stopping) = self.stopping else {
+            return;
+        };
+        let exited = self.reap_emulation_thread();
+        let now = Instant::now();
+        match stopping.next_step(exited, now) {
+            StopStep::Wait => {
+                event_loop
+                    .set_control_flow(ControlFlow::WaitUntil(now + SESSION_STOP_POLL_INTERVAL));
+            }
+            StopStep::Proceed(AfterStop::Exit) => {
+                if !exited {
+                    tracing::warn!("the session did not stop in time; its caches may be lost");
+                }
+                event_loop.exit();
+            }
+            StopStep::Proceed(AfterStop::Restart(program_index)) => {
+                self.stopping = None;
+                self.failure = None;
+                if let Err(err) = self.start_next_session(program_index) {
+                    self.fail(event_loop, err);
+                }
+            }
+            StopStep::GiveUp => self.fail(
+                event_loop,
+                anyhow::anyhow!("cannot restart: the previous session did not stop"),
+            ),
+        }
+    }
+
+    /// Leaves the event loop because of `err`.
+    fn fail(&mut self, event_loop: &ActiveEventLoop, err: anyhow::Error) {
+        self.failure = Some(err);
+        event_loop.exit();
     }
 
     fn update_mouse_touch(&self, is_start: bool) {
@@ -762,14 +932,23 @@ impl Drop for WindowRunner {
     fn drop(&mut self) {
         // Detach Vulkan surface BEFORE `self.window` is dropped so the native
         // window handle outlives the VkSurfaceKHR.
-        self.shutdown_surface();
+        self.signal_stop();
         self.window = None;
+        // Only still running if the event loop ended without stopping it, or if it
+        // has used up its time.
+        let deadline = self.stopping.map_or_else(
+            || Instant::now() + SESSION_STOP_TIMEOUT,
+            |stopping| stopping.deadline,
+        );
+        while !self.reap_emulation_thread() && Instant::now() < deadline {
+            std::thread::sleep(SESSION_STOP_POLL_INTERVAL);
+        }
     }
 }
 
 impl ApplicationHandler for WindowRunner {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.window.is_some() || self.stopping.is_some() {
             return;
         }
         let mut attrs = WindowAttributes::default()
@@ -790,8 +969,10 @@ impl ApplicationHandler for WindowRunner {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => w,
             Err(err) => {
-                tracing::error!(error = %err, "failed to create presentation window");
-                event_loop.exit();
+                self.fail(
+                    event_loop,
+                    anyhow::Error::new(err).context("create presentation window"),
+                );
                 return;
             }
         };
@@ -800,8 +981,8 @@ impl ApplicationHandler for WindowRunner {
             let size = window.inner_size();
             if let (Ok(dh), Ok(wh)) = (window.display_handle(), window.window_handle()) {
                 #[allow(unsafe_code)]
-                // SAFETY: `window` is stored on `self` and `detach_surface()` is
-                // always invoked in `CloseRequested` and `Drop` before `window`
+                // SAFETY: `window` is stored on `self` and `signal_stop()` always
+                // detaches the surface in `stop_session` and `Drop` before `window`
                 // is dropped, so the native handles remain valid for the surface's
                 // entire lifetime.
                 let res = unsafe {
@@ -829,10 +1010,7 @@ impl ApplicationHandler for WindowRunner {
         if let Some(session) = self.pending_session.take() {
             match session.spawn(InputSampler::Window) {
                 Ok(handle) => self.emu_thread = Some(handle),
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to spawn emulation thread");
-                    event_loop.exit();
-                }
+                Err(err) => self.fail(event_loop, err),
             }
         }
     }
@@ -844,11 +1022,16 @@ impl ApplicationHandler for WindowRunner {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // A session that is stopping takes no more input.
+        if self.stopping.is_some()
+            && !matches!(event, WindowEvent::CloseRequested | WindowEvent::Focused(_))
+        {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
-                self.shutdown_surface();
-                self.window = None;
-                event_loop.exit();
+                self.stop_session(AfterStop::Exit);
+                self.poll_stopping_session(event_loop);
             }
             WindowEvent::Resized(size) => {
                 if let Some(ref vw) = self.vulkan_window {
@@ -927,9 +1110,7 @@ impl ApplicationHandler for WindowRunner {
                             }
                             KeyCode::KeyR if self.ctrl_held => {
                                 tracing::info!("Ctrl+R instant restart requested");
-                                if !self.restart_session(0) {
-                                    event_loop.exit();
-                                }
+                                self.stop_session(AfterStop::Restart(0));
                                 return;
                             }
                             KeyCode::Escape => {
@@ -1080,22 +1261,20 @@ impl ApplicationHandler for WindowRunner {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.stopping.is_some() {
+            self.poll_stopping_session(event_loop);
+            return;
+        }
         let now = Instant::now();
         let poll_interval = input_poll_interval(&self.compositor_control);
         if let Some(polled_at) = due_input_poll(self.last_tick, now, poll_interval) {
             self.last_tick = polled_at;
             if let Some(ref vw) = self.vulkan_window {
-                vw.present_loading_splash_if_active();
+                if !vw.present_loading_splash_if_active() {
+                    vw.present_compile_stall_overlay_if_needed();
+                }
             }
-            if self.input_recorder.is_recording() {
-                let mut hid = self.hid_state.lock();
-                hid.tick_input();
-                let sample = sample_player1_from_hid(&hid);
-                drop(hid);
-                self.input_recorder.record_sample(sample);
-            } else {
-                self.hid_state.lock().tick_input();
-            }
+            record_input(&self.input_recorder, &self.hid_state);
             self.save_pending_screenshot();
         }
 
@@ -1122,6 +1301,7 @@ impl ApplicationHandler for WindowRunner {
             .as_ref()
             .is_some_and(JoinHandle::is_finished)
         {
+            self.reap_emulation_thread();
             let next_program = self
                 .user_channel
                 .lock()
@@ -1133,13 +1313,14 @@ impl ApplicationHandler for WindowRunner {
                     program_index,
                     "ExecuteProgram requested in-window relaunch into sub-program"
                 );
-                if self.restart_session(program_index) {
-                    return;
+                self.stop_session(AfterStop::Restart(program_index));
+            } else {
+                if let Some(err) = self.final_report.as_ref().and_then(guest_failure) {
+                    self.failure = Some(err);
                 }
+                self.stop_session(AfterStop::Exit);
             }
-            self.shutdown_surface();
-            self.window = None;
-            event_loop.exit();
+            self.poll_stopping_session(event_loop);
             return;
         }
 
@@ -1358,13 +1539,157 @@ const fn map_keycode(code: KeyCode) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_INPUT_POLL_INTERVAL, apply_joycon2_optical_delta, due_input_poll, input_poll_interval,
-        scale_to_switch2_mouse, scale_to_touchscreen, write_screenshot_png,
+        AfterStop, MAX_INPUT_POLL_INTERVAL, StopStep, StoppingSession, apply_joycon2_optical_delta,
+        apply_mouse_mode, due_input_poll, effective_volume, guest_failure, input_poll_interval,
+        reap_finished, record_input, scale_to_switch2_mouse, scale_to_touchscreen,
+        write_screenshot_png,
     };
+    use crate::emulator::{RunReport, SESSION_STOP_TIMEOUT};
+    use crate::test_harness::SharedInputRecorder;
+    use parking_lot::Mutex;
     use ryujinx_common::configuration::VSyncMode;
     use ryujinx_graphics_gal::ScreenCaptureImageInfo;
+    use ryujinx_hle::exec::ExitReason;
     use ryujinx_horizon::services::display::CompositorControl;
+    use ryujinx_horizon::services::hid::npad_devices::{MotionInput, controller_type};
+    use ryujinx_horizon::services::hid::service::HidState;
+    use ryujinx_input::Key;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_restart_waits_for_the_old_session_and_never_overlaps_it() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let restart = StoppingSession {
+            then: AfterStop::Restart(2),
+            deadline: start + SESSION_STOP_TIMEOUT,
+        };
+        // Saving the caches may well take longer than the 2 s it used to get.
+        assert_eq!(restart.next_step(false, at(0)), StopStep::Wait);
+        assert_eq!(restart.next_step(false, at(14)), StopStep::Wait);
+        let proceed = StopStep::Proceed(AfterStop::Restart(2));
+        assert_eq!(restart.next_step(true, at(0)), proceed);
+        assert_eq!(restart.next_step(true, at(14)), proceed);
+        // Not even a session that hangs is run over.
+        assert_eq!(restart.next_step(false, at(15)), StopStep::GiveUp);
+        assert_eq!(restart.next_step(true, at(15)), proceed);
+
+        let close = StoppingSession {
+            then: AfterStop::Exit,
+            ..restart
+        };
+        let exit = StopStep::Proceed(AfterStop::Exit);
+        assert_eq!(close.next_step(false, at(14)), StopStep::Wait);
+        assert_eq!(close.next_step(true, at(1)), exit);
+        // Closing does not hang along with it.
+        assert_eq!(close.next_step(false, at(15)), exit);
+    }
+
+    #[test]
+    fn a_running_thread_is_kept_until_it_has_exited() {
+        let (finish, finished) = mpsc::channel::<()>();
+        let mut slot = Some(std::thread::spawn(move || {
+            let _ = finished.recv();
+            7
+        }));
+        let (exited, result) = reap_finished(&mut slot);
+        assert!(!exited && result.is_none());
+        assert!(slot.is_some());
+
+        drop(finish);
+        while !slot
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (exited, result) = reap_finished(&mut slot);
+        assert!(exited && slot.is_none());
+        assert_eq!(result.expect("result").expect("no panic"), 7);
+
+        // Without a thread there is nothing to wait for.
+        let (exited, result) = reap_finished(&mut slot);
+        assert!(exited && result.is_none());
+    }
+
+    #[test]
+    fn only_guest_crashes_count_as_failures() {
+        let report = |exit_reason| RunReport {
+            title_id: 0x0100_1520_0002_2000,
+            title_name: "Test".to_owned(),
+            exit_reason,
+            presented_frames: 0,
+            elapsed_ms: 0,
+            audio: crate::test_harness::AudioMetricsSnapshot::default(),
+            harness: crate::test_harness::HarnessOutcome::default(),
+            frame_timestamps_us: Vec::new(),
+        };
+        for normal in [
+            ExitReason::ProcessExited(0),
+            ExitReason::Returned,
+            ExitReason::BudgetExhausted,
+        ] {
+            assert!(guest_failure(&report(normal)).is_none());
+        }
+        let err = guest_failure(&report(ExitReason::Break(3))).expect("crash");
+        assert_eq!(
+            err.to_string(),
+            "Test (0100152000022000) stopped unexpectedly: Break(3)"
+        );
+        assert!(guest_failure(&report(ExitReason::SvcError(1, String::new()))).is_some());
+        assert!(guest_failure(&report(ExitReason::TranslateError(0, String::new()))).is_some());
+    }
+
+    #[test]
+    fn mute_and_mouse_modes_carry_over_to_a_new_session() {
+        let volumes = [(false, false), (true, false), (false, true), (true, true)]
+            .map(|(muted, paused)| effective_volume(0.5, muted, paused).to_bits());
+        assert_eq!(volumes, [0.5f32, 0.0, 0.0, 0.0].map(f32::to_bits));
+
+        let mut hid = HidState::new();
+        apply_mouse_mode(&mut hid, true, false);
+        assert!(hid.mouse_panning_enabled);
+        assert_eq!(hid.mouse.position, (0.0, 0.0));
+        apply_mouse_mode(&mut hid, false, true);
+        assert!(!hid.mouse_panning_enabled);
+        assert_eq!(hid.mouse.position, (960.0, 540.0));
+    }
+
+    #[test]
+    fn recording_input_publishes_no_hid_samples() {
+        let mut hid = HidState::new();
+        hid.npads.active = true;
+        hid.npads.configure(0, controller_type::PRO_CONTROLLER);
+        hid.keyboard_as_player1 = true;
+        hid.motion[0] = Some(MotionInput {
+            angular_velocity: [0.0, 0.25, 0.0],
+            ..MotionInput::default()
+        });
+        hid.keyboard.set_pressed(Key::Z, true);
+        hid.tick_input();
+        let samples = |hid: &HidState| {
+            let npad = &hid.shared_memory.npads[0];
+            (
+                npad.full_key_six_axis.latest().sampling_number,
+                npad.system_ext.latest().sampling_number,
+            )
+        };
+        let before = samples(&hid);
+
+        let dir = std::env::temp_dir().join(format!("switchemu_window_rec_{}", std::process::id()));
+        let recorder = SharedInputRecorder::new();
+        let hid = Mutex::new(hid);
+        record_input(&recorder, &hid);
+        recorder.start(dir.join("replay.txt"), 0, "Test");
+        for _ in 0..3 {
+            record_input(&recorder, &hid);
+        }
+        assert_eq!(samples(&hid.lock()), before);
+        let summary = recorder.stop_and_flush().expect("flush").expect("summary");
+        assert_eq!(summary.event_count, 2, "the held button and the motion");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn input_is_polled_once_per_refresh_above_60_hz() {

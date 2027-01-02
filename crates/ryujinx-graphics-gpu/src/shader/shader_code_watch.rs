@@ -250,12 +250,16 @@ mod tests {
         /// Looks the program up, returning `(equal, compared)`.
         fn lookup(&mut self) -> (bool, bool) {
             let mut compared = false;
-            let code = self.program.shaders[0].as_ref().unwrap().code.as_ref();
+            let code = self.program.shaders[0].as_ref().unwrap().code.as_deref();
             let equal =
                 self.watch
                     .is_code_equal(&self.memory_manager, GPU_VA, &self.program, || {
                         compared = true;
-                        Some(&self.memory_manager.get_span_mapped(GPU_VA, 0x80, false)) == code
+                        Some(
+                            self.memory_manager
+                                .get_span_mapped(GPU_VA, 0x80, false)
+                                .as_slice(),
+                        ) == code
                     });
             (equal, compared)
         }

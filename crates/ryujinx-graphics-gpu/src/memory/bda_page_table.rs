@@ -31,6 +31,9 @@
 //! many. Buffers that hold nothing but guest memory are not overlaid to get rid of more: all
 //! that are would have to be searched for guest writes from then on, for as long as they are
 //! mapped.
+//!
+//! Guest memory that is imported is pinned, so that it is not returned to the OS. The pin of
+//! a deleted slab is only released once the GPU has dropped the import, see `PendingUnpins`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -182,17 +185,91 @@ static LINUX_UNTRACKED_HOLE_WAKE_GEN: std::sync::atomic::AtomicU64 =
 static LINUX_HOLE_SLAB_DIRTY_GEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Current Linux skipped-hole slab wake generation (always `0` on non-Linux).
+/// Current Linux skipped-hole slab wake generation (always `0` on non-Linux), plus
+/// [`bl_range_removed_gen`]: both are about pages that page tables have no address for and
+/// that need one now, so that `ComputeClass::BdaSyncKey` covers the latter as well.
 #[inline]
 #[must_use]
 pub fn linux_hole_slab_dirty_gen() -> u64 {
     #[cfg(target_os = "linux")]
-    {
-        LINUX_HOLE_SLAB_DIRTY_GEN.load(std::sync::atomic::Ordering::Acquire)
-    }
+    let woken_slabs = LINUX_HOLE_SLAB_DIRTY_GEN.load(std::sync::atomic::Ordering::Acquire);
     #[cfg(not(target_os = "linux"))]
-    {
-        0
+    let woken_slabs = 0;
+    bl_range_removed_gen().wrapping_add(woken_slabs)
+}
+
+/// Process-wide generation that [`ExcludedBlRanges::check`] bumps.
+static BL_RANGE_REMOVED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Changes whenever a range that any BDA page table left out for a large block-linear
+/// texture is free of those again, see `BufferCache::check_excluded_bl_ranges`.
+#[inline]
+#[must_use]
+pub fn bl_range_removed_gen() -> u64 {
+    BL_RANGE_REMOVED_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The physical ranges that the page tables using a [`BufferCache`] have no addresses for,
+/// because of large block-linear textures.
+///
+/// Only a texture leaving one of these matters to the page tables right away, unlike most
+/// of what changes [`TextureCache::large_block_linear_generation`].
+///
+/// [`TextureCache::large_block_linear_generation`]: crate::image::texture_cache::TextureCache::large_block_linear_generation
+#[derive(Default)]
+pub(crate) struct ExcludedBlRanges {
+    /// Sorted, disjoint `[start_pa, end_pa)` ranges.
+    ranges: Vec<(u64, u64)>,
+    /// Generation of the textures that `ranges` was last checked against.
+    checked_tex_gen: u64,
+}
+
+impl ExcludedBlRanges {
+    /// Adds `ranges`, which large block-linear textures are in now.
+    fn add(&mut self, ranges: &[(u64, u64)]) {
+        let count = self.ranges.len();
+        for &range in ranges {
+            if !is_covered_by(&self.ranges[..count], range) {
+                self.ranges.push(range);
+            }
+        }
+        if self.ranges.len() != count {
+            merge_ranges(&mut self.ranges);
+        }
+    }
+
+    /// Bumps [`bl_range_removed_gen`] if any of the ranges is not entirely within large
+    /// block-linear textures anymore. `collect_large_bl` returns the sorted, merged ranges
+    /// of those. A single compare as long as `tex_gen`, their generation, is the same.
+    #[inline]
+    pub(crate) fn check(
+        &mut self,
+        tex_gen: u64,
+        collect_large_bl: impl FnOnce() -> Vec<(u64, u64)>,
+    ) {
+        if self.checked_tex_gen == tex_gen {
+            return;
+        }
+        if self.ranges.is_empty() {
+            self.checked_tex_gen = tex_gen;
+            return;
+        }
+        self.check_against(tex_gen, &collect_large_bl());
+    }
+
+    /// [`Self::check`] for when the ranges of the textures are known already.
+    fn check_against(&mut self, tex_gen: u64, large_bl_ranges: &[(u64, u64)]) {
+        if self.checked_tex_gen == tex_gen {
+            return;
+        }
+        self.checked_tex_gen = tex_gen;
+        let count = self.ranges.len();
+        // The page tables add what is still excluded of those once more when they sync.
+        self.ranges
+            .retain(|&range| is_covered_by(large_bl_ranges, range));
+        if self.ranges.len() != count {
+            BL_RANGE_REMOVED_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -455,10 +532,17 @@ struct L2Table {
     max_pa: u64,
     /// Base zero-copy host-slab BDAs (without `BufferCache` overlays).
     host_entries: Box<[u64; L1_ENTRIES]>,
+    /// Count of mapped pages in `runs` (`cpu_va != 0`) whose `host_entries[i] == 0`,
+    /// allowing `refresh_overlay_deltas` to skip `O(pages)` `.contains(&0)` scans in O(1).
+    zero_host_entry_count: u32,
     /// Currently uploaded GPU entries (`host_entries` + `BufferCache` overlays).
     entries: Box<[u64; L1_ENTRIES]>,
     /// Unique 16 MiB `host_slabs` indices referenced by `host_entries`.
     used_slabs: Vec<usize>,
+    /// Sorted, disjoint physical ranges `[start_pa, end_pa)` that `host_entries` has no
+    /// addresses for because of large block-linear textures. May include pages that are
+    /// not mapped here anymore.
+    excluded_bl_ranges: Vec<(u64, u64)>,
     /// The `BufferCache` overlays that `entries` currently contains, one per buffer.
     overlaid: Vec<Overlay>,
     /// Whether any buffer was left out of `entries` in favor of the host slabs, where
@@ -476,6 +560,17 @@ struct L2Table {
     /// this L0 slot so guest CPU writes lazily wake up and import the slab.
     #[cfg(target_os = "linux")]
     hole_watch_handles: Vec<ryujinx_memory::tracking::RegionHandle>,
+}
+
+impl L2Table {
+    /// Whether there are too many skipped all-hole slabs to update just a part of the table.
+    fn has_hole_conflict(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let hole_conflict = self.hole_watch_handles.len() >= 256;
+        #[cfg(not(target_os = "linux"))]
+        let hole_conflict = false;
+        hole_conflict
+    }
 }
 
 /// A buffer whose address is in an [`L2Table`].
@@ -623,8 +718,42 @@ fn collect_overlapping_l0s(index: &[L2PaIndexEntry], ranges: &[(u64, u64)], out:
     }
 }
 
+/// Returns `true` if any L0 slot in `index` has a bounding PA interval
+/// `[min_pa, max_pa)` and 64-bit `pa_bloom` overlapping at least one sorted,
+/// disjoint interval in `ranges` (whose union bloom is `ranges_bloom`).
+fn any_overlapping_l0(index: &[L2PaIndexEntry], ranges: &[(u64, u64)], ranges_bloom: u64) -> bool {
+    let (Some(&(r_min, _)), Some(&(_, r_max))) = (ranges.first(), ranges.last()) else {
+        return false;
+    };
+    if index.is_empty() || r_min >= r_max {
+        return false;
+    }
+    let end_idx = index.partition_point(|e| e.min_pa < r_max);
+    let start_idx = index[..end_idx].partition_point(|e| e.prefix_max_pa <= r_min);
+    if ranges.len() == 1 {
+        return index[start_idx..end_idx]
+            .iter()
+            .any(|entry| entry.max_pa > r_min && (entry.pa_bloom & ranges_bloom) != 0);
+    }
+    for entry in &index[start_idx..end_idx] {
+        if entry.max_pa <= r_min || (entry.pa_bloom & ranges_bloom) == 0 {
+            continue;
+        }
+        let r_idx = ranges.partition_point(|&(_, end)| end <= entry.min_pa);
+        if r_idx < ranges.len() && ranges[r_idx].0 < entry.max_pa {
+            return true;
+        }
+    }
+    false
+}
+
+/// Monotonic per-[`BdaPageTable`] instance ID for sole-consumer O(dirty L0s)
+/// bitset ownership on [`MemoryManager`].
+static NEXT_BDA_TABLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Manages the GPU-resident 2-level Host-BDA page table for a channel.
 pub struct BdaPageTable {
+    table_id: u64,
     l1_handle: BufferHandle,
     l1_bda: u64,
     l1_entries: Box<[u64; L0_ENTRIES]>,
@@ -640,6 +769,8 @@ pub struct BdaPageTable {
     global_l2_min_pa: u64,
     /// Cached global maximum physical address across all `l2_tables` (`0` when empty).
     global_l2_max_pa: u64,
+    /// Bitwise OR of `table.pa_bloom` across all `l2_tables` for O(1) disjoint-delta rejection.
+    global_l2_pa_bloom: u64,
     /// L0 slots whose [`L2Table::has_unoverlaid`] is currently `true`,
     /// deduplicated so `promote_for_write` visits only tables with unoverlaid
     /// clean buffers instead of scanning all L2 tables.
@@ -648,21 +779,35 @@ pub struct BdaPageTable {
     scratch_candidate_l0s: Vec<usize>,
     /// Mapped L0 slots that contain ONLY non-BDA-eligible runs (`!is_bda_eligible_kind`
     /// or `pa == 0`, e.g. sparse virtual textures / block-linear textures) and had
-    /// zero overlapping `BufferCache` buffers, mapped to their `[min_pa, max_pa)` PA
-    /// bounding box so a later `BufferCache` allocation overlapping them immediately
-    /// promotes the slot into `l2_tables`.
-    non_bda_l0s: HashMap<usize, (u64, u64)>,
+    /// zero overlapping `BufferCache` buffers, mapped to their `(min_pa, max_pa, pa_bloom)`
+    /// summary so a later `BufferCache` allocation overlapping them immediately
+    /// promotes the slot into `l2_tables` while disjoint deltas stay in `delta_fast_handled`.
+    non_bda_l0s: HashMap<usize, (u64, u64, u64)>,
+    /// Sorted PA bounding-box index over `non_bda_l0s` (matching [`Self::l2_pa_index`]).
+    non_bda_pa_index: Vec<L2PaIndexEntry>,
+    /// Bitwise OR of per-entry `pa_bloom` across `non_bda_l0s` for O(1) disjoint-delta rejection.
+    non_bda_pa_bloom: u64,
+    /// Bounding PA interval `[non_bda_min_pa, non_bda_max_pa)` across `non_bda_l0s`.
+    non_bda_min_pa: u64,
+    non_bda_max_pa: u64,
+    /// Whether `non_bda_pa_index` and bounding fields need recomputing from `non_bda_l0s`.
+    non_bda_bounds_dirty: bool,
     /// `(buffer_cache.id(), tex_gen)` key for [`Self::cached_large_bl_ranges`]
     /// (populated only when `tex_gen != 0`).
     cached_large_bl_key: Option<(u64, u64)>,
     /// Cached sorted, merged PA intervals of large (`>= 1 MiB`) block-linear
     /// textures avoiding redundant `TextureCache` walks across remaps at unchanged `tex_gen`.
     cached_large_bl_ranges: Vec<(u64, u64)>,
-    /// Imported 16 MiB zero-copy host DRAM slabs (`slab_index -> (handle, bda)`)
+    /// `(buffer_cache.id(), tex_gen)` that [`L2Table::excluded_bl_ranges`] were last
+    /// checked against.
+    checked_large_bl_key: Option<(u64, u64)>,
+    /// Imported 16 MiB zero-copy host DRAM slabs by their index,
     /// used when syncing a standalone [`BdaPageTable`] directly. When owned by
     /// [`BdaPageTables`], slabs are shared across all address spaces in
     /// [`SharedHostSlabs`] keyed by `(backing_base, slab_idx)`.
-    host_slabs: HashMap<usize, (BufferHandle, u64)>,
+    host_slabs: HashMap<usize, HostSlab>,
+    /// Pins of deleted [`Self::host_slabs`].
+    pending_unpins: PendingUnpins,
     /// Host backing base address recorded during the most recent sync so
     /// [`BdaPageTables`] can safely prune shared slabs across live tables.
     backing_base: usize,
@@ -702,6 +847,8 @@ pub struct BdaPageTable {
     scratch_combined: Vec<(u64, u64)>,
     /// Scratch list of physical ranges that were overlaid and have no buffer anymore.
     scratch_holes: Vec<(u64, u64)>,
+    /// Scratch list of inclusive dirty L2 entry spans reused by `refresh_overlay_deltas`.
+    scratch_dirty_spans: Vec<(usize, usize)>,
     /// The buffers that are overlaid in any of `l2_tables`.
     overlay_refs: OverlayRefs,
     /// Receives the buffers that were not overlaid once they have to be.
@@ -740,9 +887,22 @@ pub struct BdaPageTable {
     /// Last processed [`LINUX_UNTRACKED_HOLE_WAKE_GEN`] value.
     #[cfg(target_os = "linux")]
     last_untracked_hole_wake_gen: u64,
+    /// Cached `/proc/meminfo` `MemAvailable` reading (refreshed at most once
+    /// every 16 frames on remap/evict/prune unless slab count hits emergency).
+    #[cfg(target_os = "linux")]
+    cached_avail_mem_bytes: u64,
+    /// Frame number at which [`Self::cached_avail_mem_bytes`] was sampled (`u64::MAX` = unset).
+    #[cfg(target_os = "linux")]
+    cached_avail_mem_frame: u64,
     /// Records whether the most recent `sync` bumped `BDA_UNOVERLAID_GEN_BY_MM`.
     #[cfg(test)]
     last_sync_bumped_unoverlaid_gen: bool,
+    /// Records whether the most recent `sync` completed inside the `delta_fast_handled` path.
+    #[cfg(test)]
+    last_sync_delta_fast_handled: bool,
+    /// How many L2 tables the most recent `sync` built from scratch.
+    #[cfg(test)]
+    last_sync_rebuilt_l0s: usize,
 }
 
 impl BdaPageTable {
@@ -751,6 +911,7 @@ impl BdaPageTable {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            table_id: NEXT_BDA_TABLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             l1_handle: BufferHandle::NULL,
             l1_bda: 0,
             l1_entries: vec![0u64; L0_ENTRIES]
@@ -766,12 +927,20 @@ impl BdaPageTable {
             l2_pa_index_dirty: false,
             global_l2_min_pa: u64::MAX,
             global_l2_max_pa: 0,
+            global_l2_pa_bloom: 0,
             unoverlaid_l0s: Vec::new(),
             scratch_candidate_l0s: Vec::new(),
             non_bda_l0s: HashMap::new(),
+            non_bda_pa_index: Vec::new(),
+            non_bda_pa_bloom: 0,
+            non_bda_min_pa: u64::MAX,
+            non_bda_max_pa: 0,
+            non_bda_bounds_dirty: false,
             cached_large_bl_key: None,
             cached_large_bl_ranges: Vec::new(),
+            checked_large_bl_key: None,
             host_slabs: HashMap::new(),
+            pending_unpins: PendingUnpins::default(),
             backing_base: 0,
             host_import_checked: false,
             host_import_supported: false,
@@ -800,6 +969,7 @@ impl BdaPageTable {
             scratch_deltas: Vec::new(),
             scratch_combined: Vec::new(),
             scratch_holes: Vec::new(),
+            scratch_dirty_spans: Vec::new(),
             overlay_refs: OverlayRefs::default(),
             overlay_queue: Arc::new(BdaOverlayQueue::default()),
             has_unoverlaid_buffers: false,
@@ -819,8 +989,16 @@ impl BdaPageTable {
             has_skipped_hole_slabs: false,
             #[cfg(target_os = "linux")]
             last_untracked_hole_wake_gen: 0,
+            #[cfg(target_os = "linux")]
+            cached_avail_mem_bytes: 0,
+            #[cfg(target_os = "linux")]
+            cached_avail_mem_frame: u64::MAX,
             #[cfg(test)]
             last_sync_bumped_unoverlaid_gen: false,
+            #[cfg(test)]
+            last_sync_delta_fast_handled: false,
+            #[cfg(test)]
+            last_sync_rebuilt_l0s: 0,
         }
     }
 
@@ -831,10 +1009,12 @@ impl BdaPageTable {
         self.l2_pa_index.reserve(self.l2_tables.len());
         let mut global_min = u64::MAX;
         let mut global_max = 0u64;
+        let mut global_bloom = 0u64;
         for (&l0, table) in &self.l2_tables {
             if table.min_pa < table.max_pa {
                 global_min = global_min.min(table.min_pa);
                 global_max = global_max.max(table.max_pa);
+                global_bloom |= table.pa_bloom;
                 self.l2_pa_index.push(L2PaIndexEntry {
                     min_pa: table.min_pa,
                     max_pa: table.max_pa,
@@ -853,7 +1033,66 @@ impl BdaPageTable {
         }
         self.global_l2_min_pa = global_min;
         self.global_l2_max_pa = global_max;
+        self.global_l2_pa_bloom = global_bloom;
         self.l2_pa_index_dirty = false;
+    }
+
+    #[inline]
+    fn insert_non_bda_l0(&mut self, l0: usize, min_pa: u64, max_pa: u64, pa_bloom: u64) {
+        self.non_bda_l0s.insert(l0, (min_pa, max_pa, pa_bloom));
+        self.non_bda_bounds_dirty = true;
+    }
+
+    #[inline]
+    fn remove_non_bda_l0(&mut self, l0: usize) {
+        if self.non_bda_l0s.remove(&l0).is_some() {
+            if self.non_bda_l0s.is_empty() {
+                self.non_bda_pa_index.clear();
+                self.non_bda_pa_bloom = 0;
+                self.non_bda_min_pa = u64::MAX;
+                self.non_bda_max_pa = 0;
+                self.non_bda_bounds_dirty = false;
+            } else {
+                self.non_bda_bounds_dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_non_bda_index(&mut self) {
+        if !self.non_bda_bounds_dirty {
+            return;
+        }
+        self.non_bda_pa_index.clear();
+        self.non_bda_pa_index.reserve(self.non_bda_l0s.len());
+        let mut min_pa = u64::MAX;
+        let mut max_pa = 0u64;
+        let mut bloom = 0u64;
+        for (&l0, &(s, e, entry_bloom)) in &self.non_bda_l0s {
+            if s < e {
+                min_pa = min_pa.min(s);
+                max_pa = max_pa.max(e);
+                bloom |= entry_bloom;
+                self.non_bda_pa_index.push(L2PaIndexEntry {
+                    min_pa: s,
+                    max_pa: e,
+                    prefix_max_pa: e,
+                    pa_bloom: entry_bloom,
+                    l0,
+                });
+            }
+        }
+        self.non_bda_pa_index
+            .sort_unstable_by_key(|e| (e.min_pa, e.max_pa, e.l0));
+        let mut running_max = 0u64;
+        for entry in &mut self.non_bda_pa_index {
+            running_max = running_max.max(entry.max_pa);
+            entry.prefix_max_pa = running_max;
+        }
+        self.non_bda_pa_bloom = bloom;
+        self.non_bda_min_pa = min_pa;
+        self.non_bda_max_pa = max_pa;
+        self.non_bda_bounds_dirty = false;
     }
 
     /// Maintains the invariant that `l0` is present in [`Self::unoverlaid_l0s`]
@@ -913,7 +1152,7 @@ impl BdaPageTable {
         writes_raw: bool,
         collect_large_bl: impl FnOnce() -> Vec<(u64, u64)>,
     ) -> u64 {
-        self.sync_with_shared_slabs(
+        let (l1_bda, _) = self.sync_with_shared_slabs(
             renderer,
             buffer_cache,
             memory_manager,
@@ -922,8 +1161,10 @@ impl BdaPageTable {
             writes_raw,
             collect_large_bl,
             None,
-        )
-        .0
+        );
+        self.pending_unpins
+            .release_unused(renderer, buffer_cache.sync_number());
+        l1_bda
     }
 
     /// Inner implementation of [`Self::sync`] that optionally shares zero-copy
@@ -968,9 +1209,13 @@ impl BdaPageTable {
             let _ = buffer_cache.trim_stale_exposed_bda_buffers();
         }
 
-        let remap_gen = memory_manager.remap_generation();
+        let is_cold_init = !self.initialized;
+        if is_cold_init && memory_manager.claim_bda_dirty_owner(self.table_id) {
+            memory_manager.clear_bda_dirty_bits();
+        }
+        let remap_gen = memory_manager.bda_remap_generation();
         let buf_gen = buffer_cache.generation();
-        let remap_changed = !self.initialized || self.last_remap_gen != remap_gen;
+        let remap_changed = is_cold_init || self.last_remap_gen != remap_gen;
         let buf_changed = !self.initialized
             || self.last_buf_gen != buf_gen
             || self.last_cache_id != buffer_cache.id()
@@ -1031,23 +1276,196 @@ impl BdaPageTable {
         #[cfg(test)]
         {
             self.last_sync_bumped_unoverlaid_gen = false;
+            self.last_sync_delta_fast_handled = false;
+            self.last_sync_rebuilt_l0s = 0;
         }
 
-        if remap_changed
-            || buf_changed
-            || tex_evict
-            || prune_slabs
-            || self.overlay_queue.has_pending()
-            || promote_for_write
-            || hole_slabs_dirty
-            || untracked_holes_woke
-            || promote_holes_for_write
+        let mut collect_large_bl = Some(collect_large_bl);
+        let cache_id_for_bl = buffer_cache.id();
+        let mut large_bl_loaded =
+            tex_gen != 0 && self.cached_large_bl_key == Some((cache_id_for_bl, tex_gen));
+        // L1 windows of pages that were left out for a large block-linear texture that is gone,
+        // by L0 slot. The guest may use those for anything now, so they get the addresses of the
+        // host slabs, no matter how few textures changed. Just those: render targets come and go
+        // all the time.
+        let mut bl_freed_windows: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        if self.checked_large_bl_key != Some((cache_id_for_bl, tex_gen)) {
+            self.checked_large_bl_key = Some((cache_id_for_bl, tex_gen));
+            if self
+                .l2_tables
+                .values()
+                .any(|table| !table.excluded_bl_ranges.is_empty())
+            {
+                if !large_bl_loaded {
+                    self.cached_large_bl_ranges =
+                        collect_large_bl.take().map_or_else(Vec::new, |f| f());
+                    self.cached_large_bl_key = (tex_gen != 0).then_some((cache_id_for_bl, tex_gen));
+                    large_bl_loaded = true;
+                }
+                let large_bl_ranges = &self.cached_large_bl_ranges;
+                let all_excluded = buffer_cache.excluded_bl_ranges_mut();
+                all_excluded.check_against(tex_gen, large_bl_ranges);
+                for (&l0, table) in &mut self.l2_tables {
+                    if table.excluded_bl_ranges.is_empty() {
+                        continue;
+                    }
+                    let freed = take_freed_ranges(&mut table.excluded_bl_ranges, large_bl_ranges);
+                    all_excluded.add(&table.excluded_bl_ranges);
+                    let windows = l1_windows_of(&table.runs, &table.pa_runs, &freed);
+                    if !windows.is_empty() {
+                        bl_freed_windows.insert(l0, windows);
+                    }
+                }
+            }
+        }
+
+        // Delta-only O(1) / overlay-only fast path: when only `BufferCache`
+        // physical deltas arrived (no remap, eviction, backing replacement,
+        // tex-evict, slab prune, write-promote, hole wake, or divergence), skip
+        // `/proc/meminfo`, `non_bda_l0s` scans (when disjoint), and Step 1a-1c.
+        let mut delta_fast_handled = false;
+        let mut non_bda_deltas_fetched = false;
+        if self.initialized
+            && buf_changed
+            && !remap_changed
+            && !tex_evict
+            && !prune_slabs
+            && !promote_for_write
+            && !hole_slabs_dirty
+            && !untracked_holes_woke
+            && !promote_holes_for_write
+            && bl_freed_windows.is_empty()
+            && !self.overlay_queue.has_pending()
+            && self.last_cache_id == buffer_cache.id()
+            && self.last_backing_gen == buffer_cache.backing_generation()
+            && self.last_eviction_gen == buffer_cache.eviction_generation()
+            && buffer_cache.physical_deltas_since(self.last_delta_cursor, &mut self.scratch_deltas)
+        {
+            non_bda_deltas_fetched = true;
+            if self.scratch_deltas.is_empty() {
+                self.last_buf_gen = buffer_cache.generation();
+                self.last_delta_cursor = buffer_cache.physical_delta_cursor();
+                delta_fast_handled = true;
+            } else {
+                let d_min = self.scratch_deltas[0].0;
+                let d_max = self.scratch_deltas[self.scratch_deltas.len() - 1].1;
+                let d_bloom = pa_ranges_bloom(&self.scratch_deltas);
+                self.ensure_non_bda_index();
+                let overlaps_non_bda = !self.non_bda_pa_index.is_empty()
+                    && self.non_bda_min_pa < self.non_bda_max_pa
+                    && d_max > self.non_bda_min_pa
+                    && d_min < self.non_bda_max_pa
+                    && (self.non_bda_pa_bloom & d_bloom) != 0
+                    && any_overlapping_l0(&self.non_bda_pa_index, &self.scratch_deltas, d_bloom);
+                if !overlaps_non_bda {
+                    if self.l2_pa_index_dirty {
+                        self.rebuild_l2_pa_index();
+                    }
+                    let overlaps_any_l2 = self.global_l2_min_pa < self.global_l2_max_pa
+                        && d_max > self.global_l2_min_pa
+                        && d_min < self.global_l2_max_pa
+                        && (self.global_l2_pa_bloom & d_bloom) != 0;
+                    if overlaps_any_l2 {
+                        self.scratch_candidate_l0s.clear();
+                        collect_overlapping_l0s(
+                            &self.l2_pa_index,
+                            &self.scratch_deltas,
+                            &mut self.scratch_candidate_l0s,
+                        );
+                        let mut any_new_unoverlaid = false;
+                        for cand_idx in 0..self.scratch_candidate_l0s.len() {
+                            let l0 = self.scratch_candidate_l0s[cand_idx];
+                            let Some(table) = self.l2_tables.get_mut(&l0) else {
+                                continue;
+                            };
+                            let res = refresh_overlay_deltas(
+                                renderer,
+                                buffer_cache,
+                                table,
+                                &self.scratch_deltas,
+                                &mut self.scratch_l2,
+                                &mut self.scratch_buffers,
+                                &mut self.scratch_stamped,
+                                &mut self.scratch_dirty_spans,
+                                &mut self.overlay_refs,
+                                &self.overlay_queue,
+                                overlay_policy,
+                            );
+                            if !res.1 && table.has_unoverlaid && !table.unoverlaid_overflow {
+                                table.unoverlaid_ranges.retain(|&(u_start, u_end)| {
+                                    let idx = self
+                                        .scratch_deltas
+                                        .partition_point(|&(_, d_end)| d_end <= u_start);
+                                    !self.scratch_deltas.get(idx).is_some_and(
+                                        |&(d_start, d_end)| d_start <= u_start && d_end >= u_end,
+                                    )
+                                });
+                                if table.unoverlaid_ranges.is_empty() {
+                                    table.has_unoverlaid = false;
+                                }
+                            }
+                            self.has_hidden_slabs |= table.hides_slabs;
+                            let now_unoverlaid = table.has_unoverlaid;
+                            self.set_l0_unoverlaid(l0, now_unoverlaid);
+                            if res.1 {
+                                any_new_unoverlaid = true;
+                            }
+                        }
+                        if !self.overlay_refs.unused.is_empty() {
+                            self.overlay_refs.release_unused();
+                        }
+                        self.has_unoverlaid_buffers = !self.unoverlaid_l0s.is_empty();
+                        if any_new_unoverlaid && self.has_unoverlaid_buffers {
+                            BDA_UNOVERLAID_GEN_BY_MM[bda_unoverlaid_bucket(memory_manager.id())]
+                                .fetch_add(1, std::sync::atomic::Ordering::Release);
+                            #[cfg(test)]
+                            {
+                                self.last_sync_bumped_unoverlaid_gen = true;
+                            }
+                        }
+                    }
+                    self.last_buf_gen = buffer_cache.generation();
+                    self.last_delta_cursor = buffer_cache.physical_delta_cursor();
+                    delta_fast_handled = true;
+                }
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.last_sync_delta_fast_handled = delta_fast_handled;
+        }
+
+        if !delta_fast_handled
+            && (remap_changed
+                || buf_changed
+                || tex_evict
+                || prune_slabs
+                || self.overlay_queue.has_pending()
+                || promote_for_write
+                || hole_slabs_dirty
+                || untracked_holes_woke
+                || promote_holes_for_write
+                || !bl_freed_windows.is_empty())
         {
             let t0 = std::time::Instant::now();
             #[cfg(target_os = "linux")]
             let was_initialized = self.initialized;
             #[cfg(target_os = "linux")]
-            let avail_mem_bytes = ryujinx_common::system_interop::available_physical_memory_bytes();
+            let avail_mem_bytes = {
+                let need_mem_check = !was_initialized || remap_changed || tex_evict || prune_slabs;
+                if need_mem_check
+                    && (self.cached_avail_mem_frame == u64::MAX
+                        || slab_count >= TEX_EVICT_EMERGENCY_SLABS
+                        || cur_frame == 0
+                        || cur_frame.saturating_sub(self.cached_avail_mem_frame) >= 16)
+                {
+                    self.cached_avail_mem_bytes =
+                        ryujinx_common::system_interop::available_physical_memory_bytes();
+                    self.cached_avail_mem_frame = cur_frame;
+                }
+                self.cached_avail_mem_bytes
+            };
             #[cfg(target_os = "linux")]
             let mut cold_candidate_slabs: HashSet<usize> = HashSet::new();
             #[cfg(target_os = "linux")]
@@ -1062,46 +1480,88 @@ impl BdaPageTable {
                 .backing_host_info()
                 .filter(|&(base, size)| base != 0 && size >= HOST_SLAB_BYTES);
 
-            // Collect L0 slots whose GPU page-table mappings actually changed
-            // using an unrolled 8-way XOR-OR chunk scan (1 branch per 8 slots).
+            // Collect L0 slots whose BDA-relevant GPU page-table mappings
+            // actually changed in O(dirty L0s) via the 256-word bitset drain
+            // (falling back to 256-word populated/eligible bitsets on cold
+            // init/reset or multi-consumer sharing).
             let mut dirty_l0: Vec<usize> = Vec::new();
             let mut forced_rebuild_l0s: HashSet<usize> = HashSet::new();
             if remap_changed {
-                for (chunk_idx, synced) in self.l0_synced_gen.chunks_exact(8).enumerate() {
-                    let base = chunk_idx * 8;
-                    let d0 = memory_manager.l0_generation(base) ^ synced[0];
-                    let d1 = memory_manager.l0_generation(base + 1) ^ synced[1];
-                    let d2 = memory_manager.l0_generation(base + 2) ^ synced[2];
-                    let d3 = memory_manager.l0_generation(base + 3) ^ synced[3];
-                    let d4 = memory_manager.l0_generation(base + 4) ^ synced[4];
-                    let d5 = memory_manager.l0_generation(base + 5) ^ synced[5];
-                    let d6 = memory_manager.l0_generation(base + 6) ^ synced[6];
-                    let d7 = memory_manager.l0_generation(base + 7) ^ synced[7];
-                    if (d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) != 0 {
-                        for (off, diff) in [d0, d1, d2, d3, d4, d5, d6, d7].into_iter().enumerate()
-                        {
-                            if diff != 0 {
-                                dirty_l0.push(base + off);
-                            }
+                if is_cold_init {
+                    memory_manager.for_each_populated_l0(|l0| {
+                        if memory_manager.l0_generation(l0) != self.l0_synced_gen[l0] {
+                            dirty_l0.push(l0);
                         }
-                    }
+                    });
+                } else if memory_manager.drain_dirty_bda_l0s(self.table_id, &mut dirty_l0) {
+                    dirty_l0
+                        .retain(|&l0| memory_manager.l0_generation(l0) != self.l0_synced_gen[l0]);
+                } else {
+                    memory_manager.for_each_bda_eligible_l0(|l0| {
+                        if memory_manager.l0_generation(l0) != self.l0_synced_gen[l0] {
+                            dirty_l0.push(l0);
+                        }
+                    });
                 }
             }
             // If `BufferCache` added/merged buffers overlapping any previously
             // skipped non-BDA-eligible (sparse-VT/block-linear) L0 slot, promote
             // that slot into `dirty_l0` so its buffer overlays are stamped.
+            // Filter candidates against `scratch_deltas` via `non_bda_pa_index`
+            // first so disjoint non-BDA L0 slots avoid `has_physical_buffer_overlap`.
             if buf_changed && !self.non_bda_l0s.is_empty() {
+                if !non_bda_deltas_fetched
+                    && self.initialized
+                    && self.last_cache_id == buffer_cache.id()
+                    && self.last_backing_gen == buffer_cache.backing_generation()
+                {
+                    non_bda_deltas_fetched = buffer_cache
+                        .physical_deltas_since(self.last_delta_cursor, &mut self.scratch_deltas);
+                }
                 let mut promoted: Vec<usize> = Vec::new();
-                for (&l0, &(min_pa, max_pa)) in &self.non_bda_l0s {
-                    if min_pa < max_pa
-                        && buffer_cache.has_physical_buffer_overlap(min_pa, max_pa - min_pa)
-                    {
-                        promoted.push(l0);
+                if non_bda_deltas_fetched {
+                    if !self.scratch_deltas.is_empty() {
+                        self.ensure_non_bda_index();
+                        let d_min = self.scratch_deltas[0].0;
+                        let d_max = self.scratch_deltas[self.scratch_deltas.len() - 1].1;
+                        let d_bloom = pa_ranges_bloom(&self.scratch_deltas);
+                        if !self.non_bda_pa_index.is_empty()
+                            && self.non_bda_min_pa < self.non_bda_max_pa
+                            && d_max > self.non_bda_min_pa
+                            && d_min < self.non_bda_max_pa
+                            && (self.non_bda_pa_bloom & d_bloom) != 0
+                        {
+                            self.scratch_candidate_l0s.clear();
+                            collect_overlapping_l0s(
+                                &self.non_bda_pa_index,
+                                &self.scratch_deltas,
+                                &mut self.scratch_candidate_l0s,
+                            );
+                            for &l0 in &self.scratch_candidate_l0s {
+                                if let Some(&(min_pa, max_pa, _)) = self.non_bda_l0s.get(&l0) {
+                                    if min_pa < max_pa
+                                        && buffer_cache
+                                            .has_physical_buffer_overlap(min_pa, max_pa - min_pa)
+                                    {
+                                        promoted.push(l0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (&l0, &(min_pa, max_pa, _)) in &self.non_bda_l0s {
+                        if min_pa < max_pa
+                            && buffer_cache.has_physical_buffer_overlap(min_pa, max_pa - min_pa)
+                        {
+                            promoted.push(l0);
+                        }
                     }
                 }
                 if !promoted.is_empty() {
                     for l0 in promoted {
-                        self.non_bda_l0s.remove(&l0);
+                        self.remove_non_bda_l0(l0);
+                        memory_manager.mark_l0_bda_eligible(l0);
                         forced_rebuild_l0s.insert(l0);
                         if !dirty_l0.contains(&l0) {
                             dirty_l0.push(l0);
@@ -1201,8 +1661,12 @@ impl BdaPageTable {
                                 Some(shared) => HostSlabsMut::Shared {
                                     backing_base,
                                     slabs: &mut shared.slabs,
+                                    pending_unpins: &mut shared.pending_unpins,
                                 },
-                                None => HostSlabsMut::Local(&mut self.host_slabs),
+                                None => HostSlabsMut::Local {
+                                    slabs: &mut self.host_slabs,
+                                    pending_unpins: &mut self.pending_unpins,
+                                },
                             };
                             let _ = ensure_host_slab_in(
                                 renderer,
@@ -1270,10 +1734,15 @@ impl BdaPageTable {
             // recomputes `used_slabs` and zeroes hidden `host_entries` in RAM
             // without PTE walks or full 128 KiB L2 uploads.
 
-            let mut collect_large_bl = Some(collect_large_bl);
-            let cache_id_for_bl = buffer_cache.id();
-            let mut large_bl_loaded =
-                tex_gen != 0 && self.cached_large_bl_key == Some((cache_id_for_bl, tex_gen));
+            if !bl_freed_windows.is_empty() {
+                for &l0 in bl_freed_windows.keys() {
+                    if !dirty_l0.contains(&l0) {
+                        dirty_l0.push(l0);
+                    }
+                }
+                dirty_l0.sort_unstable();
+            }
+
             if use_zero_copy && tex_evict {
                 if !large_bl_loaded {
                     self.cached_large_bl_ranges =
@@ -1331,15 +1800,46 @@ impl BdaPageTable {
             let mut any_eligible_dirty_l0 = false;
             for l0 in dirty_l0 {
                 let new_gen = memory_manager.l0_generation(l0);
+                let forced_rebuild = forced_rebuild_l0s.contains(&l0);
+                let freed_windows = bl_freed_windows.remove(&l0).unwrap_or_default();
+                if use_zero_copy
+                    && !forced_rebuild
+                    && !freed_windows.is_empty()
+                    && new_gen == self.l0_synced_gen[l0]
+                {
+                    // The mappings are still those of the table, so there is no need to walk
+                    // the PTEs.
+                    let diff = self
+                        .l2_tables
+                        .get(&l0)
+                        .filter(|table| !table.has_hole_conflict())
+                        .and_then(|table| {
+                            diff_l0_runs(l0, &table.runs, &table.runs, &freed_windows)
+                        });
+                    if let Some(diff) = diff {
+                        dirty_set.insert(l0);
+                        any_eligible_dirty_l0 = true;
+                        active_dirty_l0.push(DirtyL0Plan {
+                            l0,
+                            newly_created: false,
+                            has_bda_eligible_run: true,
+                            incremental: Some(diff),
+                        });
+                        continue;
+                    }
+                }
                 let mut runs: Vec<(u64, u64, u64, u8)> = Vec::new();
                 let mut min_pa = u64::MAX;
                 let mut max_pa = 0u64;
+                let mut pa_bloom = 0u64;
                 let mut has_bda_eligible_run = false;
                 memory_manager.for_each_mapped_run_in_l0(l0, |va, pa, size, kind| {
                     if size > 0 {
                         if pa != 0 {
+                            let end_pa = pa.saturating_add(size);
                             min_pa = min_pa.min(pa);
-                            max_pa = max_pa.max(pa.saturating_add(size));
+                            max_pa = max_pa.max(end_pa);
+                            pa_bloom |= pa_range_bloom(pa, end_pa);
                             has_bda_eligible_run |= is_bda_eligible_kind(kind);
                         }
                         runs.push((va, pa, size, kind));
@@ -1349,7 +1849,7 @@ impl BdaPageTable {
 
                 // L0 slots with zero mapped runs need no table.
                 if runs.is_empty() {
-                    self.non_bda_l0s.remove(&l0);
+                    self.remove_non_bda_l0(l0);
                     if self.l2_tables.contains_key(&l0) {
                         dirty_set.insert(l0);
                         emptied_l0s.push(l0);
@@ -1366,9 +1866,9 @@ impl BdaPageTable {
                         && buffer_cache.has_physical_buffer_overlap(min_pa, max_pa - min_pa);
                     if !has_buf_overlap {
                         if min_pa < max_pa {
-                            self.non_bda_l0s.insert(l0, (min_pa, max_pa));
+                            self.insert_non_bda_l0(l0, min_pa, max_pa, pa_bloom);
                         } else {
-                            self.non_bda_l0s.remove(&l0);
+                            self.remove_non_bda_l0(l0);
                         }
                         if self.l2_tables.contains_key(&l0) {
                             dirty_set.insert(l0);
@@ -1376,13 +1876,14 @@ impl BdaPageTable {
                         }
                         continue;
                     }
+                    memory_manager.mark_l0_bda_eligible(l0);
                 }
-                self.non_bda_l0s.remove(&l0);
+                self.remove_non_bda_l0(l0);
 
-                let forced_rebuild = forced_rebuild_l0s.contains(&l0);
                 // If this existing L0 table's mapped runs are unchanged and no
                 // eviction/tex-evict/hole rebuild forced it, skip Step 1b/1c.
                 if !forced_rebuild
+                    && freed_windows.is_empty()
                     && self
                         .l2_tables
                         .get(&l0)
@@ -1418,11 +1919,13 @@ impl BdaPageTable {
                             .into_boxed_slice()
                             .try_into()
                             .expect("L1_ENTRIES"),
+                        zero_host_entry_count: 0,
                         entries: vec![0u64; L1_ENTRIES]
                             .into_boxed_slice()
                             .try_into()
                             .expect("L1_ENTRIES"),
                         used_slabs: Vec::new(),
+                        excluded_bl_ranges: Vec::new(),
                         overlaid: Vec::new(),
                         has_unoverlaid: false,
                         unoverlaid_ranges: Vec::new(),
@@ -1435,34 +1938,16 @@ impl BdaPageTable {
                 // When an existing zero-copy L0 table has a localized VA remap
                 // (not a forced rebuild), diff old vs new runs and update only
                 // the changed L1 window instead of clearing all 16,384 entries
-                // and tearing down unchanged Linux `hole_watch_handles`.
+                // and tearing down unchanged Linux `hole_watch_handles`. Even
+                // when `writes_raw && table.has_unoverlaid`, keep Step 1c
+                // incremental and let Step 2 (`refresh_overlay_deltas`) promote
+                // `table.unoverlaid_ranges` on the unchanged pages.
                 let can_incremental = use_zero_copy
                     && !newly_created
                     && !forced_rebuild
-                    && (!writes_raw || !table.has_unoverlaid);
+                    && !table.has_hole_conflict();
                 let incremental = if can_incremental {
-                    diff_l0_runs(l0, &table.runs, &runs).filter(|diff| {
-                        #[cfg(target_os = "linux")]
-                        let hole_conflict = !table.hole_watch_handles.is_empty()
-                            && (table.hole_watch_handles.len() >= 64
-                                || diff.old_subruns.iter().any(|&(va, pa, len, kind)| {
-                                    if !is_bda_eligible_kind(kind) || pa == 0 {
-                                        return false;
-                                    }
-                                    let s = ((va >> 12) & 0x3FFF) as usize;
-                                    let n = (len >> 12) as usize;
-                                    table.host_entries[s..s + n]
-                                        .iter()
-                                        .zip(&table.entries[s..s + n])
-                                        .any(|(&h, &e)| h == 0 && e == 0)
-                                }));
-                        #[cfg(not(target_os = "linux"))]
-                        let hole_conflict = {
-                            let _ = diff;
-                            false
-                        };
-                        !hole_conflict
-                    })
+                    diff_l0_runs(l0, &table.runs, &runs, &freed_windows)
                 } else {
                     None
                 };
@@ -1491,7 +1976,7 @@ impl BdaPageTable {
 
             // 1b. Batch-discover missing zero-copy DRAM slabs whenever any
             //     eligible dirty L0 slot needs host slabs (including single-L0
-            //     remaps importing >= 4 slabs) and import them in parallel.
+            //     remaps importing >= `PARALLEL_SLAB_IMPORT_MIN` slabs) and import them in parallel.
             if use_zero_copy
                 && any_eligible_dirty_l0
                 && (!self.initialized || !active_dirty_l0.is_empty())
@@ -1509,8 +1994,12 @@ impl BdaPageTable {
                         Some(shared) => HostSlabsMut::Shared {
                             backing_base,
                             slabs: &mut shared.slabs,
+                            pending_unpins: &mut shared.pending_unpins,
                         },
-                        None => HostSlabsMut::Local(&mut self.host_slabs),
+                        None => HostSlabsMut::Local {
+                            slabs: &mut self.host_slabs,
+                            pending_unpins: &mut self.pending_unpins,
+                        },
                     };
                     let missing_slabs = collect_missing_host_slabs(
                         &active_dirty_l0,
@@ -1587,6 +2076,7 @@ impl BdaPageTable {
             //     and upload changed L2 tables (incrementally when `plan.incremental`
             //     is available and zero-copy stayed active).
             let zero_copy_fell_back = prev_use_zero_copy && !use_zero_copy;
+            let mut incremental_l0s: HashSet<usize> = HashSet::new();
             for plan in active_dirty_l0 {
                 let l0 = plan.l0;
                 let newly_created = plan.newly_created;
@@ -1600,6 +2090,7 @@ impl BdaPageTable {
                     .incremental
                     .filter(|_| use_zero_copy && !zero_copy_fell_back)
                 {
+                    incremental_l0s.insert(l0);
                     let diff_windows = diff.windows;
                     let diff_window_count = diff.window_count;
                     let active_windows = &diff_windows[..diff_window_count];
@@ -1607,6 +2098,8 @@ impl BdaPageTable {
                     let old_max_pa = diff.old_max_pa;
                     let old_subruns = diff.old_subruns;
                     let new_subruns = diff.new_subruns;
+                    let old_zeros =
+                        count_zero_host_entries_for_runs(&table.host_entries, &old_subruns);
                     let mut old_had_host_entries = false;
                     for &(w_start, w_end) in active_windows {
                         old_had_host_entries |= table.host_entries[w_start..w_end]
@@ -1614,6 +2107,32 @@ impl BdaPageTable {
                             .any(|&addr| addr != 0);
                         table.host_entries[w_start..w_end].fill(0);
                         self.scratch_l2[w_start..w_end].fill(0);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if !table.hole_watch_handles.is_empty() && !old_subruns.is_empty() {
+                        let table_runs: &[(u64, u64, u64, u8)] = &table.runs;
+                        let table_pa_runs: &[(u64, u64, usize)] = &table.pa_runs;
+                        let table_pa_bloom = table.pa_bloom;
+                        table.hole_watch_handles.retain(|h| {
+                            let h_start = h.address();
+                            let h_end = h.end_address();
+                            let hits_old = old_subruns.iter().any(|&(_, opa, olen, _)| {
+                                opa != 0
+                                    && olen != 0
+                                    && h_start < opa.saturating_add(olen)
+                                    && h_end > opa
+                            });
+                            !hits_old
+                                || run_outside_windows_overlaps_pa(
+                                    table_runs,
+                                    table_pa_runs,
+                                    table_pa_bloom,
+                                    l0,
+                                    active_windows,
+                                    h_start,
+                                    h_end,
+                                )
+                        });
                     }
 
                     let sub_might_overlap = diff.new_min_pa < diff.new_max_pa
@@ -1695,6 +2214,7 @@ impl BdaPageTable {
                                 if bl_idx < large_bl_slice.len() && cva >= large_bl_slice[bl_idx].0
                                 {
                                     let skip_end = large_bl_slice[bl_idx].1.min(run_end_cva);
+                                    table.excluded_bl_ranges.push((cva, skip_end));
                                     let next_p =
                                         ((skip_end.saturating_sub(cpu_va_start) + PAGE_SIZE - 1)
                                             >> 12) as usize;
@@ -1730,11 +2250,15 @@ impl BdaPageTable {
                                             Some(shared) => HostSlabsMut::Shared {
                                                 backing_base,
                                                 slabs: &mut shared.slabs,
+                                                pending_unpins: &mut shared.pending_unpins,
                                             },
-                                            None => HostSlabsMut::Local(&mut self.host_slabs),
+                                            None => HostSlabsMut::Local {
+                                                slabs: &mut self.host_slabs,
+                                                pending_unpins: &mut self.pending_unpins,
+                                            },
                                         };
                                         let state =
-                                            if let Some((_, bda)) = slabs_view.get_slab(slab_idx) {
+                                            if let Some(bda) = slabs_view.slab_address(slab_idx) {
                                                 CachedSlabState::Imported(bda)
                                             } else {
                                                 #[cfg(target_os = "linux")]
@@ -2041,6 +2565,18 @@ impl BdaPageTable {
                             );
                         }
                     }
+                    let new_zeros =
+                        count_zero_host_entries_for_runs(&table.host_entries, &new_subruns);
+                    if !table.excluded_bl_ranges.is_empty() {
+                        merge_ranges(&mut table.excluded_bl_ranges);
+                        buffer_cache
+                            .excluded_bl_ranges_mut()
+                            .add(&table.excluded_bl_ranges);
+                    }
+                    table.zero_host_entry_count = table
+                        .zero_host_entry_count
+                        .saturating_sub(old_zeros)
+                        .saturating_add(new_zeros);
                     let mut sub_hides_slabs = false;
                     for &(w_start, w_end) in active_windows {
                         sub_hides_slabs |= table.host_entries[w_start..w_end]
@@ -2058,6 +2594,11 @@ impl BdaPageTable {
                         any_new_unoverlaid = true;
                     }
                     continue;
+                }
+
+                #[cfg(test)]
+                {
+                    self.last_sync_rebuilt_l0s += 1;
                 }
 
                 // Stamp `BufferCache` overlays first into `scratch_l2` and mark covered
@@ -2093,6 +2634,7 @@ impl BdaPageTable {
                 // Populate `table.host_entries` for non-texture, non-overlaid pages.
                 table.host_entries.fill(0);
                 table.used_slabs.clear();
+                table.excluded_bl_ranges.clear();
                 #[cfg(target_os = "linux")]
                 table.hole_watch_handles.clear();
                 #[cfg(target_os = "linux")]
@@ -2142,6 +2684,7 @@ impl BdaPageTable {
                             }
                             if bl_idx < large_bl_slice.len() && cva >= large_bl_slice[bl_idx].0 {
                                 let skip_end = large_bl_slice[bl_idx].1.min(run_end_cva);
+                                table.excluded_bl_ranges.push((cva, skip_end));
                                 let next_p = ((skip_end.saturating_sub(cpu_va_start) + PAGE_SIZE
                                     - 1)
                                     >> 12) as usize;
@@ -2177,10 +2720,14 @@ impl BdaPageTable {
                                     Some(shared) => HostSlabsMut::Shared {
                                         backing_base,
                                         slabs: &mut shared.slabs,
+                                        pending_unpins: &mut shared.pending_unpins,
                                     },
-                                    None => HostSlabsMut::Local(&mut self.host_slabs),
+                                    None => HostSlabsMut::Local {
+                                        slabs: &mut self.host_slabs,
+                                        pending_unpins: &mut self.pending_unpins,
+                                    },
                                 };
-                                let state = if let Some((_, bda)) = slabs_view.get_slab(slab_idx) {
+                                let state = if let Some(bda) = slabs_view.slab_address(slab_idx) {
                                     CachedSlabState::Imported(bda)
                                 } else {
                                     #[cfg(target_os = "linux")]
@@ -2425,6 +2972,14 @@ impl BdaPageTable {
                 }
                 self.overlay_refs
                     .update(&mut table.overlaid, &mut self.scratch_stamped, |_| true);
+                if !table.excluded_bl_ranges.is_empty() {
+                    merge_ranges(&mut table.excluded_bl_ranges);
+                    buffer_cache
+                        .excluded_bl_ranges_mut()
+                        .add(&table.excluded_bl_ranges);
+                }
+                table.zero_host_entry_count =
+                    count_zero_host_entries_for_runs(&table.host_entries, &table.runs);
                 table.hides_slabs = hides_host_entries(&table.host_entries, &self.scratch_l2);
 
                 upload_l2_diff(renderer, table, &self.scratch_l2, newly_created);
@@ -2483,6 +3038,8 @@ impl BdaPageTable {
             let buf_changed = buf_changed
                 || buffer_cache.generation() != buf_gen
                 || self.last_delta_cursor != buffer_cache.physical_delta_cursor();
+            let promote_for_write =
+                promote_for_write || (writes_raw && !self.unoverlaid_l0s.is_empty());
             if buf_changed || !diverged.is_empty() || promote_for_write {
                 let deltas_known = self.last_cache_id == buffer_cache.id()
                     && self.last_backing_gen == buffer_cache.backing_generation()
@@ -2526,7 +3083,10 @@ impl BdaPageTable {
                         }
                         for cand_idx in 0..self.scratch_candidate_l0s.len() {
                             let l0 = self.scratch_candidate_l0s[cand_idx];
-                            if dirty_set.contains(&l0) && !holes_backed {
+                            if dirty_set.contains(&l0)
+                                && !holes_backed
+                                && !incremental_l0s.contains(&l0)
+                            {
                                 continue;
                             }
                             let Some(table) = self.l2_tables.get_mut(&l0) else {
@@ -2583,6 +3143,7 @@ impl BdaPageTable {
                                     &mut self.scratch_l2,
                                     &mut self.scratch_buffers,
                                     &mut self.scratch_stamped,
+                                    &mut self.scratch_dirty_spans,
                                     &mut self.overlay_refs,
                                     &self.overlay_queue,
                                     overlay_policy,
@@ -2596,6 +3157,7 @@ impl BdaPageTable {
                                     &mut self.scratch_l2,
                                     &mut self.scratch_buffers,
                                     &mut self.scratch_stamped,
+                                    &mut self.scratch_dirty_spans,
                                     &mut self.overlay_refs,
                                     &self.overlay_queue,
                                     overlay_policy,
@@ -2630,7 +3192,10 @@ impl BdaPageTable {
                     } else {
                         needs_hidden_rescan = true;
                         for (&l0, table) in &mut self.l2_tables {
-                            if dirty_set.contains(&l0) && !holes_backed {
+                            if dirty_set.contains(&l0)
+                                && !holes_backed
+                                && !incremental_l0s.contains(&l0)
+                            {
                                 continue;
                             }
                             let touched = rebuild_table_overlays(
@@ -2753,6 +3318,8 @@ impl BdaPageTable {
                                 }
                                 if table.entries[idx] != host_bda {
                                     table.host_entries[idx] = 0;
+                                    table.zero_host_entry_count =
+                                        table.zero_host_entry_count.saturating_add(1);
                                     continue;
                                 }
                                 let cva = cpu_va_start.wrapping_add((p as u64) * PAGE_SIZE);
@@ -2781,13 +3348,11 @@ impl BdaPageTable {
                     for table in self.l2_tables.values() {
                         used_slabs.extend(table.used_slabs.iter().copied());
                     }
-                    self.host_slabs.retain(|slab_idx, (handle, _)| {
+                    self.host_slabs.retain(|slab_idx, slab| {
                         if used_slabs.contains(slab_idx) {
                             true
                         } else {
-                            if *handle != BufferHandle::NULL {
-                                renderer.delete_buffer(*handle);
-                            }
+                            self.pending_unpins.delete(renderer, slab);
                             freed_slabs += 1;
                             false
                         }
@@ -2924,7 +3489,8 @@ impl BdaPageTable {
         }
     }
 
-    /// Destroys all host Vulkan buffers allocated by this page table.
+    /// Destroys all host Vulkan buffers allocated by this page table. The guest memory of host
+    /// slabs stays pinned until a later sync.
     pub fn dispose<R: Renderer>(&mut self, renderer: &R) {
         if self.l1_handle != BufferHandle::NULL {
             renderer.delete_buffer(self.l1_handle);
@@ -2940,16 +3506,22 @@ impl BdaPageTable {
         self.l2_pa_index_dirty = false;
         self.global_l2_min_pa = u64::MAX;
         self.global_l2_max_pa = 0;
+        self.global_l2_pa_bloom = 0;
         self.unoverlaid_l0s.clear();
         self.scratch_candidate_l0s.clear();
         self.non_bda_l0s.clear();
+        self.non_bda_pa_index.clear();
+        self.non_bda_pa_bloom = 0;
+        self.non_bda_min_pa = u64::MAX;
+        self.non_bda_max_pa = 0;
+        self.non_bda_bounds_dirty = false;
+        self.scratch_dirty_spans.clear();
         self.cached_large_bl_key = None;
         self.cached_large_bl_ranges.clear();
+        self.checked_large_bl_key = None;
         self.overlay_refs.release_all();
-        for (_, (handle, _)) in self.host_slabs.drain() {
-            if handle != BufferHandle::NULL {
-                renderer.delete_buffer(handle);
-            }
+        for (_, slab) in self.host_slabs.drain() {
+            self.pending_unpins.delete(renderer, &slab);
         }
         self.l1_entries.fill(0);
         self.l0_synced_gen.fill(0);
@@ -2970,6 +3542,8 @@ impl BdaPageTable {
                 .load(std::sync::atomic::Ordering::Acquire);
             self.last_untracked_hole_wake_gen =
                 LINUX_UNTRACKED_HOLE_WAKE_GEN.load(std::sync::atomic::Ordering::Acquire);
+            self.cached_avail_mem_bytes = 0;
+            self.cached_avail_mem_frame = u64::MAX;
         }
         self.initialized = false;
         #[cfg(test)]
@@ -2985,12 +3559,79 @@ impl Default for BdaPageTable {
     }
 }
 
+/// Guest DRAM that [`PhysicalMemoryOps::commit_backing_range`] pinned for an import.
+#[derive(Clone)]
+struct BackingPin {
+    /// Other memory can have the same backing base later, and pins of its own. `None` if it
+    /// cannot be referenced, in which case the pin stays.
+    memory: Option<Weak<dyn PhysicalMemoryOps>>,
+    offset: usize,
+    len: usize,
+}
+
+impl BackingPin {
+    fn release(&self) {
+        if let Some(memory) = self.memory.as_ref().and_then(Weak::upgrade) {
+            memory.release_backing_range(self.offset, self.len);
+        }
+    }
+}
+
+/// Imported slab of guest DRAM.
+#[derive(Clone)]
+struct HostSlab {
+    handle: BufferHandle,
+    /// Device address, which is never 0 for slabs in use.
+    address: u64,
+    pin: BackingPin,
+}
+
+/// Pins of imports that were deleted, which the GPU may still use. The OS must not get the
+/// memory back before that is over.
+#[derive(Default)]
+struct PendingUnpins {
+    /// Each with the first sync point that can have been created after the deletion, once
+    /// that is known.
+    pins: Vec<(BackingPin, Option<u64>)>,
+}
+
+impl PendingUnpins {
+    /// Deletes the buffer of `slab`, and releases the memory behind it some time after.
+    fn delete<R: Renderer>(&mut self, renderer: &R, slab: &HostSlab) {
+        if slab.handle != BufferHandle::NULL {
+            renderer.delete_buffer(slab.handle);
+        }
+        self.pins.push((slab.pin.clone(), None));
+    }
+
+    /// Releases the pins whose imports are gone, where `next_sync` is the number of the next
+    /// sync point.
+    ///
+    /// Another thread may be creating that one right now, and may have been since before the
+    /// deletion. So only those after it tell that the import is gone.
+    fn release_unused<R: Renderer>(&mut self, renderer: &R, next_sync: u64) {
+        if self.pins.is_empty() {
+            return;
+        }
+        let cleanup_sync = renderer.get_cleanup_sync();
+        self.pins.retain_mut(|(pin, sync)| {
+            let is_used = cleanup_sync <= *sync.get_or_insert(next_sync);
+            if !is_used {
+                pin.release();
+            }
+            is_used
+        });
+    }
+}
+
 /// Shared zero-copy host DRAM slabs owned by [`BdaPageTables`] and keyed by
 /// `(backing_base, slab_idx)` so multiple GPU channels / address spaces
 /// mapping the same guest physical DRAM import each 16 MiB slab once.
 #[derive(Default)]
 struct SharedHostSlabs {
-    slabs: HashMap<(usize, usize), (BufferHandle, u64)>,
+    slabs: HashMap<(usize, usize), HostSlab>,
+    /// Pins of deleted [`Self::slabs`].
+    pending_unpins: PendingUnpins,
     import_checked: bool,
     import_supported: bool,
 }
@@ -2998,48 +3639,57 @@ struct SharedHostSlabs {
 /// Mutable view over either a standalone [`BdaPageTable`]'s local slab map or
 /// [`BdaPageTables`]'s shared `(backing_base, slab_idx)` slab map.
 enum HostSlabsMut<'a> {
-    Local(&'a mut HashMap<usize, (BufferHandle, u64)>),
+    Local {
+        slabs: &'a mut HashMap<usize, HostSlab>,
+        pending_unpins: &'a mut PendingUnpins,
+    },
     Shared {
         backing_base: usize,
-        slabs: &'a mut HashMap<(usize, usize), (BufferHandle, u64)>,
+        slabs: &'a mut HashMap<(usize, usize), HostSlab>,
+        pending_unpins: &'a mut PendingUnpins,
     },
 }
 
 impl HostSlabsMut<'_> {
     #[inline]
     fn contains_slab(&self, slab_idx: usize) -> bool {
-        match self {
-            Self::Local(map) => map.contains_key(&slab_idx),
-            Self::Shared {
-                backing_base,
-                slabs,
-            } => slabs.contains_key(&(*backing_base, slab_idx)),
-        }
+        self.slab_address(slab_idx).is_some()
     }
 
     #[inline]
-    fn get_slab(&self, slab_idx: usize) -> Option<(BufferHandle, u64)> {
-        match self {
-            Self::Local(map) => map.get(&slab_idx).copied(),
+    fn slab_address(&self, slab_idx: usize) -> Option<u64> {
+        let slab = match self {
+            Self::Local { slabs, .. } => slabs.get(&slab_idx),
             Self::Shared {
                 backing_base,
                 slabs,
-            } => slabs.get(&(*backing_base, slab_idx)).copied(),
+                ..
+            } => slabs.get(&(*backing_base, slab_idx)),
+        };
+        slab.map(|slab| slab.address)
+    }
+
+    /// Adds `slab`, and deletes the one that was there before.
+    fn insert_slab<R: Renderer>(&mut self, renderer: &R, slab_idx: usize, slab: HostSlab) {
+        let old = match self {
+            Self::Local { slabs, .. } => slabs.insert(slab_idx, slab),
+            Self::Shared {
+                backing_base,
+                slabs,
+                ..
+            } => slabs.insert((*backing_base, slab_idx), slab),
+        };
+        if let Some(old) = old {
+            self.delete_slab(renderer, &old);
         }
     }
 
-    #[inline]
-    fn insert_slab(
-        &mut self,
-        slab_idx: usize,
-        val: (BufferHandle, u64),
-    ) -> Option<(BufferHandle, u64)> {
+    /// Deletes a slab that is not in the map.
+    fn delete_slab<R: Renderer>(&mut self, renderer: &R, slab: &HostSlab) {
         match self {
-            Self::Local(map) => map.insert(slab_idx, val),
-            Self::Shared {
-                backing_base,
-                slabs,
-            } => slabs.insert((*backing_base, slab_idx), val),
+            Self::Local { pending_unpins, .. } | Self::Shared { pending_unpins, .. } => {
+                pending_unpins.delete(renderer, slab);
+            }
         }
     }
 }
@@ -3107,6 +3757,9 @@ impl BdaPageTables {
         if prune_shared {
             self.prune_unused_shared_slabs(renderer);
         }
+        self.shared_slabs
+            .pending_unpins
+            .release_unused(renderer, buffer_cache.sync_number());
         l1_bda
     }
 
@@ -3126,15 +3779,17 @@ impl BdaPageTables {
                 }
             }
         }
-        self.shared_slabs.slabs.retain(|key, (handle, _)| {
-            if used.contains(key) {
-                true
-            } else {
-                if *handle != BufferHandle::NULL {
-                    renderer.delete_buffer(*handle);
-                }
-                false
+        let SharedHostSlabs {
+            slabs,
+            pending_unpins,
+            ..
+        } = &mut self.shared_slabs;
+        slabs.retain(|key, slab| {
+            let is_used = used.contains(key);
+            if !is_used {
+                pending_unpins.delete(renderer, slab);
             }
+            is_used
         });
     }
 
@@ -3165,15 +3820,15 @@ impl BdaPageTables {
         }
     }
 
-    /// Destroys all host buffers of all page tables and shared host DRAM slabs.
+    /// Destroys all host buffers of all page tables and shared host DRAM slabs, whose guest
+    /// memory stays pinned until a later sync.
     pub fn dispose<R: Renderer>(&mut self, renderer: &R) {
         for (_, mut entry) in self.tables.drain() {
             entry.table.dispose(renderer);
         }
-        for (_, (handle, _)) in self.shared_slabs.slabs.drain() {
-            if handle != BufferHandle::NULL {
-                renderer.delete_buffer(handle);
-            }
+        let shared = &mut self.shared_slabs;
+        for (_, slab) in shared.slabs.drain() {
+            shared.pending_unpins.delete(renderer, &slab);
         }
     }
 }
@@ -3230,10 +3885,33 @@ fn back_unbacked_runs(
 }
 
 #[inline]
-const fn is_bda_eligible_kind(kind_raw: u8) -> bool {
+pub(crate) const fn is_bda_eligible_kind(kind_raw: u8) -> bool {
     kind_raw == PteKind::Pitch as u8
         || kind_raw == SWITCH2_GSV_SPARSE_KIND
         || kind_raw == AMPERE_GENERIC_KIND
+}
+
+/// Counts mapped pages in `runs` (`cpu_va != 0`) whose `host_entries[i] == 0`.
+#[inline]
+fn count_zero_host_entries_for_runs(
+    host_entries: &[u64; L1_ENTRIES],
+    runs: &[(u64, u64, u64, u8)],
+) -> u32 {
+    let mut zeros = 0u32;
+    for &(va_start, cpu_va_start, len, _) in runs {
+        if cpu_va_start == 0 || len == 0 {
+            continue;
+        }
+        let start_l1 = ((va_start >> 12) & 0x3FFF) as usize;
+        let pages = (len >> 12) as usize;
+        let end_l1 = (start_l1 + pages).min(L1_ENTRIES);
+        for &entry in &host_entries[start_l1..end_l1] {
+            if entry == 0 {
+                zeros += 1;
+            }
+        }
+    }
+    zeros
 }
 
 /// Whether any page that has an address in `host_entries` got another one in `entries`.
@@ -3242,8 +3920,89 @@ fn hides_host_entries(host_entries: &[u64; L1_ENTRIES], entries: &[u64; L1_ENTRI
     pages.any(|(&host, &entry)| host != 0 && host != entry)
 }
 
+/// Whether all of the range `start..end` is within one of `ranges`, which are sorted and
+/// neither overlap nor touch.
+fn is_covered_by(ranges: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
+    let idx = ranges.partition_point(|&(_, range_end)| range_end <= start);
+    ranges
+        .get(idx)
+        .is_some_and(|&(range_start, range_end)| range_start <= start && range_end >= end)
+}
+
+/// Removes the parts of the sorted, disjoint ranges in `excluded` that none of
+/// `large_bl_ranges` is in anymore, and returns the pages that are not left out anymore.
+///
+/// Textures are not necessarily page-aligned. Pages are left out if they start in one, like
+/// in [`BdaPageTable::sync`].
+fn take_freed_ranges(
+    excluded: &mut Vec<(u64, u64)>,
+    large_bl_ranges: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    if excluded
+        .iter()
+        .all(|&range| is_covered_by(large_bl_ranges, range))
+    {
+        return Vec::new();
+    }
+    let mut freed: Vec<(u64, u64)> = Vec::new();
+    let mut add_pages = |start: u64, end: u64| {
+        let range = (
+            start.next_multiple_of(PAGE_SIZE),
+            end.next_multiple_of(PAGE_SIZE),
+        );
+        if range.0 < range.1 {
+            freed.push(range);
+        }
+    };
+    let mut kept: Vec<(u64, u64)> = Vec::with_capacity(excluded.len());
+    for &(start, end) in excluded.iter() {
+        let mut cur = start;
+        let from = large_bl_ranges.partition_point(|&(_, bl_end)| bl_end <= start);
+        for &(bl_start, bl_end) in &large_bl_ranges[from..] {
+            if bl_start >= end {
+                break;
+            }
+            let kept_range = (bl_start.max(start), bl_end.min(end));
+            add_pages(cur, kept_range.0);
+            kept.push(kept_range);
+            cur = kept_range.1;
+        }
+        add_pages(cur, end);
+    }
+    *excluded = kept;
+    freed
+}
+
+/// Sorted, disjoint L1 windows of the pages of an L2 table that are in one of the
+/// page-aligned physical `ranges` and get addresses of host slabs. `pa_runs` is the index
+/// that [`rebuild_table_pa_index`] makes of `runs`.
+fn l1_windows_of(
+    runs: &[(u64, u64, u64, u8)],
+    pa_runs: &[(u64, u64, usize)],
+    ranges: &[(u64, u64)],
+) -> Vec<(usize, usize)> {
+    let mut windows = Vec::new();
+    for &(start, end) in ranges {
+        let hi = pa_runs.partition_point(|&(start_pa, _, _)| start_pa < end);
+        for &(_, prefix_max_end, run_idx) in pa_runs[..hi].iter().rev() {
+            if prefix_max_end <= start {
+                break;
+            }
+            let (va, pa, len, kind_raw) = runs[run_idx];
+            let (from, to) = (start.max(pa), end.min(pa.saturating_add(len)));
+            if from >= to || !is_bda_eligible_kind(kind_raw) {
+                continue;
+            }
+            let start_l1 = (((va + (from - pa)) >> 12) & 0x3FFF) as usize;
+            windows.push((start_l1, start_l1 + ((to - from) >> 12) as usize));
+        }
+    }
+    merge_ranges(&mut windows);
+    windows
+}
+
 /// Sorts `ranges` and joins those that overlap or touch.
-fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+fn merge_ranges<T: Copy + Ord>(ranges: &mut Vec<(T, T)>) {
     ranges.sort_unstable();
     ranges.dedup_by(|next, merged| {
         let joins = next.0 <= merged.1;
@@ -3456,7 +4215,9 @@ fn rebuild_table_overlays<R: Renderer>(
                     let b_va = va_start + (ov_pa_start - cpu_va);
                     let b_l1 = ((b_va >> 12) & 0x3FFF) as usize;
                     let b_pages = ((ov_pa_end - ov_pa_start) >> 12) as usize;
-                    if table.host_entries[b_l1..b_l1 + b_pages].contains(&0) {
+                    if table.zero_host_entry_count != 0
+                        && table.host_entries[b_l1..b_l1 + b_pages].contains(&0)
+                    {
                         any_needs_overlay = true;
                         break 'check_runs;
                     }
@@ -3531,6 +4292,7 @@ fn refresh_overlay_deltas<R: Renderer>(
     scratch_l2: &mut [u64; L1_ENTRIES],
     overlaps: &mut Vec<Arc<Buffer>>,
     stamped: &mut Vec<Arc<Buffer>>,
+    dirty_spans: &mut Vec<(usize, usize)>,
     overlay_refs: &mut OverlayRefs,
     queue: &Arc<BdaOverlayQueue>,
     overlay_policy: WritesRawOverlayPolicy,
@@ -3551,7 +4313,7 @@ fn refresh_overlay_deltas<R: Renderer>(
 
     let mut touched = false;
     let mut skipped_clean = false;
-    let mut dirty_spans: Vec<(usize, usize)> = Vec::new();
+    dirty_spans.clear();
     let mut cur_dirty_start = usize::MAX;
     let mut cur_dirty_end = 0usize;
     for &(delta_start, delta_end) in deltas {
@@ -3597,7 +4359,9 @@ fn refresh_overlay_deltas<R: Renderer>(
                         let b_va = va_start + (ov_pa_start - pa_start);
                         let b_l1 = ((b_va >> 12) & 0x3FFF) as usize;
                         let b_pages = ((ov_pa_end - ov_pa_start) >> 12) as usize;
-                        if table.host_entries[b_l1..b_l1 + b_pages].contains(&0) {
+                        if table.zero_host_entry_count != 0
+                            && table.host_entries[b_l1..b_l1 + b_pages].contains(&0)
+                        {
                             any_needs_overlay = true;
                             break;
                         }
@@ -3684,7 +4448,7 @@ fn refresh_overlay_deltas<R: Renderer>(
             );
         } else {
             dirty_spans.push((cur_dirty_start, cur_dirty_end));
-            flush_l2_dirty_spans(renderer, table, &mut dirty_spans);
+            flush_l2_dirty_spans(renderer, table, dirty_spans);
         }
     }
     (touched, skipped_clean)
@@ -3895,7 +4659,8 @@ fn clip_runs_to_l1_windows(
 
 /// Computes up to [`MAX_INCREMENTAL_L0_WINDOWS`] (`4`) sorted, disjoint L1
 /// page windows covering every page whose `(pa, kind)` mapping differs
-/// between `old_runs` and `new_runs`.
+/// between `old_runs` and `new_runs`, and all of the sorted, disjoint
+/// `freed_windows`, whose pages need another address in any case.
 ///
 /// Returns `None` to fall back to a full L0 rebuild if total changed pages
 /// exceed `3/4` of L1 (`12,288` pages) or runs are not strictly ordered and
@@ -3904,6 +4669,7 @@ fn diff_l0_runs(
     l0: usize,
     old_runs: &[(u64, u64, u64, u8)],
     new_runs: &[(u64, u64, u64, u8)],
+    freed_windows: &[(usize, usize)],
 ) -> Option<IncrementalL0Diff> {
     let l0_base_va = (l0 as u64) << 26;
     let l0_end_va = l0_base_va + (L1_ENTRIES as u64) * PAGE_SIZE;
@@ -3923,7 +4689,7 @@ fn diff_l0_runs(
     }
     let old_mid = &old_runs[prefix..old_tail];
     let new_mid = &new_runs[prefix..new_tail];
-    if old_mid.is_empty() && new_mid.is_empty() {
+    if old_mid.is_empty() && new_mid.is_empty() && freed_windows.is_empty() {
         return None;
     }
     let valid_slice = |slice: &[(u64, u64, u64, u8)]| -> bool {
@@ -3956,7 +4722,7 @@ fn diff_l0_runs(
         (Some(&(ova, ..)), Some(&(nva, ..))) => ova.min(nva),
         (Some(&(ova, ..)), None) => ova,
         (None, Some(&(nva, ..))) => nva,
-        (None, None) => return None,
+        (None, None) => l0_end_va,
     };
     while oi < old_mid.len() || ni < new_mid.len() {
         while oi < old_mid.len() && old_mid[oi].0 + old_mid[oi].2 <= va {
@@ -4023,6 +4789,10 @@ fn diff_l0_runs(
         }
         va = step_end;
     }
+    if !freed_windows.is_empty() {
+        raw_windows.extend_from_slice(freed_windows);
+        merge_ranges(&mut raw_windows);
+    }
     if raw_windows.is_empty() {
         return None;
     }
@@ -4048,10 +4818,16 @@ fn diff_l0_runs(
     let mut windows = [(0usize, 0usize); MAX_INCREMENTAL_L0_WINDOWS];
     let window_count = raw_windows.len();
     windows[..window_count].copy_from_slice(&raw_windows);
+    // All changed pages are in those runs, but freed ones may be anywhere.
+    let (old_clipped, new_clipped) = if freed_windows.is_empty() {
+        (old_mid, new_mid)
+    } else {
+        (old_runs, new_runs)
+    };
     let (old_subruns, old_min_pa, old_max_pa) =
-        clip_runs_to_l1_windows(old_mid, l0, &windows[..window_count]);
+        clip_runs_to_l1_windows(old_clipped, l0, &windows[..window_count]);
     let (new_subruns, new_min_pa, new_max_pa) =
-        clip_runs_to_l1_windows(new_mid, l0, &windows[..window_count]);
+        clip_runs_to_l1_windows(new_clipped, l0, &windows[..window_count]);
     Some(IncrementalL0Diff {
         windows,
         window_count,
@@ -4197,12 +4973,12 @@ fn arm_hole_write_watches(
 }
 
 /// Outcome of importing a single DRAM slab on a worker thread.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum SlabImportOutcome {
-    /// Successfully imported `(handle, bda)` with `bda != 0`.
-    Imported(BufferHandle, u64),
+    /// Successfully imported with an address other than `0`.
+    Imported(HostSlab),
     /// Buffer handle was created, but its BDA resolved to `0` and must be deleted.
-    ZeroBda(BufferHandle),
+    ZeroBda(HostSlab),
     /// `create_buffer_from_host_memory` returned `BufferHandle::NULL`.
     Failed,
 }
@@ -4403,7 +5179,7 @@ fn collect_missing_host_slabs(
     missing
 }
 
-/// Commits and imports one DRAM slab on a worker thread, returning `None` for
+/// Commits and imports one DRAM slab, possibly on a worker thread. Returns `None` for
 /// out-of-range or uncommitted slabs that should be skipped without disabling
 /// host-memory import globally.
 fn import_single_host_slab<R: Renderer>(
@@ -4419,6 +5195,7 @@ fn import_single_host_slab<R: Renderer>(
     }
     let slab_len = (backing_size - slab_off).min(HOST_SLAB_BYTES);
     let slab_len_i32 = i32::try_from(slab_len).ok()?;
+    let host_ptr = backing_base.checked_add(slab_off)?;
     #[cfg(target_os = "linux")]
     if linux_sparse_slab_mem_blocked(phys, slab_off, slab_len) {
         return None;
@@ -4426,16 +5203,26 @@ fn import_single_host_slab<R: Renderer>(
     if !phys.commit_backing_range(slab_off, slab_len) {
         return None;
     }
-    let host_ptr = backing_base.checked_add(slab_off)?;
     let handle = renderer.create_buffer_from_host_memory(host_ptr, slab_len_i32);
     if handle == BufferHandle::NULL {
+        // Nothing was imported that the GPU could use.
+        phys.release_backing_range(slab_off, slab_len);
         return Some(SlabImportOutcome::Failed);
     }
-    let bda = renderer.get_buffer_device_address(handle);
-    if bda == 0 {
-        return Some(SlabImportOutcome::ZeroBda(handle));
-    }
-    Some(SlabImportOutcome::Imported(handle, bda))
+    let slab = HostSlab {
+        handle,
+        address: renderer.get_buffer_device_address(handle),
+        pin: BackingPin {
+            memory: phys.downgrade(),
+            offset: slab_off,
+            len: slab_len,
+        },
+    };
+    Some(if slab.address == 0 {
+        SlabImportOutcome::ZeroBda(slab)
+    } else {
+        SlabImportOutcome::Imported(slab)
+    })
 }
 
 /// Applies sorted worker [`SlabImportOutcome`]s to `host_slabs` on the caller thread.
@@ -4454,19 +5241,13 @@ fn apply_slab_import_outcomes<R: Renderer>(
     for (slab_idx, outcome) in outcomes {
         *checked = true;
         match outcome {
-            SlabImportOutcome::Imported(handle, bda) => {
+            SlabImportOutcome::Imported(slab) => {
                 any_succeeded = true;
-                if let Some((old_handle, _)) = host_slabs.insert_slab(slab_idx, (handle, bda)) {
-                    if old_handle != BufferHandle::NULL && old_handle != handle {
-                        renderer.delete_buffer(old_handle);
-                    }
-                }
+                host_slabs.insert_slab(renderer, slab_idx, slab);
             }
-            SlabImportOutcome::ZeroBda(handle) => {
+            SlabImportOutcome::ZeroBda(slab) => {
                 any_failed = true;
-                if handle != BufferHandle::NULL {
-                    renderer.delete_buffer(handle);
-                }
+                host_slabs.delete_slab(renderer, &slab);
             }
             SlabImportOutcome::Failed => {
                 any_failed = true;
@@ -4494,12 +5275,15 @@ fn ensure_host_slabs_parallel<R: Renderer>(
     phys: &dyn PhysicalMemoryOps,
     backing_base: usize,
     backing_size: usize,
-    host_slabs: &mut HashMap<usize, (BufferHandle, u64)>,
+    host_slabs: &mut HashMap<usize, HostSlab>,
     checked: &mut bool,
     supported: &mut bool,
     slab_indices: &[usize],
 ) {
-    let mut view = HostSlabsMut::Local(host_slabs);
+    let mut view = HostSlabsMut::Local {
+        slabs: host_slabs,
+        pending_unpins: &mut PendingUnpins::default(),
+    };
     ensure_host_slabs_parallel_in(
         renderer,
         phys,
@@ -4635,12 +5419,15 @@ fn ensure_host_slab<R: Renderer>(
     phys: &dyn PhysicalMemoryOps,
     backing_base: usize,
     backing_size: usize,
-    host_slabs: &mut HashMap<usize, (BufferHandle, u64)>,
+    host_slabs: &mut HashMap<usize, HostSlab>,
     checked: &mut bool,
     supported: &mut bool,
     slab_idx: usize,
 ) -> Option<u64> {
-    let mut view = HostSlabsMut::Local(host_slabs);
+    let mut view = HostSlabsMut::Local {
+        slabs: host_slabs,
+        pending_unpins: &mut PendingUnpins::default(),
+    };
     ensure_host_slab_in(
         renderer,
         phys,
@@ -4664,46 +5451,16 @@ fn ensure_host_slab_in<R: Renderer>(
     supported: &mut bool,
     slab_idx: usize,
 ) -> Option<u64> {
-    if let Some((_, bda)) = host_slabs.get_slab(slab_idx) {
+    if let Some(bda) = host_slabs.slab_address(slab_idx) {
         return Some(bda);
     }
     if *checked && !*supported {
         return None;
     }
-    let was_supported = *checked && *supported;
-    let slab_off = slab_idx.checked_mul(HOST_SLAB_BYTES)?;
-    if slab_off >= backing_size {
-        return None;
-    }
-    let slab_len = (backing_size - slab_off).min(HOST_SLAB_BYTES);
-    let slab_len_i32 = i32::try_from(slab_len).ok()?;
-    #[cfg(target_os = "linux")]
-    if linux_sparse_slab_mem_blocked(phys, slab_off, slab_len) {
-        return None;
-    }
-    if !phys.commit_backing_range(slab_off, slab_len) {
-        return None;
-    }
-    let host_ptr = backing_base.checked_add(slab_off)?;
-    let handle = renderer.create_buffer_from_host_memory(host_ptr, slab_len_i32);
-    *checked = true;
-    if handle == BufferHandle::NULL {
-        if !was_supported {
-            *supported = false;
-        }
-        return None;
-    }
-    let bda = renderer.get_buffer_device_address(handle);
-    if bda == 0 {
-        renderer.delete_buffer(handle);
-        if !was_supported {
-            *supported = false;
-        }
-        return None;
-    }
-    *supported = true;
-    host_slabs.insert_slab(slab_idx, (handle, bda));
-    Some(bda)
+    let outcome = import_single_host_slab(renderer, phys, backing_base, backing_size, slab_idx)?;
+    let outcomes = vec![(slab_idx, outcome)];
+    apply_slab_import_outcomes(renderer, host_slabs, checked, supported, outcomes);
+    host_slabs.slab_address(slab_idx)
 }
 
 #[inline]
@@ -4715,7 +5472,7 @@ fn as_u8_slice(words: &[u64]) -> &[u8] {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use ryujinx_graphics_gal::enums::CounterType;
     use ryujinx_graphics_gal::traits::{
@@ -4740,6 +5497,11 @@ pub(crate) mod tests {
         inner: MockRenderer,
         next_handle: AtomicU64,
         deleted: Mutex<Vec<BufferHandle>>,
+        can_import: AtomicBool,
+        /// What was deleted before this sync point is gone.
+        cleanup_sync: AtomicU64,
+        /// Offset and size of everything that was written to buffers.
+        uploads: Mutex<Vec<(BufferHandle, usize, usize)>>,
     }
 
     impl AddressedRenderer {
@@ -4749,7 +5511,14 @@ pub(crate) mod tests {
                 // Out of the way of what `make_test_deps` hands out.
                 next_handle: AtomicU64::new(0x100),
                 deleted: Mutex::new(Vec::new()),
+                can_import: AtomicBool::new(true),
+                cleanup_sync: AtomicU64::new(0),
+                uploads: Mutex::new(Vec::new()),
             }
+        }
+
+        fn take_uploads(&self) -> Vec<(BufferHandle, usize, usize)> {
+            std::mem::take(&mut self.uploads.lock().unwrap())
         }
 
         fn next_buffer(&self) -> BufferHandle {
@@ -4772,10 +5541,17 @@ pub(crate) mod tests {
             device_address(buffer)
         }
         fn create_buffer_from_host_memory(&self, _host_ptr: usize, _size: i32) -> BufferHandle {
-            self.next_buffer()
+            if self.can_import.load(Ordering::Relaxed) {
+                self.next_buffer()
+            } else {
+                BufferHandle::NULL
+            }
         }
         fn create_buffer(&self, _size: i32, _access: BufferAccess) -> BufferHandle {
             self.next_buffer()
+        }
+        fn get_cleanup_sync(&self) -> u64 {
+            self.cleanup_sync.load(Ordering::Relaxed)
         }
 
         fn prefer_threading(&self) -> bool {
@@ -4848,6 +5624,8 @@ pub(crate) mod tests {
                 .load_program_binary(program_binary, has_fragment_shader, info)
         }
         fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
+            let upload = (buffer, offset as usize, data.len());
+            self.uploads.lock().unwrap().push(upload);
             self.inner.set_buffer_data(buffer, offset, data);
         }
         fn update_counters(&self) {
@@ -4948,6 +5726,63 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`ScatteredDram`] that knows what of it is pinned.
+    #[derive(Default)]
+    struct PinnedDram {
+        /// How often each `(offset, length)` is pinned.
+        pins: Mutex<HashMap<(usize, usize), usize>>,
+        released: Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl PinnedDram {
+        fn pin_count(&self) -> usize {
+            self.pins.lock().unwrap().values().sum()
+        }
+    }
+
+    impl PhysicalMemoryOps for PinnedDram {
+        fn read(&self, pa: u64, data: &mut [u8]) {
+            ScatteredDram.read(pa, data);
+        }
+        fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+            ScatteredDram.read_tracked(pa, data);
+        }
+        fn get_span(&self, pa: u64, size: usize, tracked: bool) -> Vec<u8> {
+            ScatteredDram.get_span(pa, size, tracked)
+        }
+        fn write(&self, _pa: u64, _data: &[u8]) {}
+        fn write_tracked_resource(&self, _pa: u64, _data: &[u8]) {}
+        fn write_untracked(&self, _pa: u64, _data: &[u8]) {}
+        fn write_with_redundancy_check(&self, _pa: u64, _data: &[u8]) -> bool {
+            false
+        }
+        fn is_mapped(&self, _pa: u64) -> bool {
+            true
+        }
+        fn backing_host_info(&self) -> Option<(usize, usize)> {
+            ScatteredDram.backing_host_info()
+        }
+        fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
+            ScatteredDram.translate_to_backing_pa(pa)
+        }
+        fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+            let mut pins = self.pins.lock().unwrap();
+            *pins.entry((backing_offset, len)).or_default() += 1;
+            true
+        }
+        fn release_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+            let range = (backing_offset, len);
+            let mut pins = self.pins.lock().unwrap();
+            let count = pins.get_mut(&range).expect("range is not pinned");
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&range);
+            }
+            self.released.lock().unwrap().push(range);
+            true
+        }
+    }
+
     /// Pages from `PA` on that are mapped at `VA`, each in a slab of its own.
     struct Scattered {
         renderer: AddressedRenderer,
@@ -4961,6 +5796,10 @@ pub(crate) mod tests {
     impl Scattered {
         /// The first `buffers` out of `pages` have a buffer.
         fn new(pages: u64, buffers: u64) -> Self {
+            Self::with_dram(pages, buffers, Box::new(ScatteredDram))
+        }
+
+        fn with_dram(pages: u64, buffers: u64, dram: Box<dyn PhysicalMemoryOps>) -> Self {
             let (renderer, phys, _) = make_test_deps(0x40_0000);
             let context = Arc::new(MockContextOps::new());
             let context_ops: Arc<dyn BufferContextOps> = context.clone();
@@ -4968,7 +5807,7 @@ pub(crate) mod tests {
             for page in 0..buffers {
                 cache.create_buffer(PA + page * PAGE_SIZE, PAGE_SIZE, BufferStage::None);
             }
-            let memory_manager = MemoryManager::new(Box::new(ScatteredDram));
+            let memory_manager = MemoryManager::new(dram);
             memory_manager.map(PA, VA, pages * PAGE_SIZE, PteKind::Pitch);
             Self {
                 renderer: AddressedRenderer::new(),
@@ -5000,6 +5839,23 @@ pub(crate) mod tests {
             self.table.host_slabs.len()
         }
 
+        /// Same with one of several tables, if there are any.
+        fn sync_any(&mut self, tables: Option<&mut BdaPageTables>, writes_raw: bool) -> usize {
+            let Some(tables) = tables else {
+                return self.sync(writes_raw);
+            };
+            tables.sync(
+                &self.renderer,
+                &mut self.cache,
+                &self.memory_manager,
+                0,
+                0,
+                writes_raw,
+                Vec::new,
+            );
+            tables.shared_slabs.slabs.len()
+        }
+
         fn buffer(&self, page: u64) -> Arc<Buffer> {
             buffer_at(&self.cache, PA + page * PAGE_SIZE)
         }
@@ -5013,9 +5869,9 @@ pub(crate) mod tests {
                     device_address(self.buffer(page).handle())
                 } else {
                     let slab = (PA / PAGE_SIZE + page) as usize;
-                    let (handle, address) = self.table.host_slabs[&slab];
-                    assert!(!deleted.contains(&handle));
-                    address
+                    let slab = &self.table.host_slabs[&slab];
+                    assert!(!deleted.contains(&slab.handle));
+                    slab.address
                 };
                 let offset = page * PAGE_SIZE;
                 assert_eq!(address_at(&self.table, offset), expected, "page {page}");
@@ -5053,7 +5909,7 @@ pub(crate) mod tests {
 
     /// Same, if they get guest DRAM there.
     fn dram_address_at(table: &BdaPageTable, offset: u64) -> u64 {
-        table.host_slabs[&0].1 + PA + offset
+        table.host_slabs[&0].address + PA + offset
     }
 
     #[test]
@@ -5346,6 +6202,154 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pins_of_deleted_host_slabs_are_released_once_the_gpu_is_done() {
+        const BUFFERS: usize = PROMOTE_PRUNE_SLAB_THRESHOLD;
+        const OTHERS: usize = 4;
+        const ALL: usize = BUFFERS + OTHERS;
+
+        for mut tables in [None, Some(BdaPageTables::default())] {
+            let dram = Arc::new(PinnedDram::default());
+            let dram_ops = Box::new(Arc::clone(&dram));
+            let mut f = Scattered::with_dram(ALL as u64, BUFFERS as u64, dram_ops);
+            f.context.sync_number.store(7, Ordering::Relaxed);
+            assert_eq!(f.sync_any(tables.as_mut(), false), ALL);
+            assert_eq!(dram.pin_count(), ALL);
+
+            f.advance_frames(PROMOTE_PRUNE_COOLDOWN_FRAMES);
+            assert_eq!(f.sync_any(tables.as_mut(), true), OTHERS);
+            let deleted = f.renderer.deleted.lock().unwrap().len();
+            assert_eq!(deleted, BUFFERS);
+            assert_eq!(dram.pin_count(), ALL);
+            // The next sync point could have been on its way already, and later ones do not
+            // matter.
+            f.context.sync_number.store(20, Ordering::Relaxed);
+            for completed in [0, 6, 7] {
+                f.renderer.cleanup_sync.store(completed, Ordering::Relaxed);
+                assert_eq!(f.sync_any(tables.as_mut(), true), OTHERS);
+                assert_eq!(dram.pin_count(), ALL, "after {completed}");
+            }
+            f.renderer.cleanup_sync.store(8, Ordering::Relaxed);
+            assert_eq!(f.sync_any(tables.as_mut(), true), OTHERS);
+            assert_eq!(dram.pin_count(), OTHERS);
+            let slabs: HashSet<usize> = (0..BUFFERS)
+                .map(|page| PA as usize / PAGE_SIZE as usize + page)
+                .collect();
+            let released = std::mem::take(&mut *dram.released.lock().unwrap());
+            assert_eq!(released.len(), BUFFERS);
+            for (offset, len) in released {
+                assert_eq!((offset % HOST_SLAB_BYTES, len), (0, HOST_SLAB_BYTES));
+                assert!(slabs.contains(&(offset / HOST_SLAB_BYTES)));
+            }
+
+            // The same goes for what is deleted along with the table, even if it is imported
+            // again in the meantime.
+            match &mut tables {
+                Some(tables) => tables.dispose(&f.renderer),
+                None => f.table.dispose(&f.renderer),
+            }
+            assert_eq!(dram.pin_count(), OTHERS);
+            for completed in [8, 20] {
+                f.renderer.cleanup_sync.store(completed, Ordering::Relaxed);
+                let imported = f.sync_any(tables.as_mut(), false);
+                assert!(imported >= OTHERS);
+                assert_eq!(dram.pin_count(), imported + OTHERS, "after {completed}");
+            }
+            f.renderer.cleanup_sync.store(21, Ordering::Relaxed);
+            let imported = f.sync_any(tables.as_mut(), false);
+            assert_eq!(dram.pin_count(), imported);
+        }
+    }
+
+    #[test]
+    fn pins_of_failed_imports_are_released_right_away() {
+        let (backing_base, _) = ScatteredDram.backing_host_info().unwrap();
+        // There is just a page in the last slab.
+        let backing_size = PARALLEL_SLAB_IMPORT_MIN * HOST_SLAB_BYTES + PAGE_SIZE as usize;
+        let all: Vec<usize> = (0..=PARALLEL_SLAB_IMPORT_MIN).collect();
+        let range = |&slab: &usize| {
+            let offset = slab * HOST_SLAB_BYTES;
+            (offset, HOST_SLAB_BYTES.min(backing_size - offset))
+        };
+        for slabs in [&all[PARALLEL_SLAB_IMPORT_MIN..], &all] {
+            for was_supported in [false, true] {
+                let dram = PinnedDram::default();
+                let renderer = AddressedRenderer::new();
+                renderer.can_import.store(false, Ordering::Relaxed);
+                let mut host_slabs = HashMap::new();
+                let mut checked = was_supported;
+                let mut supported = was_supported;
+                ensure_host_slabs_parallel(
+                    &renderer,
+                    &dram,
+                    backing_base,
+                    backing_size,
+                    &mut host_slabs,
+                    &mut checked,
+                    &mut supported,
+                    slabs,
+                );
+                assert!(host_slabs.is_empty());
+                assert_eq!((checked, supported), (true, was_supported));
+                assert_eq!(dram.pin_count(), 0);
+                let mut released = std::mem::take(&mut *dram.released.lock().unwrap());
+                released.sort_unstable();
+                if was_supported {
+                    let expected: Vec<_> = slabs.iter().map(range).collect();
+                    assert_eq!(released, expected);
+                } else {
+                    // The others are not tried after that.
+                    assert_ne!(released, []);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pins_of_imports_without_an_address_are_released_once_the_gpu_is_done() {
+        let (backing_base, backing_size) = ScatteredDram.backing_host_info().unwrap();
+        let mut renderer = HostPtrKeyedRenderer::new();
+        renderer.fail_zero_bda_ptr = Some(backing_base + 5 * HOST_SLAB_BYTES);
+        let mut pending_unpins = PendingUnpins::default();
+        let mut import = |dram: &Arc<PinnedDram>| {
+            let mut slabs = HashMap::new();
+            let mut view = HostSlabsMut::Local {
+                slabs: &mut slabs,
+                pending_unpins: &mut pending_unpins,
+            };
+            let address = ensure_host_slab_in(
+                &renderer,
+                dram,
+                backing_base,
+                backing_size,
+                &mut view,
+                &mut false,
+                &mut false,
+                5,
+            );
+            assert_eq!(address, None);
+            assert!(slabs.is_empty());
+        };
+        let [first, second] = [(); 2].map(|()| Arc::new(PinnedDram::default()));
+        import(&first);
+        import(&second);
+        assert_eq!(renderer.inner.deleted.lock().unwrap().len(), 2);
+
+        // Memory that is gone has no pins, and those of other memory at the same place are
+        // none of its business.
+        drop(second);
+        let second = PinnedDram::default();
+        assert!(second.commit_backing_range(5 * HOST_SLAB_BYTES, HOST_SLAB_BYTES));
+        for (completed, pin_count) in [(0, 1), (3, 1), (4, 0), (5, 0)] {
+            let cleanup_sync = &renderer.inner.cleanup_sync;
+            cleanup_sync.store(completed, Ordering::Relaxed);
+            pending_unpins.release_unused(&renderer, 3 + completed);
+            assert_eq!(first.pin_count(), pin_count, "after {completed}");
+            assert_eq!(second.pin_count(), 1);
+        }
+        assert!(pending_unpins.pins.is_empty());
+    }
+
+    #[test]
     fn host_slabs_behind_diverged_buffers_are_reclaimed_once_there_are_many() {
         const PAGES: u64 = TEX_EVICT_SLAB_THRESHOLD as u64 + 8;
 
@@ -5470,7 +6474,7 @@ pub(crate) mod tests {
             for (i, pa) in [(0, PA), (1, PA + 0x5000)] {
                 assert_eq!(sync(&mut tables, &spaces[i]), directories[i]);
                 let table = &tables.tables[&spaces[i].id()].table;
-                let shared_bda = tables.shared_slabs.slabs[&(table.backing_base, 0)].1;
+                let shared_bda = tables.shared_slabs.slabs[&(table.backing_base, 0)].address;
                 assert_eq!(address_at(table, 0), shared_bda + pa);
             }
         }
@@ -6237,6 +7241,9 @@ pub(crate) mod tests {
         fn delete_buffer(&self, buffer: BufferHandle) {
             self.inner.delete_buffer(buffer);
         }
+        fn get_cleanup_sync(&self) -> u64 {
+            self.inner.get_cleanup_sync()
+        }
         fn prefer_threading(&self) -> bool {
             self.inner.prefer_threading()
         }
@@ -6402,9 +7409,15 @@ pub(crate) mod tests {
                 slab_idx,
             )
             .expect("sequential import");
-            assert_eq!(parallel_table.host_slabs[&slab_idx].1, bda);
+            assert_eq!(parallel_table.host_slabs[&slab_idx].address, bda);
         }
-        assert_eq!(parallel_table.host_slabs, seq_slabs);
+        let buffers = |slabs: &HashMap<usize, HostSlab>| -> HashMap<_, _> {
+            let slabs = slabs.iter();
+            slabs
+                .map(|(&slab_idx, slab)| (slab_idx, (slab.handle, slab.address)))
+                .collect()
+        };
+        assert_eq!(buffers(&parallel_table.host_slabs), buffers(&seq_slabs));
 
         // Verify every mapped page across L0=0, 1, 2 resolved to the expected BDA.
         assert_eq!(
@@ -6416,7 +7429,7 @@ pub(crate) mod tests {
                 .translate_to_backing_pa(PA + page * PAGE_SIZE)
                 .unwrap();
             let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
-            seq_slabs[&slab_idx].1 + (dram_pa % (HOST_SLAB_BYTES as u64))
+            seq_slabs[&slab_idx].address + (dram_pa % (HOST_SLAB_BYTES as u64))
         };
         for (l0, start_i, base_page, count) in
             [(0usize, 1u64, 0u64, 12u64), (1, 0, 2, 6), (2, 0, 6, 10)]
@@ -6471,8 +7484,8 @@ pub(crate) mod tests {
                     .contains(&expected_deleted),
                 "zero-BDA handle must be deleted without leaking"
             );
-            for (handle, _) in host_slabs.into_values() {
-                renderer.delete_buffer(handle);
+            for slab in host_slabs.into_values() {
+                renderer.delete_buffer(slab.handle);
             }
         }
 
@@ -6502,7 +7515,7 @@ pub(crate) mod tests {
             assert!(
                 host_slabs
                     .values()
-                    .all(|&(h, bda)| h != BufferHandle::NULL && bda != 0)
+                    .all(|slab| slab.handle != BufferHandle::NULL && slab.address != 0)
             );
         }
 
@@ -6584,7 +7597,8 @@ pub(crate) mod tests {
                     .translate_to_backing_pa(PA + i * PAGE_SIZE)
                     .unwrap();
                 let slab_idx = (dram_pa as usize) / HOST_SLAB_BYTES;
-                let expected = table.host_slabs[&slab_idx].1 + (dram_pa % (HOST_SLAB_BYTES as u64));
+                let expected =
+                    table.host_slabs[&slab_idx].address + (dram_pa % (HOST_SLAB_BYTES as u64));
                 assert_eq!(entry, expected);
             }
         }
@@ -6815,11 +7829,14 @@ pub(crate) mod tests {
         );
 
         assert_eq!(address_at(&table, 0), 0);
-        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        assert_eq!(
+            address_at(&table, PAGE_SIZE),
+            table.host_slabs[&slab_1].address
+        );
         assert_eq!(address_at(&table, 2 * PAGE_SIZE), 0);
         assert_eq!(
             address_at(&table, 3 * PAGE_SIZE),
-            table.host_slabs[&slab_3].1
+            table.host_slabs[&slab_3].address
         );
 
         let l0 = (VA >> 26) as usize;
@@ -6854,7 +7871,10 @@ pub(crate) mod tests {
         );
         assert_eq!(table.host_slabs.len(), 1);
         assert_eq!(address_at(&table, 0), 0);
-        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        assert_eq!(
+            address_at(&table, PAGE_SIZE),
+            table.host_slabs[&slab_1].address
+        );
         assert_eq!(address_at(&table, 2 * PAGE_SIZE), 0);
 
         // Idle sync with no CPU writes keeps all-hole slabs skipped.
@@ -6874,8 +7894,11 @@ pub(crate) mod tests {
         assert!(table.host_slabs.contains_key(&slab_0));
         assert!(table.host_slabs.contains_key(&slab_1));
         assert!(!table.host_slabs.contains_key(&slab_2));
-        assert_eq!(address_at(&table, 0), table.host_slabs[&slab_0].1);
-        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        assert_eq!(address_at(&table, 0), table.host_slabs[&slab_0].address);
+        assert_eq!(
+            address_at(&table, PAGE_SIZE),
+            table.host_slabs[&slab_1].address
+        );
         assert_eq!(address_at(&table, 2 * PAGE_SIZE), 0);
         assert_eq!(table.auto_backed_bytes, 0);
 
@@ -6908,7 +7931,10 @@ pub(crate) mod tests {
         assert!(table.has_skipped_hole_slabs);
         assert!(table.last_sync_bumped_unoverlaid_gen);
         assert_eq!(address_at(&table, 0), 0);
-        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        assert_eq!(
+            address_at(&table, PAGE_SIZE),
+            table.host_slabs[&slab_1].address
+        );
 
         // Subsequent `writes_raw = true` sync (with NO remap or CPU write!) must
         // materialize slab_0 so GPU global stores are not silently dropped.
@@ -6918,8 +7944,11 @@ pub(crate) mod tests {
         );
         assert!(!table.has_skipped_hole_slabs);
         assert!(table.host_slabs.contains_key(&slab_0));
-        assert_eq!(address_at(&table, 0), table.host_slabs[&slab_0].1);
-        assert_eq!(address_at(&table, PAGE_SIZE), table.host_slabs[&slab_1].1);
+        assert_eq!(address_at(&table, 0), table.host_slabs[&slab_0].address);
+        assert_eq!(
+            address_at(&table, PAGE_SIZE),
+            table.host_slabs[&slab_1].address
+        );
         let l0 = (VA >> 26) as usize;
         assert!(table.l2_tables[&l0].hole_watch_handles.is_empty());
 
@@ -7003,6 +8032,402 @@ pub(crate) mod tests {
         );
 
         table.dispose(&renderer);
+    }
+
+    /// Syncs while large block-linear textures are in `textures`.
+    fn sync_with_textures(
+        (table, renderer): (&mut BdaPageTable, &AddressedRenderer),
+        (cache, memory_manager): (&mut BufferCache, &MemoryManager),
+        tex_gen: u64,
+        textures: &[(u64, u64)],
+    ) {
+        table.sync(renderer, cache, memory_manager, 0, tex_gen, false, || {
+            textures.to_vec()
+        });
+    }
+
+    /// A cache without buffers, and `size` bytes mapped from `PA` on.
+    fn make_cache_and_dram(size: u64) -> (BufferCache, MemoryManager) {
+        let (renderer, phys, context) = make_test_deps(0x40_0000);
+        let memory_manager = MemoryManager::new(Box::new(ImportedDram));
+        memory_manager.map(PA, VA, size, PteKind::Pitch);
+        (BufferCache::new(renderer, phys, context), memory_manager)
+    }
+
+    #[test]
+    fn pages_get_their_address_back_once_a_large_block_linear_texture_is_gone() {
+        const FIRST: (u64, u64) = (PA + 0x10_0000, PA + 0x20_0000);
+        const SECOND: (u64, u64) = (PA + 0x28_0000, PA + 0x38_0000);
+        const UNRELATED: (u64, u64) = (PA + 0x20_0000, PA + 0x21_0000);
+
+        let (mut cache, mm) = make_cache_and_dram(0x38_0000);
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        let assert_excluded = |table: &BdaPageTable, excluded: &[(u64, u64)]| {
+            for offset in (0..0x38_0000).step_by(PAGE_SIZE as usize) {
+                let pa = PA + offset;
+                let expected = if excluded.iter().any(|&(s, e)| (s..e).contains(&pa)) {
+                    0
+                } else {
+                    dram_address_at(table, offset)
+                };
+                assert_eq!(address_at(table, offset), expected, "offset {offset:#x}");
+            }
+        };
+
+        sync_with_textures(
+            (&mut table, &renderer),
+            (&mut cache, &mm),
+            1,
+            &[FIRST, SECOND],
+        );
+        assert_excluded(&table, &[FIRST, SECOND]);
+        assert_eq!(cache.excluded_bl_ranges_mut().ranges, [FIRST, SECOND]);
+
+        // Nothing else changed since, neither mappings nor buffers.
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 2, &[SECOND]);
+        assert_excluded(&table, &[SECOND]);
+        assert_eq!(cache.excluded_bl_ranges_mut().ranges, [SECOND]);
+
+        // Textures in other places do not matter: a rebuild would have left this one out.
+        sync_with_textures(
+            (&mut table, &renderer),
+            (&mut cache, &mm),
+            3,
+            &[UNRELATED, SECOND],
+        );
+        assert_excluded(&table, &[SECOND]);
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 4, &[SECOND]);
+        assert_excluded(&table, &[SECOND]);
+
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 5, &[]);
+        assert_excluded(&table, &[]);
+        assert_eq!(cache.excluded_bl_ranges_mut().ranges, []);
+
+        table.dispose(&renderer);
+    }
+
+    #[test]
+    fn only_the_freed_part_of_an_excluded_range_gets_addresses() {
+        const START: u64 = PA + 0x10_0000;
+        const MIDDLE: u64 = PA + 0x20_0000;
+        const END: u64 = PA + 0x30_0000;
+
+        let (mut cache, mm) = make_cache_and_dram(0x1000);
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        sync_with_textures(
+            (&mut table, &renderer),
+            (&mut cache, &mm),
+            1,
+            &[(START, END)],
+        );
+        assert_eq!(cache.excluded_bl_ranges_mut().ranges, []);
+
+        // Pages that are added to an existing table are remembered too. These belong to two
+        // textures right behind each other.
+        mm.map(START, VA + (START - PA), END - START, PteKind::Pitch);
+        sync_with_textures(
+            (&mut table, &renderer),
+            (&mut cache, &mm),
+            1,
+            &[(START, END)],
+        );
+        assert_eq!(address_at(&table, START - PA), 0);
+        assert_eq!(address_at(&table, MIDDLE - PA), 0);
+        assert_eq!(cache.excluded_bl_ranges_mut().ranges, [(START, END)]);
+
+        sync_with_textures(
+            (&mut table, &renderer),
+            (&mut cache, &mm),
+            2,
+            &[(MIDDLE, END)],
+        );
+        for offset in [START - PA, MIDDLE - PA - PAGE_SIZE] {
+            assert_eq!(address_at(&table, offset), dram_address_at(&table, offset));
+        }
+        assert_eq!(address_at(&table, MIDDLE - PA), 0);
+        assert_eq!(address_at(&table, END - PA - PAGE_SIZE), 0);
+        assert_eq!(cache.excluded_bl_ranges_mut().ranges, [(MIDDLE, END)]);
+
+        table.dispose(&renderer);
+    }
+
+    /// Index of the page at `offset` in its L2 table.
+    const fn l1_of(offset: u64) -> usize {
+        (((VA + offset) >> 12) & 0x3FFF) as usize
+    }
+
+    #[test]
+    fn only_the_pages_of_a_removed_block_linear_texture_are_updated() {
+        const SIZE: u64 = 0x38_0000;
+        const TRANSIENT: (u64, u64) = (PA + 0x10_0000, PA + 0x20_0000);
+        const PERSISTENT: (u64, u64) = (PA + 0x28_0000, PA + 0x38_0000);
+
+        let (mut cache, mm) = make_cache_and_dram(SIZE);
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        // Overlays in other places are none of the texture's business.
+        cache.create_buffer(PA, PAGE_SIZE, BufferStage::None);
+        let other = buffer_at(&cache, PA);
+        other.mark_gpu_divergent();
+        sync_with_textures(
+            (&mut table, &renderer),
+            (&mut cache, &mm),
+            1,
+            &[TRANSIENT, PERSISTENT],
+        );
+        assert_eq!(table.last_sync_rebuilt_l0s, 1);
+        assert_eq!(address_at(&table, 0), device_address(other.handle()));
+        let l2_handle = table.l2_tables[&0].handle;
+        renderer.take_uploads();
+
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 2, &[PERSISTENT]);
+        let pages = ((TRANSIENT.1 - TRANSIENT.0) / PAGE_SIZE) as usize;
+        assert_eq!(table.last_sync_rebuilt_l0s, 0);
+        assert_eq!(
+            renderer.take_uploads(),
+            [(l2_handle, l1_of(TRANSIENT.0 - PA) * 8, pages * 8)]
+        );
+        for offset in (PAGE_SIZE..SIZE).step_by(PAGE_SIZE as usize) {
+            let expected = if offset < PERSISTENT.0 - PA {
+                dram_address_at(&table, offset)
+            } else {
+                0
+            };
+            assert_eq!(address_at(&table, offset), expected, "offset {offset:#x}");
+        }
+        assert_eq!(address_at(&table, 0), device_address(other.handle()));
+        let l2_table = &table.l2_tables[&0];
+        assert_eq!(l2_table.excluded_bl_ranges, [PERSISTENT]);
+        assert_eq!(
+            l2_table.zero_host_entry_count,
+            count_zero_host_entries_for_runs(&l2_table.host_entries, &l2_table.runs)
+        );
+
+        // Nothing is left out for the next textures there, so those may come and go.
+        for tex_gen in (3..19).step_by(2) {
+            for (tex_gen, textures) in [
+                (tex_gen, &[TRANSIENT, PERSISTENT][..]),
+                (tex_gen + 1, &[PERSISTENT][..]),
+            ] {
+                cache.check_excluded_bl_ranges(tex_gen, || textures.to_vec());
+                sync_with_textures(
+                    (&mut table, &renderer),
+                    (&mut cache, &mm),
+                    tex_gen,
+                    textures,
+                );
+                assert_eq!(table.last_sync_rebuilt_l0s, 0);
+            }
+        }
+        assert_eq!(renderer.take_uploads(), []);
+
+        table.dispose(&renderer);
+    }
+
+    #[test]
+    fn removed_block_linear_textures_do_not_matter_once_their_pages_are_unmapped() {
+        const TEXTURE: (u64, u64) = (PA + 0x10_0000, PA + 0x20_0000);
+
+        let (mut cache, mm) = make_cache_and_dram(0x20_0000);
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 1, &[TEXTURE]);
+        assert_eq!(table.l2_tables[&0].excluded_bl_ranges, [TEXTURE]);
+
+        mm.unmap(VA + (TEXTURE.0 - PA), TEXTURE.1 - TEXTURE.0);
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 1, &[TEXTURE]);
+        renderer.take_uploads();
+
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 2, &[]);
+        assert_eq!(table.last_sync_rebuilt_l0s, 0);
+        assert_eq!(renderer.take_uploads(), []);
+        assert_eq!(table.l2_tables[&0].excluded_bl_ranges, []);
+        assert_eq!(address_at(&table, TEXTURE.0 - PA), 0);
+
+        // They are just like any others when they are mapped again.
+        mm.map(
+            TEXTURE.0,
+            VA + (TEXTURE.0 - PA),
+            TEXTURE.1 - TEXTURE.0,
+            PteKind::Pitch,
+        );
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 2, &[]);
+        assert_eq!(
+            address_at(&table, TEXTURE.0 - PA),
+            dram_address_at(&table, TEXTURE.0 - PA)
+        );
+
+        table.dispose(&renderer);
+    }
+
+    #[test]
+    fn freed_and_remapped_pages_are_updated_at_once() {
+        const SIZE: u64 = 0x20_0000;
+        const TEXTURE: (u64, u64) = (PA + 0x10_0000, PA + 0x20_0000);
+
+        let (mut cache, mm) = make_cache_and_dram(SIZE);
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 1, &[TEXTURE]);
+
+        // Some of the freed pages are somewhere else now, and a few others are gone.
+        const MOVED: u64 = SIZE + 0x1_0000;
+        mm.unmap(VA + 0x10_0000, 4 * PAGE_SIZE);
+        mm.map(TEXTURE.0, VA + MOVED, 4 * PAGE_SIZE, PteKind::Pitch);
+        mm.unmap(VA, 2 * PAGE_SIZE);
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 2, &[]);
+
+        assert_eq!(table.last_sync_rebuilt_l0s, 0);
+        for offset in (0..SIZE).step_by(PAGE_SIZE as usize) {
+            let is_unmapped =
+                offset < 2 * PAGE_SIZE || (0x10_0000..0x10_0000 + 4 * PAGE_SIZE).contains(&offset);
+            let expected = if is_unmapped {
+                0
+            } else {
+                dram_address_at(&table, offset)
+            };
+            assert_eq!(address_at(&table, offset), expected, "offset {offset:#x}");
+        }
+        for page in 0..4 {
+            assert_eq!(
+                address_at(&table, MOVED + page * PAGE_SIZE),
+                dram_address_at(&table, 0x10_0000 + page * PAGE_SIZE)
+            );
+        }
+        let l2_table = &table.l2_tables[&0];
+        assert_eq!(
+            l2_table.zero_host_entry_count,
+            count_zero_host_entries_for_runs(&l2_table.host_entries, &l2_table.runs)
+        );
+
+        table.dispose(&renderer);
+    }
+
+    #[test]
+    fn freed_pages_hide_no_buffer_that_shaders_need() {
+        const TEXTURE: (u64, u64) = (PA + 0x10_0000, PA + 0x20_0000);
+
+        let (mut cache, mm) = make_cache_and_dram(0x20_0000);
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        cache.create_buffer(TEXTURE.0, PAGE_SIZE, BufferStage::None);
+        cache.create_buffer(TEXTURE.0 + 0x1_0000, PAGE_SIZE, BufferStage::None);
+        let diverged = buffer_at(&cache, TEXTURE.0);
+        let clean = buffer_at(&cache, TEXTURE.0 + 0x1_0000);
+        diverged.mark_gpu_divergent();
+        // Buffers are all there is for the pages of a texture, so even those that did not
+        // diverge are exposed. Shaders may write to them from then on.
+        for (tex_gen, textures) in [(1, &[TEXTURE][..]), (2, &[][..])] {
+            sync_with_textures(
+                (&mut table, &renderer),
+                (&mut cache, &mm),
+                tex_gen,
+                textures,
+            );
+            for (offset, buffer) in [(0x10_0000, &diverged), (0x11_0000, &clean)] {
+                assert_eq!(address_at(&table, offset), device_address(buffer.handle()));
+                assert!(buffer.is_bda_exposed());
+                let after = offset + PAGE_SIZE;
+                let expected = if textures.is_empty() {
+                    dram_address_at(&table, after)
+                } else {
+                    0
+                };
+                assert_eq!(address_at(&table, after), expected);
+            }
+            assert_eq!(table.l2_tables[&0].overlaid.len(), 2);
+        }
+        assert_eq!(table.last_sync_rebuilt_l0s, 0);
+
+        table.dispose(&renderer);
+    }
+
+    #[test]
+    fn pages_are_freed_if_they_do_not_start_in_a_texture_anymore() {
+        let excluded = vec![(0x1000, 0x5800), (0x8000, 0xA000)];
+
+        let mut kept = excluded.clone();
+        assert_eq!(take_freed_ranges(&mut kept, &[(0x0, 0xA000)]), []);
+        assert_eq!(kept, excluded);
+
+        assert_eq!(
+            take_freed_ranges(&mut kept, &[(0x1000, 0x2800), (0x4800, 0x9000)]),
+            [(0x3000, 0x5000), (0x9000, 0xA000)]
+        );
+        assert_eq!(kept, [(0x1000, 0x2800), (0x4800, 0x5800), (0x8000, 0x9000)]);
+
+        // The page at 0x2000 was left out until now, unlike the one at 0x4000.
+        assert_eq!(
+            take_freed_ranges(&mut kept, &[]),
+            [(0x1000, 0x3000), (0x5000, 0x6000), (0x8000, 0x9000)]
+        );
+        assert_eq!(kept, []);
+    }
+
+    #[test]
+    fn removed_block_linear_textures_are_noticed_ahead_of_the_sync() {
+        const TEXTURE: (u64, u64) = (PA + 0x10_0000, PA + 0x20_0000);
+
+        let (mut cache, mm) = make_cache_and_dram(0x20_0000);
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 1, &[TEXTURE]);
+        assert_eq!(address_at(&table, 0x10_0000), 0);
+
+        // What `BdaSyncKey`s consist of changes, whatever `tex_gen` rounds to in there.
+        let (removed_gen, compute_gen) = (bl_range_removed_gen(), linux_hole_slab_dirty_gen());
+        cache.check_excluded_bl_ranges(2, Vec::new);
+        assert_ne!(bl_range_removed_gen(), removed_gen);
+        assert_ne!(linux_hole_slab_dirty_gen(), compute_gen);
+        assert_eq!(cache.excluded_bl_ranges_mut().ranges, []);
+
+        // The table compares with what it left out itself, so that is not too late.
+        sync_with_textures((&mut table, &renderer), (&mut cache, &mm), 2, &[]);
+        assert_eq!(
+            address_at(&table, 0x10_0000),
+            dram_address_at(&table, 0x10_0000)
+        );
+
+        table.dispose(&renderer);
+    }
+
+    #[test]
+    fn excluded_block_linear_ranges_are_compared_once_per_texture_generation() {
+        let mut excluded = ExcludedBlRanges::default();
+        // There is no need to know the textures as long as nothing is left out.
+        excluded.check(1, || unreachable!());
+
+        excluded.add(&[(0x40_0000, 0x50_0000)]);
+        excluded.add(&[(0x10_0000, 0x20_0000), (0x20_0000, 0x30_0000)]);
+        excluded.add(&[(0x18_0000, 0x28_0000)]);
+        assert_eq!(
+            excluded.ranges,
+            [(0x10_0000, 0x30_0000), (0x40_0000, 0x50_0000)]
+        );
+        excluded.check(1, || unreachable!());
+
+        // All of them are still in textures.
+        excluded.check(2, || vec![(0x10_0000, 0x50_0000)]);
+        assert_eq!(excluded.ranges.len(), 2);
+
+        excluded.check(3, || vec![(0x10_0000, 0x2F_0000), (0x40_0000, 0x60_0000)]);
+        assert_eq!(excluded.ranges, [(0x40_0000, 0x50_0000)]);
+    }
+
+    #[test]
+    fn ranges_are_covered_by_a_single_range_only() {
+        let ranges = [(0x1000, 0x3000), (0x5000, 0x6000)];
+        assert!(is_covered_by(&ranges, (0x1000, 0x3000)));
+        assert!(is_covered_by(&ranges, (0x2000, 0x3000)));
+        assert!(is_covered_by(&ranges, (0x5000, 0x6000)));
+        assert!(!is_covered_by(&ranges, (0x0, 0x2000)));
+        assert!(!is_covered_by(&ranges, (0x2000, 0x4000)));
+        assert!(!is_covered_by(&ranges, (0x1000, 0x6000)));
+        assert!(!is_covered_by(&ranges, (0x3000, 0x4000)));
+        assert!(!is_covered_by(&ranges, (0x6000, 0x7000)));
+        assert!(!is_covered_by(&[], (0x1000, 0x2000)));
     }
 
     #[test]
@@ -7109,7 +8534,7 @@ pub(crate) mod tests {
             new_runs.push((va, pa, sz, k));
         });
         assert!(
-            diff_l0_runs(l0, &old_runs, &new_runs).is_some(),
+            diff_l0_runs(l0, &old_runs, &new_runs, &[]).is_some(),
             "localized unmap over overlays must produce an incremental diff"
         );
 
@@ -7162,7 +8587,7 @@ pub(crate) mod tests {
             (base + 6100 * PAGE_SIZE, 0x3500_0000, 10 * PAGE_SIZE, kind),
             (base + 12000 * PAGE_SIZE, 0x4500_0000, 100 * PAGE_SIZE, kind),
         ];
-        let diff = diff_l0_runs(l0, &old_runs, &new_runs).expect("4 disjoint windows");
+        let diff = diff_l0_runs(l0, &old_runs, &new_runs, &[]).expect("4 disjoint windows");
         assert_eq!(diff.window_count, 4);
         assert_eq!(
             &diff.windows[..diff.window_count],
@@ -7176,13 +8601,178 @@ pub(crate) mod tests {
             (MAX_INCREMENTAL_L0_PAGES as u64) * PAGE_SIZE,
             kind,
         )];
-        assert!(diff_l0_runs(l0, &[], &at_cap).is_some());
+        assert!(diff_l0_runs(l0, &[], &at_cap, &[]).is_some());
         let over_cap = vec![(
             base,
             0x5000_0000,
             ((MAX_INCREMENTAL_L0_PAGES + 1) as u64) * PAGE_SIZE,
             kind,
         )];
-        assert!(diff_l0_runs(l0, &[], &over_cap).is_none());
+        assert!(diff_l0_runs(l0, &[], &over_cap, &[]).is_none());
+    }
+
+    #[test]
+    fn incremental_remap_under_writes_raw_promotes_unoverlaid_buffers_in_step2() {
+        let (buf_renderer, phys, ctx) = make_test_deps(0x40_0000);
+        let mut cache = BufferCache::new(buf_renderer, phys, ctx);
+        let mm = MemoryManager::new(Box::new(ImportedDram));
+
+        // Map two disjoint runs on L0=0:
+        // - Run A (`VA`, `PA`) holds a clean buffer left unoverlaid on a read-only sync.
+        // - Run B (`VA + 0x10_0000`, `PA + 0x10_0000`) will be remapped when `writes_raw = true`.
+        let va_a = VA;
+        let pa_a = PA;
+        let va_b = VA + 0x10_0000;
+        let pa_b1 = PA + 0x10_0000;
+        let pa_b2 = PA + 0x12_0000;
+        mm.map(pa_a, va_a, 2 * PAGE_SIZE, PteKind::Pitch);
+        mm.map(pa_b1, va_b, PAGE_SIZE, PteKind::Pitch);
+        cache.create_buffer(pa_a, PAGE_SIZE, BufferStage::None);
+        let buf_a = buffer_at(&cache, pa_a);
+
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        // Initial read-only sync leaves clean `buf_a` unoverlaid (backed by host slab).
+        table.sync(&renderer, &mut cache, &mm, 0, 1, false, Vec::new);
+        assert!(table.l2_tables[&0].has_unoverlaid);
+        assert!(!buf_a.is_bda_exposed());
+
+        // Localized remap of Run B combined with `writes_raw = true` must stay
+        // incremental in Step 1c (updating Run B) AND promote `buf_a` in Step 2!
+        mm.map(pa_b2, va_b, PAGE_SIZE, PteKind::Pitch);
+        table.sync(&renderer, &mut cache, &mm, 0, 1, true, Vec::new);
+        assert!(!table.l2_tables[&0].has_unoverlaid);
+        assert!(buf_a.is_bda_exposed());
+        let l1_a = ((va_a >> 12) & 0x3FFF) as usize;
+        assert_eq!(
+            table.l2_tables[&0].entries[l1_a],
+            device_address(buf_a.handle())
+        );
+
+        table.dispose(&renderer);
+    }
+
+    #[test]
+    fn delta_only_fast_path_tracks_zero_host_entry_count_and_skips_disjoint_deltas() {
+        let (buf_renderer, phys, ctx) = make_test_deps(0x40_0000);
+        let mut cache = BufferCache::new(buf_renderer, phys, ctx);
+        let mm = MemoryManager::new(Box::new(ImportedDram));
+
+        // Map one clean zero-copy run on L0=0 (`PA..PA + 2 * PAGE_SIZE`).
+        mm.map(PA, VA, 2 * PAGE_SIZE, PteKind::Pitch);
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        table.sync(&renderer, &mut cache, &mm, 0, 1, false, Vec::new);
+        assert_eq!(table.l2_tables[&0].zero_host_entry_count, 0);
+        assert_ne!(table.global_l2_pa_bloom, 0);
+        let l1_0 = ((VA >> 12) & 0x3FFF) as usize;
+        let orig_entry = table.l2_tables[&0].entries[l1_0];
+        assert_ne!(orig_entry, 0);
+
+        // Create a completely disjoint buffer outside `global_l2_min_pa..global_l2_max_pa`:
+        // delta-only fast path updates `last_delta_cursor` without touching L2 tables.
+        let disjoint_pa = PA + 0x20_0000;
+        cache.create_buffer(disjoint_pa, PAGE_SIZE, BufferStage::None);
+        table.sync(&renderer, &mut cache, &mm, 0, 1, false, Vec::new);
+        assert_eq!(table.last_delta_cursor, cache.physical_delta_cursor());
+        assert_eq!(table.l2_tables[&0].entries[l1_0], orig_entry);
+        assert!(!table.l2_tables[&0].has_unoverlaid);
+
+        // Create a clean buffer overlapping L0=0 (`PA`): delta-only fast path
+        // uses O(1) `zero_host_entry_count == 0` to leave it unoverlaid and
+        // register its divergence watch cleanly.
+        cache.create_buffer(PA, PAGE_SIZE, BufferStage::None);
+        let buf = buffer_at(&cache, PA);
+        table.sync(&renderer, &mut cache, &mm, 0, 1, false, Vec::new);
+        assert_eq!(table.last_delta_cursor, cache.physical_delta_cursor());
+        assert!(table.l2_tables[&0].has_unoverlaid);
+        assert!(!buf.is_bda_exposed());
+        assert_eq!(table.l2_tables[&0].entries[l1_0], orig_entry);
+
+        table.dispose(&renderer);
+    }
+
+    #[test]
+    fn non_bda_pa_bloom_and_index_keep_disjoint_deltas_in_delta_fast_handled() {
+        const L0_STRIDE: u64 = 1u64 << 26;
+        const VT_L0_A: usize = 2;
+        const VT_L0_B: usize = 3;
+        const VT_VA_A: u64 = (VT_L0_A as u64) * L0_STRIDE + 0x10_0000;
+        const VT_VA_B: u64 = (VT_L0_B as u64) * L0_STRIDE + 0x10_0000;
+        const VT_PA_A: u64 = 0x10_0000;
+        const MID_PA: u64 = 0x20_0000;
+        const VT_PA_B: u64 = 0x30_0000;
+
+        // 1) Pure bloom + per-entry `any_overlapping_l0` check across 64 MiB buckets:
+        //    two non-BDA slots at 64 MiB and 256 MiB reject a middle delta at 128 MiB
+        //    via `non_bda_pa_bloom` and per-entry `(min_pa, max_pa)` bounds.
+        let bloom_a = pa_range_bloom(0x0400_0000, 0x0400_4000);
+        let bloom_b = pa_range_bloom(0x1000_0000, 0x1000_4000);
+        let idx = [
+            L2PaIndexEntry {
+                min_pa: 0x0400_0000,
+                max_pa: 0x0400_4000,
+                prefix_max_pa: 0x0400_4000,
+                pa_bloom: bloom_a,
+                l0: 10,
+            },
+            L2PaIndexEntry {
+                min_pa: 0x1000_0000,
+                max_pa: 0x1000_4000,
+                prefix_max_pa: 0x1000_4000,
+                pa_bloom: bloom_b,
+                l0: 11,
+            },
+        ];
+        let mid_delta = [(0x0800_0000, 0x0800_1000)];
+        let mid_bloom = pa_ranges_bloom(&mid_delta);
+        assert_eq!((bloom_a | bloom_b) & mid_bloom, 0);
+        assert!(!any_overlapping_l0(&idx, &mid_delta, mid_bloom));
+        let hit_delta = [(0x1000_1000, 0x1000_2000)];
+        assert!(any_overlapping_l0(
+            &idx,
+            &hit_delta,
+            pa_ranges_bloom(&hit_delta)
+        ));
+
+        // 2) Live `BdaPageTable`: two non-BDA L0 slots at `VT_PA_A` and `VT_PA_B`
+        //    span coarse `[VT_PA_A, VT_PA_B + 4*PAGE_SIZE)`. A delta strictly
+        //    between them at `MID_PA` MUST stay inside `delta_fast_handled`!
+        let (buf_renderer, phys, ctx) = make_test_deps(0x40_0000);
+        let mut cache = BufferCache::new(buf_renderer, phys, ctx);
+        let mm = MemoryManager::new(Box::new(ImportedDram));
+        mm.map(PA, VA, 2 * PAGE_SIZE, PteKind::Pitch);
+        mm.map(VT_PA_A, VT_VA_A, 2 * PAGE_SIZE, PteKind::Z162C);
+        mm.map(VT_PA_B, VT_VA_B, 2 * PAGE_SIZE, PteKind::Z162C);
+
+        let renderer = AddressedRenderer::new();
+        let mut table = BdaPageTable::new();
+        table.sync(&renderer, &mut cache, &mm, 0, 1, false, Vec::new);
+        assert!(table.non_bda_l0s.contains_key(&VT_L0_A));
+        assert!(table.non_bda_l0s.contains_key(&VT_L0_B));
+
+        // Disjoint buffer at `MID_PA` (inside coarse `[VT_PA_A, VT_PA_B+8K)` box,
+        // outside both individual non-BDA intervals) stays in `delta_fast_handled`.
+        cache.create_buffer(MID_PA, PAGE_SIZE, BufferStage::None);
+        table.sync(&renderer, &mut cache, &mm, 0, 1, false, Vec::new);
+        assert!(
+            table.last_sync_delta_fast_handled,
+            "disjoint delta between non-BDA L0 intervals must stay in delta_fast_handled"
+        );
+        assert!(table.non_bda_l0s.contains_key(&VT_L0_A));
+        assert!(table.non_bda_l0s.contains_key(&VT_L0_B));
+
+        // Overlapping buffer at `VT_PA_B` exits `delta_fast_handled` and promotes
+        // ONLY `VT_L0_B`, leaving `VT_L0_A` untouched in `non_bda_l0s`.
+        cache.create_buffer(VT_PA_B, PAGE_SIZE, BufferStage::None);
+        let buf_b = buffer_at(&cache, VT_PA_B);
+        buf_b.mark_gpu_divergent();
+        table.sync(&renderer, &mut cache, &mm, 0, 1, false, Vec::new);
+        assert!(!table.last_sync_delta_fast_handled);
+        assert!(table.non_bda_l0s.contains_key(&VT_L0_A));
+        assert!(!table.non_bda_l0s.contains_key(&VT_L0_B));
+        assert!(table.l2_tables.contains_key(&VT_L0_B));
+
+        table.dispose(&renderer);
     }
 }

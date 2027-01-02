@@ -1572,6 +1572,10 @@ impl<R: Renderer + 'static> DmaClass<R> {
         if complete_source && complete_dest && (!dst_linear || src_linear) && is_identity_remap {
             // Check if layouts match for direct copy.
             if src_calculator.layout_matches(&dst_calculator) {
+                if let Some((_, ref texture_cache)) = caches {
+                    let range = translate_range(mm, dst_start_va, src_size as u64);
+                    flush_partial_textures(&range, texture_cache);
+                }
                 mm.write(dst_start_va, src_span);
                 drop(src_scratch);
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
@@ -1605,6 +1609,10 @@ impl<R: Renderer + 'static> DmaClass<R> {
             let src_stride_u = src_stride as usize;
             if dst_stride_u == row_bytes {
                 let dst_len = dst_size as usize;
+                if let Some((_, ref texture_cache)) = caches {
+                    let range = translate_range(mm, dst_start_va, dst_size as u64);
+                    flush_partial_textures(&range, texture_cache);
+                }
                 if src_stride_u == row_bytes && src_span.len() >= dst_len {
                     mm.write(dst_start_va, &src_span[..dst_len]);
                     drop(src_scratch);
@@ -5016,6 +5024,68 @@ mod tests {
                     let what = format!("{line:?} of {size:#x} bytes to {dst:#x}");
                     assert!(f.guest_data(DST, bytes) == expected, "{what}");
                 }
+            }
+        }
+
+        /// Copies of several rows that replace all of their destination do not read it.
+        #[test]
+        fn rows_keep_what_the_gpu_drew_around_them() {
+            const ROW: usize = WIDTH as usize;
+            const ROWS: usize = 4;
+            const GOB: usize = ROW * 8;
+            let drawn = {
+                let mut f = Fixture::new();
+                f.add_drawn_texture(HEIGHT);
+                f.textures.flush_overlapping_range(DST, SIZE as u64);
+                f.guest_data(DST, SIZE)
+            };
+            let source = Line::source();
+
+            // Without padding in the source, and with it.
+            for pitch in [ROW, 2 * ROW] {
+                let mut f = Fixture::new();
+                f.memory.phys.write_untracked(SRC, &source);
+                let texture = f.add_drawn_texture(HEIGHT);
+                let offset = 0x80;
+                let state = f.engine.state.state_mut();
+                state.offset_in_lower = SRC as u32;
+                state.offset_out_lower = DST as u32 + offset as u32;
+                state.pitch_in = pitch as u32;
+                state.pitch_out = ROW as u32;
+                state.line_length_in = ROW as u32;
+                state.line_count = ROWS as u32;
+                f.launch(CopyFlags::SRC_LINEAR | CopyFlags::DST_LINEAR);
+                assert!(!texture.is_gpu_modified(), "pitch {pitch}");
+                f.buffers.flush_range(DST, SIZE as u64);
+
+                let mut expected = drawn.clone();
+                let rows = expected[offset..].chunks_exact_mut(ROW).take(ROWS);
+                for (row, source) in rows.zip(source.chunks(pitch)) {
+                    row.copy_from_slice(&source[..ROW]);
+                }
+                assert!(f.guest_data(DST, SIZE) == expected, "pitch {pitch}");
+            }
+
+            // Between surfaces of one GOB with the same layout, for either GOB.
+            for offset in [0, GOB] {
+                let mut f = Fixture::new();
+                f.memory.phys.write_untracked(SRC, &source);
+                let texture = f.add_drawn_texture(HEIGHT);
+                let state = f.engine.state.state_mut();
+                state.offset_in_lower = SRC as u32;
+                state.offset_out_lower = DST as u32 + offset as u32;
+                state.line_length_in = ROW as u32;
+                state.line_count = 8;
+                (state.set_src_width, state.set_dst_width) = (ROW as u32, ROW as u32);
+                (state.set_src_height, state.set_dst_height) = (8, 8);
+                (state.set_src_depth, state.set_dst_depth) = (1, 1);
+                f.launch(CopyFlags::empty());
+                assert!(!texture.is_gpu_modified(), "GOB at {offset:#x}");
+                f.buffers.flush_range(DST, SIZE as u64);
+
+                let mut expected = drawn.clone();
+                expected[offset..offset + GOB].copy_from_slice(&source[..GOB]);
+                assert!(f.guest_data(DST, SIZE) == expected, "GOB at {offset:#x}");
             }
         }
 

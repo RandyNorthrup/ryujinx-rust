@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::condition::Condition;
 use super::inst_name::InstName;
+use super::jump_table::{JumpTable, find_jump_table};
 use super::opcode::OpCode;
 use super::opcode_table::OpCodeTable;
 use super::opcode_table_arm32::{AArch32Inst, Arm32Emitter, OpCodeTableArm32};
@@ -40,6 +41,9 @@ pub struct Block {
     pub address: u64,
     /// Decoded instructions, in program order.
     pub op_codes: Vec<OpCode>,
+    /// The cases that the `BR` at the end of the block probably jumps to, if they
+    /// were decoded along with it.
+    pub jump_table: Option<JumpTable>,
 }
 
 impl Block {
@@ -111,7 +115,11 @@ pub fn decode_single_block(
             break;
         }
     }
-    Block { address, op_codes }
+    Block {
+        address,
+        op_codes,
+        jump_table: None,
+    }
 }
 
 /// The absolute target address of a direct branch opcode, if it has one.
@@ -175,7 +183,7 @@ fn call_can_return(
 ///   [`MAX_COND_BRANCH_DIST`] of `entry`) *and* the fall-through.
 /// - `BL`/`BLR`/`RET`/`BR`/`BRK`/`UND`: none -- these leave the current
 ///   translated unit via the dispatcher/fast-table. The return address of a call
-///   is up to [`decode_function_across_calls`].
+///   and the cases of a jump table are up to [`decode_function_across_calls`].
 /// - `SVC` and any non-terminator that hit the cap: the fall-through.
 fn block_successors(block: &Block, entry: u64) -> Vec<u64> {
     let Some(last) = block.op_codes.last() else {
@@ -208,8 +216,10 @@ fn block_successors(block: &Block, entry: u64) -> Vec<u64> {
 }
 
 /// Decodes a whole function in a single pass: every basic block reachable from
-/// `entry` by following direct branches and fall-through edges (stopping at
-/// `BL`/`BLR` calls, unlike [`decode_function_across_calls`]).
+/// `entry` by following direct branches and fall-through edges.
+///
+/// It stops at `BL`/`BLR` calls and `BR` jumps, unlike
+/// [`decode_function_across_calls`].
 ///
 /// Mirrors C# `Decoder.Decode`: discovers block leaders with a worklist, caps
 /// each decode at the next known leader, splits an already-decoded block in
@@ -227,21 +237,62 @@ pub fn decode_function(
     max_instructions: usize,
     read: impl Fn(u64) -> Option<u32>,
 ) -> Vec<Block> {
-    decode_function_across_calls(table, entry, max_instructions, 0, read)
+    decode_blocks(table, entry, max_instructions, 0, false, read)
 }
 
 /// Like [`decode_function`], but also decodes the code that `BL`/`BLR` calls
-/// return to, so a function is not cut up at its calls.
+/// return to and the cases of jump tables (see [`find_jump_table`]), so a function
+/// is not cut up at its calls and `switch` statements.
 ///
 /// Calls are followed until `max_call_instructions` instructions are decoded;
 /// `max_instructions` still bounds the total. A call was followed only if a
 /// returned block starts at its return address.
+///
+/// Jump tables are followed only if the cases near `entry` all fit. Any case left out
+/// would become the entry of another function, which gets to the same `BR` if the
+/// `switch` is in a loop, and decodes the other cases again.
 #[must_use]
 pub fn decode_function_across_calls(
     table: &OpCodeTable,
     entry: u64,
     max_instructions: usize,
     max_call_instructions: usize,
+    read: impl Fn(u64) -> Option<u32>,
+) -> Vec<Block> {
+    let decode = |follow_jump_tables| {
+        decode_blocks(
+            table,
+            entry,
+            max_instructions,
+            max_call_instructions,
+            follow_jump_tables,
+            &read,
+        )
+    };
+    let blocks = decode(true);
+    let is_decoded = |target: u64| blocks.binary_search_by_key(&target, |b| b.address).is_ok();
+    let all_cases_fit = blocks
+        .iter()
+        .filter_map(|block| block.jump_table.as_ref())
+        .flat_map(|jump_table| near_cases(jump_table, entry))
+        .all(|target| is_decoded(target) || read(target).is_none());
+    if all_cases_fit { blocks } else { decode(false) }
+}
+
+/// The cases of `jump_table` that are close enough to `entry` to be part of the
+/// function there.
+fn near_cases(jump_table: &JumpTable, entry: u64) -> impl Iterator<Item = u64> + '_ {
+    let targets = jump_table.targets.iter().copied();
+    targets.filter(move |target| target.abs_diff(entry) <= MAX_COND_BRANCH_DIST)
+}
+
+/// The decoder behind [`decode_function`] and [`decode_function_across_calls`].
+fn decode_blocks(
+    table: &OpCodeTable,
+    entry: u64,
+    max_instructions: usize,
+    max_call_instructions: usize,
+    follow_jump_tables: bool,
     read: impl Fn(u64) -> Option<u32>,
 ) -> Vec<Block> {
     let mut leaders: BTreeSet<u64> = BTreeSet::new();
@@ -262,11 +313,13 @@ pub fn decode_function_across_calls(
                 let split_idx = (offset / INSTRUCTION_SIZE) as usize;
                 if split_idx > 0 && split_idx < prev_block.op_codes.len() {
                     let tail = prev_block.op_codes.split_off(split_idx);
+                    let jump_table = prev_block.jump_table.take();
                     blocks.insert(
                         target,
                         Block {
                             address: target,
                             op_codes: tail,
+                            jump_table,
                         },
                     );
                     return true;
@@ -293,7 +346,7 @@ pub fn decode_function_across_calls(
                     .unwrap_or(single_block_cap)
                     .min(single_block_cap)
             });
-        let block = decode_single_block(table, addr, cap, &read);
+        let mut block = decode_single_block(table, addr, cap, &read);
         if block.is_empty() {
             continue;
         }
@@ -303,10 +356,14 @@ pub fn decode_function_across_calls(
         } else {
             Vec::new()
         };
-        let ends_in_call = block
-            .op_codes
-            .last()
-            .is_some_and(|op| matches!(op.inst_name(), InstName::Bl | InstName::Blr));
+        let last_name = block.op_codes.last().map(OpCode::inst_name);
+        if follow_jump_tables && last_name == Some(InstName::Br) {
+            block.jump_table = find_jump_table(block.end_address() - INSTRUCTION_SIZE, &read);
+            if let Some(jump_table) = &block.jump_table {
+                succs.extend(near_cases(jump_table, entry));
+            }
+        }
+        let ends_in_call = matches!(last_name, Some(InstName::Bl | InstName::Blr));
         if ends_in_call && decoded < max_instructions.min(max_call_instructions) {
             let return_address = block.end_address();
             if return_address.abs_diff(entry) <= MAX_COND_BRANCH_DIST
@@ -938,6 +995,66 @@ mod tests {
         assert_eq!(addrs, vec![0x4000, 0x4004, 0x4008]);
         assert!(blocks.iter().all(|b| b.len() == 1));
         assert_eq!(blocks[1].op_codes[0].inst_name(), InstName::Nop);
+    }
+
+    #[test]
+    fn jump_tables_are_followed_if_all_cases_fit() {
+        let table = OpCodeTable::new_a64();
+        let code = |cases: [u32; 4]| {
+            let code = [
+                0x7100_0D1F, // 0x1000: CMP  W8, #3
+                0x5400_01A8, // 0x1004: B.HI 0x1038
+                0x1000_01A9, // 0x1008: ADR  X9, 0x103C
+                0xB8A8_7928, // 0x100C: LDRSW X8, [X9, X8, LSL #2]
+                0x8B09_0108, // 0x1010: ADD  X8, X8, X9
+                0xD61F_0100, // 0x1014: BR   X8
+                0xD503_201F, // 0x1018: NOP
+                0xD503_201F, // 0x101C: NOP
+                0x1400_0006, // 0x1020: B    0x1038
+                0xD503_201F, // 0x1024: NOP
+                0x1400_0004, // 0x1028: B    0x1038
+                0x9100_0400, // 0x102C: ADD  X0, X0, #1
+                0xD503_201F, // 0x1030: NOP
+                0xD503_201F, // 0x1034: NOP
+                0xD65F_03C0, // 0x1038: RET
+            ];
+            [&code[..], &cases.map(|case: u32| case.wrapping_sub(0x103C))].concat()
+        };
+        let decode = |code: &[u32], max_instructions| {
+            let read = |addr: u64| {
+                let index = usize::try_from(addr.checked_sub(0x1000)? / 4).ok()?;
+                code.get(index).copied()
+            };
+            let blocks = decode_function_across_calls(&table, 0x1000, max_instructions, 0, read);
+            let plain = decode_function(&table, 0x1000, max_instructions, read);
+            let addresses = |blocks: &[super::Block]| -> Vec<u64> {
+                blocks.iter().map(|block| block.address).collect()
+            };
+            assert_eq!(addresses(&plain), [0x1000, 0x1008, 0x1038]);
+            assert!(plain.iter().all(|block| block.jump_table.is_none()));
+            let with_table: Vec<u64> = blocks
+                .iter()
+                .filter(|block| block.jump_table.is_some())
+                .map(|block| block.address)
+                .collect();
+            (addresses(&blocks), with_table)
+        };
+
+        let distinct = code([0x1018, 0x1024, 0x102C, 0x1038]);
+        let with_cases = vec![0x1000, 0x1008, 0x1018, 0x1024, 0x102C, 0x1038];
+        assert_eq!(decode(&distinct, 64), (with_cases, vec![0x1008]));
+        // Without room for all of them, the `BR` is left to the dispatcher.
+        let without_cases = vec![0x1000, 0x1008, 0x1038];
+        assert_eq!(decode(&distinct, 12), (without_cases, vec![]));
+
+        // A case in the middle of what computes the address.
+        let overlapping = code([0x1018, 0x1018, 0x1010, 0x1038]);
+        let split = vec![0x1000, 0x1008, 0x1010, 0x1018, 0x1038];
+        assert_eq!(decode(&overlapping, 64), (split, vec![0x1010]));
+        // Cases out of reach, and too far away.
+        let distant = code([0x1018, 0x1018, 0x0FF0, 0x9000]);
+        let near = vec![0x1000, 0x1008, 0x1018, 0x1038];
+        assert_eq!(decode(&distant, 64), (near, vec![0x1008]));
     }
 
     /// Regression guard for the load/store decode masks. Several entries in the

@@ -182,7 +182,7 @@ impl<T: Clone> PartitionHashTable<T> {
         &self,
         data_accessor: &mut SmartDataAccessor<'_, D>,
         size: usize,
-    ) -> (SearchResult, Option<T>, Option<Vec<u8>>) {
+    ) -> (SearchResult, Option<T>, Option<Arc<[u8]>>) {
         if self.count == 0 {
             return (SearchResult::NotFound, None, None);
         }
@@ -202,7 +202,7 @@ impl<T: Clone> PartitionHashTable<T> {
                         (
                             SearchResult::FoundFull,
                             inline.item.clone(),
-                            Some(inline.data.to_vec()),
+                            Some(Arc::clone(&inline.data)),
                         )
                     };
                 }
@@ -215,7 +215,7 @@ impl<T: Clone> PartitionHashTable<T> {
                             (
                                 SearchResult::FoundFull,
                                 entry.item.clone(),
-                                Some(entry.data.to_vec()),
+                                Some(Arc::clone(&entry.data)),
                             )
                         };
                     }

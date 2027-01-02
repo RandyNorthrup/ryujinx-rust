@@ -804,6 +804,8 @@ pub struct Capabilities {
     pub supports_demote_to_helper_invocation: bool,
     /// Whether fragment shaders can use subgroup quad operations.
     pub supports_subgroup_quad: bool,
+    /// Whether compute and fragment shaders can use subgroup arithmetic.
+    pub supports_subgroup_arithmetic: bool,
     pub supports_shader_float64: bool,
     pub supports_shader_non_uniform_indexing: bool,
     pub supports_texture_gather_offsets: bool,

@@ -1105,6 +1105,22 @@ impl ServerManager {
         self.registry.read().memories.get(&handle).cloned()
     }
 
+    /// Forgets the event or memory region registered under `handle`: the bridge
+    /// calls this once the guest holds a kernel handle to the event instead, and
+    /// `svcCloseHandle` for handles that were never bridged.
+    ///
+    /// Returns the entry (`None` if the handle is neither) so callers holding
+    /// global kernel/address-space locks can drop it after unlocking.
+    pub fn take_event_or_memory(&self, handle: u32) -> Option<Box<dyn std::any::Any + Send>> {
+        let mut reg = self.registry.write();
+        if let Some(event) = reg.events.remove(&handle) {
+            return Some(Box::new(event));
+        }
+        let memory = reg.memories.remove(&handle);
+        drop(reg);
+        memory.map(|memory| Box::new(memory) as Box<dyn std::any::Any + Send>)
+    }
+
     /// Register singleton `service` under `name` (an up-to-8-character Switch
     /// service name, e.g. `"echo"`).
     pub fn register_service(&mut self, name: &str, service: Box<dyn IpcService>) {
@@ -1682,21 +1698,34 @@ impl ServerManager {
     /// a handle previously torn down via IPC `Close` was released, or if the
     /// reserved `sm:` handle was closed).
     pub fn close_session_handle(&self, handle: u32) -> bool {
-        if handle == SM_HANDLE {
-            return true;
-        }
-        let (closed, released) = {
-            let mut reg = self.registry.write();
-            let (closed_live, released) = reg.close_session(handle);
-            if closed_live {
-                self.bump_topology_gen();
-            }
-            let closed = closed_live || reg.closed_by_ipc.remove(&handle);
-            drop(reg);
-            (closed, released)
-        };
+        let (closed, released) = self.take_session_handle_for_close(handle);
         drop(released);
         closed
+    }
+
+    /// Removes a session handle from the registry and returns any released
+    /// service objects so callers holding global kernel/address-space locks can
+    /// drop them (and join any worker threads in `Drop`) after unlocking.
+    pub fn take_session_handle_for_close(
+        &self,
+        handle: u32,
+    ) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
+        if handle == SM_HANDLE {
+            return (true, None);
+        }
+        let mut reg = self.registry.write();
+        let (closed_live, released) = reg.close_session(handle);
+        if closed_live {
+            self.bump_topology_gen();
+        }
+        let closed = closed_live || reg.closed_by_ipc.remove(&handle);
+        drop(reg);
+        let deferred: Option<Box<dyn std::any::Any + Send>> = if released.is_empty() {
+            None
+        } else {
+            Some(Box::new(released))
+        };
+        (closed, deferred)
     }
 
     /// Handle a request to the `sm` port itself.
@@ -2785,6 +2814,61 @@ mod tests {
         assert_eq!(server.event_is_signaled(event_handle), Some(false));
         // An unknown handle is not an event.
         assert_eq!(server.event_is_signaled(0xDEAD), None);
+
+        // Once taken, neither is this one; the service keeps its own half.
+        assert!(server.take_event_or_memory(event_handle).is_some());
+        assert_eq!(server.event_is_signaled(event_handle), None);
+        assert!(server.take_event_or_memory(event_handle).is_none());
+        event.signal();
+        assert!(event.is_signaled());
+    }
+
+    /// Requesting and closing events and memory regions over and over leaves no
+    /// entries behind.
+    #[test]
+    fn taken_events_and_memories_do_not_accumulate() {
+        use std::sync::Arc;
+
+        use crate::sf::event::ServiceEvent;
+        use crate::sf::memory::{MemorySource, ServiceMemory};
+        use crate::sf::service::IpcService;
+
+        struct Region;
+        impl MemorySource for Region {
+            fn read(&self) -> Vec<u8> {
+                vec![0; 16]
+            }
+        }
+
+        struct Vendor;
+        impl IpcService for Vendor {
+            fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+                ServiceReply::ok(vec![])
+            }
+            fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+                vec![ServiceEvent::new()]
+            }
+            fn take_pending_memories(&mut self) -> Vec<ServiceMemory> {
+                vec![ServiceMemory::shared(Arc::new(Region))]
+            }
+        }
+
+        let mut server = ServerManager::new();
+        server.register_service("vend", Box::new(Vendor));
+        let get = req(1, &service_name("vend").to_le_bytes());
+        let session = HipcMessage::parse(&server.process(SM_HANDLE, &get).unwrap())
+            .unwrap()
+            .move_handles[0];
+        for _ in 0..1000 {
+            let reply = server.process(session, &req(1, &[])).unwrap();
+            let handles = HipcMessage::parse(&reply).unwrap().copy_handles;
+            assert_eq!(handles.len(), 2);
+            for handle in handles {
+                assert!(server.take_event_or_memory(handle).is_some());
+            }
+            assert!(server.registry.read().events.is_empty());
+            assert!(server.registry.read().memories.is_empty());
+        }
     }
 
     /// A child sub-object: command 1 returns `0xC0DE`.

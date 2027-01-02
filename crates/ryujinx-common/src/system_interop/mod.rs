@@ -549,32 +549,59 @@ pub fn lower_tier1_thread_priority() {
 }
 
 /// Set the calling guest CPU host thread's scheduling priority slightly below
-/// host GPU/compositor threads on constrained Linux hosts (`<= 8` hardware
-/// threads).
+/// host GPU/compositor threads on constrained hosts (`<= 8` hardware threads).
 ///
-/// On Linux hosts with `available_parallelism() <= 8`, lowers the calling guest
-/// CPU thread to `nice +2` so `GPU.MainThread`, `gal-render`, `run_coordinator`,
-/// and `vsync-compositor` at `nice 0` get ~1.56x higher CFS weight and immediate
-/// wakeup preemption without requiring root privileges. No-op on hosts with more
-/// than 8 hardware threads or non-Linux platforms.
+/// On such hosts the guest cores alone can keep every hardware thread busy, so
+/// `GPU.MainThread`, `gal-render`, `run_coordinator`, and `vsync-compositor`,
+/// which stay at normal priority, need to preempt them as soon as they wake up. On
+/// Linux the calling thread is lowered to `nice +1` (~1.25x lower CFS weight)
+/// without requiring root privileges, on Windows to `THREAD_PRIORITY_BELOW_NORMAL`.
+/// Never raises a thread that already runs lower. No-op on hosts with more than 8
+/// hardware threads and on other platforms.
 #[allow(clippy::missing_const_for_fn)]
 pub fn set_guest_core_priority() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         static CONSTRAINED_HOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let constrained = *CONSTRAINED_HOST.get_or_init(|| {
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) <= 8
         });
         if constrained {
-            // SAFETY: both calls take plain integers and only read or change the
-            // calling thread's own nice value. `getpriority` cannot fail for it.
-            #[allow(unsafe_code)]
-            unsafe {
-                if libc::getpriority(libc::PRIO_PROCESS, 0) < GUEST_CORE_OVERSUBSCRIBED_NICE {
-                    let _ =
-                        libc::setpriority(libc::PRIO_PROCESS, 0, GUEST_CORE_OVERSUBSCRIBED_NICE);
-                }
-            }
+            lower_guest_core_priority();
+        }
+    }
+}
+
+/// Lower the calling thread to the priority of guest cores on constrained hosts
+/// (see [`set_guest_core_priority`]), unless it already runs at it or below.
+#[cfg(target_os = "linux")]
+fn lower_guest_core_priority() {
+    // SAFETY: both calls take plain integers and only read or change the
+    // calling thread's own nice value. `getpriority` cannot fail for it.
+    #[allow(unsafe_code)]
+    unsafe {
+        if libc::getpriority(libc::PRIO_PROCESS, 0) < GUEST_CORE_OVERSUBSCRIBED_NICE {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, GUEST_CORE_OVERSUBSCRIBED_NICE);
+        }
+    }
+}
+
+/// Lower the calling thread to the priority of guest cores on constrained hosts
+/// (see [`set_guest_core_priority`]), unless it already runs at it or below.
+#[cfg(windows)]
+fn lower_guest_core_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    // SAFETY: `GetCurrentThread()` returns the pseudo-handle for the calling
+    // thread, which is always valid for both calls.
+    #[allow(unsafe_code)]
+    unsafe {
+        // A failed query returns `i32::MAX`, which is no valid priority.
+        let current = GetThreadPriority(GetCurrentThread());
+        if (THREAD_PRIORITY_NORMAL..=THREAD_PRIORITY_TIME_CRITICAL).contains(&current) {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
 }
@@ -848,6 +875,31 @@ pub fn dump_process_memory_diag() {
             regions.len(),
             top.join(", "),
         );
+    }
+}
+
+/// Give memory that was freed, but that the allocator still holds on to, back
+/// to the OS.
+///
+/// On GNU/Linux (`glibc`), calls `malloc_trim(0)` so freed heap pages (e.g.
+/// after shader compilation or PPTC cache loading) are returned promptly. Other
+/// allocators and platforms cannot do this, or do not need it, so this is a
+/// no-op there.
+#[allow(clippy::missing_const_for_fn)]
+pub fn trim_process_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+
+        // SAFETY: `malloc_trim(0)` may be called at any time and by any thread.
+        // It only touches memory that is not allocated.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 
@@ -1266,6 +1318,62 @@ mod tests {
         .expect("lowest thread");
     }
 
+    /// Guest cores step below normal once, never raise a thread that already runs
+    /// lower, and leave the rest of the process alone.
+    #[cfg(windows)]
+    #[test]
+    fn guest_core_priority_lowers_only_the_calling_thread() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+        };
+
+        #[allow(unsafe_code)]
+        fn priority() -> i32 {
+            // SAFETY: reads the calling thread's own priority through its pseudo-handle.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        }
+
+        let before = priority();
+        for (initial, expected) in [
+            (THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_BELOW_NORMAL),
+            (THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL),
+            (THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_BELOW_NORMAL),
+            (THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_LOWEST),
+        ] {
+            std::thread::spawn(move || {
+                // SAFETY: changes only the calling thread, through its pseudo-handle.
+                #[allow(unsafe_code)]
+                let set = unsafe { SetThreadPriority(GetCurrentThread(), initial) };
+                assert_ne!(set, 0);
+                super::lower_guest_core_priority();
+                assert_eq!(priority(), expected, "starting from {initial}");
+            })
+            .join()
+            .expect("guest core thread");
+        }
+        assert_eq!(
+            priority(),
+            before,
+            "the rest of the process keeps its priority"
+        );
+
+        std::thread::spawn(|| {
+            let constrained =
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) <= 8;
+            let before = priority();
+            super::set_guest_core_priority();
+            let expected = if constrained {
+                before.min(THREAD_PRIORITY_BELOW_NORMAL)
+            } else {
+                before
+            };
+            assert_eq!(priority(), expected, "constrained host: {constrained}");
+        })
+        .join()
+        .expect("guest core thread");
+    }
+
     #[test]
     fn process_resident_memory_reports_nonzero() {
         let mib = process_resident_memory_mib();
@@ -1301,5 +1409,10 @@ mod tests {
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (total, avail);
+    }
+
+    #[test]
+    fn trim_process_heap_is_callable() {
+        super::trim_process_heap();
     }
 }

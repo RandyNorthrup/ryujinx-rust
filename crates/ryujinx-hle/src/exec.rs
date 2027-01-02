@@ -33,7 +33,7 @@
 #![allow(unsafe_code)] // JIT execution + the synchronous supervisor-call handler.
 
 use std::cell::RefCell;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
@@ -336,6 +336,7 @@ impl SysmoduleExecutor {
         } else {
             dram_gib
         };
+        ryujinx_graphics_gpu::gpu_context::set_guest_dram_gib(u64::from(effective_dram_gib));
         let memory_12gib = effective_dram_gib >= 12;
         let guest_cores = if is_switch2 {
             SWITCH2_GUEST_CORES
@@ -670,6 +671,10 @@ struct SvcEnv<'a> {
     /// The reply to substitute if the wait a blocking IPC command requested
     /// times out.
     ipc_timeout_fixup: Option<IpcTimeoutFixup>,
+    /// Released service objects from `svcCloseHandle` whose `Drop` impls may
+    /// join worker threads; dropped strictly after `kernel`, `space`, and
+    /// `exit` locks are released.
+    deferred_drop: Option<Box<dyn std::any::Any + Send>>,
 }
 
 /// The guest writes that turn an already-written IPC reply into its "timed out"
@@ -852,17 +857,18 @@ fn handle_svc(svc: u32, env: &mut SvcEnv) {
         ryujinx_kernel::kernel::svc::CLOSE_HANDLE => {
             let handle = u32::try_from(env.ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
             let pid = env.kernel.thread(env.tid).map_or(0, |t| t.owner_process_id);
-            let closed_session = env.server.close_session_handle(handle);
+            let (closed_session, mut released) = env.server.take_session_handle_for_close(handle);
             let closed_kernel = if closed_session {
                 false
             } else {
                 env.kernel
                     .close_handle(pid, i32::from_ne_bytes(handle.to_ne_bytes()))
             };
-            let known_hle = closed_session
-                || closed_kernel
-                || env.server.memory(handle).is_some()
-                || env.server.event_is_signaled(handle).is_some();
+            if !closed_session && !closed_kernel {
+                released = env.server.take_event_or_memory(handle);
+            }
+            let known_hle = closed_session || closed_kernel || released.is_some();
+            env.deferred_drop = released;
             let result = if known_hle {
                 0u64
             } else {
@@ -1226,29 +1232,37 @@ const L1_EMPTY_KEY: u64 = u64::MAX;
 /// + full SSA register promotion) on roomy hosts (`host_threads > 8`).
 const TIER1_PROMOTE_HITS: u32 = 96;
 /// Like [`TIER1_PROMOTE_HITS`], in steady state on constrained hosts
-/// (`host_threads <= 8 && !cold_start`): a function must reach `>= 2048` calls
-/// within a single 5 s epoch (`~410 calls/sec`) to earn Tier-1 compilation.
-const TIER1_CONSTRAINED_PROMOTE_HITS: u32 = 2048;
+/// (`host_threads <= 8 && !cold_start`): a function must reach `>= 256` calls
+/// within a single 5 s epoch (`~51 calls/sec`) to earn Tier-1 compilation.
+const TIER1_CONSTRAINED_PROMOTE_HITS: u32 = 256;
 /// Like [`TIER1_PROMOTE_HITS`], during a cold start on roomy hosts (`> 8` threads).
 const TIER1_COLD_PROMOTE_HITS: u32 = 32;
 /// Like [`TIER1_CONSTRAINED_PROMOTE_HITS`], during a cold start on constrained
 /// hosts (`<= 8` threads): `>= 128` calls within a single 5 s epoch (`25.6 calls/sec`).
 const TIER1_CONSTRAINED_COLD_PROMOTE_HITS: u32 = 128;
-/// Duration of one Tier-0 hit-rate epoch (`5 s`, wrapped mod 16 in top 4 bits
+/// Duration of one Tier-0 hit-rate epoch (`5 s`, wrapped mod 8 in top 3 bits
 /// of [`FastJitTable::hits`]).
 const TIER1_HIT_EPOCH_NS: u64 = 5_000_000_000;
-/// Total Tier-1 background compile-time budget (`2.5 s`) for warm constrained
-/// sessions (`host_threads <= 8 && !is_cold_start()`). Cold starts and roomy
-/// hosts (`> 8` threads) remain unbudgeted.
-const TIER1_WARM_CONSTRAINED_BUDGET_NS: u64 = 2_500_000_000;
-/// Bit shift of the 4-bit epoch inside each `AtomicU16` hit counter.
-const TIER1_HIT_EPOCH_SHIFT: u32 = 12;
-/// Mask for the 4-bit wrapping epoch (`0..16`).
-const TIER1_HIT_EPOCH_MASK: u16 = 0xF;
+/// Initial warm-session Tier-1 compile burst (`4.0 s`) on constrained hosts
+/// (`host_threads <= 8 && !is_cold_start()`), refilling continuously at
+/// `1 / TIER1_WARM_CONSTRAINED_REFILL_DIV` (20% of one idle-priority worker)
+/// so newly reached gameplay areas are never stranded permanently in Tier-0.
+const TIER1_WARM_CONSTRAINED_BUDGET_NS: u64 = 4_000_000_000;
+/// Steady refill divisor (`5` => `200 ms/s` of lowest-priority background
+/// Tier-1 compile time per wall second after exiting cold start).
+const TIER1_WARM_CONSTRAINED_REFILL_DIV: u64 = 5;
+/// Bit shift of the 3-bit epoch inside each `AtomicU16` hit counter.
+const TIER1_HIT_EPOCH_SHIFT: u32 = 13;
+/// Mask for the 3-bit wrapping epoch (`0..8`, 40 s full cycle).
+const TIER1_HIT_EPOCH_MASK: u16 = 0x7;
+/// Bit 12 marks a slot as already queued/handled in `tier1_queued` during the
+/// current epoch while letting bits `0..12` continue counting live hits for
+/// true hottest-first Tier-1 queue ranking.
+const TIER1_HIT_QUEUED_BIT: u16 = 0x1000;
 /// Mask for the 12-bit per-epoch call count (`0..=4095`).
 const TIER1_HIT_COUNT_MASK: u16 = 0x0FFF;
-/// Reserved per-epoch count (`4095`) marking a function as already queued or
-/// handled in `tier1_queued` during the current epoch, preventing repeat locks.
+/// Sentinel return value (`4095`) when `TIER1_HIT_QUEUED_BIT` is set in the
+/// current epoch, preventing repeat `tier1_queued` mutex locks on hot paths.
 const TIER1_EPOCH_QUEUED_COUNT: u16 = TIER1_HIT_COUNT_MASK;
 /// Past the threshold, how often a function still running Tier-0 code looks for
 /// its finished upgrade and repeats its promotion request (`hits & mask == 0`,
@@ -1333,6 +1347,81 @@ const fn tier1_request_due(hits: u32, promote_hits: u32) -> bool {
         || (hits > promote_hits && hits <= TIER1_REQUEST_LIMIT && hits & TIER1_REFRESH_MASK == 0)
 }
 
+/// Epoch-decayed count of a function's Tier-0 executions, packing
+/// `(epoch_3bit << 13) | (queued_1bit << 12) | count_12bit`.
+///
+/// Lives in [`FastJitTable`] for the static image and in the function's
+/// [`JitTables::l2`] entry for all other code (NROs, Thumb).
+#[derive(Default)]
+#[repr(transparent)]
+struct Tier0Hits(AtomicU16);
+
+impl Tier0Hits {
+    /// Counts one execution in `cur_epoch`, returning the per-epoch count
+    /// (`1..=4095`). When the stored 3-bit epoch differs from `cur_epoch`, the
+    /// count resets to `1` and `queued` clears, so cold functions invoked slowly
+    /// over minutes never accumulate past the promotion threshold. Once `queued`
+    /// is set, `count` keeps incrementing up to `4095` for live-hotness ranking
+    /// while the return value pins at `4095` so callers skip repeat
+    /// `tier1_queued` mutex locks.
+    #[inline]
+    fn record(&self, cur_epoch: u16) -> u32 {
+        let epoch = cur_epoch & TIER1_HIT_EPOCH_MASK;
+        let raw = self.0.load(Ordering::Relaxed);
+        let stored_epoch = raw >> TIER1_HIT_EPOCH_SHIFT;
+        let queued_bit = raw & TIER1_HIT_QUEUED_BIT;
+        let stored_count = raw & TIER1_HIT_COUNT_MASK;
+        if stored_epoch != epoch {
+            self.0
+                .store((epoch << TIER1_HIT_EPOCH_SHIFT) | 1, Ordering::Relaxed);
+            return 1;
+        }
+        let next_count = if stored_count >= TIER1_HIT_COUNT_MASK {
+            TIER1_HIT_COUNT_MASK
+        } else {
+            let next = stored_count + 1;
+            self.0.store(
+                (epoch << TIER1_HIT_EPOCH_SHIFT) | queued_bit | next,
+                Ordering::Relaxed,
+            );
+            next
+        };
+        if queued_bit != 0 {
+            u32::from(TIER1_EPOCH_QUEUED_COUNT)
+        } else {
+            u32::from(next_count)
+        }
+    }
+
+    /// Reads the live execution count (`0..=4095`) of `cur_epoch`, even after
+    /// [`mark_queued`](Self::mark_queued) has pinned what `record` returns, so
+    /// [`Tier1Queue`] always pops the truly hottest function next.
+    #[inline]
+    fn current(&self, cur_epoch: u16) -> u16 {
+        let raw = self.0.load(Ordering::Relaxed);
+        if (raw >> TIER1_HIT_EPOCH_SHIFT) != cur_epoch & TIER1_HIT_EPOCH_MASK {
+            return 0;
+        }
+        raw & TIER1_HIT_COUNT_MASK
+    }
+
+    /// Marks the function as already queued/handled in `tier1_queued` for
+    /// `cur_epoch`, preserving its live count for priority re-ranking.
+    #[inline]
+    fn mark_queued(&self, cur_epoch: u16) {
+        let count = self.current(cur_epoch).max(1);
+        let epoch = cur_epoch & TIER1_HIT_EPOCH_MASK;
+        self.0.store(
+            (epoch << TIER1_HIT_EPOCH_SHIFT) | TIER1_HIT_QUEUED_BIT | count,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Maximum executable image size (1 GiB) backed by [`FastJitTable`].
 ///
 /// The tables cost 2.5 times the actual image size. Pages are only touched on
@@ -1357,7 +1446,7 @@ struct FastJitTable {
     _mmap: memmap2::MmapMut,
     ptr: *const AtomicU64,
     _hits_mmap: memmap2::MmapMut,
-    hits: *const AtomicU16,
+    hits: *const Tier0Hits,
     len: usize,
 }
 
@@ -1376,12 +1465,12 @@ impl FastJitTable {
         let slots = usize::try_from(image_size.div_ceil(4)).ok()?;
         let byte_len = slots.checked_mul(std::mem::size_of::<AtomicU64>())?;
         let mmap = memmap2::MmapMut::map_anon(byte_len).ok()?;
-        let hits_byte_len = slots.checked_mul(std::mem::size_of::<AtomicU16>())?;
+        let hits_byte_len = slots.checked_mul(std::mem::size_of::<Tier0Hits>())?;
         let hits_mmap = memmap2::MmapMut::map_anon(hits_byte_len).ok()?;
         #[allow(clippy::cast_ptr_alignment)]
         let ptr = mmap.as_ptr().cast::<AtomicU64>();
         #[allow(clippy::cast_ptr_alignment)]
-        let hits = hits_mmap.as_ptr().cast::<AtomicU16>();
+        let hits = hits_mmap.as_ptr().cast::<Tier0Hits>();
         Some(Self {
             image_base,
             image_size,
@@ -1393,72 +1482,27 @@ impl FastJitTable {
         })
     }
 
-    /// Counts one Tier-0 execution of `pc` in the current 10 s epoch, returning
-    /// its per-epoch count (`1..=4095`, or `0` outside the table).
+    /// The Tier-0 execution counter of `pc`, or `None` outside the table.
     #[inline]
-    fn record_tier0_hit(&self, pc: u64) -> u32 {
-        self.record_tier0_hit_at_epoch(pc, current_tier0_hit_epoch())
-    }
-
-    /// Epoch-decayed hit counter packing `(epoch_4bit << 12) | count_12bit`
-    /// into the existing `AtomicU16` slot. When the stored 4-bit epoch differs
-    /// from `cur_epoch`, the count resets to `1`, so cold functions invoked
-    /// slowly over minutes never accumulate past the promotion threshold.
-    #[inline]
-    fn record_tier0_hit_at_epoch(&self, pc: u64, cur_epoch: u16) -> u32 {
+    const fn hits(&self, pc: u64) -> Option<&Tier0Hits> {
         let off = pc.wrapping_sub(self.image_base);
         #[allow(clippy::cast_possible_truncation)]
         let idx = (off >> 2) as usize;
         if off >= self.image_size || idx >= self.len {
-            return 0;
+            return None;
         }
         // SAFETY: `idx < self.len` is checked above and `self.hits` points into
         // `self._hits_mmap`, which is page-aligned, holds `self.len` counters,
         // and is alive for the lifetime of `&self`.
-        let counter = unsafe { &*self.hits.add(idx) };
-        let epoch = cur_epoch & TIER1_HIT_EPOCH_MASK;
-        let raw = counter.load(Ordering::Relaxed);
-        let stored_epoch = raw >> TIER1_HIT_EPOCH_SHIFT;
-        let stored_count = raw & TIER1_HIT_COUNT_MASK;
-        if stored_epoch != epoch {
-            counter.store((epoch << TIER1_HIT_EPOCH_SHIFT) | 1, Ordering::Relaxed);
-            return 1;
-        }
-        if stored_count >= TIER1_HIT_COUNT_MASK {
-            return u32::from(TIER1_HIT_COUNT_MASK);
-        }
-        let next_count = stored_count + 1;
-        counter.store(
-            (epoch << TIER1_HIT_EPOCH_SHIFT) | next_count,
-            Ordering::Relaxed,
-        );
-        u32::from(next_count)
+        Some(unsafe { &*self.hits.add(idx) })
     }
 
-    /// Marks `pc` as already queued/handled in `tier1_queued` for the current
-    /// epoch (`count = 4095`), avoiding repeated `tier1_queued` mutex locks
-    /// while the function continues running Tier-0 until its upgrade lands.
+    /// Counts one Tier-0 execution of `pc` in the current 10 s epoch, returning
+    /// its per-epoch count (`1..=4095`, or `0` outside the table).
     #[inline]
-    fn mark_tier1_queued(&self, pc: u64) {
-        self.mark_tier1_queued_at_epoch(pc, current_tier0_hit_epoch());
-    }
-
-    #[inline]
-    fn mark_tier1_queued_at_epoch(&self, pc: u64, cur_epoch: u16) {
-        let off = pc.wrapping_sub(self.image_base);
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = (off >> 2) as usize;
-        if off >= self.image_size || idx >= self.len {
-            return;
-        }
-        let epoch = cur_epoch & TIER1_HIT_EPOCH_MASK;
-        // SAFETY: `idx < self.len` is checked above and `self.hits` is live.
-        unsafe {
-            (*self.hits.add(idx)).store(
-                (epoch << TIER1_HIT_EPOCH_SHIFT) | TIER1_EPOCH_QUEUED_COUNT,
-                Ordering::Relaxed,
-            );
-        }
+    fn record_tier0_hit(&self, pc: u64) -> u32 {
+        self.hits(pc)
+            .map_or(0, |hits| hits.record(current_tier0_hit_epoch()))
     }
 
     #[inline]
@@ -1523,7 +1567,7 @@ impl FastJitTable {
             // `self.hits` is 2-byte aligned.
             unsafe {
                 (*self.ptr.add(idx)).store(0, Ordering::Release);
-                (*self.hits.add(idx)).store(0, Ordering::Relaxed);
+                (*self.hits.add(idx)).reset();
             }
         }
     }
@@ -1897,6 +1941,13 @@ fn write_user_interrupt_flag(memory_base: u64, addr_space_size: u64, ipc_buffer:
 /// which is what makes a free core and a lent one equally claimable.
 const CORE_LENT_FLAG: u32 = 1 << 31;
 
+/// How long to wait for a preempted or paused thread to leave guest code before
+/// zeroing its JIT counter again.
+const PREEMPT_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+/// How long `svcSetThreadActivity` waits for a thread to pause before it logs
+/// that the thread is still running (and again whenever that time has doubled).
+const PAUSE_ACK_WARN_AFTER: Duration = Duration::from_millis(250);
+
 /// Per-virtual-core execution gate enforcing strict single-thread-per-core
 /// Horizon OS mutual exclusion: at most one host thread may execute guest JIT
 /// instructions on virtual core `c` at any instant.
@@ -1997,6 +2048,35 @@ impl CoreSlot {
                 Ordering::Relaxed,
             )
             .is_ok()
+    }
+
+    /// Sleeps until `tid` owns the core, or returns `false` once the core is no
+    /// longer `wanted`. Guest code decrements its counter non-atomically, so the
+    /// owner can undo a preemption request that races with it: every timeout
+    /// asks again through `preempt_owner`.
+    fn acquire_blocking(
+        &self,
+        tid: ThreadId,
+        wanted: impl Fn() -> bool,
+        preempt_owner: impl Fn(),
+    ) -> bool {
+        let mut guard = self.wait_lock.lock();
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let acquired = loop {
+            if self.try_acquire(tid) {
+                break true;
+            }
+            if !wanted() {
+                break false;
+            }
+            let timeout = self.cvar.wait_for(&mut guard, PREEMPT_RETRY_INTERVAL);
+            if timeout.timed_out() {
+                preempt_owner();
+            }
+        };
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+        drop(guard);
+        acquired
     }
 
     fn notify_all(&self) {
@@ -2142,15 +2222,20 @@ struct ThreadActivityState {
     /// (`reconcile_schedule_locked`, `svcSetThreadPriority`,
     /// `svcSetThreadActivity`) to set `SCHED_FLAG_COMMIT_BLOCK` and unpark.
     shard_parked: AtomicBool,
+    /// `true` while this thread runs no guest code and cannot return to it
+    /// without noticing a pause (see [`Self::begin_quiescence`]).
     is_paused: AtomicBool,
+    /// Threads inside [`Self::wait_until_paused`], so that an unobserved
+    /// [`Self::begin_quiescence`] takes no lock.
+    pause_waiters: AtomicU32,
+    pause_lock: KernelMutex<()>,
+    pause_acknowledged: PlCondvar,
     /// Set when this thread exits (`svcExitThread`, `svcExitProcess`, or host
     /// retirement), eliminating post-wake & pre-park `kernel.lock()` lookups.
     terminated: AtomicBool,
-    /// Set once this thread has completed at least one blocking/yielding SVC or
-    /// exited, distinguishing freshly-spawned threads waiting for their first
-    /// CPU slice on a shared core from steady-state background threads.
-    has_blocked_once: AtomicBool,
-    /// Whether this thread was counted in `ThreadedShared::unblocked_workers`.
+    /// Whether this thread is counted in `ThreadedShared::unblocked_workers`: a
+    /// freshly-spawned worker that has not yet blocked, run for long, or been
+    /// yielded to by an IPC on its core.
     counted_unblocked: AtomicBool,
     /// Consecutive cooperative yields that found nothing else to run. Only the
     /// owning thread touches it (see [`back_off_noop_yield`]).
@@ -2189,8 +2274,10 @@ impl ThreadActivityState {
             pre_spin_credit: AtomicU8::new(PRE_SPIN_CREDIT_INIT),
             shard_parked: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            pause_waiters: AtomicU32::new(0),
+            pause_lock: KernelMutex::new(()),
+            pause_acknowledged: PlCondvar::new(),
             terminated: AtomicBool::new(false),
-            has_blocked_once: AtomicBool::new(!is_worker),
             counted_unblocked: AtomicBool::new(is_worker),
             noop_yields: AtomicU32::new(0),
             cached_base_prio: Arc::new(AtomicU8::new(u8::MAX)),
@@ -2201,6 +2288,64 @@ impl ThreadActivityState {
             ipc_buffer,
             snapshot: Mutex::new(ThreadContextSnapshot::default()),
         }
+    }
+
+    /// Reports that this thread runs no guest code from here on until
+    /// [`Self::end_quiescence`], acknowledging any pause being waited for.
+    fn begin_quiescence(&self) {
+        self.is_paused.store(true, Ordering::SeqCst);
+        if self.pause_waiters.load(Ordering::SeqCst) != 0 {
+            let _guard = self.pause_lock.lock();
+            self.pause_acknowledged.notify_all();
+        }
+    }
+
+    /// Ends [`Self::begin_quiescence`], returning whether guest code may run. It
+    /// may not if the thread was paused in the meantime, as that pause may have
+    /// been acknowledged already.
+    ///
+    /// Dekker pair: `is_paused = false` (`SeqCst`) before loading `sched_flags`
+    /// (`SeqCst`), against a pause setting its flag before it loads `is_paused`.
+    fn end_quiescence(&self) -> bool {
+        self.is_paused.store(false, Ordering::SeqCst);
+        (self.sched_flags.load(Ordering::SeqCst) & SCHED_FLAG_ACTIVITY_PAUSE) == 0
+    }
+
+    /// Waits until this thread, already flagged [`SCHED_FLAG_ACTIVITY_PAUSE`],
+    /// has left guest code. A thread that is blocked, parked, or inside a service
+    /// call has done so all along. Gives up only if the thread is resumed or
+    /// exits, or the run stops.
+    fn wait_until_paused(&self, tid: ThreadId, stop: &AtomicBool) {
+        let pending = || {
+            !self.is_paused.load(Ordering::SeqCst)
+                && (self.sched_flags.load(Ordering::SeqCst) & SCHED_FLAG_ACTIVITY_PAUSE) != 0
+                && !self.terminated.load(Ordering::Acquire)
+                && !stop.load(Ordering::Acquire)
+        };
+        let started = Instant::now();
+        let mut warn_after = PAUSE_ACK_WARN_AFTER;
+        let mut guard = self.pause_lock.lock();
+        self.pause_waiters.fetch_add(1, Ordering::SeqCst);
+        while pending() {
+            let timeout = self
+                .pause_acknowledged
+                .wait_for(&mut guard, PREEMPT_RETRY_INTERVAL);
+            if !timeout.timed_out() {
+                continue;
+            }
+            self.zero_jit_counter_lock_free();
+            let waited = started.elapsed();
+            if waited >= warn_after {
+                warn_after = waited * 2;
+                tracing::warn!(
+                    tid,
+                    waited_ms = waited.as_millis(),
+                    "svcSetThreadActivity: thread has not paused yet"
+                );
+            }
+        }
+        self.pause_waiters.fetch_sub(1, Ordering::SeqCst);
+        drop(guard);
     }
 
     fn attach_counter_ptr(&self, ptr: *const AtomicI32) {
@@ -2989,7 +3134,14 @@ const fn jit_l2_shard_index(pc: u64) -> usize {
 type JitL2Cache = Arc<[PlRwLock<CompiledFunctions>; JIT_L2_SHARDS]>;
 
 /// Compiled functions by `(pc, is_thumb)`.
-type CompiledFunctions = HashMap<(u64, bool), Arc<TranslatedFunction>>;
+type CompiledFunctions = HashMap<(u64, bool), CompiledEntry>;
+
+/// One function in [`JitTables::l2`].
+struct CompiledEntry {
+    func: Arc<TranslatedFunction>,
+    /// Counts Tier-0 executions if the function is outside the [`FastJitTable`].
+    hits: Tier0Hits,
+}
 
 /// Freshly compiled guest code that is not yet visible to other threads.
 struct CompiledGuestCode {
@@ -3008,6 +3160,88 @@ fn guest_span(pc: u64, func: &TranslatedFunction) -> (u64, u64) {
         func.guest_start()
     };
     (start, start.saturating_add(func.guest_size().max(4)))
+}
+
+/// Guest pages (4 KiB) by which [`CodeMap`] finds compiled functions.
+const CODE_PAGE_SHIFT: u32 = 12;
+
+/// The guest code `[start, end)` that the function `key` was compiled from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CodeSpan {
+    key: (u64, bool),
+    start: u64,
+    end: u64,
+}
+
+impl CodeSpan {
+    fn new(key: (u64, bool), func: &TranslatedFunction) -> Self {
+        let (start, end) = guest_span(key.0, func);
+        Self { key, start, end }
+    }
+
+    const fn pages(&self) -> std::ops::RangeInclusive<u64> {
+        (self.start >> CODE_PAGE_SHIFT)..=((self.end - 1) >> CODE_PAGE_SHIFT)
+    }
+}
+
+/// Reverse map from guest code to the functions compiled from it, so that an
+/// invalidation finds what it has to evict without searching [`JitTables::l2`].
+#[derive(Default)]
+struct CodeMap {
+    /// Every function of `l2`, listed in each guest page it has code in.
+    pages: HashMap<u64, Vec<CodeSpan>>,
+    /// Ranges behind the latest [`JitTables::epoch`] bumps.
+    invalidated: InvalidationLog,
+}
+
+impl CodeMap {
+    fn insert(&mut self, span: CodeSpan) {
+        for page in span.pages() {
+            self.pages.entry(page).or_default().push(span);
+        }
+    }
+
+    fn remove(&mut self, span: CodeSpan) {
+        for page in span.pages() {
+            let Some(spans) = self.pages.get_mut(&page) else {
+                continue;
+            };
+            if let Some(index) = spans.iter().position(|&other| other == span) {
+                spans.swap_remove(index);
+            }
+            if spans.is_empty() {
+                self.pages.remove(&page);
+            }
+        }
+    }
+
+    /// The functions with code in `[start, end)`, each listed once.
+    fn overlapping(&self, start: u64, end: u64) -> Vec<CodeSpan> {
+        let (first, last) = (start >> CODE_PAGE_SHIFT, (end - 1) >> CODE_PAGE_SHIFT);
+        let mut found = Vec::new();
+        let mut search = |page: u64, spans: &[CodeSpan]| {
+            found.extend(spans.iter().filter(|span| {
+                // A function in several of these pages counts in its first one.
+                span.start < end
+                    && span.end > start
+                    && page == first.max(span.start >> CODE_PAGE_SHIFT)
+            }));
+        };
+        if last - first < self.pages.len() as u64 {
+            for page in first..=last {
+                if let Some(spans) = self.pages.get(&page) {
+                    search(page, spans);
+                }
+            }
+        } else {
+            for (&page, spans) in &self.pages {
+                if (first..=last).contains(&page) {
+                    search(page, spans);
+                }
+            }
+        }
+        found
+    }
 }
 
 /// Invalidated ranges remembered by an [`InvalidationLog`].
@@ -3074,10 +3308,18 @@ struct Tier1Pacing {
     completed: AtomicUsize,
     /// Cumulative Tier-1 compile time (ns) spent while `!is_cold_start()`.
     warm_compile_ns: AtomicU64,
+    /// Monotonic timestamp (ns) when warm-mode budget tracking began (`0` while
+    /// still in cold start).
+    warm_started_ns: AtomicU64,
 }
 
 impl Tier1Pacing {
     fn new(host_threads: usize, cold_start: bool) -> Self {
+        let warm_started = if cold_start {
+            0
+        } else {
+            monotonic_elapsed_ns().max(1)
+        };
         Self {
             host_threads,
             started: Instant::now(),
@@ -3086,6 +3328,7 @@ impl Tier1Pacing {
             pending: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
             warm_compile_ns: AtomicU64::new(0),
+            warm_started_ns: AtomicU64::new(warm_started),
         }
     }
 
@@ -3104,16 +3347,50 @@ impl Tier1Pacing {
         }
     }
 
-    /// Whether a warm constrained host (`host_threads <= 8 && !is_cold_start()`)
-    /// has exhausted its background Tier-1 compile-time budget.
+    /// Refilling warm constrained compile-time budget (ns) at `warm_elapsed_ns`
+    /// since warm mode started: an initial burst plus continuous steady refill.
     #[inline]
-    fn warm_budget_exhausted(&self) -> bool {
+    const fn warm_budget_allowed_ns(warm_elapsed_ns: u64) -> u64 {
+        TIER1_WARM_CONSTRAINED_BUDGET_NS
+            .saturating_add(warm_elapsed_ns / TIER1_WARM_CONSTRAINED_REFILL_DIV)
+    }
+
+    /// Whether a warm constrained host (`host_threads <= 8 && !is_cold_start()`)
+    /// has temporarily used its refilling Tier-1 compile budget at
+    /// `warm_elapsed_ns` after entering warm mode.
+    #[inline]
+    fn warm_budget_exhausted_at(&self, warm_elapsed_ns: u64) -> bool {
         self.host_threads <= TIER1_CONSTRAINED_HOST_THREADS
             && !self.is_cold_start()
-            && self.warm_compile_ns.load(Ordering::Relaxed) >= TIER1_WARM_CONSTRAINED_BUDGET_NS
+            && self.warm_compile_ns.load(Ordering::Relaxed)
+                >= Self::warm_budget_allowed_ns(warm_elapsed_ns)
+    }
+
+    /// Whether a warm constrained host (`host_threads <= 8 && !is_cold_start()`)
+    /// is currently paused waiting for its refilling Tier-1 compile budget.
+    #[inline]
+    fn warm_budget_exhausted(&self) -> bool {
+        if self.host_threads > TIER1_CONSTRAINED_HOST_THREADS || self.is_cold_start() {
+            return false;
+        }
+        let started = self.warm_started_ns.load(Ordering::Acquire);
+        let warm_elapsed = if started == 0 {
+            0
+        } else {
+            monotonic_elapsed_ns().saturating_sub(started)
+        };
+        self.warm_budget_exhausted_at(warm_elapsed)
     }
 
     fn set_cold_start(&self, cold: bool) {
+        if !cold && self.warm_started_ns.load(Ordering::Acquire) == 0 {
+            let _ = self.warm_started_ns.compare_exchange(
+                0,
+                monotonic_elapsed_ns().max(1),
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
         self.cold_start.store(cold, Ordering::Release);
         self.promote_hits.store(
             tier1_promote_hits(self.host_threads, cold),
@@ -3207,11 +3484,11 @@ impl Tier1Pacing {
 
 /// The compiled-code lookup tables shared by all threads.
 ///
-/// Both tables change only under the `l2` lock, and every change made for a
-/// compile first checks under that same lock that its guest code was not
-/// invalidated since the compile began. An invalidation bumps `epoch` and clears
-/// both tables in one such critical section, so code compiled from replaced guest
-/// instructions can never reappear in either table.
+/// Both tables change only under the `code` lock (taken before the `l2` shard's),
+/// and every change made for a compile first checks under that same lock that its
+/// guest code was not invalidated since the compile began. An invalidation bumps
+/// `epoch` and evicts from both tables in one such critical section, so code
+/// compiled from replaced guest instructions can never reappear in either table.
 #[derive(Clone)]
 struct JitTables {
     /// Compiled functions (Tier-0 entries are upgraded in place to Tier-1).
@@ -3219,11 +3496,15 @@ struct JitTables {
     /// Optional lock-free direct-indexed 64-bit dispatch table mirroring `l2`.
     fast: Option<Arc<FastJitTable>>,
     /// Monotonic invalidation epoch bumped whenever guest code changes (`IC IVAU`,
-    /// `ldr:ro` `LoadNro`/`UnloadNro`, cheats) so every guest thread flushes its
-    /// private L1 JIT cache and in-flight compiles discard stale code.
+    /// `ldr:ro` `LoadNro`/`UnloadNro`, cheats) so in-flight compiles discard
+    /// stale code.
     epoch: Arc<AtomicU64>,
-    /// Ranges behind the latest `epoch` bumps. Locked only while holding `l2`.
-    invalidated: Arc<Mutex<InvalidationLog>>,
+    /// Bumped after a function is evicted, so every guest thread flushes its
+    /// private L1 JIT cache. Most invalidations (fresh JIT output, newly loaded
+    /// modules) evict nothing and leave it alone.
+    l1_epoch: Arc<AtomicU64>,
+    /// Guest code that `l2` was compiled from, and what was invalidated of it.
+    code: Arc<Mutex<CodeMap>>,
     /// Deduplication set for pending/completed Tier-1 promotion requests.
     tier1_queued: Arc<Mutex<HashSet<(u64, bool)>>>,
     /// Shared cold-start / backlog-aware Tier-1 pacing state.
@@ -3236,7 +3517,7 @@ struct JitTables {
 const TIER1_QUEUE_CAP: usize = 4096;
 
 struct Tier1QueueState {
-    heap: BinaryHeap<(u16, (u64, bool))>,
+    entries: Vec<(u16, (u64, bool))>,
     closed: bool,
 }
 
@@ -3246,9 +3527,9 @@ enum Tier1Pop {
     Closed,
 }
 
-/// Bounded max-heap priority queue feeding background Tier-1 JIT workers,
-/// keyed by recent per-epoch Tier-0 hit count so the hottest functions always
-/// compile first.
+/// Bounded priority queue feeding background Tier-1 JIT workers, re-ranked on
+/// pop from live per-epoch [`Tier0Hits`] counts so the hottest functions always
+/// compile first rather than tying at threshold and popping by PC order.
 struct Tier1Queue {
     state: Mutex<Tier1QueueState>,
     cv: Condvar,
@@ -3258,7 +3539,7 @@ impl Tier1Queue {
     fn new() -> Self {
         Self {
             state: Mutex::new(Tier1QueueState {
-                heap: BinaryHeap::with_capacity(TIER1_QUEUE_CAP),
+                entries: Vec::with_capacity(TIER1_QUEUE_CAP),
                 closed: false,
             }),
             cv: Condvar::new(),
@@ -3270,23 +3551,51 @@ impl Tier1Queue {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed || state.heap.len() >= TIER1_QUEUE_CAP {
+        if state.closed || state.entries.len() >= TIER1_QUEUE_CAP {
             drop(state);
             return false;
         }
-        state.heap.push((priority, key));
+        state.entries.push((priority, key));
         drop(state);
         self.cv.notify_one();
         true
     }
 
-    #[allow(clippy::significant_drop_tightening)]
+    fn pop_best_locked(
+        entries: &mut Vec<(u16, (u64, bool))>,
+        live_hits: &impl Fn((u64, bool)) -> u16,
+    ) -> Option<(u64, bool)> {
+        if entries.is_empty() {
+            return None;
+        }
+        let mut best_idx = 0usize;
+        let mut best_prio = 0u16;
+        for (idx, (stored_prio, key)) in entries.iter_mut().enumerate() {
+            *stored_prio = live_hits(*key).max(*stored_prio);
+            if idx == 0 || *stored_prio > best_prio {
+                best_idx = idx;
+                best_prio = *stored_prio;
+            }
+        }
+        Some(entries.swap_remove(best_idx).1)
+    }
+
+    #[cfg(test)]
     fn pop_timeout(&self, timeout: Duration) -> Tier1Pop {
+        self.pop_timeout_ranked(timeout, |_| 0)
+    }
+
+    #[allow(clippy::significant_drop_tightening)]
+    fn pop_timeout_ranked(
+        &self,
+        timeout: Duration,
+        live_hits: impl Fn((u64, bool)) -> u16,
+    ) -> Tier1Pop {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, key)) = state.heap.pop() {
+        if let Some(key) = Self::pop_best_locked(&mut state.entries, &live_hits) {
             return Tier1Pop::Item(key);
         }
         if state.closed {
@@ -3296,7 +3605,7 @@ impl Tier1Queue {
             .cv
             .wait_timeout(state, timeout)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, key)) = state.heap.pop() {
+        if let Some(key) = Self::pop_best_locked(&mut state.entries, &live_hits) {
             return Tier1Pop::Item(key);
         }
         if state.closed {
@@ -3353,7 +3662,8 @@ impl JitTables {
             })),
             fast,
             epoch: Arc::new(AtomicU64::new(0)),
-            invalidated: Arc::new(Mutex::new(InvalidationLog::default())),
+            l1_epoch: Arc::new(AtomicU64::new(0)),
+            code: Arc::new(Mutex::new(CodeMap::default())),
             tier1_queued: Arc::new(Mutex::new(HashSet::with_capacity(8192))),
             tier1_pacing: Arc::new(Tier1Pacing::new(host_thread_count(), true)),
             pptc,
@@ -3366,7 +3676,10 @@ impl JitTables {
     /// it: a stale write would bring back an evicted function, or Tier-0 code
     /// that was just upgraded and is not going to be promoted again.
     fn mirror(&self, l2: &CompiledFunctions, key: (u64, bool), func: &Arc<TranslatedFunction>) {
-        debug_assert!(l2.get(&key).is_some_and(|entry| Arc::ptr_eq(entry, func)));
+        debug_assert!(
+            l2.get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.func, func))
+        );
         let (pc, is_thumb) = key;
         if let Some(ref fast) = self.fast {
             if !is_thumb {
@@ -3378,12 +3691,55 @@ impl JitTables {
     /// Looks up a compiled function and makes sure the fast table has it too.
     fn find(&self, key: (u64, bool)) -> Option<Arc<TranslatedFunction>> {
         let l2 = self.l2[jit_l2_shard_index(key.0)].read();
-        let found = l2.get(&key).cloned();
+        let found = l2.get(&key).map(|entry| Arc::clone(&entry.func));
         if let Some(ref func) = found {
             self.mirror(&l2, key, func);
         }
         drop(l2);
         found
+    }
+
+    /// [`find`](Self::find) for a caller about to run the function: also counts
+    /// the execution of Tier-0 code, returning its count (`0` for Tier-1 code).
+    fn find_to_run(&self, key: (u64, bool)) -> Option<(Arc<TranslatedFunction>, u32)> {
+        let l2 = self.l2[jit_l2_shard_index(key.0)].read();
+        let found = l2.get(&key).map(|entry| {
+            self.mirror(&l2, key, &entry.func);
+            let hits = if entry.func.high_cq() {
+                0
+            } else {
+                self.fast_hits(key)
+                    .unwrap_or(&entry.hits)
+                    .record(current_tier0_hit_epoch())
+            };
+            (Arc::clone(&entry.func), hits)
+        });
+        drop(l2);
+        found
+    }
+
+    /// The hit counter of `key` in the fast table, if that covers it.
+    fn fast_hits(&self, (pc, is_thumb): (u64, bool)) -> Option<&Tier0Hits> {
+        self.fast
+            .as_ref()
+            .filter(|_| !is_thumb)
+            .and_then(|fast| fast.hits(pc))
+    }
+
+    /// Runs `f` on the Tier-0 hit counter of `key`: in the fast table if that
+    /// covers it, otherwise in its L2 entry.
+    fn with_hits<R>(&self, key: (u64, bool), f: impl FnOnce(&Tier0Hits) -> R) -> Option<R> {
+        if let Some(hits) = self.fast_hits(key) {
+            return Some(f(hits));
+        }
+        let l2 = self.l2[jit_l2_shard_index(key.0)].read();
+        l2.get(&key).map(|entry| f(&entry.hits))
+    }
+
+    /// Live Tier-0 executions of `key` in this epoch, to rank its promotion by.
+    fn current_tier0_hits(&self, key: (u64, bool)) -> u16 {
+        self.with_hits(key, |hits| hits.current(current_tier0_hit_epoch()))
+            .unwrap_or(0)
     }
 
     /// Total compiled functions across all 16 L2 shards.
@@ -3402,68 +3758,90 @@ impl JitTables {
         compiled: CompiledGuestCode,
         epoch_before: u64,
     ) -> Result<Arc<TranslatedFunction>, CompiledGuestCode> {
-        let mut l2 = self.l2[jit_l2_shard_index(key.0)].write();
+        let mut code = self.code.lock().expect("jit code map");
         if self.epoch.load(Ordering::Acquire) != epoch_before {
             let span = guest_span(key.0, &compiled.func);
-            let log = self.invalidated.lock().expect("jit invalidated");
-            if log.overlaps_since(epoch_before, span) {
-                drop(log);
-                drop(l2);
+            if code.invalidated.overlaps_since(epoch_before, span) {
+                drop(code);
                 return Err(compiled);
             }
         }
-        let existing = l2.get(&key).filter(|_| !compiled.func.high_cq()).cloned();
+        let mut l2 = self.l2[jit_l2_shard_index(key.0)].write();
+        let existing = l2
+            .get(&key)
+            .filter(|_| !compiled.func.high_cq())
+            .map(|entry| Arc::clone(&entry.func));
         let (func, inserted_for_pptc) = if let Some(existing) = existing {
+            self.mirror(&l2, key, &existing);
             (existing, None)
         } else {
             let func = Arc::new(compiled.func);
-            l2.insert(key, Arc::clone(&func));
+            self.replace(&mut code, &mut l2, key, &func);
             let record = compiled.guest_hash.map(|h| (Arc::clone(&func), h));
             (func, record)
         };
-        self.mirror(&l2, key, &func);
         drop(l2);
+        drop(code);
         if let (Some(pptc), Some((func, guest_hash))) = (&self.pptc, inserted_for_pptc) {
             pptc.record(key, &func, guest_hash);
         }
         Ok(func)
     }
 
-    /// Evicts every compiled function whose guest code overlaps `[start, end)`,
-    /// acquiring all 16 L2 shard write locks in ascending order so invalidation
-    /// stays strictly linearizable with single-shard [`publish`](Self::publish).
+    /// Makes `func` the entry for `key` in `l2`, its locked shard, and updates
+    /// the tables derived from that.
+    fn replace(
+        &self,
+        code: &mut CodeMap,
+        l2: &mut CompiledFunctions,
+        key: (u64, bool),
+        func: &Arc<TranslatedFunction>,
+    ) {
+        let entry = CompiledEntry {
+            func: Arc::clone(func),
+            hits: Tier0Hits::default(),
+        };
+        if let Some(old) = l2.insert(key, entry) {
+            code.remove(CodeSpan::new(key, &old.func));
+        }
+        code.insert(CodeSpan::new(key, func));
+        self.mirror(l2, key, func);
+    }
+
+    /// Evicts every compiled function whose guest code overlaps `[start, end)`.
+    ///
+    /// Guests flush code they generate or load cache line by cache line, before
+    /// any of it was compiled: that only costs a look at the functions in the
+    /// same guest page, and disturbs neither the L2 shards nor any L1 cache.
     fn invalidate(&self, start: u64, end: u64) {
         if start >= end {
             return;
         }
-        let mut evicted_pcs: HashSet<u64> = HashSet::new();
-        let mut shards: [_; JIT_L2_SHARDS] = std::array::from_fn(|i| self.l2[i].write());
+        let mut code = self.code.lock().expect("jit code map");
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.invalidated
-            .lock()
-            .expect("jit invalidated")
-            .push(epoch, start, end);
-        for l2 in &mut shards {
-            l2.retain(|&(pc, _), func| {
-                let (from, to) = guest_span(pc, func);
-                let overlaps = from < end && to > start;
-                if overlaps {
-                    evicted_pcs.insert(pc);
-                }
-                !overlaps
-            });
+        code.invalidated.push(epoch, start, end);
+        let evicted = code.overlapping(start, end);
+        if evicted.is_empty() {
+            return;
         }
-        if let Some(ref fast) = self.fast {
-            fast.invalidate_range(start, end);
-            for &pc in &evicted_pcs {
+        for &span in &evicted {
+            let (pc, is_thumb) = span.key;
+            let mut l2 = self.l2[jit_l2_shard_index(pc)].write();
+            l2.remove(&span.key);
+            if let Some(fast) = self.fast.as_ref().filter(|_| !is_thumb) {
                 fast.invalidate_range(pc, pc.saturating_add(4));
             }
+            drop(l2);
+            code.remove(span);
         }
-        drop(shards);
-        self.tier1_queued
-            .lock()
-            .expect("tier1_queued")
-            .retain(|&(pc, _)| (pc < start || pc >= end) && !evicted_pcs.contains(&pc));
+        // Only now: a thread that flushed its L1 cache any earlier could still
+        // have refilled it from `l2`.
+        self.l1_epoch.fetch_add(1, Ordering::AcqRel);
+        drop(code);
+        let mut queued = self.tier1_queued.lock().expect("tier1_queued");
+        for span in &evicted {
+            queued.remove(&span.key);
+        }
     }
 }
 
@@ -3521,7 +3899,12 @@ fn publish_tier0(
         let epoch_before = tables.epoch.load(Ordering::Acquire);
         match tables.publish(key, compile()?, epoch_before) {
             Ok(func) => return Some(func),
-            Err(stale) if attempt >= TIER0_PUBLISH_ATTEMPTS => return Some(Arc::new(stale.func)),
+            Err(stale) if attempt >= TIER0_PUBLISH_ATTEMPTS => {
+                // No table has it, so no invalidation will ever evict it: make the
+                // caller's L1 cache forget it after this one execution.
+                tables.l1_epoch.fetch_add(1, Ordering::AcqRel);
+                return Some(Arc::new(stale.func));
+            }
             Err(_) => attempt += 1,
         }
     }
@@ -3597,6 +3980,10 @@ struct ThreadedShared {
     /// Set once the process calls `svcSetThreadActivity` (Unity GC) so
     /// non-Unity titles skip 768-byte register snapshots completely.
     has_used_thread_activity: Arc<AtomicBool>,
+    /// Number of currently active `svcSetThreadActivity(pause=true)` pauses or
+    /// in-flight pause transitions; direct lockless shard-parking pauses only
+    /// while non-zero instead of permanently for the rest of the session.
+    active_thread_activity_pauses: Arc<AtomicU32>,
     /// Number of dynamically spawned worker threads that have not yet executed
     /// their first blocking SVC (used to skip post-IPC `kernel.lock()` checks
     /// in steady state).
@@ -3937,6 +4324,9 @@ impl SysmoduleExecutor {
             jit.pptc.as_ref().map_or((0, 0, "disabled"), |store| {
                 store.load_and_report(&translator, &jit)
             });
+        if jit.pptc.is_some() {
+            ryujinx_common::system_interop::trim_process_heap();
+        }
         let is_warm_pptc = pptc_is_warm(pptc_loaded, pptc_tier1_loaded);
         jit.tier1_pacing.set_cold_start(!is_warm_pptc);
         let pptc_checkpointer = jit.pptc.as_ref().and_then(|store| {
@@ -3974,6 +4364,7 @@ impl SysmoduleExecutor {
             space,
             memory_view,
             has_used_thread_activity: Arc::new(AtomicBool::new(false)),
+            active_thread_activity_pauses: Arc::new(AtomicU32::new(0)),
             unblocked_workers: Arc::new(AtomicU32::new(0)),
             exit: Arc::new(Mutex::new(ExitState::default())),
             stop,
@@ -4058,7 +4449,9 @@ impl SysmoduleExecutor {
         let coord_wake = Arc::new(CoordinatorWake::new());
         {
             let wake_hook = Arc::clone(&coord_wake);
-            let wake_kernel = Arc::clone(&shared.kernel);
+            // The kernel owns the hook, and would otherwise keep itself and all
+            // guest memory alive after the run.
+            let wake_kernel = Arc::downgrade(&shared.kernel);
             let wake_sched = shared.sched_notify.clone();
             let mut kernel_guard = shared.kernel.lock();
             // Zero-hop direct wakeup when `kernel` is uncontended (eliminates
@@ -4066,7 +4459,10 @@ impl SysmoduleExecutor {
             // switch), falling back to `coord_wake.notify_event()` without
             // blocking whenever `kernel` is already held.
             kernel_guard.set_event_signal_hook(Arc::new(move || {
-                if let Some(mut kernel) = wake_kernel.try_lock() {
+                let Some(kernel) = wake_kernel.upgrade() else {
+                    return;
+                };
+                if let Some(mut kernel) = kernel.try_lock() {
                     let unparks = if kernel.reconcile_sync_waits() {
                         reconcile_schedule_locked(&mut kernel, &wake_sched)
                     } else {
@@ -4570,6 +4966,7 @@ impl PptcStore {
         // SAFETY: `build_fp` verified this file was produced by the exact same
         // binary and ISA, and the trailing XXH3 checksum its bit-exact integrity.
         let funcs = unsafe { translator.load_cached_functions_batch(&items) };
+        let mut code = tables.code.lock().expect("jit code map");
         let mut shards: [_; JIT_L2_SHARDS] = std::array::from_fn(|i| tables.l2[i].write());
         let per_shard_est = funcs.len() / JIT_L2_SHARDS;
         for shard in &mut shards {
@@ -4588,10 +4985,10 @@ impl PptcStore {
             ));
             let key = (record.pc, record.is_thumb);
             let shard = &mut shards[jit_l2_shard_index(record.pc)];
-            shard.insert(key, Arc::clone(&func));
-            tables.mirror(shard, key, &func);
+            tables.replace(&mut code, shard, key, &func);
         }
         drop(shards);
+        drop(code);
         Ok((records.len(), tier1_loaded, total - records.len()))
     }
 
@@ -5066,6 +5463,8 @@ fn spawn_tier1_workers(
                 .spawn(move || {
                     lower_tier1_thread_priority();
                     let pacing = &jit.tier1_pacing;
+                    let mut idle_since: Option<Instant> = None;
+                    let mut scratch_released = true;
                     loop {
                         if stop.load(Ordering::Acquire) {
                             break;
@@ -5087,21 +5486,33 @@ fn spawn_tier1_workers(
                             break;
                         }
                         if pacing.warm_budget_exhausted() {
-                            tracing::debug!(
-                                worker = idx,
-                                "retiring Tier-1 worker after warm budget exhausted"
-                            );
-                            break;
+                            queue.sleep_unless_closed(Duration::from_millis(50));
+                            continue;
                         }
-                        let (pc, is_thumb) = match queue.pop_timeout(Duration::from_millis(50)) {
+                        let (pc, is_thumb) = match queue
+                            .pop_timeout_ranked(Duration::from_millis(50), |key| {
+                                jit.current_tier0_hits(key)
+                            }) {
                             Tier1Pop::Item(req) => {
+                                idle_since = None;
+                                scratch_released = false;
                                 pacing.on_dequeued();
                                 req
                             }
-                            Tier1Pop::Timeout => continue,
+                            Tier1Pop::Timeout => {
+                                if !scratch_released {
+                                    let start = *idle_since.get_or_insert_with(Instant::now);
+                                    if start.elapsed() >= Duration::from_secs(5) {
+                                        armeilleure::codegen::cranelift_lowering::release_compile_scratch();
+                                        ryujinx_common::system_interop::trim_process_heap();
+                                        scratch_released = true;
+                                    }
+                                }
+                                continue;
+                            }
                             Tier1Pop::Closed => break,
                         };
-                        if stop.load(Ordering::Acquire) || pacing.warm_budget_exhausted() {
+                        if stop.load(Ordering::Acquire) {
                             break;
                         }
                         // Step aside while foreground guest cores compile cold
@@ -5145,18 +5556,20 @@ fn spawn_tier1_workers(
                             );
                         }
                         pacing.record_compile_ns(elapsed_ns);
-                        if let Ok(Ok(compiled)) = translated {
-                            let key = (pc, is_thumb);
-                            if jit.publish(key, compiled, epoch_before).is_err() {
-                                // Guest code changed during the compile. This
-                                // function may not be affected, so let it ask again.
-                                jit.tier1_queued.lock().expect("tier1_queued").remove(&key);
-                            }
+                        let key = (pc, is_thumb);
+                        let may_ask_again = if let Ok(Ok(compiled)) = translated {
+                            // Guest code changed during the compile. This
+                            // function may not be affected.
+                            jit.publish(key, compiled, epoch_before).is_err()
+                        } else {
+                            // Its module was unloaded: what is loaded there next
+                            // is another function.
+                            jit.find(key).is_none()
+                        };
+                        if may_ask_again {
+                            jit.tier1_queued.lock().expect("tier1_queued").remove(&key);
                         }
                         pacing.on_completed();
-                        if pacing.warm_budget_exhausted() {
-                            break;
-                        }
                         let pause = tier1_pause(
                             host_threads,
                             pacing.may_burst(pacing.elapsed()),
@@ -5238,10 +5651,12 @@ struct CoordinatorQueue {
     event_signaled: bool,
 }
 
-enum CoordinatorWakeEvent {
-    Spawn(ThreadId),
-    EventSignaled,
-    Timeout,
+/// What the coordinator has to do in one pass: nothing but its periodic work if
+/// its wait timed out.
+#[derive(Debug, PartialEq, Eq)]
+struct CoordinatorPass {
+    event_signaled: bool,
+    spawn: Option<ThreadId>,
 }
 
 impl CoordinatorWake {
@@ -5272,34 +5687,45 @@ impl CoordinatorWake {
         }
     }
 
-    #[allow(clippy::significant_drop_tightening)]
-    fn wait_next(&self, timeout: Duration) -> CoordinatorWakeEvent {
+    /// Waits for work, returning all signalled events (which are coalesced) but at
+    /// most one thread to spawn, so events signalled during a burst of thread
+    /// creation wait for no more than one spawn.
+    fn wait_next(&self, timeout: Duration) -> CoordinatorPass {
         let mut q = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tid) = q.spawns.pop_front() {
-            return CoordinatorWakeEvent::Spawn(tid);
+        if q.spawns.is_empty() && !q.event_signaled {
+            q = self
+                .cv
+                .wait_timeout(q, timeout)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
-        if q.event_signaled {
-            q.event_signaled = false;
+        let event_signaled = std::mem::take(&mut q.event_signaled);
+        if event_signaled {
             self.event_pending.store(false, Ordering::SeqCst);
-            return CoordinatorWakeEvent::EventSignaled;
         }
-        let (mut q, _) = self
-            .cv
-            .wait_timeout(q, timeout)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tid) = q.spawns.pop_front() {
-            return CoordinatorWakeEvent::Spawn(tid);
+        CoordinatorPass {
+            event_signaled,
+            spawn: q.spawns.pop_front(),
         }
-        if q.event_signaled {
-            q.event_signaled = false;
-            self.event_pending.store(false, Ordering::SeqCst);
-            return CoordinatorWakeEvent::EventSignaled;
-        }
-        CoordinatorWakeEvent::Timeout
     }
+
+    fn has_spawns(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spawns
+            .is_empty()
+    }
+}
+
+/// Drops the handles of host threads that have finished, releasing their OS
+/// thread objects.
+fn reap_finished_threads(handles: &mut Vec<JoinHandle<()>>) {
+    handles.retain(|handle| !handle.is_finished());
 }
 
 /// The coordinator loop: spawn a host thread for each newly-started guest thread,
@@ -5339,104 +5765,82 @@ fn run_coordinator(
                 .unwrap_or(u64::MAX);
             wait_ns = wait_ns.min(rem_ns.max(200_000));
         }
-        match coord_wake.wait_next(Duration::from_nanos(wait_ns)) {
-            CoordinatorWakeEvent::Spawn(tid) => {
-                if let Some(start) =
-                    build_worker_start(shared, shared.pid, tid, next_tls, tls_region_end)
-                {
-                    handles.push(spawn_host_thread(start, shared, read, coord_wake));
-                } else {
-                    eprintln!(
-                        "[run_threaded] WARNING: build_worker_start failed for tid={tid} (next_tls={:#x}, tls_end={tls_region_end:#x}); terminating thread",
-                        *next_tls
-                    );
-                    let mut kernel = shared.kernel.lock();
-                    kernel.terminate_thread_by_id(tid);
-                    let unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
-                    drop(kernel);
-                    unparks.finish(&shared.sched_notify);
-                }
+        let CoordinatorPass {
+            event_signaled,
+            spawn,
+        } = coord_wake.wait_next(Duration::from_nanos(wait_ns));
+        let idle = !event_signaled && spawn.is_none();
+
+        reap_finished_threads(handles);
+        let terminal = shared.exit.lock().expect("exit").is_terminal();
+        // Only a running thread can queue another one.
+        let all_finished = handles.is_empty() && spawn.is_none() && !coord_wake.has_spawns();
+        if shared.stop.load(Ordering::Acquire) || terminal || all_finished {
+            return false;
+        }
+
+        // Signalled events are delivered before any thread is spawned.
+        let guest_now_ns =
+            ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
+        let run_service_hooks = guest_now_ns >= next_service_tick_ns;
+        if run_service_hooks {
+            next_service_tick_ns = next_service_tick_ns.saturating_add(service_period_ns);
+            if guest_now_ns.saturating_sub(next_service_tick_ns) > service_period_ns * 4 {
+                next_service_tick_ns = guest_now_ns.saturating_add(service_period_ns);
             }
-            CoordinatorWakeEvent::EventSignaled => {
-                let terminal = shared.exit.lock().expect("exit").is_terminal();
-                if shared.stop.load(Ordering::Acquire)
-                    || terminal
-                    || handles.iter().all(JoinHandle::is_finished)
-                {
-                    return false;
-                }
-                let guest_now_ns = ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
-                let run_service_hooks = guest_now_ns >= next_service_tick_ns;
-                if run_service_hooks {
-                    refresh_tier0_hit_epoch();
-                    next_service_tick_ns = next_service_tick_ns.saturating_add(service_period_ns);
-                    if guest_now_ns.saturating_sub(next_service_tick_ns) > service_period_ns * 4 {
-                        next_service_tick_ns = guest_now_ns.saturating_add(service_period_ns);
-                    }
-                }
-                let rotate_preemption = guest_now_ns >= next_preemption_ns;
-                if rotate_preemption {
-                    next_preemption_ns = next_preemption_ns.saturating_add(preemption_period_ns);
-                    if guest_now_ns.saturating_sub(next_preemption_ns) > preemption_period_ns * 4 {
-                        next_preemption_ns = guest_now_ns.saturating_add(preemption_period_ns);
-                    }
-                }
-                if run_service_hooks || rotate_preemption {
-                    tick_services(shared, run_service_hooks, rotate_preemption);
-                } else {
-                    let mut kernel = shared.kernel.lock();
-                    let unparks = if kernel.reconcile_sync_waits() {
-                        reconcile_schedule_locked(&mut kernel, &shared.sched_notify)
-                    } else {
-                        PendingUnparks::empty()
-                    };
-                    drop(kernel);
-                    unparks.finish(&shared.sched_notify);
-                }
-                if cap.is_some_and(|c| started.elapsed() >= c) {
-                    dump_threaded_state(shared);
-                    return true;
-                }
+        }
+        if run_service_hooks || idle {
+            refresh_tier0_hit_epoch();
+        }
+        let rotate_preemption = guest_now_ns >= next_preemption_ns;
+        if rotate_preemption {
+            next_preemption_ns = next_preemption_ns.saturating_add(preemption_period_ns);
+            if guest_now_ns.saturating_sub(next_preemption_ns) > preemption_period_ns * 4 {
+                next_preemption_ns = guest_now_ns.saturating_add(preemption_period_ns);
             }
-            CoordinatorWakeEvent::Timeout => {
-                refresh_tier0_hit_epoch();
-                let terminal = shared.exit.lock().expect("exit").is_terminal();
-                if shared.stop.load(Ordering::Acquire)
-                    || terminal
-                    || handles.iter().all(JoinHandle::is_finished)
-                {
-                    return false;
-                }
-                let guest_now_ns = ryujinx_common::performance_counter::PerformanceCounter::guest_elapsed_nanoseconds();
-                let run_service_hooks = guest_now_ns >= next_service_tick_ns;
-                if run_service_hooks {
-                    next_service_tick_ns = next_service_tick_ns.saturating_add(service_period_ns);
-                    if guest_now_ns.saturating_sub(next_service_tick_ns) > service_period_ns * 4 {
-                        next_service_tick_ns = guest_now_ns.saturating_add(service_period_ns);
-                    }
-                }
-                let rotate_preemption = guest_now_ns >= next_preemption_ns;
-                if rotate_preemption {
-                    next_preemption_ns = next_preemption_ns.saturating_add(preemption_period_ns);
-                    if guest_now_ns.saturating_sub(next_preemption_ns) > preemption_period_ns * 4 {
-                        next_preemption_ns = guest_now_ns.saturating_add(preemption_period_ns);
-                    }
-                }
-                tick_services(shared, run_service_hooks, rotate_preemption);
-                if trace && last_log.elapsed() >= Duration::from_secs(1) {
-                    eprintln!(
-                        "[run_threaded] {} blocks, {} host threads, {:?} elapsed",
-                        shared.blocks.load(Ordering::Relaxed),
-                        handles.len(),
-                        started.elapsed(),
-                    );
-                    last_log = Instant::now();
-                }
-                if cap.is_some_and(|c| started.elapsed() >= c) {
-                    dump_threaded_state(shared);
-                    return true;
-                }
-            }
+        }
+        if run_service_hooks || rotate_preemption || idle {
+            tick_services(shared, run_service_hooks, rotate_preemption);
+        } else if event_signaled {
+            let mut kernel = shared.kernel.lock();
+            let unparks = if kernel.reconcile_sync_waits() {
+                reconcile_schedule_locked(&mut kernel, &shared.sched_notify)
+            } else {
+                PendingUnparks::empty()
+            };
+            drop(kernel);
+            unparks.finish(&shared.sched_notify);
+        }
+        if trace && last_log.elapsed() >= Duration::from_secs(1) {
+            eprintln!(
+                "[run_threaded] {} blocks, {} host threads, {:?} elapsed",
+                shared.blocks.load(Ordering::Relaxed),
+                handles.len(),
+                started.elapsed(),
+            );
+            last_log = Instant::now();
+        }
+        if cap.is_some_and(|c| started.elapsed() >= c) {
+            dump_threaded_state(shared);
+            return true;
+        }
+
+        let Some(tid) = spawn else {
+            continue;
+        };
+        if let Some(start) = build_worker_start(shared, shared.pid, tid, next_tls, tls_region_end) {
+            handles.push(spawn_host_thread(start, shared, read, coord_wake));
+        } else {
+            eprintln!(
+                "[run_threaded] WARNING: build_worker_start failed for tid={tid} (next_tls={:#x}, tls_end={tls_region_end:#x}); terminating thread",
+                *next_tls
+            );
+            let mut kernel = shared.kernel.lock();
+            kernel.terminate_thread_by_id(tid);
+            let unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
+            drop(kernel);
+            unparks.finish(&shared.sched_notify);
+            let _ = shared.spawned.lock().expect("spawned").remove(&tid);
         }
     }
 }
@@ -6132,23 +6536,22 @@ fn install_supervisor_call_handler(
                     if !high_cq {
                         let hits = ft.record_tier0_hit(target);
                         if tier1_request_due(hits, resolve_shared.jit.tier1_pacing.promote_hits()) {
-                            queue_tier1_promotion(&resolve_shared, target, false, hits);
+                            queue_tier1_promotion(
+                                &resolve_shared.jit,
+                                &resolve_shared.tier1_queue,
+                                (target, false),
+                                hits,
+                            );
                         }
                     }
                     return func as usize as u64;
                 }
             }
-            if let Some(found) = resolve_shared.jit.find((target, false)) {
-                if !found.high_cq() {
-                    if let Some(ref ft) = resolve_shared.jit.fast {
-                        let hits = ft.record_tier0_hit(target);
-                        if tier1_request_due(hits, resolve_shared.jit.tier1_pacing.promote_hits()) {
-                            queue_tier1_promotion(&resolve_shared, target, false, hits);
-                        }
-                    } else {
-                        queue_tier1_promotion(&resolve_shared, target, false, 1);
-                    }
-                }
+            if let Some(found) = find_l2_to_run(
+                &resolve_shared.jit,
+                &resolve_shared.tier1_queue,
+                (target, false),
+            ) {
                 return found.func() as usize as u64;
             }
             let Some(compiled) = compile_tier0_on_miss(
@@ -6233,41 +6636,38 @@ fn open_block_trace(is_main: bool) -> Option<std::io::BufWriter<std::fs::File>> 
         })
 }
 
-/// Enqueue `(pc, is_thumb)` for background Tier-1 recompilation prioritized by
-/// its recent per-epoch hit count, marking the `FastJitTable` slot for the
-/// current epoch once queued (or already present) so `tier1_queued` is not
-/// re-locked repeatedly on subsequent Tier-0 calls in the same epoch.
+/// Enqueue `key` for background Tier-1 recompilation prioritized by its recent
+/// per-epoch hit count, marking its hit counter for the current epoch once queued
+/// (or already present) so `tier1_queued` is not re-locked repeatedly on
+/// subsequent Tier-0 calls in the same epoch.
 #[cold]
-fn queue_tier1_promotion(shared: &ThreadedShared, pc: u64, is_thumb: bool, hits: u32) {
-    if shared.jit.tier1_pacing.warm_budget_exhausted() {
-        if !is_thumb {
-            if let Some(ref fast) = shared.jit.fast {
-                fast.mark_tier1_queued(pc);
-            }
+fn queue_tier1_promotion(jit: &JitTables, queue: &Tier1Queue, key: (u64, bool), hits: u32) {
+    let mut queued = jit.tier1_queued.lock().expect("tier1_queued");
+    if !queued.contains(&key) {
+        let priority = u16::try_from(hits).unwrap_or(u16::MAX);
+        if !queue.try_push(priority, key) {
+            return;
         }
-        return;
+        queued.insert(key);
+        jit.tier1_pacing.on_enqueued();
     }
-    let mut queued = shared.jit.tier1_queued.lock().expect("tier1_queued");
-    if queued.contains(&(pc, is_thumb)) {
-        drop(queued);
-        if !is_thumb {
-            if let Some(ref fast) = shared.jit.fast {
-                fast.mark_tier1_queued(pc);
-            }
-        }
-        return;
+    drop(queued);
+    jit.with_hits(key, |hits| hits.mark_queued(current_tier0_hit_epoch()));
+}
+
+/// Looks up `key` in the shared L2 table to run it, requesting the promotion of
+/// Tier-0 code that has become hot. This is the only place that sees every call of
+/// a function outside the [`FastJitTable`] made by chained Tier-1 code.
+fn find_l2_to_run(
+    jit: &JitTables,
+    queue: &Tier1Queue,
+    key: (u64, bool),
+) -> Option<Arc<TranslatedFunction>> {
+    let (func, hits) = jit.find_to_run(key)?;
+    if tier1_request_due(hits, jit.tier1_pacing.promote_hits()) {
+        queue_tier1_promotion(jit, queue, key, hits);
     }
-    let priority = u16::try_from(hits).unwrap_or(u16::MAX);
-    if shared.tier1_queue.try_push(priority, (pc, is_thumb)) {
-        queued.insert((pc, is_thumb));
-        drop(queued);
-        if !is_thumb {
-            if let Some(ref fast) = shared.jit.fast {
-                fast.mark_tier1_queued(pc);
-            }
-        }
-        shared.jit.tier1_pacing.on_enqueued();
-    }
+    Some(func)
 }
 
 /// Resolve `(pc, is_thumb)` via per-thread direct-mapped L1 -> shared L2 ->
@@ -6284,7 +6684,7 @@ fn lookup_or_translate(
     shared: &ThreadedShared,
     read: &impl Fn(u64) -> Option<u32>,
 ) -> Option<(GuestFunction, u64)> {
-    let cur_epoch = shared.jit.epoch.load(Ordering::Acquire);
+    let cur_epoch = shared.jit.l1_epoch.load(Ordering::Acquire);
     if *l1_epoch != cur_epoch {
         l1.fill(L1CacheEntry::EMPTY);
         *l1_epoch = cur_epoch;
@@ -6301,17 +6701,19 @@ fn lookup_or_translate(
                 if slot.hits > promote_hits && (slot.hits & TIER1_REFRESH_MASK) == 0 {
                     if let Some(l2) = shared.jit.l2[jit_l2_shard_index(pc)].try_read() {
                         if let Some(upgraded) = l2.get(&(pc, is_thumb)) {
-                            if upgraded.high_cq() {
-                                slot.func = Some(upgraded.func());
-                                slot.guest_size = upgraded.guest_size();
-                                slot.high_cq = true;
-                                return Some((upgraded.func(), upgraded.guest_size()));
+                            if upgraded.func.high_cq() {
+                                return Some(slot.assign(key, &upgraded.func));
                             }
                         }
                     }
                 }
                 if tier1_request_due(slot.hits, promote_hits) {
-                    queue_tier1_promotion(shared, pc, is_thumb, slot.hits);
+                    queue_tier1_promotion(
+                        &shared.jit,
+                        &shared.tier1_queue,
+                        (pc, is_thumb),
+                        slot.hits,
+                    );
                 }
             }
             return Some((func, slot.guest_size));
@@ -6333,7 +6735,7 @@ fn lookup_l2_or_compile(
     read: &impl Fn(u64) -> Option<u32>,
 ) -> Option<(GuestFunction, u64)> {
     // 1. Check shared L2.
-    if let Some(found) = shared.jit.find((pc, is_thumb)) {
+    if let Some(found) = find_l2_to_run(&shared.jit, &shared.tier1_queue, (pc, is_thumb)) {
         return Some(slot.assign(key, &found));
     }
     let func = compile_tier0_on_miss(pc, is_thumb, tid, activity, shared, read)?;
@@ -6436,9 +6838,7 @@ fn wait_until_selected_or_stop(
         *activity.snapshot.lock().expect("activity snapshot") =
             ThreadContextSnapshot::capture(ctx, pc, shared.is_64bit);
     }
-    activity.is_paused.store(true, Ordering::Release);
-    let acquired = acquire_selected_core_or_park(shared, tid, activity, None);
-    activity.is_paused.store(false, Ordering::Release);
+    let acquired = park_until_selected(shared, tid, activity, None);
     if let Some(t0) = t0 {
         CPU_PROF_CORE_WAIT_NS.fetch_add(
             u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -6446,6 +6846,43 @@ fn wait_until_selected_or_stop(
         );
     }
     acquired
+}
+
+/// [`acquire_selected_core_or_park`] for a thread that runs no guest code until
+/// then, which counts as having paused for `svcSetThreadActivity`.
+fn park_until_selected(
+    shared: &ThreadedShared,
+    tid: ThreadId,
+    activity: &ThreadActivityState,
+    mut pending_timer: Option<(u64, Duration)>,
+) -> bool {
+    loop {
+        activity.begin_quiescence();
+        let acquired = acquire_selected_core_or_park(shared, tid, activity, pending_timer.take());
+        if activity.end_quiescence() || !acquired {
+            return acquired;
+        }
+    }
+}
+
+/// Publishes the registers `ctx` returns from its SVC with, for
+/// `svcGetThreadContext3`. Until a title first uses `svcSetThreadActivity` (Unity
+/// GC) nothing reads them, so native Switch 2 titles pay zero 768-byte
+/// register-copy overhead.
+fn snapshot_svc_registers(
+    ctx: &NativeContext,
+    activity: &ThreadActivityState,
+    shared: &ThreadedShared,
+) {
+    if shared.has_used_thread_activity.load(Ordering::Relaxed) {
+        let return_pc = if shared.is_64bit {
+            ctx.get_x(30)
+        } else {
+            ctx.get_x(14) & 0xFFFF_FFFF
+        };
+        *activity.snapshot.lock().expect("activity snapshot") =
+            ThreadContextSnapshot::capture(ctx, return_pc, shared.is_64bit);
+    }
 }
 
 /// Production zero-overhead dispatch fast path: lock-free flat table for
@@ -6472,7 +6909,7 @@ fn run_guest_fast_loop(
     let track_main = is_main && track_cap;
     let mut pc = start.entry;
     let mut local_blocks: u64 = 0;
-    let mut l1_epoch = shared.jit.epoch.load(Ordering::Acquire);
+    let mut l1_epoch = shared.jit.l1_epoch.load(Ordering::Acquire);
     // Arm direct Tier-1 JIT-to-JIT tail-call chaining for both 64-bit and 32-bit
     // ARM guest code (`emit_fast_table_tail_chain` checks `TFlag == 0` so A32->Thumb
     // transitions seamlessly return to the Rust dispatcher).
@@ -6516,7 +6953,7 @@ fn run_guest_fast_loop(
                 if !high_cq {
                     let hits = ft.record_tier0_hit(pc);
                     if tier1_request_due(hits, shared.jit.tier1_pacing.promote_hits()) {
-                        queue_tier1_promotion(shared, pc, false, hits);
+                        queue_tier1_promotion(&shared.jit, &shared.tier1_queue, (pc, false), hits);
                     }
                 }
                 f
@@ -6577,7 +7014,6 @@ fn run_guest_fast_loop(
             if activity.counted_unblocked.load(Ordering::Relaxed)
                 && activity.counted_unblocked.swap(false, Ordering::AcqRel)
             {
-                activity.has_blocked_once.store(true, Ordering::Release);
                 shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
             }
             if track_cap {
@@ -6641,10 +7077,7 @@ fn reclaim_or_reacquire_core(
             || (activity.sched_flags.load(Ordering::Acquire) & SCHED_FLAGS_DESELECTED_MASK) != 0)
     {
         if let Some(shared) = shared {
-            activity.is_paused.store(true, Ordering::Release);
-            let acquired = acquire_selected_core_or_park(shared, tid, activity, None);
-            activity.is_paused.store(false, Ordering::Release);
-            if !acquired {
+            if !park_until_selected(shared, tid, activity, None) {
                 activity.zero_jit_counter_lock_free();
             }
         } else if let Some(core) = sched_notify.selected_core_of(tid) {
@@ -6857,6 +7290,11 @@ fn run_guest_host_thread(
                 0
             };
         activity.sched_flags.store(init_flags, Ordering::Release);
+        if act_paused {
+            shared
+                .active_thread_activity_pauses
+                .fetch_add(1, Ordering::SeqCst);
+        }
         shared
             .sched_notify
             .insert_activity(tid, Arc::clone(&activity));
@@ -6921,7 +7359,7 @@ fn run_guest_host_thread(
         run_guest_fast_loop(&mut l1, start, track_threads, &ctx, &activity, shared, read);
         drop(core_lend_guard);
         release_held_core(&shared.sched_notify, tid, &activity);
-        activity.is_paused.store(true, Ordering::Release);
+        activity.begin_quiescence();
         clear_undefined_handler();
         clear_break_handler();
         clear_cache_invalidation_handler();
@@ -6941,7 +7379,7 @@ fn run_guest_host_thread(
 
     let mut spin_buf = vec![(0u64, [0u64; 31]); SPIN_RING];
     let mut spin_pos: usize = 0;
-    let mut l1_epoch = shared.jit.epoch.load(Ordering::Acquire);
+    let mut l1_epoch = shared.jit.l1_epoch.load(Ordering::Acquire);
     while !shared.stop.load(Ordering::Acquire) {
         if shared.pause.load(Ordering::Acquire) {
             while shared.pause.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
@@ -7042,7 +7480,7 @@ fn run_guest_host_thread(
     }
     drop(core_lend_guard);
     release_held_core(&shared.sched_notify, tid, &activity);
-    activity.is_paused.store(true, Ordering::Release);
+    activity.begin_quiescence();
     clear_undefined_handler();
     clear_break_handler();
     clear_cache_invalidation_handler();
@@ -7098,7 +7536,16 @@ fn retire_guest_thread(shared: &ThreadedShared, tid: ThreadId) {
         if act.counted_unblocked.swap(false, Ordering::AcqRel) {
             shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
         }
+        let flags = act
+            .sched_flags
+            .fetch_and(!SCHED_FLAG_ACTIVITY_PAUSE, Ordering::SeqCst);
+        if (flags & SCHED_FLAG_ACTIVITY_PAUSE) != 0 {
+            shared
+                .active_thread_activity_pauses
+                .fetch_sub(1, Ordering::SeqCst);
+        }
     }
+    let _ = shared.spawned.lock().expect("spawned").remove(&tid);
     let _ = shared.pcs.lock().expect("pcs").remove(&tid);
     let _ = shared.thread_regs.lock().expect("thread_regs").remove(&tid);
     let _ = shared
@@ -7605,7 +8052,7 @@ fn service_threaded_svc(
     ctx.clear_exclusive_address();
     svc_trace(svc, ctx, tid);
     if svc == ryujinx_kernel::kernel::svc::SET_THREAD_ACTIVITY {
-        handle_set_thread_activity_svc(ctx, tid, shared);
+        handle_set_thread_activity_svc(ctx, tid, shared, coord_wake);
         return;
     }
     if svc == ryujinx_kernel::kernel::svc::GET_THREAD_CONTEXT3 {
@@ -7741,19 +8188,8 @@ fn service_threaded_svc(
                         }
                         if !shared.stop.load(Ordering::Acquire) {
                             let t_park = cpu_prof_enabled().then(Instant::now);
-                            if shared.has_used_thread_activity.load(Ordering::Relaxed) {
-                                let return_pc = if shared.is_64bit {
-                                    ctx.get_x(30)
-                                } else {
-                                    ctx.get_x(14) & 0xFFFF_FFFF
-                                };
-                                *my_activity.snapshot.lock().expect("activity snapshot") =
-                                    ThreadContextSnapshot::capture(ctx, return_pc, shared.is_64bit);
-                            }
-                            my_activity.is_paused.store(true, Ordering::Release);
-                            let acquired =
-                                acquire_selected_core_or_park(shared, tid, my_activity, None);
-                            my_activity.is_paused.store(false, Ordering::Release);
+                            snapshot_svc_registers(ctx, my_activity, shared);
+                            let acquired = park_until_selected(shared, tid, my_activity, None);
                             if let Some(t0) = t_park {
                                 svc_park_ns = svc_park_ns.saturating_add(
                                     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -8078,6 +8514,13 @@ fn service_threaded_svc(
         if !user_preemption_disabled {
             lend_held_core(&shared.sched_notify, tid, my_activity);
         }
+        // `svcSetThreadActivity` need not wait for the service to answer: the
+        // pause is noticed below, before any guest code runs.
+        let may_be_paused = shared.has_used_thread_activity.load(Ordering::Relaxed);
+        if may_be_paused {
+            snapshot_svc_registers(ctx, my_activity, shared);
+            my_activity.begin_quiescence();
+        }
         // Drop what this host thread read other than for a request, as during startup.
         // Start time is captured lazily on the first `storage_timing::note_read`,
         // skipping both clock reads on the ~98% of IPCs that do zero storage I/O.
@@ -8104,6 +8547,9 @@ fn service_threaded_svc(
             }
             outcome
         };
+        if may_be_paused {
+            let _ = my_activity.end_quiescence();
+        }
         if !user_preemption_disabled {
             reclaim_lent_core(&shared.sched_notify, tid, my_activity);
         }
@@ -8163,22 +8609,14 @@ fn service_threaded_svc(
                 && raw_ipc_timeout == 0
                 && !shared.stop.load(Ordering::Acquire)
                 && shared.unblocked_workers.load(Ordering::Acquire) > 0
+                && claim_fresh_worker(&kernel, tid, &shared.unblocked_workers)
             {
-                if let Some(other_tid) = kernel.other_runnable_on_same_core(tid) {
-                    let other_never_blocked = kernel
-                        .thread_host_data(other_tid)
-                        .and_then(|d| d.downcast_ref::<ThreadActivityState>())
-                        .is_none_or(|a| !a.has_blocked_once.load(Ordering::Acquire));
-                    if other_never_blocked {
-                        CPU_PROF_IPC_YIELD_SLEEP.fetch_add(1, Ordering::Relaxed);
-                        kernel.sleep_thread_timed(tid);
-                        blocked_after_ipc = true;
-                        raw_ipc_timeout = 5_000_000;
-                    }
-                }
+                CPU_PROF_IPC_YIELD_SLEEP.fetch_add(1, Ordering::Relaxed);
+                kernel.sleep_thread_timed(tid);
+                blocked_after_ipc = true;
+                raw_ipc_timeout = 250_000;
             }
             if blocked_after_ipc {
-                my_activity.has_blocked_once.store(true, Ordering::Release);
                 if my_activity.counted_unblocked.swap(false, Ordering::AcqRel) {
                     shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -8234,18 +8672,8 @@ fn service_threaded_svc(
                 || my_activity.held_core.load(Ordering::Relaxed) == NO_HELD_CORE)
         {
             let t_park = cpu_prof_enabled().then(Instant::now);
-            if shared.has_used_thread_activity.load(Ordering::Relaxed) {
-                let return_pc = if shared.is_64bit {
-                    ctx.get_x(30)
-                } else {
-                    ctx.get_x(14) & 0xFFFF_FFFF
-                };
-                *my_activity.snapshot.lock().expect("activity snapshot") =
-                    ThreadContextSnapshot::capture(ctx, return_pc, shared.is_64bit);
-            }
-            my_activity.is_paused.store(true, Ordering::Release);
-            let _ = acquire_selected_core_or_park(shared, tid, my_activity, None);
-            my_activity.is_paused.store(false, Ordering::Release);
+            snapshot_svc_registers(ctx, my_activity, shared);
+            let _ = park_until_selected(shared, tid, my_activity, None);
             if let Some(t0) = t_park {
                 svc_park_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 CPU_PROF_SVC_PARK_NS.fetch_add(svc_park_ns, Ordering::Relaxed);
@@ -8376,6 +8804,7 @@ fn service_threaded_svc(
     let is_terminal;
     let mut newly_pinned_in_svc = false;
     let mut ipc_timeout_fixup = None;
+    let mut deferred_svc_drop: Option<Box<dyn std::any::Any + Send>> = None;
     let new_threads: Vec<ThreadId>;
     let mut pending_unparks: PendingUnparks;
     let early_released_core: Option<usize>;
@@ -8474,12 +8903,14 @@ fn service_threaded_svc(
                     invalidate_jit: &invalidate,
                     ipc_defer_sleep_ns: 0,
                     ipc_timeout_fixup: None,
+                    deferred_drop: None,
                 };
                 handle_svc(svc, &mut env);
                 if env.ipc_defer_sleep_ns > 0 {
                     raw_wait_timeout = i64::try_from(env.ipc_defer_sleep_ns).unwrap_or(i64::MAX);
                 }
                 ipc_timeout_fixup = env.ipc_timeout_fixup.take();
+                deferred_svc_drop = env.deferred_drop.take();
             }
             watch_singleton_handle(&space, svc, tid);
             is_terminal = exit.is_terminal();
@@ -8515,11 +8946,10 @@ fn service_threaded_svc(
         if terminated_after_svc {
             my_activity.terminated.store(true, Ordering::Release);
         }
-        if blocked_after_svc || terminated_after_svc {
-            my_activity.has_blocked_once.store(true, Ordering::Release);
-            if my_activity.counted_unblocked.swap(false, Ordering::AcqRel) {
-                shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
-            }
+        if (blocked_after_svc || terminated_after_svc)
+            && my_activity.counted_unblocked.swap(false, Ordering::AcqRel)
+        {
+            shared.unblocked_workers.fetch_sub(1, Ordering::AcqRel);
         }
         pending_unparks = if !is_readonly_nonblocking_svc || newly_pinned_in_svc {
             reconcile_schedule_locked(&mut kernel, &shared.sched_notify)
@@ -8574,6 +9004,7 @@ fn service_threaded_svc(
         }
         drop(kernel);
     }
+    drop(deferred_svc_drop);
     let deselected =
         (my_activity.sched_flags.load(Ordering::Acquire) & SCHED_FLAGS_DESELECTED_MASK) != 0;
     // Complete post-release wakeups (after `release_held_core_owner_only` freed
@@ -8641,21 +9072,8 @@ fn service_threaded_svc(
             || my_activity.held_core.load(Ordering::Acquire) == NO_HELD_CORE);
     if needs_core_reacquire {
         let t_park = cpu_prof_enabled().then(Instant::now);
-        // Snapshot live registers only when `svcSetThreadActivity` has been
-        // used by this title (Unity GC) so native Switch 2 titles pay zero
-        // 768-byte register-copy overhead.
-        if shared.has_used_thread_activity.load(Ordering::Relaxed) {
-            let return_pc = if shared.is_64bit {
-                ctx.get_x(30)
-            } else {
-                ctx.get_x(14) & 0xFFFF_FFFF
-            };
-            *my_activity.snapshot.lock().expect("activity snapshot") =
-                ThreadContextSnapshot::capture(ctx, return_pc, shared.is_64bit);
-        }
-        my_activity.is_paused.store(true, Ordering::Release);
-        let _ = acquire_selected_core_or_park(shared, tid, my_activity, None);
-        my_activity.is_paused.store(false, Ordering::Release);
+        snapshot_svc_registers(ctx, my_activity, shared);
+        let _ = park_until_selected(shared, tid, my_activity, None);
         if let Some(t0) = t_park {
             let park_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             svc_park_ns = svc_park_ns.saturating_add(park_ns);
@@ -8778,9 +9196,6 @@ fn service_sharded_sync_svc(
                 && kernel.thread(self.tid).is_some_and(|t| !t.is_runnable())
             {
                 self.blocked = true;
-                self.activity
-                    .has_blocked_once
-                    .store(true, Ordering::Release);
                 if self
                     .activity
                     .counted_unblocked
@@ -8891,7 +9306,11 @@ fn service_sharded_sync_svc(
         fn try_direct_shard_park(&mut self, park: &ShardParkSlot<'_>) -> ShardParkOutcome {
             if !self.can_block
                 || self.user_preemption_disabled
-                || self.shared.has_used_thread_activity.load(Ordering::Relaxed)
+                || self
+                    .shared
+                    .active_thread_activity_pauses
+                    .load(Ordering::Relaxed)
+                    != 0
                 || self.shared.stop.load(Ordering::Relaxed)
                 || (self.activity.sched_flags.load(Ordering::Relaxed) & SCHED_FLAGS_DESELECTED_MASK)
                     != 0
@@ -8936,7 +9355,11 @@ fn service_sharded_sync_svc(
                     == self.tid
                 && self.activity.sched_flags.load(Ordering::SeqCst) == 0
                 && !self.shared.stop.load(Ordering::SeqCst)
-                && !self.shared.has_used_thread_activity.load(Ordering::SeqCst)
+                && self
+                    .shared
+                    .active_thread_activity_pauses
+                    .load(Ordering::SeqCst)
+                    == 0
                 && park.pi_still_unboosted_seqcst();
 
             let enter_res = if eligible_after_publish {
@@ -8961,9 +9384,6 @@ fn service_sharded_sync_svc(
             }
 
             // Directly shard-parked (`BS_PARKED_SHARD`) with zero `kernel.lock()`!
-            self.activity
-                .has_blocked_once
-                .store(true, Ordering::Release);
             if self
                 .activity
                 .counted_unblocked
@@ -9007,7 +9427,11 @@ fn service_sharded_sync_svc(
                     || self.shared.sched_notify.cores[held]
                         .has_same_prio_sibling
                         .load(Ordering::SeqCst)
-                    || self.shared.has_used_thread_activity.load(Ordering::SeqCst)
+                    || self
+                        .shared
+                        .active_thread_activity_pauses
+                        .load(Ordering::SeqCst)
+                        != 0
                     || !park.pi_still_unboosted_seqcst();
                 if evicted {
                     break;
@@ -9273,18 +9697,8 @@ fn service_sharded_sync_svc(
     }
     if needs_core_reacquire {
         let t_park = cpu_prof_enabled().then(Instant::now);
-        if shared.has_used_thread_activity.load(Ordering::Relaxed) {
-            let return_pc = if shared.is_64bit {
-                ctx.get_x(30)
-            } else {
-                ctx.get_x(14) & 0xFFFF_FFFF
-            };
-            *my_activity.snapshot.lock().expect("activity snapshot") =
-                ThreadContextSnapshot::capture(ctx, return_pc, shared.is_64bit);
-        }
-        my_activity.is_paused.store(true, Ordering::Release);
-        let _ = acquire_selected_core_or_park(shared, tid, my_activity, pending_timer);
-        my_activity.is_paused.store(false, Ordering::Release);
+        snapshot_svc_registers(ctx, my_activity, shared);
+        let _ = park_until_selected(shared, tid, my_activity, pending_timer);
         if let Some(t0) = t_park {
             svc_park_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             CPU_PROF_SVC_PARK_NS.fetch_add(svc_park_ns, Ordering::Relaxed);
@@ -9334,21 +9748,35 @@ fn service_sharded_sync_svc(
 /// Handle `svcSetThreadActivity(W0 handle, W1 activity)` (SVC 0x32) with
 /// cooperative host-thread pause/resume so Unity GC (`Boehm`/`IL2CPP`) can
 /// safely stop worker threads and inspect their stack/registers via
-/// `svcGetThreadContext3`.
-fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &ThreadedShared) {
-    shared
-        .has_used_thread_activity
-        .store(true, Ordering::SeqCst);
+/// `svcGetThreadContext3`. A pause returns only once its target has left guest
+/// code; a resume spawns the host thread of a target started while paused.
+fn handle_set_thread_activity_svc(
+    ctx: &NativeContext,
+    tid: ThreadId,
+    shared: &ThreadedShared,
+    coord_wake: &CoordinatorWake,
+) {
     let raw_handle = u32::try_from(ctx.get_x(0) & 0xFFFF_FFFF).unwrap_or(0);
     let handle = i32::from_ne_bytes(raw_handle.to_ne_bytes());
     let pause = (ctx.get_x(1) & 0xFFFF_FFFF) != 0;
+    if pause {
+        shared
+            .has_used_thread_activity
+            .store(true, Ordering::SeqCst);
+        shared
+            .active_thread_activity_pauses
+            .fetch_add(1, Ordering::SeqCst);
+    }
 
     let caller_act = shared.sched_notify.get_activity(tid);
     if let Some(ref act) = caller_act {
         release_held_core(&shared.sched_notify, tid, act);
+        // Two threads pausing each other must not wait for each other.
+        snapshot_svc_registers(ctx, act, shared);
+        act.begin_quiescence();
     }
 
-    let target_act = {
+    let (target_tid, target_act, new_threads) = {
         let mut kernel = shared.kernel.lock();
         let pid = kernel
             .thread(tid)
@@ -9357,6 +9785,11 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
             Ok(t) => t,
             Err(res) => {
                 drop(kernel);
+                if pause {
+                    shared
+                        .active_thread_activity_pauses
+                        .fetch_sub(1, Ordering::SeqCst);
+                }
                 let code = u32::from_ne_bytes(res.error_code().to_ne_bytes());
                 ctx.set_x(0, u64::from(code));
                 zero_a32_tail_regs(ctx, shared.is_64bit, 1);
@@ -9371,12 +9804,24 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
                 return;
             }
         };
-        let target_act = shared.sched_notify.get_activity(target_tid);
+        // An exiting thread has nothing left to pause.
+        let exited = kernel.thread(target_tid).is_none_or(|t| t.terminated);
+        let target_act = shared
+            .sched_notify
+            .get_activity(target_tid)
+            .filter(|_| !(pause && exited));
         let mut evict_shard_parked = false;
         if let Some(ref act) = target_act {
             if pause {
-                act.sched_flags
+                let prev = act
+                    .sched_flags
                     .fetch_or(SCHED_FLAG_ACTIVITY_PAUSE, Ordering::SeqCst);
+                if (prev & SCHED_FLAG_ACTIVITY_PAUSE) != 0 {
+                    // Already paused: undo speculative increment so counter stays exact.
+                    shared
+                        .active_thread_activity_pauses
+                        .fetch_sub(1, Ordering::SeqCst);
+                }
                 act.zero_jit_counter();
                 if act.shard_parked.load(Ordering::SeqCst) {
                     act.sched_flags
@@ -9384,9 +9829,19 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
                     evict_shard_parked = true;
                 }
             } else {
-                act.sched_flags
+                let prev = act
+                    .sched_flags
                     .fetch_and(!SCHED_FLAG_ACTIVITY_PAUSE, Ordering::SeqCst);
+                if (prev & SCHED_FLAG_ACTIVITY_PAUSE) != 0 {
+                    shared
+                        .active_thread_activity_pauses
+                        .fetch_sub(1, Ordering::SeqCst);
+                }
             }
+        } else if pause {
+            shared
+                .active_thread_activity_pauses
+                .fetch_sub(1, Ordering::SeqCst);
         }
         let mut unparks = reconcile_schedule_locked(&mut kernel, &shared.sched_notify);
         if evict_shard_parked {
@@ -9399,23 +9854,26 @@ fn handle_set_thread_activity_svc(ctx: &NativeContext, tid: ThreadId, shared: &T
         } else {
             None
         };
+        // `svcStartThread` could not spawn a host thread for a paused thread.
+        let new_threads = if pause {
+            Vec::new()
+        } else {
+            collect_new_threads_locked(&kernel, shared)
+        };
         drop(kernel);
         unparks.finish(&shared.sched_notify);
         if let Some(handle) = extra_unpark {
             handle.unpark();
         }
-        target_act
+        (target_tid, target_act, new_threads)
     };
 
+    for new_tid in new_threads {
+        coord_wake.push_spawn(new_tid);
+    }
     if pause {
         if let Some(act) = target_act {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while !act.is_paused.load(Ordering::Acquire)
-                && !shared.stop.load(Ordering::Acquire)
-                && Instant::now() < deadline
-            {
-                thread::yield_now();
-            }
+            act.wait_until_paused(target_tid, &shared.stop);
         }
     }
     ctx.set_x(0, 0);
@@ -10160,6 +10618,27 @@ fn trace_guest_break_chain(ctx: &NativeContext, space: &HostMappedAddressSpace) 
     }
 }
 
+/// Whether `tid` should give up its core after an IPC, which it would have left
+/// for the length of the call on a console, to a worker that has not had its
+/// first slice of that core yet. True once per worker, and only for one of equal
+/// or higher priority: no other would have run on a console either.
+fn claim_fresh_worker(
+    kernel: &KernelContext,
+    tid: ThreadId,
+    unblocked_workers: &AtomicU32,
+) -> bool {
+    let claimed = kernel.other_runnable_on_same_core(tid, |other| {
+        kernel
+            .thread_host_data(other)
+            .and_then(|d| d.downcast_ref::<ThreadActivityState>())
+            .is_some_and(|a| a.counted_unblocked.swap(false, Ordering::AcqRel))
+    });
+    if claimed.is_some() {
+        unblocked_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+    claimed.is_some()
+}
+
 /// Collect any newly-runnable, not-yet-spawned guest threads under an already-held
 /// `kernel` lock so the caller can forward them to the coordinator without a second
 /// lock acquisition.
@@ -10290,7 +10769,7 @@ fn zero_core_slot_owner_counter(shared: &ThreadedShared, slot: &CoreSlot, tid: T
 
 /// Complete a contended `CoreSlot` handoff for `tid` on `core`: spin briefly,
 /// re-zero the outgoing owner's JIT counter early, yield so an OS-preempted
-/// owner can finish releasing, and fall back to `wait_lock` + `cvar.wait_for`.
+/// owner can finish releasing, and fall back to [`CoreSlot::acquire_blocking`].
 /// Returns `true` iff `tid` exclusively acquired `slot`.
 fn acquire_occupied_core_slot(
     shared: &ThreadedShared,
@@ -10345,20 +10824,11 @@ fn acquire_occupied_core_slot(
         }
     }
     if !acquired && still_wanted(Ordering::Acquire) {
-        let mut guard = slot.wait_lock.lock();
-        slot.waiters.fetch_add(1, Ordering::SeqCst);
-        loop {
-            if slot.try_acquire(tid) {
-                acquired = true;
-                break;
-            }
-            if !still_wanted(Ordering::SeqCst) {
-                break;
-            }
-            slot.cvar.wait_for(&mut guard, Duration::from_millis(1));
-        }
-        slot.waiters.fetch_sub(1, Ordering::SeqCst);
-        drop(guard);
+        acquired = slot.acquire_blocking(
+            tid,
+            || still_wanted(Ordering::SeqCst),
+            || zero_core_slot_owner_counter(shared, slot, tid),
+        );
     }
     if let Some(t0) = t_handoff {
         CPU_PROF_SLOT_HANDOFF_NS.fetch_add(
@@ -11059,6 +11529,364 @@ mod tests {
         }
     }
 
+    /// Just enough of an assembler for the multi-threaded guests below.
+    mod asm {
+        pub const SP: u32 = 31;
+
+        pub const fn movz(rd: u32, imm: u32) -> u32 {
+            0xD280_0000 | (imm << 5) | rd
+        }
+        /// `MOVK Xd, #imm, LSL #(16 * hw)`.
+        pub const fn movk(rd: u32, imm: u32, hw: u32) -> u32 {
+            0xF280_0000 | (hw << 21) | (imm << 5) | rd
+        }
+        pub const fn mov(rd: u32, rm: u32) -> u32 {
+            0xAA00_03E0 | (rm << 16) | rd
+        }
+        /// `ADD Xd, Xn, #imm`, for `SP` too.
+        pub const fn add(rd: u32, rn: u32, imm: u32) -> u32 {
+            0x9100_0000 | (imm << 10) | (rn << 5) | rd
+        }
+        /// `SUB Xd, Xn, #imm`, for `SP` too.
+        pub const fn sub(rd: u32, rn: u32, imm: u32) -> u32 {
+            0xD100_0000 | (imm << 10) | (rn << 5) | rd
+        }
+        pub const fn sub_w(rd: u32, rn: u32, rm: u32) -> u32 {
+            0x4B00_0000 | (rm << 16) | (rn << 5) | rd
+        }
+        pub const fn ldr_w(rt: u32, rn: u32) -> u32 {
+            0xB940_0000 | (rn << 5) | rt
+        }
+        pub const fn str_w(rt: u32, rn: u32) -> u32 {
+            0xB900_0000 | (rn << 5) | rt
+        }
+        /// The low `bits` bits of a branch offset.
+        const fn offset(words: i32, bits: u32) -> u32 {
+            u32::from_ne_bytes(words.to_ne_bytes()) & ((1 << bits) - 1)
+        }
+        /// `B` by `words` instructions.
+        pub const fn b(words: i32) -> u32 {
+            0x1400_0000 | offset(words, 26)
+        }
+        pub const fn cbz_w(rt: u32, words: i32) -> u32 {
+            0x3400_0000 | (offset(words, 19) << 5) | rt
+        }
+        pub const fn cbnz_w(rt: u32, words: i32) -> u32 {
+            0x3500_0000 | (offset(words, 19) << 5) | rt
+        }
+        pub const fn svc(number: u32) -> u32 {
+            0xD400_0001 | (number << 5)
+        }
+    }
+
+    /// `X19 = svcCreateThread` at instruction `entry` of the image, on `core`.
+    fn create_thread_code(entry: u32, core: u32) -> Vec<u32> {
+        vec![
+            asm::movz(1, entry * 4),
+            asm::movk(1, 0x0800, 1),
+            asm::movz(2, 0),
+            asm::movz(3, 0x2F00), // stack = 0x0800_2F00
+            asm::movk(3, 0x0800, 1),
+            asm::movz(4, 0x2C),
+            asm::movz(5, core),
+            asm::svc(0x08),
+            asm::mov(19, 1),
+        ]
+    }
+
+    fn start_thread_code() -> Vec<u32> {
+        vec![asm::mov(0, 19), asm::svc(0x09)]
+    }
+
+    fn set_thread_activity_code(pause: bool) -> Vec<u32> {
+        vec![
+            asm::mov(0, 19),
+            asm::movz(1, u32::from(pause)),
+            asm::svc(0x32),
+        ]
+    }
+
+    /// `X0 = svcWaitSynchronization(&X19, 1, 10 s)`.
+    fn join_thread_code() -> Vec<u32> {
+        vec![
+            asm::sub(asm::SP, asm::SP, 16),
+            asm::str_w(19, asm::SP),
+            asm::add(1, asm::SP, 0),
+            asm::movz(2, 1),
+            asm::movz(3, 0xE400),
+            asm::movk(3, 0x540B, 1),
+            asm::movk(3, 2, 2),
+            asm::svc(0x18),
+            asm::add(asm::SP, asm::SP, 16),
+        ]
+    }
+
+    fn run_guest(code: &[u32]) -> ExitReason {
+        let nso = Nso::read(&build_nso(code)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        SysmoduleExecutor::load(&image)
+            .run_threaded(ServerManager::new())
+            .0
+    }
+
+    /// A thread started while paused gets its host thread on resume, or joining it
+    /// would wait forever.
+    #[test]
+    fn a_thread_started_while_paused_runs_once_resumed() {
+        const WORKER: u32 = 40;
+
+        let mut code = create_thread_code(WORKER, 0);
+        code.extend(set_thread_activity_code(true));
+        code.extend(start_thread_code());
+        code.extend(set_thread_activity_code(false));
+        code.extend(join_thread_code());
+        code.push(asm::svc(0x07)); // ExitProcess(join result)
+        code.resize(WORKER as usize, asm::b(0));
+        code.push(asm::svc(0x0A)); // ExitThread
+        assert_eq!(run_guest(&code), ExitReason::ProcessExited(0));
+    }
+
+    /// A paused thread makes no progress from the moment the pause returns, and
+    /// continues once resumed.
+    #[test]
+    fn a_paused_thread_runs_no_guest_code() {
+        const WORKER: u32 = 80;
+        // X20 = &counter, in the `.bss`.
+        let counter = [asm::movz(20, 0x2800), asm::movk(20, 0x0800, 1)];
+        let sleep = [asm::movz(0, 0), asm::movk(0, 0x0100, 1), asm::svc(0x0B)]; // 17 ms
+
+        let mut code = counter.to_vec();
+        code.extend(create_thread_code(WORKER, 1));
+        code.extend(start_thread_code());
+        code.extend([asm::ldr_w(21, 20), asm::cbz_w(21, -1)]);
+        code.extend(set_thread_activity_code(true));
+        code.push(asm::mov(23, 0));
+        code.push(asm::ldr_w(21, 20));
+        code.extend(sleep);
+        code.extend([asm::ldr_w(22, 20), asm::sub_w(22, 22, 21)]);
+        // Exit with 1 if the worker got any further, or the pause failed.
+        code.extend([asm::cbnz_w(22, 2), asm::cbz_w(23, 3)]);
+        code.extend([asm::movz(0, 1), asm::svc(0x07)]);
+        code.extend(set_thread_activity_code(false));
+        code.extend([
+            asm::ldr_w(22, 20),
+            asm::sub_w(22, 22, 21),
+            asm::cbz_w(22, -2),
+            asm::movz(0, 0),
+            asm::svc(0x07),
+        ]);
+        assert!(code.len() <= WORKER as usize);
+        code.resize(WORKER as usize, asm::b(0));
+        code.extend(counter);
+        code.extend([
+            asm::ldr_w(9, 20),
+            asm::add(9, 9, 1),
+            asm::str_w(9, 20),
+            asm::b(-3),
+        ]);
+        assert_eq!(run_guest(&code), ExitReason::ProcessExited(0));
+    }
+
+    /// Creating, joining and closing one short thread after another works for as
+    /// long as the guest keeps doing it.
+    #[test]
+    fn many_short_threads_can_be_created_and_joined() {
+        const WORKER: u32 = 60;
+
+        let mut code = vec![asm::movz(24, 300)];
+        code.extend(create_thread_code(WORKER, 0));
+        code.extend(start_thread_code());
+        code.extend(join_thread_code());
+        code.push(asm::cbnz_w(0, 5)); // exit with the error
+        code.extend([asm::mov(0, 19), asm::svc(0x16)]); // CloseHandle
+        code.push(asm::sub(24, 24, 1));
+        let back = 1 - i32::try_from(code.len()).unwrap();
+        code.push(asm::cbnz_w(24, back));
+        code.push(asm::svc(0x07));
+        assert!(code.len() <= WORKER as usize);
+        code.resize(WORKER as usize, asm::b(0));
+        code.push(asm::svc(0x0A));
+        assert_eq!(run_guest(&code), ExitReason::ProcessExited(0));
+    }
+
+    /// Signalled events go first in every pass, and a burst of new threads is
+    /// spread over as many passes so that none of them waits for all of it.
+    #[test]
+    fn coordinator_handles_events_before_queued_spawns() {
+        use super::{CoordinatorPass, CoordinatorWake};
+
+        let pass = |event_signaled, spawn| CoordinatorPass {
+            event_signaled,
+            spawn,
+        };
+        let wait = Duration::from_millis(1);
+        let wake = CoordinatorWake::new();
+        for tid in 1..=3 {
+            wake.push_spawn(tid);
+        }
+        wake.notify_event();
+        wake.notify_event();
+        assert_eq!(wake.wait_next(wait), pass(true, Some(1)));
+        assert_eq!(wake.wait_next(wait), pass(false, Some(2)));
+        // Signalled while the burst is still being worked on.
+        wake.notify_event();
+        assert!(wake.has_spawns());
+        assert_eq!(wake.wait_next(wait), pass(true, Some(3)));
+        assert!(!wake.has_spawns());
+        assert_eq!(wake.wait_next(wait), pass(false, None));
+        wake.notify_event();
+        assert_eq!(wake.wait_next(wait), pass(true, None));
+    }
+
+    /// Only the handles of running host threads are kept.
+    #[test]
+    fn finished_host_threads_are_reaped() {
+        let running = Arc::new(AtomicBool::new(true));
+        let keep = Arc::clone(&running);
+        let mut handles = vec![std::thread::spawn(move || {
+            while keep.load(Ordering::Acquire) {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+        })];
+        let baseline = handles.len();
+        for _ in 0..200 {
+            handles.push(std::thread::spawn(|| {}));
+        }
+        wait_until("the short threads are gone", || {
+            handles.iter().filter(|h| !h.is_finished()).count() == baseline
+        });
+        super::reap_finished_threads(&mut handles);
+        assert_eq!(handles.len(), baseline);
+
+        running.store(false, Ordering::Release);
+        wait_until("the last thread is gone", || handles[0].is_finished());
+        super::reap_finished_threads(&mut handles);
+        assert!(handles.is_empty());
+    }
+
+    /// A pause is acknowledged only by a thread that has left guest code, however
+    /// long that takes and however often it overwrites its zeroed counter.
+    #[test]
+    fn a_pause_waits_for_the_thread_to_leave_guest_code() {
+        use super::{SCHED_FLAG_ACTIVITY_PAUSE, ThreadActivityState};
+        use std::sync::atomic::AtomicI32;
+
+        let counter = Arc::new(AtomicI32::new(1000));
+        let target = Arc::new(ThreadActivityState::new(0, true));
+        target.attach_counter_ptr(Arc::as_ptr(&counter));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = || {
+            target
+                .sched_flags
+                .fetch_or(SCHED_FLAG_ACTIVITY_PAUSE, Ordering::SeqCst);
+            let (target, stop) = (Arc::clone(&target), Arc::clone(&stop));
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                target.wait_until_paused(7, &stop);
+                done.send(()).unwrap();
+            });
+            finished
+        };
+        let limit = Duration::from_secs(30);
+
+        let paused = pause();
+        let started = Instant::now();
+        let mut requests = 0;
+        while started.elapsed() < Duration::from_millis(400) {
+            // A decrement that was already under way when the counter was zeroed.
+            requests += u32::from(counter.swap(1000, Ordering::Relaxed) == 0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(requests > 1, "asked {requests} times");
+        assert!(paused.try_recv().is_err(), "it is still running");
+        target.begin_quiescence();
+        assert_eq!(paused.recv_timeout(limit), Ok(()));
+        assert!(!target.end_quiescence(), "it must not run guest code yet");
+
+        // A blocked thread is quiescent already.
+        target.begin_quiescence();
+        assert_eq!(pause().recv_timeout(limit), Ok(()));
+
+        // A resume ends the wait as well, and so does stopping the run.
+        target
+            .sched_flags
+            .fetch_and(!SCHED_FLAG_ACTIVITY_PAUSE, Ordering::SeqCst);
+        assert!(target.end_quiescence());
+        let paused = pause();
+        target
+            .sched_flags
+            .fetch_and(!SCHED_FLAG_ACTIVITY_PAUSE, Ordering::SeqCst);
+        assert_eq!(paused.recv_timeout(limit), Ok(()));
+        let paused = pause();
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(paused.recv_timeout(limit), Ok(()));
+        target.detach_counter_ptr();
+    }
+
+    /// Waiting for an occupied core keeps asking its owner to leave, as a racing
+    /// decrement may undo any one request.
+    #[test]
+    fn waiting_for_a_core_repeats_the_preemption_request() {
+        let slot = super::CoreSlot::new();
+        assert!(slot.try_acquire(1));
+        let requests = AtomicU32::new(0);
+        let preempt_owner = || {
+            // The owner only notices the third request.
+            if requests.fetch_add(1, Ordering::Relaxed) == 2 {
+                assert!(slot.release_owner_only(1));
+            }
+        };
+        assert!(slot.acquire_blocking(2, || true, preempt_owner));
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+
+        let wanted = || requests.load(Ordering::Relaxed) < 5;
+        let preempt_owner = || {
+            requests.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(!slot.acquire_blocking(3, wanted, preempt_owner));
+        assert_eq!(slot.waiters.load(Ordering::Relaxed), 0);
+        assert!(slot.release(2));
+    }
+
+    /// An IPC gives its core to each fresh worker once, and never to one of lower
+    /// priority.
+    #[test]
+    fn an_ipc_yields_once_to_each_fresh_worker() {
+        use super::{ThreadActivityState, claim_fresh_worker};
+
+        let mut kernel = ryujinx_kernel::kernel::KernelContext::new(4);
+        let caps = ryujinx_kernel::process::KProcessCapabilities {
+            allowed_thread_prios_mask: u64::MAX,
+            ..Default::default()
+        };
+        let pid = kernel.create_process(1, "ipc_yield", caps).unwrap();
+        let caller = kernel.create_thread(pid, "caller", 0x1000, 0, 0x8000, 44, 0);
+        kernel.start_thread(caller);
+        let unblocked_workers = AtomicU32::new(0);
+        let mut spawn = |priority| {
+            let tid = kernel.create_thread(pid, "worker", 0x1000, 0, 0x9000, priority, 0);
+            let activity = Arc::new(ThreadActivityState::new(0, true));
+            kernel.attach_thread_host_data(
+                tid,
+                Arc::clone(&activity) as Arc<dyn std::any::Any + Send + Sync>,
+            );
+            kernel.start_thread(tid);
+            unblocked_workers.fetch_add(1, Ordering::Relaxed);
+            activity
+        };
+        let lower = spawn(45);
+        let _equal = spawn(44);
+        let _higher = spawn(30);
+
+        assert!(claim_fresh_worker(&kernel, caller, &unblocked_workers));
+        assert!(claim_fresh_worker(&kernel, caller, &unblocked_workers));
+        for _ in 0..100 {
+            assert!(!claim_fresh_worker(&kernel, caller, &unblocked_workers));
+        }
+        assert_eq!(unblocked_workers.load(Ordering::Relaxed), 1);
+        assert!(lower.counted_unblocked.load(Ordering::Relaxed));
+    }
+
     /// `svcSetThreadActivity` pausing a thread inside an SVC must not pass for the
     /// SVC having blocked, or its finished result would be replaced by that of a
     /// wait that never happened.
@@ -11118,6 +11946,22 @@ mod tests {
         // Reason 0 (Panic), notification flag clear -> the break terminates.
         exec.context().set_x(0, 0);
         assert_eq!(exec.run_threaded(server).0, ExitReason::Break(0));
+    }
+
+    /// The kernel, and the guest memory it maps, go away with the run.
+    #[test]
+    fn a_finished_run_frees_its_kernel() {
+        const CODE: [u32; 1] = [0xD65F_03C0]; // RET
+        let nso = Nso::read(&build_nso(&CODE)).expect("nso");
+        let image = ProgramImage::from_nso(&nso, 0);
+        let exec = SysmoduleExecutor::load(&image);
+        let sync_table = std::sync::Arc::downgrade(&exec.kernel.sync_table());
+
+        assert_eq!(
+            exec.run_threaded(ServerManager::new()).0,
+            ExitReason::Returned
+        );
+        assert_eq!(sync_table.strong_count(), 0);
     }
 
     /// A notification-only `svcBreak` (the high flag set) does not terminate: it is
@@ -11479,6 +12323,10 @@ mod tests {
         }
     }
 
+    fn hits(table: &super::FastJitTable, pc: u64) -> &super::Tier0Hits {
+        table.hits(pc).expect("inside the image")
+    }
+
     /// Promotion is requested at the threshold and retried after it, so neither a
     /// full queue nor another hot function can trap a function in Tier-0.
     #[test]
@@ -11490,10 +12338,10 @@ mod tests {
         let (a, b) = (0x0800_0000u64, 0x0800_4004u64);
         let mut requests = Vec::new();
         for _ in 0..1050 {
-            let hits = table.record_tier0_hit_at_epoch(a, 0);
-            table.record_tier0_hit_at_epoch(b, 0);
-            if tier1_request_due(hits, TIER1_PROMOTE_HITS) {
-                requests.push(hits);
+            let count = hits(&table, a).record(0);
+            hits(&table, b).record(0);
+            if tier1_request_due(count, TIER1_PROMOTE_HITS) {
+                requests.push(count);
             }
         }
         assert_eq!(
@@ -11517,19 +12365,19 @@ mod tests {
                 1024
             ]
         );
-        assert_eq!(table.record_tier0_hit_at_epoch(b, 0), 1051);
+        assert_eq!(hits(&table, b).record(0), 1051);
         assert_eq!(table.record_tier0_hit(0x0900_0000), 0, "outside the image");
 
         // An invalidated function starts over and can be promoted again.
         table.invalidate_range(a, a + 4);
-        assert_eq!(table.record_tier0_hit_at_epoch(a, 0), 1);
-        assert_eq!(table.record_tier0_hit_at_epoch(b, 0), 1052);
+        assert_eq!(hits(&table, a).record(0), 1);
+        assert_eq!(hits(&table, b).record(0), 1052);
 
         // A function the optimizer rejects stops asking once saturated at 4095.
         for _ in 0..=4096u32 {
-            table.record_tier0_hit_at_epoch(a, 0);
+            hits(&table, a).record(0);
         }
-        let saturated = table.record_tier0_hit_at_epoch(a, 0);
+        let saturated = hits(&table, a).record(0);
         assert_eq!(saturated, 4095);
         assert!(!tier1_request_due(saturated, TIER1_PROMOTE_HITS));
     }
@@ -12093,6 +12941,188 @@ mod tests {
         assert!(tables.publish(key, compiled(), epoch_now).is_ok());
     }
 
+    /// Code outside the static image, such as an NRO's.
+    const MODULE_BASE: u64 = 0x5000_0000;
+
+    /// A function compiled from `[start, start + size)`, sharing the host code of
+    /// `template`.
+    fn module_function(
+        template: &TranslatedFunction,
+        start: u64,
+        size: u64,
+        high_cq: bool,
+    ) -> CompiledGuestCode {
+        CompiledGuestCode {
+            func: TranslatedFunction::with_code_span(
+                template.func(),
+                template.func_pointer(),
+                4,
+                start,
+                size,
+                high_cq,
+            ),
+            guest_hash: None,
+        }
+    }
+
+    /// Publishes `count` 64-byte functions, each followed by a 64-byte gap.
+    fn publish_module(tables: &JitTables, template: &TranslatedFunction, count: u64) {
+        for index in 0..count {
+            let pc = MODULE_BASE + index * 0x80;
+            let epoch = tables.epoch.load(Ordering::SeqCst);
+            let compiled = module_function(template, pc, 0x40, false);
+            assert!(tables.publish((pc, false), compiled, epoch).is_ok());
+        }
+    }
+
+    /// `IC IVAU` on memory that no function was compiled from neither searches
+    /// the compiled functions nor makes any core drop its L1 cache.
+    #[test]
+    fn invalidating_uncompiled_code_touches_no_shard_or_l1_cache() {
+        const FUNCTIONS: u64 = 8192;
+
+        let fixture = JitFixture::new("invalidate_nothing");
+        let session = fixture.session();
+        let template = fixture.publish(&session, CODE_BASE, false);
+        publish_module(&session, &template, FUNCTIONS);
+        let functions = session.l2_len();
+        let l1_epoch = session.l1_epoch.load(Ordering::SeqCst);
+        let epoch = session.epoch.load(Ordering::SeqCst);
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let shards: Vec<_> = session.l2.iter().map(|shard| shard.write()).collect();
+        let session_copy = session.clone();
+        let worker = std::thread::spawn(move || {
+            for line in 0..FUNCTIONS {
+                // A heap far away, and the gaps within the functions' own pages.
+                session_copy.invalidate(0x9000_0000 + line * 0x40, 0x9000_0040 + line * 0x40);
+                let gap = MODULE_BASE + line * 0x80 + 0x40;
+                session_copy.invalidate(gap, gap + 0x40);
+            }
+            done.send(()).unwrap();
+        });
+        let result = finished.recv_timeout(Duration::from_secs(30));
+        drop(shards);
+        worker.join().unwrap();
+
+        assert_eq!(result, Ok(()), "an invalidation waited for a shard");
+        assert_eq!(session.l2_len(), functions);
+        assert_eq!(session.l1_epoch.load(Ordering::SeqCst), l1_epoch);
+        // Compiles in flight still learn of every one of them.
+        assert_eq!(session.epoch.load(Ordering::SeqCst), epoch + 2 * FUNCTIONS);
+    }
+
+    /// An invalidation evicts exactly the functions with code in its range,
+    /// wherever in the function that is, and forgets them in every page.
+    #[test]
+    fn invalidating_compiled_code_evicts_exactly_what_overlaps() {
+        let fixture = JitFixture::new("invalidate_overlap");
+        let session = fixture.session();
+        let template = fixture.publish(&session, CODE_BASE, false);
+        publish_module(&session, &template, 4096);
+        // Entered in its first page, with code in that, the two after it and
+        // (through a backward branch) the one before it.
+        let (start, entry) = (MODULE_BASE + 0x10_0FC0, MODULE_BASE + 0x10_1000);
+        let publish_long = || {
+            let epoch = session.epoch.load(Ordering::SeqCst);
+            let compiled = module_function(&template, start, 0x2080, false);
+            assert!(session.publish((entry, false), compiled, epoch).is_ok());
+        };
+        let pages = || session.code.lock().unwrap().pages.len();
+        let found = |pc: u64| session.find((pc, false)).is_some();
+        let (pages_before, functions) = (pages(), session.l2_len());
+
+        for line in [start, start + 0x40, start + 0x1040, start + 0x2040] {
+            publish_long();
+            assert_eq!(pages(), pages_before + 4);
+            let l1_epoch = session.l1_epoch.load(Ordering::SeqCst);
+            session.invalidate(start - 0x40, start);
+            session.invalidate(start + 0x2080, start + 0x20C0);
+            assert!(found(entry), "only its neighbours changed");
+            assert_eq!(session.l1_epoch.load(Ordering::SeqCst), l1_epoch);
+
+            session.invalidate(line, line + 0x40);
+            assert!(!found(entry), "line {line:#x}");
+            assert_eq!(session.l2_len(), functions);
+            assert_eq!(pages(), pages_before);
+            assert_eq!(session.l1_epoch.load(Ordering::SeqCst), l1_epoch + 1);
+        }
+
+        // Functions 31 to 33, across a page boundary and only partly covered.
+        let range = (MODULE_BASE + 31 * 0x80 + 0x3C, MODULE_BASE + 33 * 0x80 + 4);
+        session.invalidate(range.0, range.1);
+        for index in 0..4096 {
+            let evicted = (31..=33).contains(&index);
+            assert_eq!(found(MODULE_BASE + index * 0x80), !evicted, "{index}");
+        }
+
+        // A range far larger than the map, such as an unmapped module's.
+        session.invalidate(MODULE_BASE, u64::MAX);
+        assert_eq!(session.l2_len(), 1);
+        assert_eq!(pages(), 1);
+        session.invalidate(0, u64::MAX);
+        assert_eq!(session.l2_len(), 0);
+        assert_eq!(pages(), 0);
+        assert_eq!(fast_entry(&session, CODE_BASE), None);
+    }
+
+    /// Functions outside the static image (NROs) or in Thumb code, which the fast
+    /// table does not cover, are promoted once hot like all others.
+    #[test]
+    fn code_outside_the_image_is_promoted_once_hot() {
+        use super::{Tier1Pop, Tier1Queue, find_l2_to_run};
+
+        let fixture = JitFixture::new("promote_module");
+        let session = fixture.session();
+        let template = fixture.publish(&session, CODE_BASE, false);
+        let promote_hits = session.tier1_pacing.promote_hits();
+        let wait = Duration::from_millis(1);
+        for key in [(MODULE_BASE, false), (CODE_BASE + 0x100, true)] {
+            assert!(session.fast_hits(key).is_none());
+            let queue = Tier1Queue::new();
+            let live_hits = |key| session.current_tier0_hits(key);
+            let publish = |high_cq| {
+                let epoch = session.epoch.load(Ordering::SeqCst);
+                let compiled = module_function(&template, key.0, 0x40, high_cq);
+                assert!(session.publish(key, compiled, epoch).is_ok());
+            };
+
+            assert!(find_l2_to_run(&session, &queue, key).is_none());
+            publish(false);
+            for _ in 1..promote_hits {
+                assert!(find_l2_to_run(&session, &queue, key).is_some());
+            }
+            assert!(matches!(
+                queue.pop_timeout_ranked(wait, live_hits),
+                Tier1Pop::Timeout
+            ));
+            assert!(find_l2_to_run(&session, &queue, key).is_some());
+            assert_eq!(u32::from(session.current_tier0_hits(key)), promote_hits);
+            // It asks only once, however often it runs before its promotion.
+            for _ in 0..1000 {
+                let _ = find_l2_to_run(&session, &queue, key);
+            }
+            assert!(matches!(
+                queue.pop_timeout_ranked(wait, live_hits),
+                Tier1Pop::Item(item) if item == key
+            ));
+            assert!(matches!(
+                queue.pop_timeout_ranked(wait, live_hits),
+                Tier1Pop::Timeout
+            ));
+
+            publish(true);
+            let promoted = find_l2_to_run(&session, &queue, key).expect("published");
+            assert!(promoted.high_cq());
+
+            // Code loaded there later starts over.
+            session.invalidate(key.0, key.0 + 4);
+            publish(false);
+            assert!(find_l2_to_run(&session, &queue, key).is_some());
+            assert_eq!(session.current_tier0_hits(key), 1);
+        }
+    }
+
     #[test]
     fn tier0_compile_starts_over_when_guest_code_changes() {
         let fixture = JitFixture::new("jit_tier0_retry");
@@ -12256,11 +13286,13 @@ mod tests {
         let session = fixture.session();
         fixture.publish(&session, CODE_BASE, false);
         let (done, saved) = std::sync::mpsc::channel();
+        let code = session.code.lock().unwrap();
         let l2 = session.l2[super::jit_l2_shard_index(CODE_BASE)].write();
         let session_copy = session.clone();
         let worker = std::thread::spawn(move || done.send(save(&session_copy)).unwrap());
         let count = saved.recv_timeout(Duration::from_secs(30));
         drop(l2);
+        drop(code);
         worker.join().unwrap();
         assert_eq!(count, Ok(Some(1)));
     }
@@ -12525,7 +13557,7 @@ mod tests {
 
     /// Epoch-decayed `FastJitTable::hits`: cold calls trickling across epochs
     /// never accumulate to promotion, whereas a hot burst in a single epoch
-    /// promotes and `mark_tier1_queued_at_epoch` pins the slot for that epoch.
+    /// promotes and `mark_queued` pins the slot for that epoch.
     #[test]
     fn tier0_hits_decay_across_epochs_and_pin_once_queued() {
         use super::{TIER1_CONSTRAINED_PROMOTE_HITS, tier1_request_due};
@@ -12534,80 +13566,132 @@ mod tests {
         let cold_pc = 0x0800_0040u64;
         let hot_pc = 0x0800_0080u64;
 
-        // 200 calls per 5 s epoch across all 16 wrapping epochs = 3200 total
-        // calls, yet never >= 2048 within a single epoch -> never promoted.
-        for epoch in 0..16u16 {
-            for step in 1..=200u32 {
-                let count = table.record_tier0_hit_at_epoch(cold_pc, epoch);
+        // 64 calls per 5 s epoch across all 8 wrapping epochs = 512 total
+        // calls, yet never >= 256 within a single epoch -> never promoted.
+        for epoch in 0..8u16 {
+            for step in 1..=64u32 {
+                let count = hits(&table, cold_pc).record(epoch);
                 assert_eq!(count, step);
                 assert!(!tier1_request_due(count, TIER1_CONSTRAINED_PROMOTE_HITS));
             }
         }
 
-        // A hot burst reaching 2048 calls within one epoch triggers promotion.
+        // A hot burst reaching TIER1_CONSTRAINED_PROMOTE_HITS calls within one
+        // epoch triggers promotion.
         let mut promoted_at = None;
         for _ in 0..TIER1_CONSTRAINED_PROMOTE_HITS {
-            let count = table.record_tier0_hit_at_epoch(hot_pc, 3);
+            let count = hits(&table, hot_pc).record(3);
             if tier1_request_due(count, TIER1_CONSTRAINED_PROMOTE_HITS) {
                 promoted_at = Some(count);
             }
         }
         assert_eq!(promoted_at, Some(TIER1_CONSTRAINED_PROMOTE_HITS));
 
-        // Pinning the slot prevents repeated `tier1_queued` locks in epoch 3.
-        table.mark_tier1_queued_at_epoch(hot_pc, 3);
+        // Pinning the slot prevents repeated `tier1_queued` locks in epoch 3
+        // while keeping live hit counting active for priority re-ranking.
+        hits(&table, hot_pc).mark_queued(3);
         for _ in 0..128 {
-            let count = table.record_tier0_hit_at_epoch(hot_pc, 3);
+            let count = hits(&table, hot_pc).record(3);
             assert_eq!(count, 4095);
             assert!(!tier1_request_due(count, TIER1_CONSTRAINED_PROMOTE_HITS));
         }
+        assert_eq!(
+            hits(&table, hot_pc).current(3),
+            u16::try_from(TIER1_CONSTRAINED_PROMOTE_HITS + 128).unwrap()
+        );
 
         // Advancing to the next epoch resets the counter cleanly to 1.
-        assert_eq!(table.record_tier0_hit_at_epoch(hot_pc, 4), 1);
+        assert_eq!(hits(&table, hot_pc).record(4), 1);
     }
 
     /// Cold starts and roomy hosts (`> 8` threads) remain unbudgeted, whereas
-    /// warm constrained hosts stop compiling once `warm_compile_ns` reaches
-    /// `TIER1_WARM_CONSTRAINED_BUDGET_NS`.
+    /// warm constrained hosts pace against an initial burst plus continuous
+    /// refill instead of retiring permanently.
     #[test]
     fn tier1_warm_constrained_budget_leaves_cold_start_and_roomy_unbudgeted() {
         use super::{
             TIER1_COLD_PROMOTE_HITS, TIER1_CONSTRAINED_COLD_PROMOTE_HITS,
             TIER1_CONSTRAINED_PROMOTE_HITS, TIER1_HIT_EPOCH_NS, TIER1_WARM_CONSTRAINED_BUDGET_NS,
-            Tier1Pacing,
+            TIER1_WARM_CONSTRAINED_REFILL_DIV, Tier1Pacing,
         };
 
         assert_eq!(TIER1_HIT_EPOCH_NS, 5_000_000_000);
-        assert_eq!(TIER1_CONSTRAINED_PROMOTE_HITS, 2048);
+        assert_eq!(TIER1_CONSTRAINED_PROMOTE_HITS, 256);
         assert_eq!(TIER1_CONSTRAINED_COLD_PROMOTE_HITS, 128);
         assert_eq!(TIER1_COLD_PROMOTE_HITS, 32);
 
         // Cold start on constrained host never counts against warm budget.
         let cold = Tier1Pacing::new(6, true);
         cold.record_compile_ns(TIER1_WARM_CONSTRAINED_BUDGET_NS * 4);
-        assert!(!cold.warm_budget_exhausted());
+        assert!(!cold.warm_budget_exhausted_at(0));
         assert_eq!(cold.warm_compile_ns.load(Ordering::Relaxed), 0);
 
-        // Transitioning out of cold start starts with a fresh warm budget.
+        // Transitioning out of cold start starts with a fresh initial burst,
+        // pauses when saturated at t=0, and refills as wall time elapses.
         cold.set_cold_start(false);
-        assert!(!cold.warm_budget_exhausted());
+        assert!(!cold.warm_budget_exhausted_at(0));
         cold.record_compile_ns(TIER1_WARM_CONSTRAINED_BUDGET_NS - 1);
-        assert!(!cold.warm_budget_exhausted());
+        assert!(!cold.warm_budget_exhausted_at(0));
         cold.record_compile_ns(1);
-        assert!(cold.warm_budget_exhausted());
+        assert!(cold.warm_budget_exhausted_at(0));
+        assert!(
+            !cold.warm_budget_exhausted_at(TIER1_WARM_CONSTRAINED_REFILL_DIV * 1_000_000),
+            "budget must refill continuously over time instead of stopping permanently"
+        );
 
-        // Warm constrained host stops at exactly the budget.
+        // Warm constrained host pauses at the initial burst and refills smoothly.
         let warm = Tier1Pacing::new(8, false);
-        assert!(!warm.warm_budget_exhausted());
-        warm.record_compile_ns(1_000_000_000);
-        assert!(!warm.warm_budget_exhausted());
-        warm.record_compile_ns(1_500_000_000);
-        assert!(warm.warm_budget_exhausted());
+        assert!(!warm.warm_budget_exhausted_at(0));
+        warm.record_compile_ns(TIER1_WARM_CONSTRAINED_BUDGET_NS / 2);
+        assert!(!warm.warm_budget_exhausted_at(0));
+        warm.record_compile_ns(TIER1_WARM_CONSTRAINED_BUDGET_NS / 2);
+        assert!(warm.warm_budget_exhausted_at(0));
+        assert!(!warm.warm_budget_exhausted_at(5_000_000_000));
 
         // Roomy warm host (> 8 threads) is never throttled by the constrained budget.
         let roomy = Tier1Pacing::new(12, false);
         roomy.record_compile_ns(TIER1_WARM_CONSTRAINED_BUDGET_NS * 10);
-        assert!(!roomy.warm_budget_exhausted());
+        assert!(!roomy.warm_budget_exhausted_at(0));
+    }
+
+    /// `Tier1Queue::pop_timeout_ranked` re-ranks tied queued PCs by live
+    /// `FastJitTable` hit counts so a lower-address hot function pops ahead of
+    /// a higher-address colder function.
+    #[test]
+    fn tier1_queue_reranks_by_live_fast_table_hits() {
+        use super::{Tier1Pop, Tier1Queue};
+
+        let table = super::FastJitTable::new(0x0800_0000, 0x0801_0000).expect("alloc fast table");
+        let low_hot = 0x0800_0040u64;
+        let high_cold = 0x0800_0800u64;
+        let epoch = super::current_tier0_hit_epoch();
+
+        // Both reach the same initial threshold and get marked queued.
+        for _ in 0..256 {
+            hits(&table, low_hot).record(epoch);
+            hits(&table, high_cold).record(epoch);
+        }
+        hits(&table, low_hot).mark_queued(epoch);
+        hits(&table, high_cold).mark_queued(epoch);
+
+        let queue = Tier1Queue::new();
+        assert!(queue.try_push(256, (high_cold, false)));
+        assert!(queue.try_push(256, (low_hot, false)));
+
+        // `low_hot` keeps accumulating calls while sitting in the queue.
+        for _ in 0..500 {
+            hits(&table, low_hot).record(epoch);
+        }
+
+        let live_hits = |(pc, _): (u64, bool)| hits(&table, pc).current(epoch);
+        assert!(matches!(
+            queue.pop_timeout_ranked(Duration::from_millis(1), live_hits),
+            Tier1Pop::Item((pc, false)) if pc == low_hot
+        ));
+        assert!(matches!(
+            queue.pop_timeout_ranked(Duration::from_millis(1), live_hits),
+            Tier1Pop::Item((pc, false)) if pc == high_cold
+        ));
     }
 
     /// `Tier1Queue` drains highest-hit-count PCs first, enforces its 4096-entry

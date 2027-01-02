@@ -53,6 +53,32 @@ impl Condition {
         unsafe { std::mem::transmute(self as u8 ^ 1) }
     }
 
+    /// Whether the condition is true for the flags `nzcv` (N is bit 3, V is bit 0).
+    #[must_use]
+    pub const fn holds(self, nzcv: u32) -> bool {
+        let n = nzcv & 0b1000 != 0;
+        let z = nzcv & 0b0100 != 0;
+        let c = nzcv & 0b0010 != 0;
+        let v = nzcv & 0b0001 != 0;
+        match self {
+            Self::Eq => z,
+            Self::Ne => !z,
+            Self::GeUn => c,
+            Self::LtUn => !c,
+            Self::Mi => n,
+            Self::Pl => !n,
+            Self::Vs => v,
+            Self::Vc => !v,
+            Self::GtUn => c && !z,
+            Self::LeUn => !c || z,
+            Self::Ge => n == v,
+            Self::Lt => n != v,
+            Self::Gt => !z && n == v,
+            Self::Le => z || n != v,
+            Self::Al | Self::Nv => true,
+        }
+    }
+
     /// Create a condition from a raw 4-bit value.
     ///
     /// Returns `None` if the value is out of range.

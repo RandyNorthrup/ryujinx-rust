@@ -196,6 +196,18 @@ impl IdleLimits {
     }
 }
 
+/// For how many frames `texture` was unused.
+///
+/// Bound direct bindless arrays count as a use of all their textures, except for those whose
+/// memory belongs to newer ones.
+fn idle_frames<R: Renderer>(texture: &Texture<R>, cur_frame: u64) -> u64 {
+    cur_frame.saturating_sub(if texture.is_marked_superseded() {
+        texture.last_used_frame()
+    } else {
+        texture.last_reachable_frame()
+    })
+}
+
 /// How much evicting `texture` helps against VRAM pressure, or `None` if it has to
 /// stay. Large textures that have been unused for long score highest, and ASTC textures
 /// lower than others because decoding them again takes the CPU milliseconds.
@@ -207,7 +219,13 @@ fn eviction_score<R: Renderer>(
     is_superseded: bool,
 ) -> Option<u64> {
     let bytes = texture.vram_accounting_size();
-    let age = cur_frame.saturating_sub(texture.last_used_frame());
+    // Being in a bound direct bindless array does not keep a texture if the policy has limits
+    // of its own for those, or if there is nothing left that shaders could want from it.
+    let age = if policy.direct_bindless_min_idle.is_some() || is_superseded {
+        cur_frame.saturating_sub(texture.last_used_frame())
+    } else {
+        idle_frames(texture, cur_frame)
+    };
     let modified = texture.is_gpu_modified();
     let min_age = if modified && is_superseded {
         MIN_PRESSURE_IDLE_FRAMES
@@ -451,7 +469,8 @@ impl<R: Renderer> AutoDeleteCache<R> {
     ) {
         let very_low_vram = maximum_gpu_memory > 0 && maximum_gpu_memory <= VERY_LOW_VRAM_BYTES;
         let low_vram = maximum_gpu_memory > 0 && maximum_gpu_memory <= 6 * GIB;
-        let mid_vram = maximum_gpu_memory > 6 * GIB && maximum_gpu_memory <= 12 * GIB;
+        let mid_vram = maximum_gpu_memory > 6 * GIB && maximum_gpu_memory <= 8 * GIB;
+        let upper_mid_vram = maximum_gpu_memory > 8 * GIB && maximum_gpu_memory <= 12 * GIB;
         let (scale_factor, min_cap, max_cap, count_cap) = match mode {
             VramUsageMode::Conservative => (
                 if very_low_vram {
@@ -472,9 +491,10 @@ impl<R: Renderer> AutoDeleteCache<R> {
                 if very_low_vram { 512 } else { 768 },
             ),
             // Up to 4.5 GiB, more than what `Conservative` gets makes render targets spill
-            // into system memory. On 6–12 GiB cards (e.g. 8 GiB / 11 GiB 1080 Ti), cap to
-            // `min(25% VRAM, 2560 MiB)` with a `2048` count cap so transient RTs drain
-            // proactively before VRAM pressure spikes, while leaving `<= 6 GiB` unchanged.
+            // into system memory. On 6–8 GiB cards, cap to `min(25% VRAM, 2560 MiB)` with a
+            // `2048` count cap; on 9–12 GiB cards (e.g. 11 GiB GTX 1080 Ti / 12 GiB), allow
+            // `min(35% VRAM, 3840 MiB)` / `2560` count so active 4K RTs are not evicted
+            // prematurely while gigabytes of VRAM remain free. `<= 6 GiB` stays unchanged.
             VramUsageMode::Balanced => (
                 if very_low_vram {
                     1.0_f32 / 6.0_f32
@@ -482,6 +502,8 @@ impl<R: Renderer> AutoDeleteCache<R> {
                     0.30_f32
                 } else if mid_vram {
                     0.25_f32
+                } else if upper_mid_vram {
+                    0.35_f32
                 } else {
                     0.40_f32
                 },
@@ -496,6 +518,8 @@ impl<R: Renderer> AutoDeleteCache<R> {
                     1280 * 1024 * 1024
                 } else if mid_vram {
                     2_560 * 1024 * 1024
+                } else if upper_mid_vram {
+                    3_840 * 1024 * 1024
                 } else {
                     4 * GIB
                 },
@@ -505,6 +529,8 @@ impl<R: Renderer> AutoDeleteCache<R> {
                     1536
                 } else if mid_vram {
                     2048
+                } else if upper_mid_vram {
+                    2560
                 } else {
                     3072
                 },
@@ -580,7 +606,7 @@ impl<R: Renderer> AutoDeleteCache<R> {
     /// modifications back to guest memory first. Returns `Some(oldest)` if its
     /// reference count dropped to zero (so `TextureCache` can remove it from
     /// the range index).
-    fn remove_least_used_texture(&mut self) -> Option<Arc<Texture<R>>> {
+    pub(super) fn remove_least_used_texture(&mut self) -> Option<Arc<Texture<R>>> {
         let oldest = self.textures.front().map(Arc::clone)?;
 
         let accounted = oldest.take_cached_accounting_size();
@@ -588,10 +614,8 @@ impl<R: Renderer> AutoDeleteCache<R> {
 
         // Execute any deferred GPU-to-GPU copies sourced from this texture and
         // flush GPU-modified data back to guest memory before disposal.
-        if !oldest.check_modified(false) {
-            oldest.synchronize_dependents();
-            oldest.flush_if_modified();
-        }
+        oldest.synchronize_dependents();
+        Self::flush_before_removal(&oldest);
 
         self.textures.pop_front();
         oldest.set_cache_node(None);
@@ -601,6 +625,16 @@ impl<R: Renderer> AutoDeleteCache<R> {
         } else {
             self.note_orphan(&oldest);
             None
+        }
+    }
+
+    /// Flush what the GPU modified and the CPU did not overwrite since then.
+    ///
+    /// Flushing a view also forgets the modifications of the rest of its storage. With
+    /// CPU writes to some of it, that is left to the storage, which lives on for now.
+    fn flush_before_removal(texture: &Texture<R>) {
+        if !texture.is_view() || !texture.check_modified(false) {
+            texture.flush_if_modified();
         }
     }
 
@@ -643,10 +677,8 @@ impl<R: Renderer> AutoDeleteCache<R> {
         flush_modified: bool,
     ) -> Vec<Arc<Texture<R>>> {
         if flush_modified {
-            if !storage.check_modified(false) {
-                storage.synchronize_dependents();
-                storage.flush_if_modified();
-            }
+            storage.synchronize_dependents();
+            storage.flush_if_modified();
         } else {
             storage.discard_superseded_gpu_modified();
         }
@@ -787,7 +819,7 @@ impl<R: Renderer> AutoDeleteCache<R> {
         min_idle_frames: u64,
     ) -> Option<Arc<Texture<R>>> {
         if let Some(node) = texture.cache_node() {
-            if cur_frame.saturating_sub(texture.last_used_frame()) < min_idle_frames {
+            if idle_frames(texture, cur_frame) < min_idle_frames {
                 self.textures.move_to_back(node);
             }
             if self.total_size > self.max_cache_memory_usage
@@ -848,7 +880,7 @@ impl<R: Renderer> AutoDeleteCache<R> {
         let max_scan = self.begin_idle_scan(32, cur_frame, min_idle_frames);
         for _ in 0..max_scan {
             let front = self.textures.front().map(Arc::clone)?;
-            let age = cur_frame.saturating_sub(front.last_used_frame());
+            let age = idle_frames(&front, cur_frame);
             let required_idle = if min_idle_frames > 0 && front.is_astc() {
                 min_idle_frames.saturating_mul(3)
             } else {
@@ -904,7 +936,7 @@ impl<R: Renderer> AutoDeleteCache<R> {
             let Some(front) = self.textures.front().map(Arc::clone) else {
                 break;
             };
-            let age = cur_frame.saturating_sub(front.last_used_frame());
+            let age = idle_frames(&front, cur_frame);
             let required_idle = if min_idle_frames > 0 && front.is_astc() {
                 min_idle_frames.saturating_mul(3)
             } else {
@@ -963,11 +995,9 @@ impl<R: Renderer> AutoDeleteCache<R> {
             return false;
         };
 
-        if !texture.check_modified(false) {
-            texture.synchronize_dependents();
-            if flush {
-                texture.flush_if_modified();
-            }
+        texture.synchronize_dependents();
+        if flush {
+            Self::flush_before_removal(texture);
         }
 
         self.textures.unlink(node);
@@ -1269,10 +1299,11 @@ mod tests {
         assert_eq!(budget(4608, Balanced), (512, 512));
         assert_eq!(budget(4609, Balanced), (1280, 1536));
         assert_eq!(budget(6144, Balanced), (1280, 1536));
-        // 6-12 GiB cards cap Balanced AutoDeleteCache to `min(25% VRAM, 2560 MiB)` / `2048` count.
+        // 6-8 GiB cards cap Balanced AutoDeleteCache to `min(25% VRAM, 2560 MiB)` / `2048` count;
+        // 9-12 GiB cards (e.g. 11 GiB GTX 1080 Ti / 12 GiB) allow `min(35% VRAM, 3840 MiB)` / `2560`.
         assert_eq!(budget(8192, Balanced), (2048, 2048));
-        assert_eq!(budget(11264, Balanced), (2560, 2048));
-        assert_eq!(budget(12288, Balanced), (2560, 2048));
+        assert_eq!(budget(11264, Balanced), (3840, 2560));
+        assert_eq!(budget(12288, Balanced), (3840, 2560));
         assert_eq!(budget(16384, Balanced), (4096, 3072));
 
         // The modes that are meant to use more VRAM still do.
@@ -1357,6 +1388,110 @@ mod tests {
             hot.iter().all(|t| t.cache_node().is_some()),
             "recently used active-frame textures must never be evicted"
         );
+    }
+
+    #[test]
+    fn textures_of_bound_direct_arrays_are_not_idle() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let textures: Vec<_> = (0..20)
+            .map(|_| make_used_texture(make_info(), 64 * MIB, 1))
+            .collect();
+        for tex in &textures {
+            cache.add(tex);
+        }
+        let (bound, others) = textures.split_at(10);
+        for tex in bound {
+            tex.touch_direct_bind_frame(100);
+        }
+        let (selected, _) = select_coldest(textures.iter(), u64::MAX, 101, &SPILLING);
+        assert_eq!(selected.len(), others.len());
+
+        assert_eq!(cache.evict_to_target_idle(0, 64, 102, 60).len(), 10);
+        assert!(bound.iter().all(|tex| tex.cache_node().is_some()));
+        assert!(others.iter().all(|tex| tex.cache_node().is_none()));
+        // They are once it is no longer bound.
+        assert!(!cache.evict_to_target_idle(0, 64, 160, 60).is_empty());
+    }
+
+    #[test]
+    fn bound_direct_arrays_keep_no_superseded_textures() {
+        let mut cache = AutoDeleteCache::<MockRenderer>::new();
+        let textures: Vec<_> = (0..20)
+            .map(|_| make_used_texture(make_info(), 64 * MIB, 1))
+            .collect();
+        for tex in &textures {
+            cache.add(tex);
+            tex.touch_direct_bind_frame(100);
+        }
+        let (superseded, others) = textures.split_at(5);
+        for tex in superseded {
+            tex.mark_superseded();
+        }
+        let (selected, _) = select_coldest(textures.iter(), u64::MAX, 101, &SPILLING);
+        assert_eq!(selected.len(), superseded.len());
+
+        assert_eq!(cache.evict_to_target_idle(0, 64, 101, 60).len(), 5);
+        assert!(superseded.iter().all(|tex| tex.cache_node().is_none()));
+        assert!(others.iter().all(|tex| tex.cache_node().is_some()));
+
+        // Callers may find out that newer textures replaced one that is not marked.
+        let ctx = make_test_gpu_context();
+        ctx.set_gpu_thread();
+        let rendered = Texture::new(
+            Arc::new(ctx),
+            Arc::new(make_test_physical_memory(0x10000)),
+            make_info(),
+            SizeInfo::new_linear((64 * MIB) as i32),
+            MultiRange::single(0x1000, 0x1000),
+            TextureScaleMode::Undesired,
+        );
+        rendered.initialize_group(false, false);
+        rendered.signal_modified();
+        rendered.touch_used_frame(1);
+        rendered.touch_direct_bind_frame(100);
+        for is_superseded in [false, true] {
+            let (selected, _) = super::select_coldest_with_policy(
+                [&rendered].into_iter(),
+                u64::MAX,
+                101,
+                std::slice::from_ref(&SPILLING),
+                false,
+                super::EvictionPolicy::STANDARD,
+                |_| is_superseded,
+            );
+            assert_eq!(selected.len(), usize::from(is_superseded));
+        }
+    }
+
+    #[test]
+    fn policies_for_direct_bindless_textures_go_by_their_last_use() {
+        const FRAME: u64 = super::SPILL_DIRECT_BINDLESS_IDLE_FRAMES;
+        let bindless = make_used_texture(make_info(), 64 * MIB, 0);
+        bindless.increment_pool_reference(0x1000, 0, 0x1000, std::sync::Weak::new());
+        bindless.inc_direct_bindless_ref();
+
+        let policy = super::EvictionPolicy {
+            direct_bindless_min_idle: Some(FRAME),
+            ..super::EvictionPolicy::SPILL
+        };
+        for (policy, frame, expected) in [
+            (policy, FRAME - 1, 0),
+            (policy, FRAME, 1),
+            (super::EvictionPolicy::SPILL, FRAME, 0),
+        ] {
+            // The array is bound in each frame.
+            bindless.touch_direct_bind_frame(frame);
+            let (selected, _) = super::select_coldest_with_policy(
+                [&bindless].into_iter(),
+                u64::MAX,
+                frame,
+                std::slice::from_ref(&SPILLING),
+                false,
+                policy,
+                |_| false,
+            );
+            assert_eq!(selected.len(), expected, "frame {frame}");
+        }
     }
 
     const MIB: u64 = 1024 * 1024;

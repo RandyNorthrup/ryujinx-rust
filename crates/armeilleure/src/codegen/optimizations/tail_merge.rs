@@ -91,8 +91,8 @@ fn merge(
                 *block_id,
                 OperationData {
                     instruction: Instruction::Copy,
-                    sources: vec![src],
-                    destinations: vec![dest],
+                    sources: [src].into(),
+                    destinations: [dest].into(),
                     ..OperationData::default()
                 },
             );
@@ -106,7 +106,7 @@ fn merge(
         OperationData {
             instruction: Instruction::Return,
             sources: value.into_iter().collect(),
-            destinations: vec![OperandId::NONE],
+            destinations: [OperandId::NONE].into(),
             ..OperationData::default()
         },
     );
@@ -143,7 +143,7 @@ mod tests {
                     block,
                     OperationData {
                         instruction: Instruction::Return,
-                        sources: vec![value],
+                        sources: [value].into(),
                         ..OperationData::default()
                     },
                 );

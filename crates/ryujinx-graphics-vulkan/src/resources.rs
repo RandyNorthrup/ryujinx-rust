@@ -24,10 +24,13 @@ use ryujinx_graphics_gal::{
     TextureArray, VSyncMode, Window,
 };
 
-use crate::device::{VulkanDevice, VulkanError};
+use crate::buffer::BufferRegistry;
+use crate::device::{LiveHandlesGuard, VulkanDevice, VulkanError};
 use crate::effects::{AreaScalingEffect, FsrScalingEffect, FxaaEffect, SmaaEffect, SmaaQuality};
 use crate::hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
-use crate::loading_splash::{LoadingSplashConfig, LoadingSplashOverlay};
+use crate::loading_splash::{
+    LoadingSplashConfig, LoadingSplashOverlay, render_shader_compile_banner_rgba,
+};
 use crate::queries::AsyncCounterSpan;
 use crate::swapchain::{VulkanSwapchain, compute_present_regions};
 use crate::texture::ImageLayoutCell;
@@ -117,7 +120,7 @@ struct ArrayFingerprint(u64, u64);
 
 impl ArrayFingerprint {
     /// Add (or, applied a second time, remove) slot `idx` holding `words`.
-    fn toggle(&mut self, idx: usize, words: [u64; 5]) {
+    fn toggle<const N: usize>(&mut self, idx: usize, words: [u64; N]) {
         /// `SplitMix64` finalizer: every input bit affects every output bit.
         const fn avalanche(mut x: u64) -> u64 {
             x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -151,6 +154,9 @@ pub(crate) struct ArrayBufferRange {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ImageArraySlot {
     pub(crate) image_view: vk::ImageView,
+    /// ID of `image_view` or `buffer_view`, whichever the slot has, when it was stored
+    /// here. The driver may reuse the handle, but [`VulkanDevice`] never reuses the ID.
+    pub(crate) view_id: u64,
     pub(crate) image: vk::Image,
     pub(crate) aspect: vk::ImageAspectFlags,
     pub(crate) layout: Option<ImageLayoutCell>,
@@ -163,16 +169,32 @@ pub(crate) struct ImageArraySlot {
 }
 
 impl ImageArraySlot {
-    /// Everything that identifies the slot's contents. The image and buffer are
-    /// included so a view handle reused by the driver never looks unchanged.
+    /// Everything that identifies the slot's contents. The ID of the view is included so
+    /// a view handle reused by the driver never looks unchanged.
     fn fingerprint_words(&self) -> [u64; 5] {
         [
             self.image_view.as_raw(),
             self.image.as_raw(),
             self.buffer_view.as_raw(),
             self.buffer_handle.as_raw(),
-            0,
+            self.view_id,
         ]
+    }
+
+    /// The image view, or `fallback` if that is not the live one stored here anymore.
+    #[must_use]
+    pub(crate) fn live_image_view_or(
+        &self,
+        live: &LiveHandlesGuard<'_>,
+        fallback: vk::ImageView,
+    ) -> vk::ImageView {
+        live.identified_image_view_or(self.image_view, self.view_id, fallback)
+    }
+
+    /// The buffer view, or the dummy if that is not the live one stored here anymore.
+    #[must_use]
+    pub(crate) fn live_buffer_view_or_dummy(&self, live: &LiveHandlesGuard<'_>) -> vk::BufferView {
+        live.identified_buffer_view_or_dummy(self.buffer_view, self.view_id)
     }
 }
 
@@ -1057,6 +1079,33 @@ impl VulkanImageArray {
         )
     }
 
+    /// [`Self::snapshot`] without the views that were destroyed since they were stored.
+    pub(crate) fn live_snapshot(&self, device: &VulkanDevice) -> Vec<ImageArraySlot> {
+        let mut out = self.snapshot();
+        let live = device.lock_live_handles();
+        for slot in &mut out {
+            let (image_view, buffer_view) = (slot.image_view, slot.buffer_view);
+            let is_live =
+                live.identified_image_view_or(image_view, slot.view_id, vk::ImageView::null())
+                    == image_view
+                    && (buffer_view == vk::BufferView::null()
+                        || slot.live_buffer_view_or_dummy(&live) == buffer_view);
+            if !is_live {
+                *slot = self.empty_slot();
+            }
+        }
+        drop(live);
+        out
+    }
+
+    /// What [`Self::snapshot`] has for a slot that holds nothing.
+    fn empty_slot(&self) -> ImageArraySlot {
+        ImageArraySlot {
+            is_buffer: self.is_buffer,
+            ..ImageArraySlot::default()
+        }
+    }
+
     /// Materialize a dense snapshot of the current array slots (used for small
     /// inline arrays and tests).
     pub(crate) fn snapshot(&self) -> Vec<ImageArraySlot> {
@@ -1064,7 +1113,7 @@ impl VulkanImageArray {
             let guard = self.slots.lock().expect("image array lock");
             (guard.len, Arc::clone(&guard.slots))
         };
-        let mut out = vec![ImageArraySlot::default(); len];
+        let mut out = vec![self.empty_slot(); len];
         for (&idx, slot) in sparse.as_ref() {
             if let Some(dst) = out.get_mut(idx) {
                 *dst = slot.clone();
@@ -1111,6 +1160,7 @@ impl ImageArray for VulkanImageArray {
             if bv != vk::BufferView::null() || self.is_buffer {
                 ImageArraySlot {
                     image_view: vk::ImageView::null(),
+                    view_id: tex.buffer_view_id(bv),
                     image: vk::Image::null(),
                     aspect: vk::ImageAspectFlags::empty(),
                     layout: None,
@@ -1128,6 +1178,7 @@ impl ImageArray for VulkanImageArray {
                 let has_img = img != vk::Image::null() && view != vk::ImageView::null();
                 ImageArraySlot {
                     image_view: view,
+                    view_id: tex.image_view_id(view),
                     image: img,
                     aspect: if has_img {
                         tex.aspect()
@@ -1258,12 +1309,57 @@ impl ImageArray for VulkanImageArray {
         record_pin_changes(&pin_changes);
         drop(guard);
     }
+
+    fn clear_images(&self, indices: &[i32]) {
+        let mut guard = self.slots.lock().expect("image array lock");
+        let state = &mut *guard;
+        let occupied: Vec<usize> = indices
+            .iter()
+            .filter_map(|&index| usize::try_from(index).ok())
+            .filter(|idx| state.slots.contains_key(idx))
+            .collect();
+        if occupied.is_empty() {
+            return;
+        }
+        let slots = Arc::make_mut(&mut state.slots);
+        let live_imgs = Arc::make_mut(&mut state.live_images);
+        let mut buffer_slots_changed = false;
+        let mut pin_changes = Vec::new();
+        for idx in occupied {
+            let Some(prev) = slots.remove(&idx) else {
+                continue;
+            };
+            state.changes.record(idx);
+            state.fingerprint.toggle(idx, prev.fingerprint_words());
+            buffer_slots_changed |= state.buffer_slots_map.remove(&idx).is_some();
+            image_ref_dec(live_imgs, prev.image);
+            if let Some(ref prev_layout) = prev.layout {
+                prev_layout.unpin_general();
+                if !prev_layout.is_pinned_general() {
+                    pin_changes.push(prev.image);
+                }
+            }
+        }
+        if buffer_slots_changed {
+            state.buffer_slots = state
+                .buffer_slots_map
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+                .into();
+        }
+        record_pin_changes(&pin_changes);
+        drop(guard);
+    }
 }
 
 /// One bound entry in a [`VulkanTextureArray`].
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct TextureArraySlot {
     pub(crate) image_view: vk::ImageView,
+    /// ID of `image_view` or `buffer_view`, whichever the slot has, when it was stored
+    /// here. The driver may reuse the handle, but [`VulkanDevice`] never reuses the ID.
+    pub(crate) view_id: u64,
     pub(crate) image: vk::Image,
     pub(crate) buffer_view: vk::BufferView,
     pub(crate) buffer_handle: ryujinx_graphics_gal::BufferHandle,
@@ -1277,16 +1373,33 @@ pub(crate) struct TextureArraySlot {
 }
 
 impl TextureArraySlot {
-    /// Everything that identifies the slot's contents. The image and buffer are
-    /// included so a view handle reused by the driver never looks unchanged.
-    fn fingerprint_words(&self) -> [u64; 5] {
+    /// Everything that identifies the slot's contents. The ID of the view is included so
+    /// a view handle reused by the driver never looks unchanged.
+    fn fingerprint_words(&self) -> [u64; 6] {
         [
             self.image_view.as_raw(),
             self.image.as_raw(),
             self.buffer_view.as_raw(),
             self.buffer_handle.as_raw(),
             self.sampler.as_raw(),
+            self.view_id,
         ]
+    }
+
+    /// The image view, or `fallback` if that is not the live one stored here anymore.
+    #[must_use]
+    pub(crate) fn live_image_view_or(
+        &self,
+        live: &LiveHandlesGuard<'_>,
+        fallback: vk::ImageView,
+    ) -> vk::ImageView {
+        live.identified_image_view_or(self.image_view, self.view_id, fallback)
+    }
+
+    /// The buffer view, or the dummy if that is not the live one stored here anymore.
+    #[must_use]
+    pub(crate) fn live_buffer_view_or_dummy(&self, live: &LiveHandlesGuard<'_>) -> vk::BufferView {
+        live.identified_buffer_view_or_dummy(self.buffer_view, self.view_id)
     }
 
     /// Shared layout cell for this slot's backing image, if any.
@@ -1520,6 +1633,36 @@ impl VulkanTextureArray {
         )
     }
 
+    /// [`Self::snapshot`] without the views that were destroyed since they were stored.
+    pub(crate) fn live_snapshot(&self, device: &VulkanDevice) -> Vec<TextureArraySlot> {
+        let mut out = self.snapshot();
+        let live = device.lock_live_handles();
+        for slot in &mut out {
+            let (image_view, buffer_view) = (slot.image_view, slot.buffer_view);
+            let is_live =
+                live.identified_image_view_or(image_view, slot.view_id, vk::ImageView::null())
+                    == image_view
+                    && (buffer_view == vk::BufferView::null()
+                        || slot.live_buffer_view_or_dummy(&live) == buffer_view);
+            if !is_live {
+                *slot = TextureArraySlot {
+                    sampler: slot.sampler,
+                    ..self.empty_slot()
+                };
+            }
+        }
+        drop(live);
+        out
+    }
+
+    /// What [`Self::snapshot`] has for a slot that holds nothing.
+    fn empty_slot(&self) -> TextureArraySlot {
+        TextureArraySlot {
+            is_buffer: self.is_buffer,
+            ..TextureArraySlot::default()
+        }
+    }
+
     /// Materialize a dense snapshot of the current array slots (used for small
     /// inline arrays and tests).
     pub(crate) fn snapshot(&self) -> Vec<TextureArraySlot> {
@@ -1527,7 +1670,7 @@ impl VulkanTextureArray {
             let guard = self.slots.lock().expect("texture array lock");
             (guard.len, Arc::clone(&guard.slots))
         };
-        let mut out = vec![TextureArraySlot::default(); len];
+        let mut out = vec![self.empty_slot(); len];
         for (idx, slot) in sparse.iter() {
             if let Some(dst) = out.get_mut(idx) {
                 *dst = slot.clone();
@@ -1537,8 +1680,10 @@ impl VulkanTextureArray {
     }
 }
 
+#[derive(Default)]
 struct TexSlotUpdate {
     image_view: vk::ImageView,
+    view_id: u64,
     image: vk::Image,
     buffer_view: vk::BufferView,
     buffer_handle: ryujinx_graphics_gal::BufferHandle,
@@ -1557,6 +1702,7 @@ impl VulkanTextureArray {
         if bv != vk::BufferView::null() || self.is_buffer {
             TexSlotUpdate {
                 image_view: vk::ImageView::null(),
+                view_id: tex.buffer_view_id(bv),
                 image: vk::Image::null(),
                 buffer_view: bv,
                 buffer_handle: bh,
@@ -1574,6 +1720,7 @@ impl VulkanTextureArray {
             let has_img = img != vk::Image::null() && view != vk::ImageView::null();
             TexSlotUpdate {
                 image_view: view,
+                view_id: tex.image_view_id(view),
                 image: img,
                 buffer_view: vk::BufferView::null(),
                 buffer_handle: ryujinx_graphics_gal::BufferHandle::NULL,
@@ -1677,6 +1824,7 @@ impl VulkanTextureArray {
                             && upd.buffer_view == vk::BufferView::null()
                             && prev.sampler == vk::Sampler::null();
                         next_empty
+                            || prev.view_id != upd.view_id
                             || prev.image_view != upd.image_view
                             || prev.image != upd.image
                             || prev.buffer_view != upd.buffer_view
@@ -1719,6 +1867,7 @@ impl VulkanTextureArray {
             } else {
                 let slot = TextureArraySlot {
                     image_view: upd.image_view,
+                    view_id: upd.view_id,
                     image: upd.image,
                     buffer_view: upd.buffer_view,
                     buffer_handle: upd.buffer_handle,
@@ -1858,6 +2007,25 @@ impl TextureArray for VulkanTextureArray {
             self.apply_tex_slot_updates(&resolved);
         }
     }
+
+    fn clear_textures(&self, indices: &[i32]) {
+        // Samplers stay, as they are updated on their own.
+        let cleared: Vec<(usize, TexSlotUpdate)> = {
+            let guard = self.slots.lock().expect("texture array lock");
+            indices
+                .iter()
+                .filter_map(|&index| usize::try_from(index).ok())
+                .filter(|&idx| {
+                    guard.slots.get(idx).is_some_and(|slot| {
+                        slot.image_view != vk::ImageView::null()
+                            || slot.buffer_view != vk::BufferView::null()
+                    })
+                })
+                .map(|idx| (idx, TexSlotUpdate::default()))
+                .collect()
+        };
+        self.apply_tex_slot_updates(&cleared);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1874,8 +2042,20 @@ enum ActiveScalingEffect {
     Fsr(Box<FsrScalingEffect>),
 }
 
+/// The window passed to [`VulkanWindow::attach_surface`].
+#[derive(Clone, Copy)]
+struct NativeWindow {
+    display: raw_window_handle::RawDisplayHandle,
+    window: raw_window_handle::RawWindowHandle,
+}
+
+// SAFETY: the handles are only passed on to the driver, which accepts them on any thread.
+unsafe impl Send for NativeWindow {}
+
 struct WindowState {
     swapchain: Option<VulkanSwapchain>,
+    /// The attached window, which gets a new surface if the driver loses the current one.
+    native: Option<NativeWindow>,
     requested_size: Option<(u32, u32)>,
     vsync_mode: VSyncMode,
     color_space_passthrough: bool,
@@ -1893,6 +2073,7 @@ impl WindowState {
     const fn new() -> Self {
         Self {
             swapchain: None,
+            native: None,
             requested_size: None,
             vsync_mode: VSyncMode::Switch,
             color_space_passthrough: false,
@@ -1907,52 +2088,71 @@ impl WindowState {
         }
     }
 
-    /// Destroy the swapchain, which waits for the device to become idle.
-    fn drop_swapchain(&mut self, device: &VulkanDevice) {
-        if let Some(swapchain) = self.swapchain.take() {
-            let _transfer_queue = device.lock_transfer_queue();
-            drop(swapchain);
-        }
+    /// Whether there is something to present to, or a window to create a swapchain for.
+    const fn is_attached(&self) -> bool {
+        self.swapchain.is_some() || self.native.is_some()
     }
 
+    /// Destroy the swapchain with its surface and forget the window.
+    fn detach(&mut self) {
+        self.native = None;
+        self.swapchain = None;
+    }
+
+    /// Create the swapchain, or recreate it if it does not match the settings anymore.
+    ///
+    /// Returns `false` if nothing can be presented for now, because the window is minimized.
     fn ensure_swapchain(
         &mut self,
         device: &Arc<VulkanDevice>,
         target_w: u32,
         target_h: u32,
-    ) -> Result<(), VulkanError> {
-        if self.swapchain.is_none() {
-            let mut sc = VulkanSwapchain::new(Arc::clone(device), target_w, target_h)?;
-            if self.vsync_mode != sc.vsync_mode()
-                || self.color_space_passthrough != sc.color_space_passthrough()
+    ) -> Result<bool, VulkanError> {
+        let vsync = self.vsync_mode;
+        let passthrough = self.color_space_passthrough;
+        if let Some(sc) = &mut self.swapchain {
+            // Not the actual extent, which the surface may not let it choose.
+            let requested = sc.requested_extent();
+            if self.swapchain_dirty
+                || sc.needs_recreate()
+                || requested.width != target_w
+                || requested.height != target_h
+                || sc.vsync_mode() != vsync
+                || sc.color_space_passthrough() != passthrough
             {
-                let _transfer_queue = device.lock_transfer_queue();
-                sc.recreate(
-                    target_w,
-                    target_h,
-                    self.vsync_mode,
-                    self.color_space_passthrough,
-                )?;
+                let recreated = sc
+                    .recreate(target_w, target_h, vsync, passthrough)
+                    .map(|()| !sc.needs_recreate());
+                let presentable = drop_lost_surface(&mut self.swapchain, recreated)?;
+                self.swapchain_dirty = false;
+                return Ok(presentable);
             }
-            self.swapchain = Some(sc);
-            self.swapchain_dirty = false;
-        } else if self.swapchain_dirty
-            || self.swapchain.as_ref().is_some_and(|sc| {
-                sc.extent().width != target_w
-                    || sc.extent().height != target_h
-                    || sc.vsync_mode() != self.vsync_mode
-                    || sc.color_space_passthrough() != self.color_space_passthrough
-            })
-        {
-            let vsync = self.vsync_mode;
-            let passthrough = self.color_space_passthrough;
-            if let Some(ref mut sc) = self.swapchain {
-                let _transfer_queue = device.lock_transfer_queue();
+            return Ok(true);
+        }
+
+        let sc = if let Some(native) = self.native {
+            // SAFETY: `attach_surface` requires the window to live until it is detached.
+            let surface =
+                unsafe { device.create_surface_from_raw_handles(native.display, native.window) }?;
+            VulkanSwapchain::from_owned_surface(
+                Arc::clone(device),
+                surface,
+                target_w,
+                target_h,
+                vsync,
+                passthrough,
+            )?
+        } else {
+            let mut sc = VulkanSwapchain::new(Arc::clone(device), target_w, target_h)?;
+            if vsync != sc.vsync_mode() || passthrough != sc.color_space_passthrough() {
                 sc.recreate(target_w, target_h, vsync, passthrough)?;
             }
-            self.swapchain_dirty = false;
-        }
-        Ok(())
+            sc
+        };
+        let presentable = !sc.needs_recreate();
+        self.swapchain = Some(sc);
+        self.swapchain_dirty = false;
+        Ok(presentable)
     }
 
     fn ensure_aa_effect(&mut self, device: &Arc<VulkanDevice>) {
@@ -2014,6 +2214,17 @@ impl WindowState {
     }
 }
 
+/// Minimum duration without a real guest present before showing the mid-game
+/// cold shader compile stall overlay (milliseconds).
+const COMPILE_STALL_OVERLAY_THRESHOLD_MS: u64 = 1_200;
+
+/// Minimum interval between mid-game compile banner animation frames (~15 Hz).
+const COMPILE_STALL_BANNER_INTERVAL_MS: u64 = 66;
+
+/// Number of guest presents between periodic `BufferRegistry::prune_idle_shadows`
+/// host RAM reclamation sweeps.
+const SHADOW_PRUNE_PRESENT_INTERVAL: u64 = 120;
+
 /// The presentation surface driving a live Vulkan swapchain.
 ///
 /// Supports attached native window surfaces or a headless fallback, with
@@ -2021,6 +2232,7 @@ impl WindowState {
 /// Nearest), crop/flip/letterboxing, and screenshot capture.
 pub struct VulkanWindow {
     device: Arc<VulkanDevice>,
+    buffers: Option<Arc<BufferRegistry>>,
     state: Mutex<WindowState>,
     /// In-window performance HUD overlay state (`F3` toggle).
     hud: parking_lot::Mutex<HudOverlay>,
@@ -2032,6 +2244,20 @@ pub struct VulkanWindow {
     /// Count of frames actually presented through the swapchain (diagnostics +
     /// test observability).
     presented_frames: AtomicU64,
+    /// Epoch anchor for lock-free millisecond present timestamps.
+    epoch_instant: std::time::Instant,
+    /// Milliseconds since `epoch_instant` of the last real guest `present()`.
+    last_present_ms: AtomicU64,
+    /// True while the mid-game shader-compile stall overlay is active.
+    compile_stall_active: AtomicBool,
+    /// Milliseconds since `epoch_instant` when the current compile stall started.
+    compile_stall_started_ms: AtomicU64,
+    /// Milliseconds since `epoch_instant` when the last compile banner frame presented.
+    last_compile_banner_ms: AtomicU64,
+    /// Accent theme for the mid-game compile banner (`true` for Switch 2).
+    compile_banner_is_switch2: AtomicBool,
+    /// Counter triggering `BufferRegistry::prune_idle_shadows` every 120 presents.
+    shadow_prune_presents: AtomicU64,
     /// Sliding 3-frame window of headless submission IDs to cap GPU queue depth
     /// cleanly (matching triple-buffered swapchain pacing without 16-frame lag).
     headless_inflight: parking_lot::Mutex<std::collections::VecDeque<u64>>,
@@ -2042,7 +2268,7 @@ impl Drop for VulkanWindow {
         self.state
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drop_swapchain(&self.device);
+            .detach();
     }
 }
 
@@ -2050,17 +2276,80 @@ impl VulkanWindow {
     /// Create a window bound to `device`.
     #[must_use]
     pub fn new(device: Arc<VulkanDevice>) -> Self {
+        Self::new_inner(device, None)
+    }
+
+    /// Create a window bound to `device` and `buffers` so periodic shadow
+    /// reclamation runs automatically every 120 guest presents.
+    #[must_use]
+    pub(crate) fn with_buffers(device: Arc<VulkanDevice>, buffers: Arc<BufferRegistry>) -> Self {
+        Self::new_inner(device, Some(buffers))
+    }
+
+    fn new_inner(device: Arc<VulkanDevice>, buffers: Option<Arc<BufferRegistry>>) -> Self {
         Self {
             device,
+            buffers,
             state: Mutex::new(WindowState::new()),
             hud: parking_lot::Mutex::new(HudOverlay::new()),
             loading_active: AtomicBool::new(false),
             loading_splash: parking_lot::Mutex::new(None),
             presented_frames: AtomicU64::new(0),
+            epoch_instant: std::time::Instant::now(),
+            last_present_ms: AtomicU64::new(0),
+            compile_stall_active: AtomicBool::new(false),
+            compile_stall_started_ms: AtomicU64::new(0),
+            last_compile_banner_ms: AtomicU64::new(0),
+            compile_banner_is_switch2: AtomicBool::new(false),
+            shadow_prune_presents: AtomicU64::new(0),
             headless_inflight: parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(
                 4,
             )),
         }
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.epoch_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn note_guest_present_for_maintenance(&self) {
+        self.last_present_ms
+            .store(self.elapsed_ms().max(1), Ordering::Release);
+        if let Some(ref buffers) = self.buffers {
+            let count = self.shadow_prune_presents.fetch_add(1, Ordering::Relaxed);
+            if count % SHADOW_PRUNE_PRESENT_INTERVAL == SHADOW_PRUNE_PRESENT_INTERVAL - 1 {
+                let _ = buffers.prune_idle_shadows(&self.device);
+            }
+        }
+    }
+
+    /// Submit and pace a frame that cannot be presented.
+    ///
+    /// Flush the active frame's command buffer asynchronously on every
+    /// headless present (matching windowed swapchain submission) and cap
+    /// in-flight queue depth to 3 frames so CPU/GPU stay 100% pipelined
+    /// without snowballing a 16-frame (1s+) backlog or staging-ring stalls.
+    /// If a prior strict sync point already flushed this frame, still
+    /// track the latest submitted CB id so pacing never lapses.
+    fn finish_unpresented_frame(&self) {
+        let sub_id = match self.device.flush_unpresented_frame() {
+            Ok(Some(id)) => id,
+            _ => self.device.current_submission_id_fast().saturating_sub(1),
+        };
+        if sub_id > 0 {
+            let wait_sub = {
+                let mut q = self.headless_inflight.lock();
+                if q.back().copied() != Some(sub_id) {
+                    q.push_back(sub_id);
+                }
+                if q.len() > 3 { q.pop_front() } else { None }
+            };
+            if let Some(old_sub) = wait_sub {
+                let _ = self.device.wait_submission(old_sub);
+            }
+        }
+        self.note_guest_present_for_maintenance();
     }
 
     /// Shows or hides the in-window Vulkan performance HUD overlay.
@@ -2096,6 +2385,8 @@ impl VulkanWindow {
     /// Enables the in-window boot loading splash screen with game artwork and
     /// title metadata (windowed mode only; never called in headless runs).
     pub fn configure_loading_splash(&self, config: LoadingSplashConfig) {
+        self.compile_banner_is_switch2
+            .store(config.is_switch2, Ordering::Release);
         *self.loading_splash.lock() = Some(LoadingSplashOverlay::new(config));
         self.loading_active.store(true, Ordering::Release);
     }
@@ -2159,33 +2450,98 @@ impl VulkanWindow {
         let Ok(mut st) = self.state.try_lock() else {
             return false;
         };
-        if st.swapchain.is_none() {
+        if !st.is_attached() {
             return false;
         }
         let (target_w, target_h) = st.requested_size.unwrap_or((1280, 720));
-        if st
-            .ensure_swapchain(&self.device, target_w, target_h)
-            .is_err()
-        {
+        if !matches!(
+            st.ensure_swapchain(&self.device, target_w, target_h),
+            Ok(true)
+        ) {
             return false;
         }
         let vsync_mode = st.vsync_mode;
         let color_space_passthrough = st.color_space_passthrough;
-        let Some(ref mut sc) = st.swapchain else {
+        let _ = present_or_recreate(
+            &mut st.swapchain,
+            (target_w, target_h),
+            vsync_mode,
+            color_space_passthrough,
+            |sc| sc.present_rgba_splash(&rgba).map(|_| ()),
+        );
+        true
+    }
+
+    /// Returns `true` while the mid-game cold shader compile stall overlay is
+    /// currently active (used by the window title bar).
+    #[must_use]
+    pub fn compile_stall_overlay_active(&self) -> bool {
+        self.compile_stall_active.load(Ordering::Acquire)
+    }
+
+    /// Presents a compact animated mid-game shader-compile status banner (~15 Hz)
+    /// whenever real gameplay stalls for `>= 1200 ms` while synchronous or async
+    /// shaders are actively compiling.
+    ///
+    /// Lock-free and zero-allocation during normal gameplay; uses `try_lock()`
+    /// on window state so the OS UI event loop never blocks the GPU thread.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn present_compile_stall_overlay_if_needed(&self) -> bool {
+        if self.loading_active.load(Ordering::Acquire) {
             return false;
-        };
-        let res = sc.present_rgba_splash(&rgba);
-        if let Err(VulkanError::Vk(
-            vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR,
-        )) = res
-        {
-            if sc
-                .recreate(target_w, target_h, vsync_mode, color_space_passthrough)
-                .is_ok()
-            {
-                let _ = sc.present_rgba_splash(&rgba);
-            }
         }
+        if self.presented_frames.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let last_ms = self.last_present_ms.load(Ordering::Acquire);
+        let now_ms = self.elapsed_ms().max(1);
+        if last_ms == 0 || now_ms.saturating_sub(last_ms) < COMPILE_STALL_OVERLAY_THRESHOLD_MS {
+            self.compile_stall_active.store(false, Ordering::Release);
+            return false;
+        }
+        let (compiled, compiling, _) = self.device.pipeline_stats();
+        if compiling == 0 {
+            self.compile_stall_active.store(false, Ordering::Release);
+            return false;
+        }
+
+        if !self.compile_stall_active.swap(true, Ordering::AcqRel) {
+            self.compile_stall_started_ms
+                .store(now_ms, Ordering::Release);
+        }
+        let last_banner = self.last_compile_banner_ms.load(Ordering::Relaxed);
+        if last_banner != 0 && now_ms.saturating_sub(last_banner) < COMPILE_STALL_BANNER_INTERVAL_MS
+        {
+            return true;
+        }
+
+        let Ok(mut st) = self.state.try_lock() else {
+            return true;
+        };
+        if !st.is_attached() {
+            return true;
+        }
+        let (target_w, target_h) = st.requested_size.unwrap_or((1280, 720));
+        if !matches!(
+            st.ensure_swapchain(&self.device, target_w, target_h),
+            Ok(true)
+        ) {
+            return true;
+        }
+        let vsync_mode = st.vsync_mode;
+        let color_space_passthrough = st.color_space_passthrough;
+        let started_ms = self.compile_stall_started_ms.load(Ordering::Acquire);
+        let stall_secs = now_ms.saturating_sub(started_ms) as f32 / 1000.0;
+        let is_s2 = self.compile_banner_is_switch2.load(Ordering::Relaxed);
+        let rgba = render_shader_compile_banner_rgba(compiled, compiling, stall_secs, is_s2);
+        let _ = present_or_recreate(
+            &mut st.swapchain,
+            (target_w, target_h),
+            vsync_mode,
+            color_space_passthrough,
+            |sc| sc.present_rgba_compile_banner(&rgba).map(|_| ()),
+        );
+        self.last_compile_banner_ms.store(now_ms, Ordering::Release);
         true
     }
 
@@ -2218,7 +2574,7 @@ impl VulkanWindow {
                 .create_surface_from_raw_handles(display_handle, window_handle)
         }?;
         let mut st = self.state.lock().expect("window state lock");
-        st.drop_swapchain(&self.device);
+        st.detach();
         let sc = VulkanSwapchain::from_owned_surface(
             Arc::clone(&self.device),
             surface,
@@ -2229,6 +2585,10 @@ impl VulkanWindow {
         )?;
         st.requested_size = Some((width.max(1), height.max(1)));
         st.swapchain = Some(sc);
+        st.native = Some(NativeWindow {
+            display: display_handle,
+            window: window_handle,
+        });
         st.swapchain_dirty = false;
         drop(st);
         Ok(())
@@ -2242,7 +2602,7 @@ impl VulkanWindow {
     /// Panics if the internal state mutex is poisoned.
     pub fn detach_surface(&self) {
         let mut st = self.state.lock().expect("window state lock");
-        st.drop_swapchain(&self.device);
+        st.detach();
         drop(st);
     }
 
@@ -2280,7 +2640,8 @@ impl VulkanWindow {
 
     /// Present `texture` through the swapchain with default full-frame crop,
     /// creating/resizing a headless swapchain as needed. Returns `Ok(true)` if
-    /// the frame was presented, `Ok(false)` if the device cannot present.
+    /// the frame was presented, `Ok(false)` if the device cannot present or the
+    /// window is minimized.
     ///
     /// # Errors
     ///
@@ -2346,11 +2707,16 @@ impl VulkanWindow {
         };
 
         let mut st = self.state.lock().expect("window state lock");
-        if st.swapchain.is_none() && !self.device.headless_surface_supported() {
+        let (target_w, target_h) = st
+            .requested_size
+            .unwrap_or_else(|| (texture.width().max(1), texture.height().max(1)));
+        let presentable = (st.is_attached() || self.device.headless_surface_supported())
+            && st.ensure_swapchain(&self.device, target_w, target_h)?;
+        if !presentable {
             // Even when the host Vulkan driver does not expose
-            // `VK_EXT_headless_surface`, still satisfy headless screenshot
-            // requests by reading back the presented texture directly and
-            // applying `ImageCrop` (matching `Window.cs:366-405`).
+            // `VK_EXT_headless_surface` or the window is minimized, still satisfy
+            // screenshot requests by reading back the presented texture directly
+            // and applying `ImageCrop` (matching `Window.cs:366-405`).
             if st.screenshot_requested {
                 match texture.download() {
                     Ok(pixels) => {
@@ -2392,35 +2758,10 @@ impl VulkanWindow {
                 }
             }
             drop(st);
-            // Flush the active frame's command buffer asynchronously on every
-            // headless present (matching windowed swapchain submission) and cap
-            // in-flight queue depth to 3 frames so CPU/GPU stay 100% pipelined
-            // without snowballing a 16-frame (1s+) backlog or staging-ring stalls.
-            // If a prior strict sync point already flushed this frame, still
-            // track the latest submitted CB id so pacing never lapses.
-            let sub_id = match self.device.flush() {
-                Ok(Some(id)) => id,
-                _ => self.device.current_submission_id_fast().saturating_sub(1),
-            };
-            if sub_id > 0 {
-                let wait_sub = {
-                    let mut q = self.headless_inflight.lock();
-                    if q.back().copied() != Some(sub_id) {
-                        q.push_back(sub_id);
-                    }
-                    if q.len() > 3 { q.pop_front() } else { None }
-                };
-                if let Some(old_sub) = wait_sub {
-                    let _ = self.device.wait_submission(old_sub);
-                }
-            }
+            self.finish_unpresented_frame();
             return Ok(false);
         }
 
-        let (target_w, target_h) = st
-            .requested_size
-            .unwrap_or_else(|| (texture.width().max(1), texture.height().max(1)));
-        st.ensure_swapchain(&self.device, target_w, target_h)?;
         st.ensure_aa_effect(&self.device);
         st.ensure_scaling_effect(&self.device);
 
@@ -2430,6 +2771,8 @@ impl VulkanWindow {
             Some(ActiveAaEffect::Smaa(ref mut smaa)) => smaa.run(texture).is_ok(),
             None => false,
         };
+        // The effect samples the texture in the open command buffer, even if it fails later.
+        texture.note_used(self.device.current_submission_id_fast());
 
         let WindowState {
             ref mut swapchain,
@@ -2537,18 +2880,13 @@ impl VulkanWindow {
                     })
                 };
                 if let Some(ref bytes) = splash_rgba {
-                    let res = sc.present_rgba_splash(bytes);
-                    if let Err(VulkanError::Vk(
-                        vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR,
-                    )) = res
-                    {
-                        if sc
-                            .recreate(target_w, target_h, vsync_mode, color_space_passthrough)
-                            .is_ok()
-                        {
-                            let _ = sc.present_rgba_splash(bytes);
-                        }
-                    }
+                    let _ = present_or_recreate(
+                        swapchain,
+                        (target_w, target_h),
+                        vsync_mode,
+                        color_space_passthrough,
+                        |sc| sc.present_rgba_splash(bytes).map(|_| ()),
+                    );
                 }
                 drop(st);
                 self.presented_frames.fetch_add(1, Ordering::AcqRel);
@@ -2567,6 +2905,7 @@ impl VulkanWindow {
                 .is_ok(),
             None => false,
         };
+        post_aa.note_used(self.device.current_submission_id_fast());
 
         let (present_tex, present_crop, linear_filter) = if scaled_ran {
             let out_tex = match scaling_effect {
@@ -2594,9 +2933,12 @@ impl VulkanWindow {
             width: present_tex.width().max(1),
             height: present_tex.height().max(1),
         };
-        submit_or_recreate(
+        if self.compile_stall_active.swap(false, Ordering::AcqRel) {
+            sc.release_splash_resources();
+        }
+        let submitted = submit_or_recreate(
             &self.device,
-            sc,
+            swapchain,
             present_tex,
             present_extent,
             present_crop,
@@ -2611,7 +2953,13 @@ impl VulkanWindow {
         )?;
 
         drop(st);
+        if !submitted {
+            // The window was minimized since the last frame.
+            self.finish_unpresented_frame();
+            return Ok(false);
+        }
         self.presented_frames.fetch_add(1, Ordering::AcqRel);
+        self.note_guest_present_for_maintenance();
         Ok(true)
     }
 }
@@ -2803,10 +3151,54 @@ fn composite_hud_onto_frame(
     }
 }
 
+/// Drop `swapchain` if `result` says that its surface is lost. Neither can be used again, and
+/// [`WindowState::ensure_swapchain`] creates new ones for the next frame.
+fn drop_lost_surface(
+    swapchain: &mut Option<VulkanSwapchain>,
+    result: Result<bool, VulkanError>,
+) -> Result<bool, VulkanError> {
+    if matches!(
+        result,
+        Err(VulkanError::Vk(vk::Result::ERROR_SURFACE_LOST_KHR))
+    ) {
+        tracing::warn!("the window surface was lost; creating a new one");
+        *swapchain = None;
+    }
+    result
+}
+
+/// Present a frame with `present`, and once more after recreating the swapchain if that
+/// reports it as out of date. Returns `false` if the window turns out to be minimized.
+fn present_or_recreate(
+    swapchain: &mut Option<VulkanSwapchain>,
+    (target_w, target_h): (u32, u32),
+    vsync_mode: VSyncMode,
+    color_space_passthrough: bool,
+    mut present: impl FnMut(&mut VulkanSwapchain) -> Result<(), VulkanError>,
+) -> Result<bool, VulkanError> {
+    let Some(sc) = swapchain else {
+        return Ok(false);
+    };
+    let mut result = present(sc).map(|()| true);
+    if let Err(VulkanError::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR)) =
+        result
+    {
+        result = sc
+            .recreate(target_w, target_h, vsync_mode, color_space_passthrough)
+            .and_then(|()| {
+                if sc.needs_recreate() {
+                    return Ok(false);
+                }
+                present(sc).map(|()| true)
+            });
+    }
+    drop_lost_surface(swapchain, result)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_or_recreate(
     device: &VulkanDevice,
-    sc: &mut VulkanSwapchain,
+    swapchain: &mut Option<VulkanSwapchain>,
     present_tex: &VulkanTexture,
     present_extent: vk::Extent2D,
     present_crop: ImageCrop,
@@ -2818,73 +3210,60 @@ fn submit_or_recreate(
     target_h: u32,
     vsync_mode: VSyncMode,
     color_space_passthrough: bool,
-) -> Result<(), VulkanError> {
-    let dst_extent = sc.extent();
-    let is_bgra = matches!(
-        sc.format(),
-        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-    );
+) -> Result<bool, VulkanError> {
     let present_view = present_tex.present_view()?;
     let post_layout = present_tex.upload_target_layout();
-    let present_result = if *screenshot_requested {
-        sc.present_view_cropped_and_read_back_with_hud_and_layout(
-            present_tex.image(),
-            present_view,
-            present_tex.layout_cell(),
-            post_layout,
-            present_extent,
-            present_crop,
-            linear_filter,
-            hud_rgba,
-        )
-        .map(|(_, pixels)| {
-            *last_screenshot = Some(ScreenCaptureImageInfo {
-                width: dst_extent.width.try_into().unwrap_or(0),
-                height: dst_extent.height.try_into().unwrap_or(0),
-                is_bgra,
-                data: pixels,
-                flip_x: false,
-                flip_y: false,
-            });
-            *screenshot_requested = false;
-        })
-    } else {
-        sc.present_view_cropped_with_hud_and_layout(
-            present_tex.image(),
-            present_view,
-            present_tex.layout_cell(),
-            post_layout,
-            present_extent,
-            present_crop,
-            linear_filter,
-            hud_rgba,
-        )
-        .map(|_| ())
-    };
-    present_tex.note_used(device.current_submission_id_fast());
-
-    if let Err(VulkanError::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR)) =
-        present_result
-    {
-        {
-            let _transfer_queue = device.lock_transfer_queue();
-            sc.recreate(target_w, target_h, vsync_mode, color_space_passthrough)?;
-        }
-        let retried = sc.present_view_cropped_with_hud_and_layout(
-            present_tex.image(),
-            present_view,
-            present_tex.layout_cell(),
-            post_layout,
-            present_extent,
-            present_crop,
-            linear_filter,
-            hud_rgba,
-        );
+    let present = |sc: &mut VulkanSwapchain| {
+        let presented = if *screenshot_requested {
+            let dst_extent = sc.extent();
+            let is_bgra = matches!(
+                sc.format(),
+                vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+            );
+            sc.present_view_cropped_and_read_back_with_hud_and_layout(
+                present_tex.image(),
+                present_view,
+                present_tex.layout_cell(),
+                post_layout,
+                present_extent,
+                present_crop,
+                linear_filter,
+                hud_rgba,
+            )
+            .map(|(_, pixels)| {
+                *last_screenshot = Some(ScreenCaptureImageInfo {
+                    width: dst_extent.width.try_into().unwrap_or(0),
+                    height: dst_extent.height.try_into().unwrap_or(0),
+                    is_bgra,
+                    data: pixels,
+                    flip_x: false,
+                    flip_y: false,
+                });
+                *screenshot_requested = false;
+            })
+        } else {
+            sc.present_view_cropped_with_hud_and_layout(
+                present_tex.image(),
+                present_view,
+                present_tex.layout_cell(),
+                post_layout,
+                present_extent,
+                present_crop,
+                linear_filter,
+                hud_rgba,
+            )
+            .map(|_| ())
+        };
         present_tex.note_used(device.current_submission_id_fast());
-        retried.map(|_| ())
-    } else {
-        present_result
-    }
+        presented
+    };
+    present_or_recreate(
+        swapchain,
+        (target_w, target_h),
+        vsync_mode,
+        color_space_passthrough,
+        present,
+    )
 }
 
 impl Window for VulkanWindow {
@@ -2960,7 +3339,9 @@ mod tests {
         SlotChangeLog, TextureArraySlot, VulkanCounterEvent, VulkanImageArray, VulkanTextureArray,
         VulkanWindow, general_pin_generation, pin_changed_slots_since,
     };
-    use crate::device::VulkanDevice;
+    use crate::device::{PRESENT_FAILURE, VulkanDevice, VulkanError};
+    use crate::swapchain::test_surface::TestSurface;
+    use crate::swapchain::{IDLE_WAITS, SWAPCHAINS_CREATED};
     use crate::{VulkanSampler, VulkanTexture};
     use ash::vk::{self, Handle as _};
     use ryujinx_graphics_gal::{
@@ -3062,6 +3443,120 @@ mod tests {
             let (lo, hi, _, _, _) = arr.snapshot_arc_with_images();
             assert_eq!((lo1, hi1), (lo, hi));
         }
+    }
+
+    #[test]
+    fn view_ids_are_never_reused() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        assert_eq!(device.image_view_id(vk::ImageView::null()), 0);
+        assert_eq!(device.buffer_view_id(vk::BufferView::null()), 0);
+
+        // Most drivers reuse the handles here.
+        let mut last_id = 0;
+        for _ in 0..8 {
+            let tex = VulkanTexture::new(Arc::clone(&device), 4, 4).expect("texture");
+            let view = tex.sampled_view();
+            let id = tex.image_view_id(view);
+            assert!(id > last_id, "{id} is not after {last_id}");
+            assert_eq!(tex.image_view_id(view), id);
+            drop(tex);
+            assert_eq!(device.image_view_id(view), 0);
+            device.flush_and_wait().expect("retire");
+            last_id = id;
+        }
+    }
+
+    #[test]
+    fn array_slots_tell_apart_views_with_the_same_handle() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let tex = VulkanTexture::new(Arc::clone(&device), 4, 4).expect("texture");
+        let images = VulkanImageArray::new(2, false);
+        let textures = VulkanTextureArray::new(2, false);
+        images.set_images(0, &[&tex]);
+        textures.set_textures(0, &[&tex]);
+        let views = || {
+            (
+                images.live_snapshot(&device)[0].image_view,
+                textures.live_snapshot(&device)[0].image_view,
+            )
+        };
+        let revisions = || (images.version(), textures.version());
+        let stored = (tex.storage_view(), tex.sampled_view());
+        assert_eq!(views(), stored);
+
+        // What the arrays have is gone now, although the handle is not.
+        device.renew_image_view(stored.0);
+        device.renew_image_view(stored.1);
+        assert_eq!(views(), (vk::ImageView::null(), vk::ImageView::null()));
+
+        // Putting the new view there is a change, even though the handle is the same.
+        let before = revisions();
+        images.set_images(0, &[&tex]);
+        textures.set_textures(0, &[&tex]);
+        let after = revisions();
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        assert_eq!(views(), stored);
+    }
+
+    #[test]
+    fn cleared_array_slots_are_empty() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let [first, second] =
+            [(); 2].map(|()| VulkanTexture::new(Arc::clone(&device), 4, 4).expect("texture"));
+        let sampler = VulkanSampler::new(
+            Arc::clone(&device),
+            &SamplerCreateInfo::create(MinFilter::Linear, MagFilter::Linear),
+        )
+        .expect("sampler");
+
+        let array = VulkanTextureArray::new(4, false);
+        array.set_samplers(1, &[&sampler]);
+        let (lo, hi, ..) = array.snapshot_arc_with_images();
+        array.set_textures(1, &[&first, &second]);
+        array.clear_textures(&[1, 2, 3, 4, -1]);
+        // The sampler is not part of the texture.
+        assert_eq!(array.len(), 4);
+        let slots = array.snapshot();
+        assert_eq!(slots[1].sampler, sampler.handle());
+        for slot in &slots {
+            assert_eq!((slot.image_view, slot.view_id), (vk::ImageView::null(), 0));
+            assert_eq!(slot.image, vk::Image::null());
+        }
+        let (cleared_lo, cleared_hi, _, _, live_images) = array.snapshot_arc_with_images();
+        assert_eq!((cleared_lo, cleared_hi), (lo, hi));
+        assert_eq!(live_images.get(first.image()), None);
+        assert_eq!(live_images.get(second.image()), None);
+        // There is nothing left to clear.
+        let revision = array.version();
+        array.clear_textures(&[1, 2]);
+        assert_eq!(array.version(), revision);
+
+        let array = VulkanImageArray::new(4, false);
+        array.set_images(1, &[&first, &second]);
+        assert!(first.layout_cell().is_pinned_general());
+        array.clear_images(&[1, 3, 4, -1]);
+        let slots = array.snapshot();
+        assert_eq!(slots.len(), 4);
+        assert_eq!(slots[1].image_view, vk::ImageView::null());
+        assert_eq!(slots[2].image_view, second.storage_view());
+        assert!(!first.layout_cell().is_pinned_general());
+        assert!(second.layout_cell().is_pinned_general());
+        let revision = array.version();
+        array.clear_images(&[1]);
+        assert_eq!(array.version(), revision);
     }
 
     #[test]
@@ -3289,26 +3784,18 @@ mod tests {
 
     #[test]
     fn window_presents_with_effects_and_captures_screenshot() {
-        let Ok(device) = VulkanDevice::new_present_capable() else {
-            eprintln!("skipping: Vulkan unavailable");
+        // The texture is a rendered frame: filled with a known color.
+        let Some((surface, window, texture)) = presenting_window(64, 64) else {
             return;
         };
-        if !device.swapchain_supported() || !device.headless_surface_supported() {
-            eprintln!("skipping: headless present unsupported");
-            return;
-        }
-        let device = Arc::new(device);
-        let window = VulkanWindow::new(Arc::clone(&device));
-
-        // A rendered frame: a texture filled with a known color.
-        let texture = VulkanTexture::new(Arc::clone(&device), 64, 64).expect("texture");
-        texture.upload(&vec![0x80u8; 64 * 64 * 4]).expect("upload");
+        surface.attach(&window, 64, 64).expect("attach");
 
         // Core present path: swapchain is created lazily and frame presented.
         assert!(window.present_texture(&texture).expect("present"));
         assert_eq!(window.presented_frames(), 1);
 
         // Configure FXAA + FSR + resize + Unbounded VSync + screenshot capture.
+        surface.resize(128, 128);
         window.set_size(128, 128);
         window.change_vsync_mode(VSyncMode::Unbounded);
         window.set_anti_aliasing(AntiAliasing::Fxaa);
@@ -3344,6 +3831,185 @@ mod tests {
             shot.data.iter().any(|&b| b > 60),
             "screenshot has non-black pixels"
         );
+    }
+
+    /// Let presents of `window` fail in every way that it has to recover from.
+    fn check_present_recovery(window: &VulkanWindow, texture: &VulkanTexture) {
+        let present = || window.present_texture(texture);
+        let has_swapchain = || window.state.lock().expect("state").swapchain.is_some();
+        assert!(present().expect("present"));
+        let presented = window.presented_frames();
+
+        // An outdated swapchain is replaced within the frame.
+        window.request_screenshot();
+        PRESENT_FAILURE.set(Some(vk::Result::ERROR_OUT_OF_DATE_KHR));
+        assert!(present().expect("present again"));
+        assert!(window.take_screenshot().is_some());
+        assert_eq!(window.presented_frames(), presented + 1);
+
+        // Other errors cost one frame each.
+        let lost = vk::Result::ERROR_SURFACE_LOST_KHR;
+        for error in [vk::Result::ERROR_OUT_OF_HOST_MEMORY, lost] {
+            for _ in 0..4 {
+                PRESENT_FAILURE.set(Some(error));
+                let failed = present();
+                assert!(
+                    matches!(failed, Err(VulkanError::Vk(err)) if err == error),
+                    "{failed:?}"
+                );
+                // A swapchain cannot outlive its surface.
+                assert_eq!(has_swapchain(), error != lost);
+                assert!(present().expect("present after a failure"));
+                assert!(has_swapchain());
+            }
+        }
+        for _ in 0..8 {
+            assert!(present().expect("present"));
+        }
+        assert_eq!(window.presented_frames(), presented + 17);
+    }
+
+    /// A surface, a window that is not attached to it yet, and a 64x64 texture to present,
+    /// or `None` if the host cannot create them.
+    fn presenting_window(
+        width: u32,
+        height: u32,
+    ) -> Option<(TestSurface, VulkanWindow, VulkanTexture)> {
+        let device = VulkanDevice::new_present_capable().ok().map(Arc::new);
+        let presenter = device.and_then(|device| {
+            let surface = TestSurface::new(&device, width, height)?;
+            // Not every GPU can present to every window.
+            drop(surface.swapchain(&device, width, height).ok()?);
+            let texture = VulkanTexture::new(Arc::clone(&device), 64, 64).ok()?;
+            texture.upload(&[0x80; 64 * 64 * 4]).ok()?;
+            Some((surface, VulkanWindow::new(device), texture))
+        });
+        if presenter.is_none() {
+            eprintln!("skipping: presentation unavailable");
+        }
+        presenter
+    }
+
+    #[test]
+    fn minimized_windows_skip_presents_until_they_are_restored() {
+        let Some((surface, window, texture)) = presenting_window(64, 64) else {
+            return;
+        };
+        surface.attach(&window, 64, 64).expect("attach");
+        let present = || window.present_texture(&texture).expect("present");
+        let calls = || (SWAPCHAINS_CREATED.get(), IDLE_WAITS.get());
+        let device = &window.device;
+        for _ in 0..2 {
+            assert!(present());
+            let (created, waits) = calls();
+            let presented = window.presented_frames();
+
+            // The driver reports the swapchain as outdated first.
+            surface.resize(0, 0);
+            PRESENT_FAILURE.set(Some(vk::Result::ERROR_OUT_OF_DATE_KHR));
+            for _ in 0..8 {
+                texture.upload(&[0x40; 64 * 64 * 4]).expect("upload");
+                let submission = device.current_submission_id_fast();
+                let frame = device.frame_number();
+                assert!(!present());
+                // The guest goes on regardless.
+                assert!(device.current_submission_id_fast() > submission);
+                assert!(device.frame_number() > frame);
+            }
+            PRESENT_FAILURE.set(None);
+            window.request_screenshot();
+            assert!(!present());
+            let shot = window.take_screenshot().expect("screenshot");
+            assert_eq!((shot.width, shot.height), (64, 64));
+            assert!(shot.data.iter().all(|&byte| byte == 0x40));
+            assert_eq!(calls(), (created, waits));
+            assert_eq!(window.presented_frames(), presented);
+
+            surface.resize(64, 64);
+            for _ in 0..4 {
+                assert!(present());
+            }
+            assert_eq!(calls(), (created + 1, waits + 1));
+            assert_eq!(window.presented_frames(), presented + 4);
+        }
+    }
+
+    #[test]
+    fn windows_can_be_minimized_from_the_start() {
+        let Some((surface, window, texture)) = presenting_window(64, 64) else {
+            return;
+        };
+        let present = || window.present_texture(&texture).expect("present");
+        surface.resize(0, 0);
+        let created = SWAPCHAINS_CREATED.get();
+        surface.attach(&window, 64, 64).expect("attach");
+        assert!(!present());
+        // The settings may change in the meantime.
+        window.set_size(128, 96);
+        window.change_vsync_mode(VSyncMode::Unbounded);
+        assert!(!present());
+        assert_eq!(SWAPCHAINS_CREATED.get(), created);
+
+        surface.resize(128, 96);
+        for _ in 0..4 {
+            assert!(present());
+        }
+        assert_eq!(SWAPCHAINS_CREATED.get(), created + 1);
+        let st = window.state.lock().expect("state");
+        let sc = st.swapchain.as_ref().expect("swapchain");
+        assert_eq!((sc.extent().width, sc.extent().height), (128, 96));
+        assert_eq!(sc.vsync_mode(), VSyncMode::Unbounded);
+        drop(st);
+    }
+
+    #[test]
+    fn surfaces_that_dictate_their_extent_do_not_recreate_the_swapchain_every_frame() {
+        let Some((surface, window, texture)) = presenting_window(100, 80) else {
+            return;
+        };
+        surface.resize(100, 80);
+        surface.attach(&window, 100, 80).expect("attach");
+        for size in [128, 256] {
+            window.set_size(size, size);
+            let created = SWAPCHAINS_CREATED.get();
+            for _ in 0..4 {
+                assert!(window.present_texture(&texture).expect("present"));
+            }
+            assert_eq!(SWAPCHAINS_CREATED.get(), created + 1);
+            let st = window.state.lock().expect("state");
+            let sc = st.swapchain.as_ref().expect("swapchain");
+            assert_eq!((sc.extent().width, sc.extent().height), (100, 80));
+            drop(st);
+        }
+    }
+
+    #[test]
+    fn headless_window_recovers_from_failed_presents() {
+        let Some(device) = VulkanDevice::new_present_capable()
+            .ok()
+            .filter(|d| d.swapchain_supported() && d.headless_surface_supported())
+            .map(Arc::new)
+        else {
+            eprintln!("skipping: headless present unsupported");
+            return;
+        };
+        let window = VulkanWindow::new(Arc::clone(&device));
+        let texture = VulkanTexture::new(device, 64, 64).expect("texture");
+        texture.upload(&[0x80; 64 * 64 * 4]).expect("upload");
+        check_present_recovery(&window, &texture);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_window_recovers_from_failed_presents() {
+        let Some((surface, window, texture)) = presenting_window(64, 64) else {
+            return;
+        };
+        surface.attach(&window, 64, 64).expect("attach");
+        // Includes the replacement of its surface.
+        check_present_recovery(&window, &texture);
+        window.detach_surface();
+        assert!(!window.state.lock().expect("state").is_attached());
     }
 
     #[test]

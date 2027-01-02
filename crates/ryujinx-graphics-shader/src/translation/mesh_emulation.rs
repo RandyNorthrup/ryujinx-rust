@@ -16,11 +16,15 @@
 //!   - `geometry_counts.x` = `max_mesh_wgs_cap` (`SB 1` mesh work-table cap)
 //!   - `geometry_counts.y` = word of `SB 1` at which `task_work_table` starts
 //!   - `geometry_counts.z` = word of `SB 2` at which `task_payload_buf` starts
+//!   - `geometry_counts.w` = `max_out_indices` (`SB 0` index cap)
 //! - `SB 0`: `max_out_verts` vertex records (`u32[]`) of `record_words` each, followed
-//!   by the index buffer with `max_out_verts` indices.
+//!   by the index buffer with `max_out_indices` indices. Both have room for the same
+//!   number of workgroups ([`MeshWorkgroupOutput`]).
 //! - `SB 1`: words `0..5` = `VkDrawIndexedIndirectCommand { indexCount, 1, 0, 0, 0 }`;
 //!   word `5` = vertices reserved so far ([`MESH_VERTEX_CURSOR_WORD`]);
-//!   `task_work_table` = `[task_wg, local_mesh_wg]` pairs.
+//!   word `6` = workgroups that lost output ([`MESH_OVERFLOW_WORD`]);
+//!   `task_work_table` = `[task_wg, local_mesh_wg]` pairs, where `task_wg` is
+//!   [`NO_TASK_SLOT`] if there is nothing to do.
 //! - `SB 2`: words `0..4` = `VkDispatchIndirectCommand { x, 1, 1, 0 }`;
 //!   `task_payload_buf` = `[task_wg * payload_stride_words + i]`.
 //!
@@ -37,6 +41,15 @@
 //!
 //! In both modes, the upper bits of an index are the viewport of its primitive if that
 //! is selected with a `ViewportMask` ([`MeshRecordLayout::indices_have_viewport`]).
+//!
+//! There are also two ways to find the place of a workgroup in `SB 0`:
+//!
+//! - **Fixed slices**: without a Task shader, the index of a workgroup selects its slice,
+//!   so triangles are always rasterized in the order of the guest. The indices that a
+//!   workgroup doesn't need become degenerate triangles
+//!   ([`AmpereStageMemoryLayout::fixed_output_slices`]).
+//! - **Compaction**: otherwise, workgroups reserve what they need with atomic operations,
+//!   in whichever order they get there.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -53,6 +66,19 @@ use crate::translation::translator::initialize_clip_distances;
 
 /// Word of `SB 1` that counts the vertices reserved by indexed emission.
 pub const MESH_VERTEX_CURSOR_WORD: i32 = 5;
+
+/// Word of `SB 1` that counts the workgroups with output that did not fit: primitives of a
+/// Mesh workgroup, or Mesh workgroups of a Task workgroup.
+pub const MESH_OVERFLOW_WORD: i32 = 6;
+
+/// `task_wg` of an entry in `task_work_table` without a Mesh workgroup to run.
+pub const NO_TASK_SLOT: u32 = u32::MAX;
+
+/// Most primitives of a Mesh workgroup, as the guest counts them with a byte.
+const MAX_WORKGROUP_PRIMITIVES: u32 = 255;
+
+/// Most vertices of a Mesh workgroup, as primitives refer to them with a byte.
+const MAX_WORKGROUP_VERTICES: u32 = 256;
 
 /// First bit of the viewport in an index. `SB 0` has room for much fewer vertices.
 const INDEX_VIEWPORT_SHIFT: i32 = 28;
@@ -261,6 +287,45 @@ impl MeshRecordLayout {
             .iter()
             .any(|field| matches!(field.source, MeshRecordSource::PrimSkew(_)))
     }
+
+    /// Whether a shader with `indices_per_prim` indices per primitive writes its vertices
+    /// once, instead of once per corner.
+    #[must_use]
+    pub fn uses_indexed_emission(&self, indices_per_prim: u32) -> bool {
+        // Points and lines don't vanish when all their indices are the same, so
+        // primitives that may be culled need vertices of their own there.
+        self.supports_indexed_emission()
+            && (indices_per_prim >= 3 || self.prim_viewport_mask_skew.is_none())
+    }
+}
+
+/// The most that a Mesh workgroup writes to `SB 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshWorkgroupOutput {
+    /// Number of vertex records.
+    pub vertices: u32,
+    /// Number of indices.
+    pub indices: u32,
+}
+
+impl MeshWorkgroupOutput {
+    /// Returns the output of a shader with these limits. `indexed` is whether it writes its
+    /// vertices once ([`MeshRecordLayout::uses_indexed_emission`]).
+    #[must_use]
+    pub fn new(
+        max_vertices: u32,
+        max_primitives: u32,
+        indices_per_prim: u32,
+        indexed: bool,
+    ) -> Self {
+        let indices = max_primitives.min(MAX_WORKGROUP_PRIMITIVES) * indices_per_prim.max(1);
+        let vertices = if indexed {
+            max_vertices.clamp(1, MAX_WORKGROUP_VERTICES)
+        } else {
+            indices
+        };
+        Self { vertices, indices }
+    }
 }
 
 /// Shared-memory partition for an Ampere Task or Mesh compute emulation shader.
@@ -279,6 +344,11 @@ pub struct AmpereStageMemoryLayout {
     pub p_comp_count: u32,
     /// Number of `u32` words in the Task -> Mesh payload.
     pub payload_words: u32,
+    /// Whether the index of a Mesh workgroup selects its slice of `SB 0`.
+    ///
+    /// Not with a Task shader, as most of the Mesh workgroups it may launch never run, and
+    /// not for points and lines, as those can't be degenerate.
+    pub fixed_output_slices: bool,
 }
 
 #[inline]
@@ -316,6 +386,7 @@ pub fn compute_stage_memory_layout(
                 v_total_words: 0,
                 p_comp_count: 0,
                 payload_words: pay_bytes / 4,
+                fixed_output_slices: false,
             }
         }
         AmpereMeshStageKind::Mesh {
@@ -373,6 +444,7 @@ pub fn compute_stage_memory_layout(
                 v_total_words: v_total_bytes / 4,
                 p_comp_count,
                 payload_words: pay_bytes / 4,
+                fixed_output_slices: !has_task_shader && indices_per_prim >= 3,
             }
         }
     }
@@ -393,6 +465,17 @@ fn sb_atomic_min_u32(
         &[const_val(binding), const_val(0), array_idx, value],
     );
     d
+}
+
+/// Counts a workgroup with output that did not fit ([`MESH_OVERFLOW_WORD`]).
+fn count_overflow(ctx: &mut EmitterContext, sb1: i32) {
+    let _ = ctx.atomic_add(
+        StorageKind::StorageBuffer,
+        sb1,
+        const_val(0),
+        const_val(MESH_OVERFLOW_WORD),
+        const_val(1),
+    );
 }
 
 /// Emits the Task shader compute prologue (sets `stage[0]` = `first_task + wg_id.x`
@@ -449,6 +532,9 @@ pub fn emit_task_prologue(ctx: &mut EmitterContext, layout: &AmpereStageMemoryLa
 /// slots in `SB 2[0]`, copies payload words to `SB 2`, and writes
 /// `{task_wg, local_mesh_wg}` entries to `SB 1`.
 ///
+/// All reserved slots get an entry, as the Mesh dispatch covers them. They are empty
+/// ([`NO_TASK_SLOT`]) if there is no room for the payload in `SB 2`.
+///
 /// # Panics
 ///
 /// Panics if `ctx.resource_manager().reservations` has not been populated.
@@ -485,6 +571,10 @@ pub fn emit_task_epilogue(
         StorageKind::Input,
         &[const_val(IoVariable::CtaId as i32), const_val(0)],
     );
+
+    // Whether the payload of the task workgroup fits in SB2.
+    let task_cap = ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(0), const_val(1));
+    let slot_ok = ctx.i_compare_less_unsigned(wg_x, task_cap);
 
     // Thread 0 atomically allocates mesh workgroup slots.
     let is_t0 = ctx.i_compare_equal(tid, const_val(0));
@@ -529,10 +619,12 @@ pub fn emit_task_epilogue(
     let safe_cnt = ctx.conditional_select(in_bounds, fit, const_val(0));
 
     // Clamp indirect dispatch X if overflow occurred so Mesh never dispatches past SB1.
-    let overflow = ctx.i_compare_less_unsigned(safe_cnt, req_cnt);
+    let all_fit = ctx.i_compare_equal(safe_cnt, raw_cnt);
+    let complete = ctx.bitwise_and(all_fit, slot_ok);
     let lbl_no_ovf = label();
-    ctx.branch_if_false(lbl_no_ovf, overflow);
+    ctx.branch_if_true(lbl_no_ovf, complete);
     let _ = sb_atomic_min_u32(ctx, sb2, const_val(0), max_wgs);
+    count_overflow(ctx, sb1);
     ctx.mark_label(lbl_no_ovf);
 
     ctx.store_3(
@@ -561,11 +653,6 @@ pub fn emit_task_epilogue(
     let lbl_done = label();
     ctx.branch_if_false(lbl_done, has_safe);
 
-    // Ensure task workgroup fits in payload buffer slot range.
-    let task_cap = ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(0), const_val(1));
-    let slot_ok = ctx.i_compare_less_unsigned(wg_x, task_cap);
-    ctx.branch_if_false(lbl_done, slot_ok);
-
     // Cooperatively copy Task payload (stage[2] words 0..payload_words) to SB2.
     let payload_stride =
         ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(0), const_val(3));
@@ -574,7 +661,8 @@ pub fn emit_task_epilogue(
     let pay_table =
         ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(1), const_val(2));
     let pay_base = ctx.i_add(pay_table, pay_off);
-    let pay_words = ctx.i_minimum_u32(const_val(layout.payload_words as i32), payload_stride);
+    let all_words = ctx.i_minimum_u32(const_val(layout.payload_words as i32), payload_stride);
+    let pay_words = ctx.conditional_select(slot_ok, all_words, const_val(0));
 
     ctx.store_binding(StorageKind::LocalMemory, loop_var_id, tid);
     let lbl_pay_loop = label();
@@ -603,6 +691,8 @@ pub fn emit_task_epilogue(
     // geometry_counts.y = first word of the work table.
     let work_table =
         ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(1), const_val(1));
+    // Without an entry, a reserved slot would run what an earlier draw left there.
+    let task_slot = ctx.conditional_select(slot_ok, wg_x, const_val(NO_TASK_SLOT as i32));
     ctx.store_binding(StorageKind::LocalMemory, loop_var_id, tid);
     let lbl_wt_loop = label();
     ctx.mark_label(lbl_wt_loop);
@@ -614,7 +704,13 @@ pub fn emit_task_epilogue(
     let entry_x2 = ctx.shift_left(entry, const_val(1));
     let wt0 = ctx.i_add(work_table, entry_x2);
     let wt1 = ctx.i_add(wt0, const_val(1));
-    ctx.store_binding_2(StorageKind::StorageBuffer, sb1, const_val(0), wt0, wg_x);
+    ctx.store_binding_2(
+        StorageKind::StorageBuffer,
+        sb1,
+        const_val(0),
+        wt0,
+        task_slot,
+    );
     ctx.store_binding_2(StorageKind::StorageBuffer, sb1, const_val(0), wt1, j);
 
     let next_j = ctx.i_add(j, const_val(thread_count as i32));
@@ -627,6 +723,7 @@ pub fn emit_task_epilogue(
 /// Emits the Mesh shader compute prologue:
 /// - If preceded by a Task shader: copies parent Task payload into `stage[1]`
 ///   and writes `local_mesh_wg_id` into `stage[1] + 0` (and `stage[0] + 0`).
+///   Returns from the shader if the work table entry is empty ([`NO_TASK_SLOT`]).
 /// - Otherwise: writes `first_task + gl_WorkGroupID.x` into `stage[0] + 0`.
 /// - Always zero-initializes `stage[3] + 0` (`prim_count = 0`).
 ///
@@ -682,7 +779,11 @@ pub fn emit_mesh_prologue(
         let pay_table =
             ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(1), const_val(2));
         let pay_base = ctx.i_add(pay_table, pay_off);
-        let pay_words = ctx.i_minimum_u32(const_val(layout.payload_words as i32), payload_stride);
+        let all_words = ctx.i_minimum_u32(const_val(layout.payload_words as i32), payload_stride);
+        let task_cap =
+            ctx.load_binding_2(StorageKind::ConstantBuffer, cb1, const_val(0), const_val(1));
+        let has_task = ctx.i_compare_less_unsigned(task_slot, task_cap);
+        let pay_words = ctx.conditional_select(has_task, all_words, const_val(0));
 
         // Cooperatively copy parent task payload into stage[1].
         ctx.store_binding(StorageKind::LocalMemory, loop_var_id, tid);
@@ -725,10 +826,31 @@ pub fn emit_mesh_prologue(
         ctx.store_3(
             StorageKind::SharedMemory,
             const_val(smem_id),
+            const_val(s0_w + 1),
+            task_slot,
+        );
+        ctx.store_3(
+            StorageKind::SharedMemory,
+            const_val(smem_id),
             const_val(s3_w),
             const_val(0),
         );
         ctx.mark_label(lbl_t0_done);
+        ctx.group_memory_barrier();
+        ctx.barrier();
+
+        // The invocations have to agree on this for the barriers that follow. It is only
+        // evident that they do if they get the slot from shared memory, not from SB1.
+        let task_slot = ctx.load_2(
+            StorageKind::SharedMemory,
+            const_val(smem_id),
+            const_val(s0_w + 1),
+        );
+        let has_task = ctx.i_compare_less_unsigned(task_slot, task_cap);
+        let lbl_has_task = label();
+        ctx.branch_if_true(lbl_has_task, has_task);
+        ctx.return_void();
+        ctx.mark_label(lbl_has_task);
     } else {
         let is_t0 = ctx.i_compare_equal(tid, const_val(0));
         let lbl_t0_done = label();
@@ -749,10 +871,9 @@ pub fn emit_mesh_prologue(
             const_val(0),
         );
         ctx.mark_label(lbl_t0_done);
+        ctx.group_memory_barrier();
+        ctx.barrier();
     }
-
-    ctx.group_memory_barrier();
-    ctx.barrier();
 }
 
 /// Adds a constant, which takes no instruction if it is `0`.
@@ -782,6 +903,8 @@ struct MeshEpilogue<'a> {
     ipp: i32,
     /// Whether vertices are written once, instead of once per corner.
     indexed: bool,
+    /// The most that the workgroup writes.
+    output: MeshWorkgroupOutput,
 }
 
 impl MeshEpilogue<'_> {
@@ -808,29 +931,56 @@ impl MeshEpilogue<'_> {
         );
     }
 
-    /// Loads the most vertices, and also the most indices, that fit in `SB 0`.
-    fn load_max_out_verts(&self, ctx: &mut EmitterContext) -> Operand {
+    /// Loads a component of `vertex_counts` (field 0) or `geometry_counts` (field 1).
+    fn load_count(&self, ctx: &mut EmitterContext, field: i32, component: i32) -> Operand {
         ctx.load_binding_2(
             StorageKind::ConstantBuffer,
             self.cb1,
-            const_val(0),
-            const_val(2),
+            const_val(field),
+            const_val(component),
         )
     }
 
-    /// Starts a loop in which the invocations of the workgroup share the items
-    /// `0..count`. Returns the label that repeats it, and the current item.
+    /// Loads the most vertices that fit in `SB 0`.
+    fn load_max_out_verts(&self, ctx: &mut EmitterContext) -> Operand {
+        self.load_count(ctx, 0, 2)
+    }
+
+    /// Loads the most indices that fit in `SB 0`.
+    fn load_max_out_indices(&self, ctx: &mut EmitterContext) -> Operand {
+        self.load_count(ctx, 1, 3)
+    }
+
+    /// Returns the word of an index in `SB 0`, where they follow the vertex records.
+    fn index_word(&self, ctx: &mut EmitterContext, index: Operand) -> Operand {
+        let max_out_verts = self.load_max_out_verts(ctx);
+        let index_table = ctx.i_multiply(max_out_verts, const_val(self.record.record_words as i32));
+        ctx.i_add(index_table, index)
+    }
+
+    /// Loads how many primitives the guest wrote.
+    fn load_prim_count(&self, ctx: &mut EmitterContext) -> Operand {
+        let hdr_word = self.load_shared(ctx, const_val(self.layout.offsets[3] >> 2));
+        let shifted = ctx.shift_right_u32(hdr_word, const_val(24));
+        let raw_prims = ctx.bitwise_and(shifted, const_val(0xff));
+        ctx.i_minimum_u32(raw_prims, const_val(self.max_primitives))
+    }
+
+    /// Starts a loop in which the invocations of the workgroup share the items below
+    /// `end`, from the item `first` of this invocation on. Returns the label that repeats
+    /// it, and the current item.
     fn begin_shared_loop(
         &self,
         ctx: &mut EmitterContext,
-        count: Operand,
+        first: Operand,
+        end: Operand,
         lbl_exit: Operand,
     ) -> (Operand, Operand) {
-        ctx.store_binding(StorageKind::LocalMemory, self.loop_var_id, self.tid);
+        ctx.store_binding(StorageKind::LocalMemory, self.loop_var_id, first);
         let lbl_loop = label();
         ctx.mark_label(lbl_loop);
         let item = ctx.load_binding(StorageKind::LocalMemory, self.loop_var_id);
-        let cont = ctx.i_compare_less_unsigned(item, count);
+        let cont = ctx.i_compare_less_unsigned(item, end);
         ctx.branch_if_false(lbl_exit, cont);
         (lbl_loop, item)
     }
@@ -913,14 +1063,12 @@ impl MeshEpilogue<'_> {
         self.store_shared(ctx, s0_w + 1, const_val(0));
         self.store_shared(ctx, s0_w + 2, const_val(0));
 
-        let hdr_word = self.load_shared(ctx, const_val(self.layout.offsets[3] >> 2));
-        let shifted = ctx.shift_right_u32(hdr_word, const_val(24));
-        let raw_prims = ctx.bitwise_and(shifted, const_val(0xff));
-        let prim_count = ctx.i_minimum_u32(raw_prims, const_val(self.max_primitives));
+        let prim_count = self.load_prim_count(ctx);
         let has_prims = ctx.i_compare_not_equal(prim_count, const_val(0));
         ctx.branch_if_false(lbl_none, has_prims);
 
         let max_out_verts = self.load_max_out_verts(ctx);
+        let mut max_out_indices = self.load_max_out_indices(ctx);
         if self.indexed {
             // The guest doesn't tell how many vertices it wrote, so there has to be room
             // for all it may write. Without that no primitive is emitted, and the indices
@@ -934,12 +1082,19 @@ impl MeshEpilogue<'_> {
             );
             let end_vert = ctx.i_add(base_vert, const_val(self.max_vertices));
             let fits = ctx.i_compare_less_or_equal_unsigned(end_vert, max_out_verts);
-            ctx.branch_if_false(lbl_none, fits);
+            let lbl_fits = label();
+            ctx.branch_if_true(lbl_fits, fits);
+            count_overflow(ctx, self.sb1);
+            ctx.branch(lbl_none);
+            ctx.mark_label(lbl_fits);
             self.store_shared(ctx, s0_w + 3, base_vert);
+        } else {
+            // There is a vertex for each index.
+            max_out_indices = ctx.i_minimum_u32(max_out_indices, max_out_verts);
         }
 
         let emit_indices = ctx.i_multiply(prim_count, const_val(self.ipp));
-        let req_indices = ctx.i_minimum_u32(emit_indices, max_out_verts);
+        let req_indices = ctx.i_minimum_u32(emit_indices, max_out_indices);
         let base_index = ctx.atomic_add(
             StorageKind::StorageBuffer,
             self.sb1,
@@ -948,8 +1103,8 @@ impl MeshEpilogue<'_> {
             req_indices,
         );
 
-        let in_bounds = ctx.i_compare_less_unsigned(base_index, max_out_verts);
-        let rem_indices = ctx.i_subtract(max_out_verts, base_index);
+        let in_bounds = ctx.i_compare_less_unsigned(base_index, max_out_indices);
+        let rem_indices = ctx.i_subtract(max_out_indices, base_index);
         let fit_indices = ctx.i_minimum_u32(req_indices, rem_indices);
         let safe_indices = ctx.conditional_select(in_bounds, fit_indices, const_val(0));
 
@@ -957,7 +1112,8 @@ impl MeshEpilogue<'_> {
         let overflow = ctx.i_compare_less_unsigned(safe_indices, emit_indices);
         let lbl_no_ovf = label();
         ctx.branch_if_false(lbl_no_ovf, overflow);
-        let _ = sb_atomic_min_u32(ctx, self.sb1, const_val(0), max_out_verts);
+        let _ = sb_atomic_min_u32(ctx, self.sb1, const_val(0), max_out_indices);
+        count_overflow(ctx, self.sb1);
         ctx.mark_label(lbl_no_ovf);
 
         // Safe primitive count: if no overflow, use prim_count directly; else
@@ -980,7 +1136,8 @@ impl MeshEpilogue<'_> {
     /// Emits the first loop of indexed mode: writes every vertex of the workgroup once.
     fn emit_vertices(&self, ctx: &mut EmitterContext, base_vert: Operand) {
         let lbl_exit = label();
-        let (lbl_loop, v) = self.begin_shared_loop(ctx, const_val(self.max_vertices), lbl_exit);
+        let (lbl_loop, v) =
+            self.begin_shared_loop(ctx, self.tid, const_val(self.max_vertices), lbl_exit);
 
         let v_base_w = self.vertex_word(ctx, v);
         let out_vert = ctx.i_add(base_vert, v);
@@ -1008,7 +1165,7 @@ impl MeshEpilogue<'_> {
         index_base_w: Operand,
     ) {
         let lbl_exit = label();
-        let (lbl_loop, p) = self.begin_shared_loop(ctx, safe_prims, lbl_exit);
+        let (lbl_loop, p) = self.begin_shared_loop(ctx, self.tid, safe_prims, lbl_exit);
 
         let p_base_w = self.primitive_word(ctx, p);
         let (culled, viewport_bits) = self.load_viewport_mask(ctx, p_base_w);
@@ -1042,7 +1199,7 @@ impl MeshEpilogue<'_> {
         index_base_w: Operand,
     ) {
         let lbl_exit = label();
-        let (lbl_loop, p) = self.begin_shared_loop(ctx, safe_prims, lbl_exit);
+        let (lbl_loop, p) = self.begin_shared_loop(ctx, self.tid, safe_prims, lbl_exit);
 
         let p_base_w = self.primitive_word(ctx, p);
         let (culled, viewport_bits) = self.load_viewport_mask(ctx, p_base_w);
@@ -1080,14 +1237,127 @@ impl MeshEpilogue<'_> {
         self.end_shared_loop(ctx, lbl_loop, p);
         ctx.mark_label(lbl_exit);
     }
+
+    /// Emits the loops that write the primitives of the workgroup, with their indices from
+    /// word `index_base_w` of `SB 0` on.
+    fn emit_primitives(
+        &self,
+        ctx: &mut EmitterContext,
+        safe_prims: Operand,
+        base_vert: Operand,
+        index_base_w: Operand,
+    ) {
+        if self.indexed {
+            self.emit_vertices(ctx, base_vert);
+            self.emit_indices(ctx, safe_prims, base_vert, index_base_w);
+        } else {
+            self.emit_corners(ctx, safe_prims, base_vert, index_base_w);
+        }
+    }
+
+    /// Emits the output of a workgroup to where it can reserve room for it.
+    fn emit_compacted(&self, ctx: &mut EmitterContext) {
+        // Thread 0 extracts prim_count and reserves room in SB0.
+        let is_t0 = ctx.i_compare_equal(self.tid, const_val(0));
+        let lbl_after_alloc = label();
+        ctx.branch_if_false(lbl_after_alloc, is_t0);
+        self.reserve_output(ctx, lbl_after_alloc);
+        ctx.mark_label(lbl_after_alloc);
+        ctx.group_memory_barrier();
+        ctx.barrier();
+
+        let s0_w = self.layout.offsets[0] >> 2;
+        let base_index = self.load_shared(ctx, const_val(s0_w + 1));
+        let safe_prims = self.load_shared(ctx, const_val(s0_w + 2));
+        let has_safe = ctx.i_compare_not_equal(safe_prims, const_val(0));
+        let lbl_done = label();
+        ctx.branch_if_false(lbl_done, has_safe);
+
+        let index_base_w = self.index_word(ctx, base_index);
+        let base_vert = if self.indexed {
+            self.load_shared(ctx, const_val(s0_w + 3))
+        } else {
+            // There is a vertex for each index.
+            base_index
+        };
+        self.emit_primitives(ctx, safe_prims, base_vert, index_base_w);
+
+        ctx.mark_label(lbl_done);
+    }
+
+    /// Emits the output of a workgroup to the slice of `SB 0` that its index selects.
+    ///
+    /// The draw reads the slices of all workgroups, so each of them writes all its indices.
+    fn emit_fixed_slice(&self, ctx: &mut EmitterContext) {
+        let slice_verts = const_val(self.output.vertices as i32);
+        let slice_indices = const_val(self.output.indices as i32);
+        let wg_x = ctx.load_io_indexed(
+            StorageKind::Input,
+            &[const_val(IoVariable::CtaId as i32), const_val(0)],
+        );
+        let base_vert = ctx.i_multiply(wg_x, slice_verts);
+        let base_index = ctx.i_multiply(wg_x, slice_indices);
+
+        let max_out_verts = self.load_max_out_verts(ctx);
+        let max_out_indices = self.load_max_out_indices(ctx);
+        let end_vert = ctx.i_add(base_vert, slice_verts);
+        let end_index = ctx.i_add(base_index, slice_indices);
+        let verts_fit = ctx.i_compare_less_or_equal_unsigned(end_vert, max_out_verts);
+        let indices_fit = ctx.i_compare_less_or_equal_unsigned(end_index, max_out_indices);
+        let fits = ctx.bitwise_and(verts_fit, indices_fit);
+
+        // The index count doesn't depend on what the workgroups write, so the first one
+        // sets it for all.
+        let is_t0 = ctx.i_compare_equal(self.tid, const_val(0));
+        let lbl_header_done = label();
+        ctx.branch_if_false(lbl_header_done, is_t0);
+        let is_first = ctx.i_compare_equal(wg_x, const_val(0));
+        let lbl_count_done = label();
+        ctx.branch_if_false(lbl_count_done, is_first);
+        let task_count = self.load_count(ctx, 0, 1);
+        let all_indices = ctx.i_multiply(task_count, slice_indices);
+        let index_count = ctx.i_minimum_u32(all_indices, max_out_indices);
+        ctx.store_binding_2(
+            StorageKind::StorageBuffer,
+            self.sb1,
+            const_val(0),
+            const_val(0),
+            index_count,
+        );
+        ctx.mark_label(lbl_count_done);
+        ctx.branch_if_true(lbl_header_done, fits);
+        count_overflow(ctx, self.sb1);
+        ctx.mark_label(lbl_header_done);
+
+        let lbl_done = label();
+        ctx.branch_if_false(lbl_done, fits);
+
+        let prim_count = self.load_prim_count(ctx);
+        let index_base_w = self.index_word(ctx, base_index);
+        let has_prims = ctx.i_compare_not_equal(prim_count, const_val(0));
+        let lbl_pad = label();
+        ctx.branch_if_false(lbl_pad, has_prims);
+        self.emit_primitives(ctx, prim_count, base_vert, index_base_w);
+        ctx.mark_label(lbl_pad);
+
+        // A triangle with three times the same vertex covers nothing.
+        let used_indices = ctx.i_multiply(prim_count, const_val(self.ipp));
+        let first = ctx.i_add(used_indices, self.tid);
+        let (lbl_loop, i) = self.begin_shared_loop(ctx, first, slice_indices, lbl_done);
+        let dst_w = ctx.i_add(index_base_w, i);
+        self.store_output(ctx, dst_w, const_val(0));
+        self.end_shared_loop(ctx, lbl_loop, i);
+
+        ctx.mark_label(lbl_done);
+    }
 }
 
 /// Emits the Mesh shader compute epilogue into `SB 0` and `SB 1`.
 ///
-/// Reads `prim_count` from `stage[3]` byte 3, atomically reserves room for the
-/// primitives in `SB 1` (`VkDrawIndexedIndirectCommand.indexCount` and the vertex
-/// cursor), and cooperatively unpacks the `SoA` attributes from `stage[2]` into
-/// vertex records and indices in `SB 0`.
+/// Reads `prim_count` from `stage[3]` byte 3, finds room for the primitives
+/// ([`AmpereStageMemoryLayout::fixed_output_slices`]), sets or atomically increments
+/// `VkDrawIndexedIndirectCommand.indexCount` in `SB 1`, and cooperatively unpacks the
+/// `SoA` attributes from `stage[2]` into vertex records and indices in `SB 0`.
 ///
 /// # Panics
 ///
@@ -1124,7 +1394,7 @@ pub fn emit_mesh_epilogue(
         StorageKind::Input,
         &[const_val(IoVariable::ThreadId as i32), const_val(0)],
     );
-    let ipp = indices_per_prim.max(1) as i32;
+    let indexed = record.uses_indexed_emission(indices_per_prim);
     let epilogue = MeshEpilogue {
         layout,
         record,
@@ -1135,47 +1405,18 @@ pub fn emit_mesh_epilogue(
         loop_var_id,
         tid,
         thread_count: thread_count.max(1) as i32,
-        // Primitives refer to vertices with a byte, so none past that can be used.
-        max_vertices: max_vertices.clamp(1, 256) as i32,
-        max_primitives: max_primitives as i32,
-        ipp,
-        // Points and lines don't vanish when all their indices are the same, so
-        // primitives that may be culled need vertices of their own there.
-        indexed: record.supports_indexed_emission()
-            && (ipp >= 3 || record.prim_viewport_mask_skew.is_none()),
+        max_vertices: max_vertices.clamp(1, MAX_WORKGROUP_VERTICES) as i32,
+        max_primitives: max_primitives.min(MAX_WORKGROUP_PRIMITIVES) as i32,
+        ipp: indices_per_prim.max(1) as i32,
+        indexed,
+        output: MeshWorkgroupOutput::new(max_vertices, max_primitives, indices_per_prim, indexed),
     };
 
-    // Thread 0 extracts prim_count and reserves room in SB0.
-    let is_t0 = ctx.i_compare_equal(tid, const_val(0));
-    let lbl_after_alloc = label();
-    ctx.branch_if_false(lbl_after_alloc, is_t0);
-    epilogue.reserve_output(ctx, lbl_after_alloc);
-    ctx.mark_label(lbl_after_alloc);
-    ctx.group_memory_barrier();
-    ctx.barrier();
-
-    let s0_w = layout.offsets[0] >> 2;
-    let base_index = epilogue.load_shared(ctx, const_val(s0_w + 1));
-    let safe_prims = epilogue.load_shared(ctx, const_val(s0_w + 2));
-    let has_safe = ctx.i_compare_not_equal(safe_prims, const_val(0));
-    let lbl_done = label();
-    ctx.branch_if_false(lbl_done, has_safe);
-
-    // The indices follow the vertex records.
-    let max_out_verts = epilogue.load_max_out_verts(ctx);
-    let index_table = ctx.i_multiply(max_out_verts, const_val(record.record_words as i32));
-    let index_base_w = ctx.i_add(index_table, base_index);
-
-    if epilogue.indexed {
-        let base_vert = epilogue.load_shared(ctx, const_val(s0_w + 3));
-        epilogue.emit_vertices(ctx, base_vert);
-        epilogue.emit_indices(ctx, safe_prims, base_vert, index_base_w);
+    if layout.fixed_output_slices {
+        epilogue.emit_fixed_slice(ctx);
     } else {
-        // There is a vertex for each index.
-        epilogue.emit_corners(ctx, safe_prims, base_index, index_base_w);
+        epilogue.emit_compacted(ctx);
     }
-
-    ctx.mark_label(lbl_done);
 }
 
 /// Emits the IR body for the Mesh passthrough Vertex Shader that unpacks each
@@ -1225,6 +1466,7 @@ pub fn emit_mesh_passthrough_vs_ir(
     }
     if record.clip_distances_written != 0 {
         initialize_clip_distances(ctx, !record.clip_distances_written);
+        ctx.clip_distances_written = record.clip_distances_written;
     }
 
     for field in &record.fields {
@@ -1304,6 +1546,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::constants::{SUPPORT_BUFFER_BINDING, support_buffer_field};
     use crate::descriptors::SetBindingPair;
     use crate::enums::ShaderStage;
     use crate::gpu_accessor::GpuAccessor;
@@ -1454,8 +1697,9 @@ mod tests {
         })
     }
 
-    /// Counts `OpAtomicIAdd` (opcode 234). Flat emission has one for the indices, and
-    /// indexed emission another for the vertices.
+    /// Counts `OpAtomicIAdd` (opcode 234). Compaction has one for the indices, and with
+    /// indexed emission another for the vertices. Anything that may not fit has one for
+    /// the overflow counter.
     fn count_atomic_adds(spv: &[u8]) -> usize {
         count_instructions(spv, |inst| inst[0] & 0xffff == 234)
     }
@@ -1477,10 +1721,15 @@ mod tests {
     struct IrMachine {
         /// `vertex_counts` and `geometry_counts` of `CB 1`.
         constants: [[u32; 4]; 2],
+        /// Clip distances that the guest has enabled, from the support buffer.
+        user_clip_mask: u32,
         /// Storage buffers by binding.
         storage: HashMap<u32, Vec<u32>>,
         shared: Vec<u32>,
         private: u32,
+        /// Index of the workgroup.
+        workgroup: u32,
+        /// Any other input.
         input: u32,
         /// Outputs by their variable and element.
         outputs: HashMap<Vec<u32>, u32>,
@@ -1490,6 +1739,11 @@ mod tests {
         /// Returns the word that is at the operands of a load or store.
         fn word(&mut self, kind: StorageKind, at: &[u32]) -> &mut u32 {
             match kind {
+                StorageKind::ConstantBuffer if at[0] == SUPPORT_BUFFER_BINDING => {
+                    let field = support_buffer_field::BDA_PAGE_TABLE_ADDR as u32;
+                    assert_eq!(at[1..], [field, 3]);
+                    &mut self.user_clip_mask
+                }
                 StorageKind::ConstantBuffer => &mut self.constants[at[1] as usize][at[2] as usize],
                 StorageKind::StorageBuffer => {
                     let buffer = self.storage.get_mut(&at[0]).expect("bound buffer");
@@ -1497,6 +1751,7 @@ mod tests {
                 }
                 StorageKind::SharedMemory => &mut self.shared[at[1] as usize],
                 StorageKind::LocalMemory => &mut self.private,
+                StorageKind::Input if at[0] == IoVariable::CtaId as u32 => &mut self.workgroup,
                 StorageKind::Input => &mut self.input,
                 StorageKind::Output => self.outputs.entry(at.to_vec()).or_default(),
                 _ => panic!("unexpected storage kind {kind:?}"),
@@ -1546,6 +1801,12 @@ mod tests {
                         }
                         continue;
                     }
+                    Instruction::BRANCH_IF_TRUE => {
+                        if src[0] != 0 {
+                            next = labels[&op.dests[0]];
+                        }
+                        continue;
+                    }
                     Instruction::STORE => {
                         let (value, at) = src.split_last().expect("stored value");
                         *self.word(op.storage_kind, at) = *value;
@@ -1571,12 +1832,31 @@ mod tests {
                 locals.insert(op.dests[0], value);
             }
         }
+
+        /// Runs all invocations of a workgroup. The first one reserves output for the
+        /// others, so it has to be done before they start.
+        fn run_workgroup(&mut self, code: &[IrNode], workgroup: u32) {
+            self.workgroup = workgroup;
+            for thread in 0..TEST_THREADS {
+                self.input = thread;
+                self.run(code);
+            }
+        }
     }
 
     /// Word that no test writes.
     const UNWRITTEN: u32 = 0xdead_beef;
+    /// Invocations in a workgroup of [`IrMachine::run_workgroup`].
+    const TEST_THREADS: u32 = 3;
     /// Vertices the mesh shaders of the epilogue tests may write.
     const TEST_VERTICES: u32 = 4;
+    /// Primitives the mesh shaders of the epilogue tests may write.
+    const TEST_PRIMITIVES: u32 = 8;
+    /// Indices in a fixed slice of the epilogue tests.
+    const SLICE_INDICES: usize = TEST_PRIMITIVES as usize * 3;
+
+    /// Vertices of a primitive, and the values of its per-primitive outputs.
+    type TestPrim<'a> = (&'a [u8], &'a [u32]);
 
     /// What the epilogue tests expect as component `comp` of vertex `v`.
     const fn vertex_value(v: u32, comp: u32) -> u32 {
@@ -1591,20 +1871,37 @@ mod tests {
         header: Vec<u32>,
     }
 
-    /// Runs the epilogue for `workgroups` times the same primitives, each with the
-    /// values of its per-primitive outputs. Their vertices have [`vertex_value`]s.
+    /// Creates a context for code that is run with [`IrMachine::run_workgroup`], and the
+    /// variable for its loops.
+    fn compute_context(layout: &AmpereStageMemoryLayout) -> (EmitterContext, i32) {
+        let mut manager = ResourceManager::new(
+            ShaderStage::Compute,
+            Arc::new(MeshTestAccessor::new(Vec::new(), None)),
+            Some(ResourceReservations::new(false, true)),
+        );
+        manager.set_current_shared_memory(layout.total_smem_bytes, true);
+        let loop_var_id = manager.add_private_u32("mesh_loop_idx");
+        let mut ctx = EmitterContext::new();
+        ctx.set_resource_manager(manager);
+        (ctx, loop_var_id)
+    }
+
+    /// Runs the epilogue for workgroups with the given indices and primitives, one after
+    /// another. Their vertices have [`vertex_value`]s. `capacity` is what `SB 0` has room
+    /// for.
     fn run_mesh_epilogue(
+        has_task_shader: bool,
         p_comps: &[MeshOutputComp],
-        prims: &[(&[u8], &[u32])],
-        max_out_verts: u32,
-        workgroups: u32,
+        workgroups: &[(u32, &[TestPrim])],
+        capacity: MeshWorkgroupOutput,
     ) -> EpilogueOutput {
-        let ipp = prims[0].0.len() as u32;
+        let first_prim = workgroups.iter().find_map(|(_, prims)| prims.first());
+        let ipp = first_prim.expect("primitive").0.len() as u32;
         let cfg = AmpereMeshStageKind::Mesh {
-            has_task_shader: false,
-            thread_count: 1,
+            has_task_shader,
+            thread_count: TEST_THREADS,
             max_vertices: TEST_VERTICES,
-            max_primitives: 8,
+            max_primitives: TEST_PRIMITIVES,
             indices_per_prim: ipp,
             payload_bytes: 0,
             mesh_smem_bytes: 0,
@@ -1617,64 +1914,61 @@ mod tests {
         let reservations = ResourceReservations::new(false, true);
         let sb0 = reservations.vertex_output_storage_buffer_binding as u32;
         let sb1 = reservations.geometry_vertex_output_storage_buffer_binding as u32;
-        let mut manager = ResourceManager::new(
-            ShaderStage::Compute,
-            Arc::new(MeshTestAccessor::new(Vec::new(), None)),
-            Some(reservations),
-        );
-        manager.set_current_shared_memory(layout.total_smem_bytes, true);
-        let loop_var_id = manager.add_private_u32("mesh_loop_idx");
-        let mut ctx = EmitterContext::new();
-        ctx.set_resource_manager(manager);
+        let (mut ctx, loop_var_id) = compute_context(&layout);
         emit_mesh_epilogue(
             &mut ctx,
             &layout,
             &record,
-            1,
+            TEST_THREADS,
             TEST_VERTICES,
-            8,
+            TEST_PRIMITIVES,
             ipp,
             loop_var_id,
         );
         let code = ctx.get_operations();
 
-        // Shared memory as the guest shader leaves it.
-        let mut shared = vec![0u32; layout.total_smem_bytes as usize / 4];
-        let attributes = layout.offsets[2] as usize / 4;
-        for v in 0..TEST_VERTICES {
-            for comp in 0..POSITION_COMPS.len() as u32 {
-                shared[attributes + (comp * 32 + v) as usize] = vertex_value(v, comp);
-            }
-        }
-        let prim_attributes = attributes + layout.v_total_words as usize;
-        let mut map = vec![0, 0, 0, prims.len() as u8];
-        for (p, (corners, values)) in prims.iter().enumerate() {
-            map.extend_from_slice(corners);
-            for (comp, value) in values.iter().enumerate() {
-                shared[prim_attributes + comp * 32 + p] = *value;
-            }
-        }
-        for (i, byte) in map.into_iter().enumerate() {
-            shared[layout.offsets[3] as usize / 4 + i / 4] |= u32::from(byte) << (i % 4 * 8);
-        }
-
-        let record_words = max_out_verts * record.record_words;
+        let record_words = capacity.vertices * record.record_words;
         let mut machine = IrMachine {
-            constants: [[0, 0, max_out_verts, 0], [0; 4]],
+            user_clip_mask: 0,
+            constants: [
+                [0, workgroups.len() as u32, capacity.vertices, 0],
+                [0, 0, 0, capacity.indices],
+            ],
             storage: HashMap::from([
                 (
                     sb0,
-                    vec![UNWRITTEN; (record_words + max_out_verts) as usize],
+                    vec![UNWRITTEN; (record_words + capacity.indices) as usize],
                 ),
-                (sb1, vec![0, 1, 0, 0, 0, 0]),
+                (sb1, vec![0, 1, 0, 0, 0, 0, 0]),
             ]),
-            shared,
+            shared: Vec::new(),
             private: 0,
+            workgroup: 0,
             input: 0,
             outputs: HashMap::new(),
         };
-        for _ in 0..workgroups {
-            machine.run(&code);
+        for &(workgroup, prims) in workgroups {
+            // Shared memory as the guest shader leaves it.
+            let mut shared = vec![0u32; layout.total_smem_bytes as usize / 4];
+            let attributes = layout.offsets[2] as usize / 4;
+            for v in 0..TEST_VERTICES {
+                for comp in 0..POSITION_COMPS.len() as u32 {
+                    shared[attributes + (comp * 32 + v) as usize] = vertex_value(v, comp);
+                }
+            }
+            let prim_attributes = attributes + layout.v_total_words as usize;
+            let mut map = vec![0, 0, 0, prims.len() as u8];
+            for (p, (corners, values)) in prims.iter().enumerate() {
+                map.extend_from_slice(corners);
+                for (comp, value) in values.iter().enumerate() {
+                    shared[prim_attributes + comp * 32 + p] = *value;
+                }
+            }
+            for (i, byte) in map.into_iter().enumerate() {
+                shared[layout.offsets[3] as usize / 4 + i / 4] |= u32::from(byte) << (i % 4 * 8);
+            }
+            machine.shared = shared;
+            machine.run_workgroup(&code, workgroup);
         }
 
         let mut records = machine.storage.remove(&sb0).expect("SB 0");
@@ -1684,6 +1978,10 @@ mod tests {
             indices,
             header: machine.storage.remove(&sb1).expect("SB 1"),
         }
+    }
+
+    const fn capacity(vertices: u32, indices: u32) -> MeshWorkgroupOutput {
+        MeshWorkgroupOutput { vertices, indices }
     }
 
     /// Records of the vertices `0..TEST_VERTICES`, written once.
@@ -1711,10 +2009,10 @@ mod tests {
 
     #[test]
     fn indexed_epilogue_writes_each_vertex_once() {
-        let prims: [(&[u8], &[u32]); 2] = [(&[0, 1, 2], &[]), (&[2, 1, 3], &[])];
-        let out = run_mesh_epilogue(&[], &prims, 16, 2);
+        let prims: [TestPrim; 2] = [(&[0, 1, 2], &[]), (&[2, 1, 3], &[])];
+        let out = run_mesh_epilogue(true, &[], &[(0, &prims), (1, &prims)], capacity(16, 16));
 
-        assert_eq!(out.header, [12, 1, 0, 0, 0, 2 * TEST_VERTICES]);
+        assert_eq!(out.header, [12, 1, 0, 0, 0, 2 * TEST_VERTICES, 0]);
         assert_eq!(
             out.records[..32],
             [unique_records(), unique_records()].concat()
@@ -1726,11 +2024,11 @@ mod tests {
 
     #[test]
     fn indexed_epilogue_makes_culled_triangles_degenerate() {
-        let prims: [(&[u8], &[u32]); 3] =
-            [(&[0, 1, 2], &[1]), (&[2, 1, 3], &[0]), (&[1, 2, 3], &[1])];
-        let out = run_mesh_epilogue(&[MeshOutputComp::ViewportMask], &prims, 16, 1);
+        let prims: [TestPrim; 3] = [(&[0, 1, 2], &[1]), (&[2, 1, 3], &[0]), (&[1, 2, 3], &[1])];
+        let p_comps = [MeshOutputComp::ViewportMask];
+        let out = run_mesh_epilogue(true, &p_comps, &[(0, &prims)], capacity(16, 16));
 
-        assert_eq!(out.header, [9, 1, 0, 0, 0, TEST_VERTICES]);
+        assert_eq!(out.header, [9, 1, 0, 0, 0, TEST_VERTICES, 0]);
         assert_eq!(out.records[..16], unique_records());
         assert_eq!(out.indices[..9], [0, 1, 2, 0, 0, 0, 1, 2, 3]);
     }
@@ -1738,36 +2036,64 @@ mod tests {
     #[test]
     fn indexed_epilogue_only_emits_workgroups_with_room_for_their_vertices() {
         // Room for the vertices of one workgroup, but for the indices of two.
-        let prims: [(&[u8], &[u32]); 1] = [(&[0, 1, 2], &[])];
-        let out = run_mesh_epilogue(&[], &prims, 7, 2);
+        let prims: [TestPrim; 1] = [(&[0, 1, 2], &[])];
+        let out = run_mesh_epilogue(true, &[], &[(0, &prims), (1, &prims)], capacity(7, 6));
 
-        assert_eq!(out.header[0], 3);
+        // The second workgroup is counted as lost.
+        assert_eq!(out.header, [3, 1, 0, 0, 0, 2 * TEST_VERTICES, 1]);
         assert_eq!(out.records[..16], unique_records());
         assert!(out.records[16..].iter().all(|&word| word == UNWRITTEN));
-        assert_eq!(
-            out.indices,
-            [0, 1, 2, UNWRITTEN, UNWRITTEN, UNWRITTEN, UNWRITTEN]
-        );
+        assert_eq!(out.indices, [0, 1, 2, UNWRITTEN, UNWRITTEN, UNWRITTEN]);
+    }
+
+    #[test]
+    fn vertices_and_indices_have_separate_capacities() {
+        // Meshlets have more indices than vertices. This is just enough for two of them.
+        let prims: [TestPrim; TEST_PRIMITIVES as usize] = [(&[0, 1, 2], &[]); 8];
+        let workgroups: [(u32, &[TestPrim]); 2] = [(0, &prims), (1, &prims)];
+        let out = run_mesh_epilogue(true, &[], &workgroups, capacity(8, 48));
+        assert_eq!(out.header, [48, 1, 0, 0, 0, 8, 0]);
+        assert_eq!(out.records, [unique_records(), unique_records()].concat());
+        let indices = [[0, 1, 2].repeat(8), [4, 5, 6].repeat(8)].concat();
+        assert_eq!(out.indices, indices);
+
+        // Each of them is lost if either its vertices or its indices don't fit.
+        for capacity in [capacity(7, 48), capacity(8, 24)] {
+            let out = run_mesh_epilogue(true, &[], &workgroups, capacity);
+            assert_eq!(out.header, [24, 1, 0, 0, 0, 8, 1]);
+            assert_eq!(out.indices[..24], indices[..24]);
+        }
+
+        // There is a vertex for each index in flat mode.
+        let prims: [TestPrim; 2] = [(&[0, 1, 2], &[7]), (&[2, 1, 3], &[7])];
+        for (capacity, header) in [
+            (capacity(6, 6), [6, 1, 0, 0, 0, 0, 0]),
+            (capacity(3, 6), [3, 1, 0, 0, 0, 0, 1]),
+            (capacity(6, 3), [3, 1, 0, 0, 0, 0, 1]),
+        ] {
+            let out = run_mesh_epilogue(true, &[PRIM_USER_COMP], &[(0, &prims)], capacity);
+            assert_eq!(out.header, header);
+        }
     }
 
     #[test]
     fn indexed_epilogue_only_emits_primitives_with_room_for_their_indices() {
-        let prims: [(&[u8], &[u32]); 3] = [(&[0, 1, 2], &[]), (&[2, 1, 3], &[]), (&[1, 2, 3], &[])];
-        let out = run_mesh_epilogue(&[], &prims, 8, 2);
+        let prims: [TestPrim; 3] = [(&[0, 1, 2], &[]), (&[2, 1, 3], &[]), (&[1, 2, 3], &[])];
+        let out = run_mesh_epilogue(true, &[], &[(0, &prims), (1, &prims)], capacity(8, 8));
 
-        // The last two indices make no triangle.
-        assert_eq!(out.header[0], 8);
+        // The last two indices make no triangle. Both workgroups lost some.
+        assert_eq!(out.header, [8, 1, 0, 0, 0, 2 * TEST_VERTICES, 2]);
         assert_eq!(out.indices, [0, 1, 2, 2, 1, 3, UNWRITTEN, UNWRITTEN]);
     }
 
     #[test]
     fn primitive_fields_make_the_epilogue_write_each_corner() {
         let p_comps = [PRIM_USER_COMP, MeshOutputComp::ViewportMask];
-        let prims: [(&[u8], &[u32]); 2] = [(&[0, 1, 2], &[77, 1]), (&[2, 1, 3], &[88, 0])];
-        let out = run_mesh_epilogue(&p_comps, &prims, 16, 1);
+        let prims: [TestPrim; 2] = [(&[0, 1, 2], &[77, 1]), (&[2, 1, 3], &[88, 0])];
+        let out = run_mesh_epilogue(true, &p_comps, &[(0, &prims)], capacity(16, 16));
 
         // No vertices are reserved apart from the indices.
-        assert_eq!(out.header, [6, 1, 0, 0, 0, 0]);
+        assert_eq!(out.header, [6, 1, 0, 0, 0, 0, 0]);
         assert_eq!(out.indices[..6], [0, 1, 2, 3, 4, 5]);
         let mut expected = Vec::new();
         for (v, prim, culled) in [
@@ -1792,10 +2118,11 @@ mod tests {
 
     #[test]
     fn lines_that_may_be_culled_keep_vertices_of_their_own() {
-        let prims: [(&[u8], &[u32]); 2] = [(&[0, 1], &[1]), (&[1, 2], &[0])];
-        let out = run_mesh_epilogue(&[MeshOutputComp::ViewportMask], &prims, 16, 1);
+        let prims: [TestPrim; 2] = [(&[0, 1], &[1]), (&[1, 2], &[0])];
+        let p_comps = [MeshOutputComp::ViewportMask];
+        let out = run_mesh_epilogue(false, &p_comps, &[(0, &prims)], capacity(16, 16));
 
-        assert_eq!(out.header, [4, 1, 0, 0, 0, 0]);
+        assert_eq!(out.header, [4, 1, 0, 0, 0, 0, 0]);
         assert_eq!(out.indices[..4], [0, 1, 2, 3]);
         assert_eq!(out.records[0], vertex_value(0, 0));
         assert_eq!(out.records[4], vertex_value(1, 0));
@@ -1803,10 +2130,236 @@ mod tests {
         assert_eq!(out.records[12], 0x7fc0_0000);
 
         // Lines that are always drawn can share vertices.
-        let prims: [(&[u8], &[u32]); 2] = [(&[0, 1], &[]), (&[1, 2], &[])];
-        let out = run_mesh_epilogue(&[], &prims, 16, 1);
-        assert_eq!(out.header, [4, 1, 0, 0, 0, TEST_VERTICES]);
+        let prims: [TestPrim; 2] = [(&[0, 1], &[]), (&[1, 2], &[])];
+        let out = run_mesh_epilogue(false, &[], &[(0, &prims)], capacity(16, 16));
+        assert_eq!(out.header, [4, 1, 0, 0, 0, TEST_VERTICES, 0]);
         assert_eq!(out.indices[..4], [0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn fixed_slices_do_not_depend_on_the_order_of_workgroups() {
+        for (p_comps, value, slice_vertices) in [
+            (&[][..], &[][..], TEST_VERTICES),
+            (&[PRIM_USER_COMP][..], &[7][..], SLICE_INDICES as u32),
+        ] {
+            let prims: [TestPrim; 2] = [(&[0, 1, 2], value), (&[2, 1, 3], value)];
+            let workgroups: [(u32, &[TestPrim]); 3] = [(0, &prims), (1, &[]), (2, &prims[..1])];
+            let capacity = capacity(3 * slice_vertices, 3 * SLICE_INDICES as u32);
+            let out = run_mesh_epilogue(false, p_comps, &workgroups, capacity);
+
+            // The vertex cursor isn't used.
+            assert_eq!(out.header, [3 * SLICE_INDICES as u32, 1, 0, 0, 0, 0, 0]);
+            let (first, rest) = out.indices.split_at(SLICE_INDICES);
+            let (second, third) = rest.split_at(SLICE_INDICES);
+            let base = 2 * slice_vertices;
+            if p_comps.is_empty() {
+                assert_eq!(first[..6], [0, 1, 2, 2, 1, 3]);
+            } else {
+                assert_eq!(first[..6], [0, 1, 2, 3, 4, 5]);
+            }
+            assert_eq!(third[..3], [base, base + 1, base + 2]);
+            // All other triangles are degenerate.
+            for padding in [&first[6..], second, &third[3..]] {
+                assert!(padding.iter().all(|&index| index == 0));
+            }
+            let record_words = out.records.len() / capacity.vertices as usize;
+            let slice_words = slice_vertices as usize * record_words;
+            for (slice, is_written) in [true, false, true].into_iter().enumerate() {
+                let word = out.records[slice * slice_words];
+                assert_eq!(word != UNWRITTEN, is_written);
+            }
+
+            for order in [[2, 1, 0], [1, 2, 0], [2, 0, 1]] {
+                let other =
+                    run_mesh_epilogue(false, p_comps, &order.map(|i| workgroups[i]), capacity);
+                assert_eq!(other.header, out.header);
+                assert_eq!(other.indices, out.indices);
+                assert_eq!(other.records, out.records);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_slices_without_room_are_counted() {
+        let prims: [TestPrim; 1] = [(&[0, 1, 2], &[])];
+        let workgroups: [(u32, &[TestPrim]); 3] = [(0, &prims), (1, &prims), (2, &prims)];
+        let indices = SLICE_INDICES as u32;
+        for (capacity, count) in [
+            (capacity(11, 3 * indices), 3 * indices),
+            (capacity(12, 2 * indices), 2 * indices),
+        ] {
+            let out = run_mesh_epilogue(false, &[], &workgroups, capacity);
+            assert_eq!(out.header, [count, 1, 0, 0, 0, 0, 1]);
+            assert!(out.records[32..].iter().all(|&word| word == UNWRITTEN));
+            let (written, lost) = out.indices.split_at(2 * SLICE_INDICES);
+            assert!(written.iter().all(|&index| index < 2 * TEST_VERTICES));
+            assert!(lost.iter().all(|&word| word == UNWRITTEN));
+        }
+    }
+
+    #[test]
+    fn workgroup_outputs_are_limited_by_their_byte_sized_counts() {
+        let output = MeshWorkgroupOutput::new;
+        assert_eq!(output(64, 126, 3, true), capacity(64, 378));
+        assert_eq!(output(64, 126, 3, false), capacity(378, 378));
+        assert_eq!(output(1000, 1000, 3, true), capacity(256, 765));
+        assert_eq!(output(0, 1, 0, true), capacity(1, 1));
+    }
+
+    /// Word at which the work table and the payloads of the Task tests start.
+    const TEST_TABLE: u32 = 8;
+    /// Task workgroups with room for their payload in the Task tests.
+    const TEST_TASKS: u32 = 2;
+    /// Entry that an earlier draw left in the work table.
+    const STALE_ENTRY: [u32; 2] = [1, 99];
+
+    /// Bindings of `SB 0`, `SB 1` and `SB 2`.
+    fn storage_bindings() -> [u32; 3] {
+        let reservations = ResourceReservations::new(false, true);
+        [
+            reservations.vertex_output_storage_buffer_binding,
+            reservations.geometry_vertex_output_storage_buffer_binding,
+            reservations.geometry_index_output_storage_buffer_binding,
+        ]
+        .map(|binding| binding as u32)
+    }
+
+    /// Runs the Task epilogue for workgroups that launch the given number of Mesh
+    /// workgroups, and returns `SB 1` and `SB 2`. Each payload is filled with the index of
+    /// its workgroup.
+    fn run_task_epilogue(mesh_counts: &[u32], max_mesh_wgs: u32) -> (Vec<u32>, Vec<u32>) {
+        let cfg = AmpereMeshStageKind::Task {
+            thread_count: TEST_THREADS,
+            payload_bytes: 128,
+            local_buffer_bytes: 128,
+        };
+        let layout = compute_stage_memory_layout(&cfg, false);
+        let (mut ctx, loop_var_id) = compute_context(&layout);
+        emit_task_epilogue(&mut ctx, &layout, TEST_THREADS, loop_var_id);
+        let code = ctx.get_operations();
+
+        let [_, sb1, sb2] = storage_bindings();
+        let mut table = vec![0; TEST_TABLE as usize];
+        table.extend(STALE_ENTRY.repeat(max_mesh_wgs as usize));
+        let payloads = TEST_TABLE + TEST_TASKS * layout.payload_words;
+        let mut dispatch = vec![UNWRITTEN; payloads as usize];
+        dispatch[..4].copy_from_slice(&[0, 1, 1, 0]);
+        let mut machine = IrMachine {
+            user_clip_mask: 0,
+            constants: [
+                [0, TEST_TASKS, 0, layout.payload_words],
+                [max_mesh_wgs, TEST_TABLE, TEST_TABLE, 0],
+            ],
+            storage: HashMap::from([(sb1, table), (sb2, dispatch)]),
+            shared: Vec::new(),
+            private: 0,
+            workgroup: 0,
+            input: 0,
+            outputs: HashMap::new(),
+        };
+        for (workgroup, &mesh_count) in mesh_counts.iter().enumerate() {
+            machine.shared = vec![workgroup as u32; layout.total_smem_bytes as usize / 4];
+            machine.shared[layout.offsets[2] as usize / 4 + 1] = mesh_count;
+            machine.run_workgroup(&code, workgroup as u32);
+        }
+        (
+            machine.storage.remove(&sb1).expect("SB 1"),
+            machine.storage.remove(&sb2).expect("SB 2"),
+        )
+    }
+
+    #[test]
+    fn task_epilogue_launches_all_mesh_workgroups_that_fit() {
+        let (table, dispatch) = run_task_epilogue(&[2, 3], 5);
+        assert_eq!(table[MESH_OVERFLOW_WORD as usize], 0);
+        assert_eq!(table[TEST_TABLE as usize..], [0, 0, 0, 1, 1, 0, 1, 1, 1, 2]);
+        assert_eq!(dispatch[..4], [5, 1, 1, 0]);
+
+        // The second workgroup only gets two of the slots it wants.
+        let (table, dispatch) = run_task_epilogue(&[2, 3], 4);
+        assert_eq!(table[MESH_OVERFLOW_WORD as usize], 1);
+        assert_eq!(table[TEST_TABLE as usize..], [0, 0, 0, 1, 1, 0, 1, 1]);
+        assert_eq!(dispatch[..4], [4, 1, 1, 0]);
+
+        // A single one with more than what fits.
+        let (table, dispatch) = run_task_epilogue(&[9], 4);
+        assert_eq!(table[MESH_OVERFLOW_WORD as usize], 1);
+        assert_eq!(table[TEST_TABLE as usize..], [0, 0, 0, 1, 0, 2, 0, 3]);
+        assert_eq!(dispatch[..4], [4, 1, 1, 0]);
+    }
+
+    #[test]
+    fn task_epilogue_empties_the_slots_of_workgroups_without_payload() {
+        // There is only room for the payloads of the first two.
+        let (table, dispatch) = run_task_epilogue(&[1, 1, 2], 5);
+        assert_eq!(table[MESH_OVERFLOW_WORD as usize], 1);
+        let empty = NO_TASK_SLOT;
+        let entries: Vec<&[u32]> = table[TEST_TABLE as usize..].chunks(2).collect();
+        assert_eq!(
+            entries,
+            [[0, 0], [1, 0], [empty, 0], [empty, 1], STALE_ENTRY]
+        );
+        // The dispatch covers the empty slots, but not the stale one.
+        assert_eq!(dispatch[..4], [4, 1, 1, 0]);
+        let payloads = &dispatch[TEST_TABLE as usize..];
+        let (first, second) = payloads.split_at(payloads.len() / 2);
+        // The second word is the number of Mesh workgroups.
+        assert_eq!((first[0], first[1], first[2]), (0, 1, 0));
+        assert_eq!((second[0], second[1], second[2]), (1, 1, 1));
+    }
+
+    #[test]
+    fn mesh_workgroups_with_an_empty_slot_do_nothing() {
+        let cfg = AmpereMeshStageKind::Mesh {
+            has_task_shader: true,
+            thread_count: TEST_THREADS,
+            max_vertices: TEST_VERTICES,
+            max_primitives: TEST_PRIMITIVES,
+            indices_per_prim: 3,
+            payload_bytes: 128,
+            mesh_smem_bytes: 0,
+            vertex_comps: POSITION_COMPS.to_vec(),
+            prim_comps: Vec::new(),
+        };
+        let layout = compute_stage_memory_layout(&cfg, false);
+        let [sb0, sb1, sb2] = storage_bindings();
+        let (mut ctx, loop_var_id) = compute_context(&layout);
+        emit_mesh_prologue(&mut ctx, &layout, true, TEST_THREADS, loop_var_id);
+        // Stands for the guest shader.
+        ctx.store_binding_2(
+            StorageKind::StorageBuffer,
+            sb0 as i32,
+            const_val(0),
+            const_val(0),
+            const_val(1),
+        );
+        let code = ctx.get_operations();
+
+        for (entry, has_run) in [([1, 5], true), ([NO_TASK_SLOT, 5], false)] {
+            let mut table = vec![0; TEST_TABLE as usize];
+            table.extend(entry);
+            let payload: Vec<u32> = (0..TEST_TABLE + TEST_TASKS * layout.payload_words).collect();
+            let mut machine = IrMachine {
+                user_clip_mask: 0,
+                constants: [
+                    [0, TEST_TASKS, 0, layout.payload_words],
+                    [1, TEST_TABLE, TEST_TABLE, 0],
+                ],
+                storage: HashMap::from([(sb0, vec![0]), (sb1, table), (sb2, payload)]),
+                shared: vec![0; layout.total_smem_bytes as usize / 4],
+                private: 0,
+                workgroup: 0,
+                input: 0,
+                outputs: HashMap::new(),
+            };
+            machine.run_workgroup(&code, 0);
+            assert_eq!(machine.storage[&sb0], [u32::from(has_run)]);
+
+            let payload = &machine.shared[layout.offsets[1] as usize / 4..];
+            assert_eq!(payload[0], 5);
+            let third = TEST_TABLE + layout.payload_words + TEST_THREADS;
+            assert_eq!(payload[TEST_THREADS as usize], u32::from(has_run) * third);
+        }
     }
 
     #[test]
@@ -1843,6 +2396,10 @@ mod tests {
         let mut mesh_ctx = translator::create_context(0, Box::new(mesh_acc), opts);
         let mesh_prog = mesh_ctx.translate_ampere_mesh(&mesh_cfg, &mesh_layout, Some(&record));
         let mesh_spv = mesh_prog.binary_code.as_ref().expect("mesh spirv");
+        // Each primitive has three vertices of its own.
+        assert_eq!(mesh_prog.info.geometry_max_output_vertices, 64 * 3);
+        // Only for the overflow counter, as the slices are fixed.
+        assert!(mesh_layout.fixed_output_slices);
         assert_eq!(count_atomic_adds(mesh_spv), 1);
     }
 
@@ -1970,7 +2527,10 @@ mod tests {
         );
         // A primitive `ViewportMask` alone doesn't rule out indexed emission.
         assert!(record.supports_indexed_emission());
-        assert_eq!(count_atomic_adds(mesh_spv), 2);
+        assert_eq!(mesh_prog.info.geometry_max_output_vertices, 64);
+        assert!(!mesh_layout.fixed_output_slices);
+        assert_eq!(count_atomic_adds(mesh_spv), 4);
+        assert_eq!(count_atomic_adds(task_spv), 2);
 
         let vs_prog = mesh_ctx.generate_mesh_passthrough_vs(&record);
         let vs_spv = vs_prog.binary_code.as_ref().expect("vs spirv");
@@ -2076,7 +2636,8 @@ mod tests {
         );
         // Also with indexed emission, which is what this shader gets.
         assert!(record.supports_indexed_emission());
-        assert_eq!(count_atomic_adds(mesh_spv), 2);
+        assert_eq!(mesh_prog.info.geometry_max_output_vertices, 64);
+        assert_eq!(count_atomic_adds(mesh_spv), 1);
     }
 
     /// Runs the passthrough vertex shader for the vertex with the given index, and
@@ -2085,15 +2646,20 @@ mod tests {
         record: &MeshRecordLayout,
         records: &[u32],
         index: u32,
+        user_clip_mask: u32,
     ) -> HashMap<Vec<u32>, u32> {
         let mut ctx = EmitterContext::new();
+        ctx.definitions.stage = ShaderStage::Vertex;
+        ctx.definitions.last_in_vertex_pipeline = true;
         ctx.set_gpu_accessor(Arc::new(MeshTestAccessor::new(Vec::new(), None)));
         emit_mesh_passthrough_vs_ir(&mut ctx, record, 0, false, 1.0);
         let mut machine = IrMachine {
+            user_clip_mask,
             constants: [[0; 4]; 2],
             storage: HashMap::from([(0, records.to_vec())]),
             shared: Vec::new(),
             private: 0,
+            workgroup: 0,
             input: index,
             outputs: HashMap::new(),
         };
@@ -2103,7 +2669,7 @@ mod tests {
 
     #[test]
     fn viewport_masks_select_the_viewport_of_each_primitive() {
-        let prims: [(&[u8], &[u32]); 4] = [
+        let prims: [TestPrim; 4] = [
             (&[0, 1, 2], &[1 << 2, 77]),
             (&[2, 1, 3], &[1, 77]),
             (&[1, 2, 3], &[0b1_1000, 77]),
@@ -2116,12 +2682,13 @@ mod tests {
             let record = MeshRecordLayout::build(&POSITION_COMPS, p_comps, true, true);
             assert_eq!(record.supports_indexed_emission(), p_comps.len() == 1);
             let prims = prims.map(|(corners, values)| (corners, &values[..p_comps.len()]));
-            let out = run_mesh_epilogue(p_comps, &prims, 16, 1);
+            let capacity = capacity(SLICE_INDICES as u32, SLICE_INDICES as u32);
+            let out = run_mesh_epilogue(false, p_comps, &[(0, &prims)], capacity);
 
             for (p, viewport) in [2, 0, 3, 15].into_iter().enumerate() {
                 for (k, &v) in prims[p].0.iter().enumerate() {
                     let index = out.indices[p * 3 + k];
-                    let outputs = run_passthrough(&record, &out.records, index);
+                    let outputs = run_passthrough(&record, &out.records, index, 0);
                     assert_eq!(outputs[&viewport_index[..]], viewport);
                     assert_eq!(outputs[&position_x[..]], vertex_value(u32::from(v), 0));
                 }
@@ -2139,17 +2706,18 @@ mod tests {
 
     #[test]
     fn passthrough_writes_all_clip_distances_or_none() {
-        for (comps, written) in [(4, 0), (5, 8)] {
+        for (comps, written, enabled) in [(4, 0, 0xff), (5, 8, 0xff), (5, 8, 0xfe)] {
             let mut v_comps = POSITION_COMPS.to_vec();
             v_comps.push(MeshOutputComp::ClipDistance(0));
             let record = MeshRecordLayout::build(&v_comps[..comps], &[], true, true);
-            let outputs = run_passthrough(&record, &[10, 11, 12, 13, 14], 0);
+            let outputs = run_passthrough(&record, &[10, 11, 12, 13, 14], 0, enabled);
 
             let clip_distances: Vec<u32> = (0..8)
                 .filter_map(|i| outputs.get(&[IoVariable::ClipDistance as u32, i][..]))
                 .copied()
                 .collect();
-            assert_eq!(clip_distances, [14, 0, 0, 0, 0, 0, 0, 0][..written]);
+            let first = if enabled & 1 != 0 { 14 } else { 0 };
+            assert_eq!(clip_distances, [first, 0, 0, 0, 0, 0, 0, 0][..written]);
         }
     }
 }

@@ -56,10 +56,17 @@ impl<T: Clone> PartitionedHashTable<T> {
         self.get_or_add(data, item);
     }
 
-    /// Gets an existing item or adds a new one.
+    /// Gets an existing item or adds a new one from an owned byte buffer.
     ///
     /// Returns the existing item if found, or the newly added item.
     pub fn get_or_add(&mut self, data: Vec<u8>, item: T) -> T {
+        self.get_or_add_arc(Arc::from(data), item)
+    }
+
+    /// Gets an existing item or adds a new one sharing the caller's `Arc<[u8]>`.
+    ///
+    /// Returns the existing item if found, or the newly added item.
+    pub fn get_or_add_arc(&mut self, data: Arc<[u8]>, item: T) -> T {
         let data_len = data.len();
 
         // Binary search for the size entry.
@@ -106,8 +113,6 @@ impl<T: Clone> PartitionedHashTable<T> {
                 insert_at
             };
 
-        let data: Arc<[u8]> = Arc::from(data);
-
         // Add partial entries to all smaller tables (O(1) Arc refcount clone,
         // zero byte copying).
         let mut hash_state = HashState::new();
@@ -132,8 +137,8 @@ impl<T: Clone> PartitionedHashTable<T> {
 
     /// Tries to find an item by using the data accessor.
     ///
-    /// Returns `Some((item, data))` if found.
-    pub fn try_find_item<D: DataAccessor>(&self, data_accessor: &D) -> Option<(T, Vec<u8>)> {
+    /// Returns `Some((item, data))` if found, sharing the table's `Arc<[u8]>`.
+    pub fn try_find_item<D: DataAccessor>(&self, data_accessor: &D) -> Option<(T, Arc<[u8]>)> {
         let mut sda = SmartDataAccessor::new(data_accessor);
 
         let mut left = 0;
@@ -223,7 +228,19 @@ mod tests {
         assert!(result.is_some());
         let (item, found_data) = result.unwrap();
         assert_eq!(item, 42);
-        assert_eq!(found_data, data);
+        assert_eq!(found_data.as_ref(), data.as_slice());
+    }
+
+    #[test]
+    fn get_or_add_arc_and_try_find_share_backing_arc() {
+        let mut table = PartitionedHashTable::new();
+        let shared: Arc<[u8]> = Arc::from([1u8, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(table.get_or_add_arc(Arc::clone(&shared), 7), 7);
+
+        let accessor = VecAccessor(shared.to_vec());
+        let (item, found_data) = table.try_find_item(&accessor).unwrap();
+        assert_eq!(item, 7);
+        assert!(Arc::ptr_eq(&shared, &found_data));
     }
 
     #[test]

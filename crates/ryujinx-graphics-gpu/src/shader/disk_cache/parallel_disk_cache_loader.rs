@@ -95,12 +95,15 @@ const fn should_stop_prewarm_for_vram(used_mib: u64, budget_mib: u64) -> bool {
 
 /// Program entry in the validation queue.
 struct ProgramEntry<R: Renderer> {
-    /// Cached shader program.
+    /// Cached shader program (long-lived stages have `cb1_data = None`).
     cached_program: Arc<CachedShaderProgram>,
     /// Host program object being compiled (shared with `cached_program.host_program`).
     host_program: Arc<R::Program>,
     /// Optional binary code (SPIR-V). If present, used instead of backend binary.
     binary_code: Option<Vec<u8>>,
+    /// Transient per-stage CB1 bytes retained only for startup link-fallback
+    /// recompilation and disk-cache rebuild, dropped before `load_shaders` ends.
+    stage_cb1: Vec<Option<Vec<u8>>>,
     /// Program index in the cache.
     program_index: usize,
     /// Whether this is a compute shader.
@@ -109,16 +112,24 @@ struct ProgramEntry<R: Renderer> {
     is_binary: bool,
 }
 
-/// A program that was loaded, the size of its host binary, and that binary if it cannot
-/// be taken from the program itself or is not in the host cache yet.
-type LoadedProgram = (Arc<CachedShaderProgram>, usize, Option<Vec<u8>>);
+/// A program that was loaded, the size of its host binary, that binary if it cannot
+/// be taken from the program itself or is not in the host cache yet, and transient
+/// per-stage CB1 data kept only until `rebuild_cache` finishes.
+type LoadedProgram = (
+    Arc<CachedShaderProgram>,
+    usize,
+    Option<Vec<u8>>,
+    Vec<Option<Vec<u8>>>,
+);
 
 /// Translated shader waiting for host compilation.
 struct ProgramCompilation {
     /// Translated shader stages.
     translated_stages: Vec<ShaderProgram>,
-    /// Cached shader stages for the program.
+    /// Cached shader stages for the program (`cb1_data` already stripped).
     shaders: Vec<Option<CachedShaderStage>>,
+    /// Transient per-stage CB1 bytes for `rebuild_cache`.
+    stage_cb1: Vec<Option<Vec<u8>>>,
     /// Specialization state for the new compilation.
     specialization_state: ShaderSpecializationState,
     /// Program index.
@@ -405,6 +416,13 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             self.rebuild_cache();
         }
 
+        // Release all transient startup CB1 buffers before pipeline pre-warming
+        // so they never persist past cache initialization.
+        for (_, _, _, stage_cb1) in self.program_list.values_mut() {
+            stage_cb1.clear();
+            stage_cb1.shrink_to_fit();
+        }
+
         // Pre-warm the cached pipelines before gameplay begins. Those already in
         // `vulkan_pso.bin` take 1 to 10 ms each even for 300 KiB shaders. If the driver
         // can tell that one is missing, the backend queues it for its background
@@ -452,7 +470,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
     ) -> Vec<(usize, u32, Arc<dyn Program>)> {
         programs
             .filter(|(prog, ..)| prog.shaders.len() == 1 && !prog.uses_hmma)
-            .map(|(prog, host_bin_len, _)| (*host_bin_len, 1, Arc::clone(&prog.host_program)))
+            .map(|(prog, host_bin_len, ..)| (*host_bin_len, 1, Arc::clone(&prog.host_program)))
             .collect()
     }
 
@@ -463,7 +481,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
     ) -> Vec<(usize, u32, Arc<dyn Program>)> {
         programs
             .filter(|(prog, ..)| prog.shaders.len() > 1 && prog.vertex_as_compute.is_none())
-            .map(|(prog, host_bin_len, _)| {
+            .map(|(prog, host_bin_len, ..)| {
                 let samples = prog
                     .specialization_state
                     .pipeline_state
@@ -644,22 +662,28 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         program_index: usize,
         is_compute: bool,
     ) {
-        // Build CachedShaderStage array from host entry.
+        // Build CachedShaderStage array from host entry, stripping `cb1_data`
+        // out of long-lived stages into a transient `stage_cb1` list used only
+        // for startup link-failure fallback and `rebuild_cache`.
+        let mut stage_cb1: Vec<Option<Vec<u8>>> = Vec::with_capacity(host_entry.shaders.len());
         let shaders: Vec<Option<CachedShaderStage>> = host_entry
             .shaders
             .into_iter()
             .enumerate()
             .map(|(i, stage_opt)| {
-                if let Some(stage) = stage_opt {
+                if let Some(mut stage) = stage_opt {
+                    stage_cb1.push(stage.cb1_data.take());
                     Some(stage)
                 } else if let Some(Some(guest)) = guest_shaders.get(i) {
+                    stage_cb1.push(Some(guest.cb1_data.clone()));
                     // Keep guest code for potential recompilation.
-                    Some(CachedShaderStage::new(
+                    Some(CachedShaderStage::new_shared(
                         None,
-                        Some(guest.code.clone()),
-                        Some(guest.cb1_data.clone()),
+                        Some(Arc::clone(&guest.code)),
+                        None,
                     ))
                 } else {
+                    stage_cb1.push(None);
                     None
                 }
             })
@@ -697,6 +721,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             cached_program: cached,
             host_program,
             binary_code: Some(host_entry.host_code),
+            stage_cb1,
             program_index,
             is_compute,
             is_binary: true,
@@ -781,21 +806,33 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
 
             self.program_list.insert(
                 entry.program_index,
-                (entry.cached_program, binary_len, binary_code),
+                (
+                    entry.cached_program,
+                    binary_len,
+                    binary_code,
+                    entry.stage_cb1,
+                ),
             );
             self.signal_compiled();
         } else if entry.is_binary {
             // Host binary failed -- try recompiling from guest code.
             let program = entry.cached_program;
+            let stage_cb1 = entry.stage_cb1;
 
             let guest_shaders: Vec<Option<GuestCodeAndCbData>> = program
                 .shaders
                 .iter()
-                .map(|s| {
+                .enumerate()
+                .map(|(i, s)| {
                     s.as_ref().map(|shader| {
+                        let cb1 = stage_cb1
+                            .get(i)
+                            .and_then(Option::clone)
+                            .or_else(|| shader.cb1_data.clone())
+                            .unwrap_or_default();
                         GuestCodeAndCbData::new(
-                            shader.code.clone().unwrap_or_default(),
-                            shader.cb1_data.clone().unwrap_or_default(),
+                            shader.code.clone().unwrap_or_else(|| Arc::from(Vec::new())),
+                            cb1,
                         )
                     })
                 })
@@ -879,6 +916,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                 cached_program: cached,
                 host_program,
                 binary_code,
+                stage_cb1: compilation.stage_cb1,
                 program_index: compilation.program_index,
                 is_compute: compilation.is_compute,
                 is_binary: false,
@@ -917,14 +955,17 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
     // -------------------------------------------------------------------
 
     /// Rebuilds the shared and host cache files from successfully compiled programs.
-    /// Their binaries were only kept for this, so they are dropped afterwards.
+    /// Their binaries and transient CB1 buffers were only kept for this, so they are
+    /// dropped afterwards.
     fn rebuild_cache(&mut self) {
         let result = self.rebuild_cache_inner();
         if let Err(e) = result {
             warn!("Error rebuilding shader cache: {e}");
         }
-        for (_, _, binary_code) in self.program_list.values_mut() {
+        for (_, _, binary_code, stage_cb1) in self.program_list.values_mut() {
             *binary_code = None;
+            stage_cb1.clear();
+            stage_cb1.shrink_to_fit();
         }
     }
 
@@ -944,7 +985,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             let mut packaged = 0i32;
             let mut has_host_code = true;
 
-            for (program, _, binary_code) in self.program_list.values() {
+            for (program, _, binary_code, stage_cb1) in self.program_list.values() {
                 if !self.active() {
                     break;
                 }
@@ -959,8 +1000,9 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                 has_host_code &= !binary_code.is_empty();
                 let host_code: &[u8] = if has_host_code { &binary_code } else { &[] };
 
-                self.host_storage.add_shader(
+                self.host_storage.add_shader_with_cb1(
                     program,
+                    Some(stage_cb1.as_slice()),
                     host_code,
                     &self.capabilities,
                     Some(&mut streams),
@@ -1102,7 +1144,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             if let Some(Some(shader)) = guest_shaders.get(shader_slot) {
                 let gpu_accessor = DiskCacheGpuAccessor::new(
                     capabilities.clone(),
-                    shader.code.clone(),
+                    shader.code.to_vec(),
                     shader.cb1_data.clone(),
                     old_spec_state.clone(),
                     new_spec_state.clone(),
@@ -1130,7 +1172,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                     if let Some(Some(guest_a)) = guest_shaders.first() {
                         let gpu_accessor_a = DiskCacheGpuAccessor::new(
                             capabilities.clone(),
-                            guest_a.code.clone(),
+                            guest_a.code.to_vec(),
                             guest_a.cb1_data.clone(),
                             old_spec_state.clone(),
                             new_spec_state.clone(),
@@ -1178,6 +1220,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             return Ok(ProgramCompilation {
                 translated_stages: Vec::new(),
                 shaders: Vec::new(),
+                stage_cb1: Vec::new(),
                 specialization_state: Arc::try_unwrap(new_spec_state)
                     .expect("spec state still shared")
                     .into_inner(),
@@ -1194,6 +1237,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
 
         let mut shaders: Vec<Option<CachedShaderStage>> =
             (0..guest_shaders.len()).map(|_| None).collect();
+        let mut stage_cb1: Vec<Option<Vec<u8>>> = vec![None; guest_shaders.len()];
         let mut translated_stages = Vec::new();
 
         for stage_index in 0..SHADER_STAGES {
@@ -1208,27 +1252,30 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
                     let program = ctx_b.translate_dual(&mut ctx_a, false);
 
                     let guest_a = guest_shaders[0].as_ref().unwrap();
-                    shaders[0] = Some(CachedShaderStage::new(
+                    shaders[0] = Some(CachedShaderStage::new_shared(
                         None,
-                        Some(guest_a.code.clone()),
-                        Some(guest_a.cb1_data.clone()),
+                        Some(Arc::clone(&guest_a.code)),
+                        None,
                     ));
-                    shaders[1] = Some(CachedShaderStage::new(
+                    stage_cb1[0] = Some(guest_a.cb1_data.clone());
+                    shaders[1] = Some(CachedShaderStage::new_shared(
                         Some(program.info.clone()),
-                        Some(guest.code.clone()),
-                        Some(guest.cb1_data.clone()),
+                        Some(Arc::clone(&guest.code)),
+                        None,
                     ));
+                    stage_cb1[1] = Some(guest.cb1_data.clone());
 
                     translated_stages.push(program);
                 } else {
                     let mut ctx = translator_contexts[shader_slot].take().unwrap();
                     let program = ctx.translate(false);
 
-                    shaders[shader_slot] = Some(CachedShaderStage::new(
+                    shaders[shader_slot] = Some(CachedShaderStage::new_shared(
                         Some(program.info.clone()),
-                        Some(guest.code.clone()),
-                        Some(guest.cb1_data.clone()),
+                        Some(Arc::clone(&guest.code)),
+                        None,
                     ));
+                    stage_cb1[shader_slot] = Some(guest.cb1_data.clone());
                     translated_stages.push(program);
                 }
             }
@@ -1243,6 +1290,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
         Ok(ProgramCompilation {
             translated_stages,
             shaders,
+            stage_cb1,
             specialization_state: Arc::try_unwrap(new_spec_state)
                 .expect("spec state still shared")
                 .into_inner(),
@@ -1277,7 +1325,7 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
 
         let gpu_accessor = DiskCacheGpuAccessor::new(
             capabilities.clone(),
-            shader.code.clone(),
+            shader.code.to_vec(),
             shader.cb1_data.clone(),
             old_spec_arc,
             new_spec_arc.clone(),
@@ -1299,15 +1347,16 @@ impl<R: Renderer + 'static> ParallelDiskCacheLoader<R> {
             return Err(Box::new(err));
         }
 
-        let shaders = vec![Some(CachedShaderStage::new(
+        let shaders = vec![Some(CachedShaderStage::new_shared(
             Some(program.info.clone()),
-            Some(shader.code.clone()),
-            Some(shader.cb1_data.clone()),
+            Some(Arc::clone(&shader.code)),
+            None,
         ))];
 
         Ok(ProgramCompilation {
             translated_stages: vec![program],
             shaders,
+            stage_cb1: vec![Some(shader.cb1_data.clone())],
             specialization_state: Arc::try_unwrap(new_spec_arc)
                 .expect("spec state still shared")
                 .into_inner(),
@@ -1574,6 +1623,7 @@ mod tests {
             Arc::new(CachedShaderProgram::new(host, spec, shaders)),
             size,
             None,
+            Vec::new(),
         )
     }
 
@@ -1621,7 +1671,7 @@ mod tests {
             let stage = CachedShaderStage::new(
                 Some(ShaderProgramInfo::default()),
                 Some(vec![program_index as u8 + 1; 8]),
-                Some(Vec::new()),
+                None,
             );
             let cached_program = Arc::new(CachedShaderProgram::new(
                 Arc::new(BinaryProgram(binary.to_vec())),
@@ -1632,6 +1682,7 @@ mod tests {
                 cached_program,
                 host_program: Arc::new(MockProgram),
                 binary_code: Some(binary.to_vec()),
+                stage_cb1: vec![Some(vec![program_index as u8 + 0xA0; 4])],
                 program_index,
                 is_compute: true,
                 is_binary,
@@ -1679,7 +1730,7 @@ mod tests {
         ];
         let kept = |loader: &Loader| -> Vec<bool> {
             let programs = loader.program_list.values();
-            programs.map(|(_, _, binary)| binary.is_some()).collect()
+            programs.map(|(_, _, binary, _)| binary.is_some()).collect()
         };
         let sizes = |loader: &Loader| -> Vec<usize> {
             let entries = Loader::compute_prewarm_entries(loader.program_list.values());
@@ -1904,6 +1955,79 @@ mod tests {
         loader.cancelled.store(true, Ordering::Relaxed);
         assert!(loader.prewarm("graphics", entries, compile).is_none());
         assert_eq!(log.lock().len(), 40);
+    }
+
+    #[test]
+    fn loaded_programs_share_guest_code_arc_and_strip_cb1_while_rebuild_preserves_it() {
+        use crate::engine::test_utils::MockRenderer;
+        use crate::shader::GpuChannelComputeState;
+        use ryujinx_graphics_shader::program::ShaderProgramInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let caps = Arc::new(Capabilities {
+            api: TargetApi::Vulkan,
+            vendor_name: "NVIDIA".to_owned(),
+            ..Capabilities::default()
+        });
+        let compute_cache = Arc::new(Mutex::new(ComputeShaderCacheHashTable::new()));
+        let mut loader = ParallelDiskCacheLoader::new(
+            Arc::clone(&caps),
+            Arc::new(MockRenderer),
+            Arc::new(Mutex::new(ShaderCacheHashTable::new())),
+            Arc::clone(&compute_cache),
+            DiskCacheHostStorage::new(Some(dir.path().to_path_buf())),
+            Arc::new(|_, _, _| {}),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
+
+        let shared_code: Arc<[u8]> = Arc::from([0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        let cb1_bytes = vec![0xCA, 0xFE, 0xBA, 0xBE];
+        let guest_shaders = vec![Some(GuestCodeAndCbData::new(
+            Arc::clone(&shared_code),
+            cb1_bytes.clone(),
+        ))];
+        let host_entry = super::super::HostCacheEntry {
+            host_code: vec![1, 2, 3, 4],
+            shaders: vec![Some(CachedShaderStage::new_shared(
+                Some(ShaderProgramInfo::default()),
+                Some(Arc::clone(&shared_code)),
+                Some(cb1_bytes.clone()),
+            ))],
+        };
+        loader.queue_host_program(
+            host_entry,
+            &guest_shaders,
+            ShaderSpecializationState::new_compute(&GpuChannelComputeState::default()),
+            0,
+            true,
+        );
+        loader.check_compilation_blocking();
+
+        let cached_programs = compute_cache.lock().get_programs().to_vec();
+        assert_eq!(cached_programs.len(), 1);
+        let stage = cached_programs[0].shaders[0].as_ref().unwrap();
+        assert!(
+            stage.cb1_data.is_none(),
+            "long-lived cached program stage must drop dead cb1_data"
+        );
+        assert!(
+            Arc::ptr_eq(stage.code.as_ref().unwrap(), &shared_code),
+            "cached stage must share guest code Arc<[u8]>"
+        );
+
+        // Rebuild must still serialize the transient `stage_cb1` to disk, then drop it.
+        loader.rebuild_cache();
+        assert!(
+            loader.program_list[&0].3.is_empty(),
+            "transient stage_cb1 must be cleared after rebuild_cache"
+        );
+        let (_, reloaded) = loader.host_storage.load_shared_entries().unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(
+            reloaded[0].guest_shaders[0].as_ref().unwrap().cb1_data,
+            cb1_bytes
+        );
     }
 
     #[test]

@@ -16,172 +16,29 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 use ryujinx_graphics_gal::{
-    DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo, TextureHostCaps,
+    DepthStencilMode, Format, Rectangle, SwizzleComponent, Target, TextureCreateInfo,
+    TextureHostCaps,
 };
 
 use crate::VulkanError;
-use crate::cb_pool::DeferredResource;
+use crate::cb_pool::{DeferredResource, ImageUseCell, UploadImage};
 use crate::device::VulkanDevice;
 use crate::format_table::{
     gal_to_vk_format, select_image_format_and_usage, vk_format_aligned_image_byte_size,
     vk_format_block_info, vk_format_image_byte_size, vk_format_is_compressed, vk_format_is_integer,
     vk_format_usual_view_formats,
 };
+use crate::sparse_image::{SparseImageState, SparseLayout, SparseRegion};
 
-/// A single raw device-local `VkDeviceMemory` slab carved into sparse tiles.
-struct SparseSlab {
-    memory: vk::DeviceMemory,
-    size: u64,
-    next_offset: u64,
-}
+/// Layer, level and rectangle of a part of a texture, as the frontend passes them.
+type TextureRegion = (i32, i32, Rectangle<i32>);
 
-/// On-demand physical memory allocator & page-binding tracker for a Vulkan
-/// `SPARSE_BINDING | SPARSE_RESIDENCY` 2D / 2D-array image.
-struct SparseImageState {
-    device: Arc<VulkanDevice>,
-    image: vk::Image,
-    aspect: vk::ImageAspectFlags,
-    width: u32,
-    height: u32,
-    layers: u32,
-    mem_type_index: u32,
-    fallback_mem_type_index: Option<u32>,
-    low_vram: bool,
-    block_alignment: u64,
-    granularity: vk::Extent3D,
-    mip_tail_first_lod: u32,
-    mip_tail_size: u64,
-    mip_tail_offset: u64,
-    mip_tail_stride: u64,
-    single_mip_tail: bool,
-    bound_blocks: std::collections::HashSet<(u32, u32, u32, u32)>,
-    bound_mip_tails: std::collections::HashSet<u32>,
-    slabs: Vec<SparseSlab>,
-}
-
-impl SparseImageState {
-    fn alloc_chunk(&mut self, size: u64) -> Result<(vk::DeviceMemory, u64), VulkanError> {
-        let align = self.block_alignment.max(65_536);
-        let aligned = size.div_ceil(align).saturating_mul(align).max(align);
-        if let Some(slab) = self.slabs.last_mut() {
-            if slab.next_offset.saturating_add(aligned) <= slab.size {
-                let off = slab.next_offset;
-                slab.next_offset += aligned;
-                return Ok((slab.memory, off));
-            }
-        }
-        // Grow slabs from 4 MiB -> 8 MiB -> 16 MiB (capped at 8 MiB on <= 6 GiB
-        // GPUs to limit sparse slack) so small sparse textures use minimal VRAM
-        // while large virtual textures stay well under `maxMemoryAllocationCount`.
-        let target_slab: u64 = match self.slabs.len() {
-            0 => 4 * 1024 * 1024,
-            1 => 8 * 1024 * 1024,
-            _ if self.low_vram => 8 * 1024 * 1024,
-            _ => 16 * 1024 * 1024,
-        };
-        let slab_size = aligned
-            .max(target_slab)
-            .div_ceil(align)
-            .saturating_mul(align);
-        let memory = self.device.allocate_sparse_memory_resilient(
-            slab_size,
-            self.mem_type_index,
-            self.fallback_mem_type_index,
-        )?;
-        self.slabs.push(SparseSlab {
-            memory,
-            size: slab_size,
-            next_offset: aligned,
-        });
-        Ok((memory, 0))
-    }
-
-    /// Ensures every sparse block and mip-tail touched by `regions`
-    /// (`(layer, level, x, y, w, h)`) has resident device-local backing memory,
-    /// submitting at most one batched `vkQueueBindSparse`.
-    fn ensure_regions_bound(
-        &mut self,
-        regions: &[(u32, u32, u32, u32, u32, u32)],
-    ) -> Result<(), VulkanError> {
-        let mut image_binds: Vec<vk::SparseImageMemoryBind> = Vec::new();
-        let mut opaque_binds: Vec<vk::SparseMemoryBind> = Vec::new();
-
-        let gx = self.granularity.width.max(1);
-        let gy = self.granularity.height.max(1);
-
-        for &(layer, level, x, y, w, h) in regions {
-            if layer >= self.layers || w == 0 || h == 0 {
-                continue;
-            }
-            if level >= self.mip_tail_first_lod {
-                if self.mip_tail_size == 0 {
-                    continue;
-                }
-                let tail_key = if self.single_mip_tail { 0 } else { layer };
-                if self.bound_mip_tails.insert(tail_key) {
-                    let (memory, mem_off) = self.alloc_chunk(self.mip_tail_size)?;
-                    let res_off = if self.single_mip_tail {
-                        self.mip_tail_offset
-                    } else {
-                        self.mip_tail_offset
-                            .saturating_add(u64::from(layer).saturating_mul(self.mip_tail_stride))
-                    };
-                    opaque_binds.push(
-                        vk::SparseMemoryBind::default()
-                            .resource_offset(res_off)
-                            .size(self.mip_tail_size)
-                            .memory(memory)
-                            .memory_offset(mem_off),
-                    );
-                }
-            } else {
-                let mip_w = (self.width >> level).max(1);
-                let mip_h = (self.height >> level).max(1);
-                let bx0 = x / gx;
-                let bx1 = x.saturating_add(w).min(mip_w).div_ceil(gx);
-                let by0 = y / gy;
-                let by1 = y.saturating_add(h).min(mip_h).div_ceil(gy);
-                for by in by0..by1 {
-                    for bx in bx0..bx1 {
-                        if self.bound_blocks.insert((layer, level, bx, by)) {
-                            let (memory, mem_off) = self.alloc_chunk(self.block_alignment)?;
-                            let ox = bx.saturating_mul(gx);
-                            let oy = by.saturating_mul(gy);
-                            let ew = gx.min(mip_w.saturating_sub(ox)).max(1);
-                            let eh = gy.min(mip_h.saturating_sub(oy)).max(1);
-                            image_binds.push(
-                                vk::SparseImageMemoryBind::default()
-                                    .subresource(
-                                        vk::ImageSubresource::default()
-                                            .aspect_mask(self.aspect)
-                                            .mip_level(level)
-                                            .array_layer(layer),
-                                    )
-                                    .offset(vk::Offset3D {
-                                        x: i32::try_from(ox).unwrap_or(i32::MAX),
-                                        y: i32::try_from(oy).unwrap_or(i32::MAX),
-                                        z: 0,
-                                    })
-                                    .extent(vk::Extent3D {
-                                        width: ew,
-                                        height: eh,
-                                        depth: 1,
-                                    })
-                                    .memory(memory)
-                                    .memory_offset(mem_off),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        if !image_binds.is_empty() || !opaque_binds.is_empty() {
-            self.device
-                .bind_sparse_image_memory(self.image, &image_binds, &opaque_binds)?;
-        }
-        Ok(())
-    }
+/// What an image with sparse memory has in addition.
+struct SparseBacking {
+    state: Arc<parking_lot::Mutex<SparseImageState>>,
+    /// Regions that could not be uploaded since the last
+    /// [`ryujinx_graphics_gal::Texture::take_failed_sparse_regions`].
+    failed_regions: parking_lot::Mutex<Vec<TextureRegion>>,
 }
 
 type BlitScratchEntry = (u32, u32, vk::Format, vk::Image, crate::memory::Allocation);
@@ -258,8 +115,7 @@ struct ImageBacking {
     image: vk::Image,
     image_vk_format: vk::Format,
     allocation: Option<crate::memory::Allocation>,
-    sparse: Option<parking_lot::Mutex<SparseImageState>>,
-    byte_weight: u64,
+    sparse: Option<SparseBacking>,
     /// Formats that views of `image` can have, or empty for all compatible ones.
     allowed_view_formats: &'static [vk::Format],
     /// Whether `image` was created without `STORAGE` usage only because nothing had
@@ -282,8 +138,10 @@ struct ImageBacking {
     /// and framebuffer referencing the old one.
     views: parking_lot::Mutex<Vec<(ImageViewKey, vk::ImageView)>>,
     /// Highest submission id that referenced this backing image, enabling
-    /// synchronous VRAM reclamation on `Drop` once retired.
+    /// synchronous VRAM reclamation on `Drop` once retired. 0 until something uses it.
     last_used_submission: Arc<std::sync::atomic::AtomicU64>,
+    /// The submission that was being recorded when the image was created.
+    created_submission: u64,
     /// Set once any view of this backing is placed into a persistent bindless
     /// descriptor array (`VulkanTextureArray` / `VulkanImageArray`).
     in_descriptor_array: std::sync::atomic::AtomicBool,
@@ -322,10 +180,11 @@ impl ImageBacking {
     }
 
     /// Whether every submission recorded by this module that uses the image, or its
-    /// blit scratch images, has finished.
+    /// blit scratch images, has finished, along with the one it was created during.
     fn transfers_retired(&self) -> bool {
         self.last_used_submission
             .load(std::sync::atomic::Ordering::Acquire)
+            .max(self.created_submission)
             <= self.device.retired_submission_id_fast()
     }
 
@@ -382,12 +241,8 @@ impl ImageBacking {
             .as_ref()
             .is_none_or(|(ew, eh, ef, _, _)| *ew != w || *eh != h || *ef != fmt);
         if needs_alloc {
-            if let Some((ow, oh, ofmt, oimg, oalloc)) = guard.take() {
-                let (_, _, obpb) = vk_format_block_info(ofmt);
-                self.device.defer_drop(
-                    DeferredResource::Image(oimg, Some(oalloc)),
-                    u64::from(ow) * u64::from(oh) * u64::from(obpb),
-                );
+            if let Some((_, _, _, img, alloc)) = guard.take() {
+                defer_image_drop(&self.device, img, Some(alloc));
             }
             if let Ok((img, alloc)) = self.device.create_image_2d(
                 w,
@@ -434,31 +289,25 @@ impl Drop for ImageBacking {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            if let Some((w, h, fmt, img, alloc)) = scratch {
+            if let Some((_, _, _, img, alloc)) = scratch {
                 if scratch_retired {
                     self.device.destroy_retired_image_alloc(img, alloc);
                 } else {
-                    let (_, _, bpb) = vk_format_block_info(fmt);
-                    self.device.defer_drop(
-                        DeferredResource::Image(img, Some(alloc)),
-                        u64::from(w) * u64::from(h) * u64::from(bpb),
-                    );
+                    defer_image_drop(&self.device, img, Some(alloc));
                 }
             }
         }
         if self.image == vk::Image::null() {
             return;
         }
-        if let Some(sparse_mtx) = self.sparse.take() {
-            let state = sparse_mtx.into_inner();
-            let total_bytes: u64 = state.slabs.iter().map(|s| s.size).sum();
-            let slabs: Vec<vk::DeviceMemory> = state.slabs.into_iter().map(|s| s.memory).collect();
-            if destroy_now {
-                self.device.destroy_retired_sparse_image(self.image, slabs);
+        if let Some(sparse) = self.sparse.take() {
+            let memory = sparse.state.lock().retire();
+            if destroy_now && self.device.is_sparse_bind_done(memory.last_bind) {
+                self.device.destroy_retired_sparse_image(self.image, memory);
             } else {
                 self.device.defer_drop(
-                    DeferredResource::SparseImage(self.image, slabs),
-                    total_bytes,
+                    DeferredResource::SparseImage(self.image, memory.slabs, memory.last_bind),
+                    memory.bytes,
                 );
             }
             return;
@@ -468,12 +317,23 @@ impl Drop for ImageBacking {
                 self.device
                     .destroy_retired_image_alloc(self.image, allocation);
             }
-            allocation => self.device.defer_drop(
-                DeferredResource::Image(self.image, allocation),
-                self.byte_weight,
-            ),
+            allocation => defer_image_drop(&self.device, self.image, allocation),
         }
     }
+}
+
+/// Destroy `image` and free its memory once the GPU is done with them. All of the memory
+/// counts toward the submission that [`VulkanDevice::defer_drop`] makes to free it sooner,
+/// including mip levels, depth slices, layers and samples.
+fn defer_image_drop(
+    device: &VulkanDevice,
+    image: vk::Image,
+    allocation: Option<crate::memory::Allocation>,
+) {
+    let byte_weight = allocation
+        .as_ref()
+        .map_or(0, crate::memory::Allocation::size);
+    device.defer_drop(DeferredResource::Image(image, allocation), byte_weight);
 }
 
 /// Stamps a texture with the current submission when dropped, after an operation that
@@ -1543,16 +1403,11 @@ impl VulkanTexture {
             raw_gran
         };
 
-        let mut sparse_state = SparseImageState {
-            device: Arc::clone(&device),
-            image,
+        let layout = SparseLayout {
             aspect,
             width,
             height,
             layers,
-            mem_type_index,
-            fallback_mem_type_index,
-            low_vram: device.is_low_vram_device(),
             block_alignment,
             granularity,
             mip_tail_first_lod: color_req.image_mip_tail_first_lod,
@@ -1563,10 +1418,14 @@ impl VulkanTexture {
                 .format_properties
                 .flags
                 .contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL),
-            bound_blocks: std::collections::HashSet::new(),
-            bound_mip_tails: std::collections::HashSet::new(),
-            slabs: Vec::new(),
         };
+        let mut sparse_state = SparseImageState::new(
+            Arc::clone(&device),
+            image,
+            layout,
+            mem_type_index,
+            fallback_mem_type_index,
+        );
 
         // Bind any driver-required sparse metadata aspect up front (e.g. AMD DCC/HTILE).
         if let Some(meta_req) = sparse_reqs.iter().find(|r| {
@@ -1580,26 +1439,14 @@ impl VulkanTexture {
                     .flags
                     .contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
                 let count = if single { 1 } else { layers };
-                let mut meta_binds = Vec::with_capacity(count as usize);
-                for layer in 0..count {
-                    if let Ok((memory, mem_off)) =
-                        sparse_state.alloc_chunk(meta_req.image_mip_tail_size)
-                    {
-                        let res_off = meta_req.image_mip_tail_offset.saturating_add(
-                            u64::from(layer).saturating_mul(meta_req.image_mip_tail_stride),
-                        );
-                        meta_binds.push(
-                            vk::SparseMemoryBind::default()
-                                .resource_offset(res_off)
-                                .size(meta_req.image_mip_tail_size)
-                                .memory(memory)
-                                .memory_offset(mem_off)
-                                .flags(vk::SparseMemoryBindFlags::METADATA),
-                        );
-                    }
-                }
-                if !meta_binds.is_empty() {
-                    let _ = device.bind_sparse_image_memory(image, &[], &meta_binds);
+                let bound = sparse_state.bind_metadata(
+                    count,
+                    meta_req.image_mip_tail_size,
+                    meta_req.image_mip_tail_offset,
+                    meta_req.image_mip_tail_stride,
+                );
+                if let Err(err) = bound {
+                    tracing::warn!(target: "gpu", "binding sparse metadata failed: {err}");
                 }
             }
         }
@@ -1610,16 +1457,17 @@ impl VulkanTexture {
             image,
             image_vk_format: vk_format,
             allocation: None,
-            sparse: Some(parking_lot::Mutex::new(sparse_state)),
-            byte_weight: 0,
+            sparse: Some(SparseBacking {
+                state: Arc::new(parking_lot::Mutex::new(sparse_state)),
+                failed_regions: parking_lot::Mutex::new(Vec::new()),
+            }),
             allowed_view_formats: &[],
             omits_storage: false,
             src_blit_scratch: Mutex::new(None),
             dst_blit_scratch: Mutex::new(None),
             views: parking_lot::Mutex::new(Vec::new()),
-            last_used_submission: Arc::new(std::sync::atomic::AtomicU64::new(
-                device.current_submission_id_fast(),
-            )),
+            last_used_submission: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            created_submission: device.current_submission_id_fast(),
             in_descriptor_array: std::sync::atomic::AtomicBool::new(false),
             handed_out: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1784,23 +1632,19 @@ impl VulkanTexture {
             creation.is_sampler_hint,
             creation.prefer_system_memory,
         )?;
-        let byte_weight =
-            (vk_format_image_byte_size(vk_format, width, height) as u64) * u64::from(layers);
         let backing = Arc::new(ImageBacking {
             device: Arc::clone(&device),
             image,
             image_vk_format: vk_format,
             allocation: Some(allocation),
             sparse: None,
-            byte_weight,
             allowed_view_formats: creation.allowed_view_formats,
             omits_storage: creation.omits_storage,
             src_blit_scratch: Mutex::new(None),
             dst_blit_scratch: Mutex::new(None),
             views: parking_lot::Mutex::new(Vec::with_capacity(2)),
-            last_used_submission: Arc::new(std::sync::atomic::AtomicU64::new(
-                device.current_submission_id_fast(),
-            )),
+            last_used_submission: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            created_submission: device.current_submission_id_fast(),
             in_descriptor_array: std::sync::atomic::AtomicBool::new(false),
             handed_out: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1924,6 +1768,7 @@ impl VulkanTexture {
                 levels,
                 backing_layers,
             );
+            backing.note_used(device.current_submission_id_fast());
             vk::ImageLayout::GENERAL
         };
 
@@ -2148,6 +1993,40 @@ impl VulkanTexture {
         }
     }
 
+    /// The part of `region` in layer `layer` and level `level` that exists in the image, in
+    /// its own layers and levels, and the Z slice. `None` if there is none, or if it is not
+    /// aligned to the blocks of a compressed format.
+    fn sparse_region(
+        &self,
+        layer: i32,
+        level: i32,
+        region: &Rectangle<i32>,
+    ) -> Option<(SparseRegion, i32)> {
+        let lvl = u32::try_from(level).ok().filter(|&l| l < self.levels)?;
+        if layer < 0 {
+            return None;
+        }
+        let (arr_layer, z_off) = self.resolve_slice_layer_z(layer, lvl);
+        let mip_w = (self.width >> lvl).max(1);
+        let mip_h = (self.height >> lvl).max(1);
+        let x = u32::try_from(region.x.max(0)).ok()?;
+        let y = u32::try_from(region.y.max(0)).ok()?;
+        let w = u32::try_from(region.width)
+            .unwrap_or(0)
+            .min(mip_w.saturating_sub(x));
+        let h = u32::try_from(region.height)
+            .unwrap_or(0)
+            .min(mip_h.saturating_sub(y));
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (bw, bh, _) = vk_format_block_info(self.vk_format);
+        if (bw > 1 || bh > 1) && (x % bw != 0 || y % bh != 0) {
+            return None;
+        }
+        Some(((arr_layer, self.base_level + lvl, x, y, w, h), z_off))
+    }
+
     /// GAL format of this texture.
     #[must_use]
     pub const fn gal_format(&self) -> Format {
@@ -2165,6 +2044,18 @@ impl VulkanTexture {
     pub(crate) fn sampled_view(&self) -> vk::ImageView {
         self.mark_handed_out();
         self.sampled_view
+    }
+
+    /// ID of the live image view `view`, which is never reused, or 0 if there is none.
+    #[must_use]
+    pub(crate) fn image_view_id(&self, view: vk::ImageView) -> u64 {
+        self.device.image_view_id(view)
+    }
+
+    /// ID of the live buffer view `view`, which is never reused, or 0 if there is none.
+    #[must_use]
+    pub(crate) fn buffer_view_id(&self, view: vk::BufferView) -> u64 {
+        self.device.buffer_view_id(view)
     }
 
     /// Return the view of the backing image matching `key`, shared with every
@@ -2447,10 +2338,20 @@ impl VulkanTexture {
         (view, handle)
     }
 
-    /// The image's current tracked layout.
+    /// The image's current tracked layout. A clear that is still queued may change it
+    /// before the next command, see [`Self::settled_layout`].
     #[must_use]
     pub(crate) fn current_layout(&self) -> vk::ImageLayout {
         self.layout.get()
+    }
+
+    /// The layout to transition the image from in the commands that follow, after
+    /// recording a clear of it that is still queued.
+    ///
+    /// The caller must not hold the recorder.
+    #[must_use]
+    pub(crate) fn settled_layout(&self) -> vk::ImageLayout {
+        self.device.settled_layout(&self.layout)
     }
 
     /// Overwrite the tracked layout (after an external transition, e.g. present).
@@ -2519,7 +2420,7 @@ impl VulkanTexture {
         let (src_stage, src_access) = layout_stage_and_access(old_layout, self.aspect, true);
         let (dst_stage, dst_access) = layout_stage_and_access(new_layout, self.aspect, false);
         #[cfg(test)]
-        crate::device::note_barrier_to(new_layout);
+        crate::device::note_barrier(old_layout, new_layout);
         let barrier = vk::ImageMemoryBarrier::default()
             .old_layout(old_layout)
             .new_layout(new_layout)
@@ -2559,21 +2460,26 @@ impl VulkanTexture {
             return Ok(());
         }
         if old_layout != new_layout {
-            let (backing_levels, backing_layers) = self.layout.backing_subresource_counts();
-            let range = vk::ImageSubresourceRange::default()
-                .aspect_mask(self.aspect)
-                .base_mip_level(0)
-                .level_count(backing_levels)
-                .base_array_layer(0)
-                .layer_count(backing_layers);
+            let range = self.whole_image_range();
             self.transition_subresource_range(old_layout, new_layout, range)?;
         }
         self.layout.set(new_layout);
         Ok(())
     }
 
+    /// Every level and layer of the backing image.
+    fn whole_image_range(&self) -> vk::ImageSubresourceRange {
+        let (backing_levels, backing_layers) = self.layout.backing_subresource_counts();
+        vk::ImageSubresourceRange::default()
+            .aspect_mask(self.aspect)
+            .base_mip_level(0)
+            .level_count(backing_levels)
+            .base_array_layer(0)
+            .layer_count(backing_layers)
+    }
+
     /// Preserve the whole-image uniform layout invariant before any single-slice
-    /// or sub-view operation: if `self.layout.get() == UNDEFINED`, transitions
+    /// or sub-view operation: if `self.settled_layout() == UNDEFINED`, transitions
     /// the ENTIRE backing image (`0..backing_levels`, `0..backing_layers`) to
     /// `upload_target_layout()` first and returns that layout; otherwise
     /// returns the current uniform layout with zero barriers.
@@ -2587,13 +2493,50 @@ impl VulkanTexture {
         &self,
         persistent_optimal: bool,
     ) -> Result<vk::ImageLayout, VulkanError> {
-        let cur = self.layout.get();
+        let cur = self.settled_layout();
         if cur == vk::ImageLayout::UNDEFINED && self.image != vk::Image::null() {
             let target = self.upload_target_layout_for(persistent_optimal);
             self.transition_whole_image(vk::ImageLayout::UNDEFINED, target)?;
             Ok(target)
         } else {
             Ok(cur)
+        }
+    }
+
+    /// [`Self::ensure_initialized_for_partial_op_mode`] for an upload, which keeps an open
+    /// render pass going if the image is idle.
+    fn ensure_initialized_for_upload(
+        &self,
+        persistent_optimal: bool,
+    ) -> Result<vk::ImageLayout, VulkanError> {
+        if self.image != vk::Image::null() && self.settled_layout() == vk::ImageLayout::UNDEFINED {
+            let target = self.upload_target_layout_for(persistent_optimal);
+            let image = self.upload_image();
+            if self
+                .device
+                .try_hoist_initialization(&image, self.whole_image_range(), target)
+            {
+                self.layout.set(target);
+                return Ok(target);
+            }
+        }
+        self.ensure_initialized_for_partial_op_mode(persistent_optimal)
+    }
+
+    /// The backing image as the destination of an upload.
+    fn upload_image(&self) -> UploadImage {
+        match &self.backing {
+            // Draws and dispatches do not update `last_used_submission` for cached
+            // descriptor sets, framebuffers, or persistent descriptor arrays, so only
+            // images never handed out outside this module can be safely hoisted ahead
+            // of an open render pass.
+            Some(backing)
+                if !backing.in_descriptor_array.load(Ordering::Acquire)
+                    && !backing.handed_out.load(Ordering::Acquire) =>
+            {
+                UploadImage::tracked(self.image, ImageUseCell::of(self))
+            }
+            _ => self.image.into(),
         }
     }
 
@@ -2618,9 +2561,9 @@ impl VulkanTexture {
         let (base_arr_layer, base_z_off) = self.resolve_slice_layer_z(0, 0);
         if self.levels <= 1 && self.layers <= 1 {
             if full_backing {
-                let initial_layout = self.layout.get();
+                let initial_layout = self.settled_layout();
                 let new = self.device.upload_image_bytes(
-                    self.image,
+                    self.upload_image(),
                     initial_layout,
                     target_layout,
                     self.aspect,
@@ -2636,9 +2579,9 @@ impl VulkanTexture {
                 )?;
                 self.transition_whole_image(new, target_layout)?;
             } else {
-                let uniform = self.ensure_initialized_for_partial_op_mode(persistent_optimal)?;
+                let uniform = self.ensure_initialized_for_upload(persistent_optimal)?;
                 self.device.upload_image_bytes(
-                    self.image,
+                    self.upload_image(),
                     uniform,
                     uniform,
                     self.aspect,
@@ -2705,9 +2648,9 @@ impl VulkanTexture {
                 let batch_base_layer = if self.is_3d_image { 0 } else { self.base_layer };
                 let batch_layers = if self.is_3d_image { 1 } else { self.layers };
                 if full_backing {
-                    let initial_layout = self.layout.get();
+                    let initial_layout = self.settled_layout();
                     let final_layout = self.device.upload_image_subresources_batch(
-                        self.image,
+                        self.upload_image(),
                         initial_layout,
                         target_layout,
                         self.aspect,
@@ -2720,10 +2663,9 @@ impl VulkanTexture {
                     )?;
                     self.transition_whole_image(final_layout, target_layout)?;
                 } else {
-                    let uniform =
-                        self.ensure_initialized_for_partial_op_mode(persistent_optimal)?;
+                    let uniform = self.ensure_initialized_for_upload(persistent_optimal)?;
                     self.device.upload_image_subresources_batch(
-                        self.image,
+                        self.upload_image(),
                         uniform,
                         uniform,
                         self.aspect,
@@ -2751,9 +2693,9 @@ impl VulkanTexture {
             .sum();
         let covers_all_backing = full_backing && pixels.len() >= expected_total;
         let (initial_layout, slice_layout) = if covers_all_backing {
-            (self.layout.get(), target_layout)
+            (self.settled_layout(), target_layout)
         } else {
-            let uniform = self.ensure_initialized_for_partial_op_mode(persistent_optimal)?;
+            let uniform = self.ensure_initialized_for_upload(persistent_optimal)?;
             (uniform, uniform)
         };
         let mut final_layout = initial_layout;
@@ -2772,8 +2714,8 @@ impl VulkanTexture {
                 } else {
                     self.base_layer + layer
                 };
-                final_layout = self.device.upload_image_bytes(
-                    self.image,
+                let uploaded = self.device.upload_image_bytes(
+                    self.upload_image(),
                     initial_layout,
                     slice_layout,
                     self.aspect,
@@ -2786,7 +2728,13 @@ impl VulkanTexture {
                     arr_layer,
                     base_z_off,
                     &pixels[offset..offset + slice_len],
-                )?;
+                );
+                if uploaded.is_err() && offset > 0 && slice_layout != initial_layout {
+                    // The slices are in two layouts now. None has contents to keep, since
+                    // the upload was going to replace them all.
+                    self.layout.set(vk::ImageLayout::UNDEFINED);
+                }
+                final_layout = uploaded?;
                 offset += slice_len;
             }
         }
@@ -2975,11 +2923,11 @@ impl VulkanTexture {
         let (backing_levels, backing_layers) = self.layout.backing_subresource_counts();
         if backing_levels == 1
             && backing_layers == 1
-            && self.layout.get() == vk::ImageLayout::UNDEFINED
+            && self.settled_layout() == vk::ImageLayout::UNDEFINED
         {
             let target = self.upload_target_layout_for(persistent_optimal);
             let new = self.device.upload_image_bytes(
-                self.image,
+                self.upload_image(),
                 vk::ImageLayout::UNDEFINED,
                 target,
                 self.aspect,
@@ -2996,9 +2944,9 @@ impl VulkanTexture {
             self.transition_whole_image(new, target)?;
             return Ok(());
         }
-        let uniform = self.ensure_initialized_for_partial_op_mode(persistent_optimal)?;
+        let uniform = self.ensure_initialized_for_upload(persistent_optimal)?;
         self.device.upload_image_bytes(
-            self.image,
+            self.upload_image(),
             uniform,
             uniform,
             self.aspect,
@@ -3083,7 +3031,7 @@ impl VulkanTexture {
                 .expect("init msaa copy src");
             let (dst_in_layout, dst_post_layout) = {
                 let (dl, da) = dest.layout.backing_subresource_counts();
-                if dl == 1 && da == 1 && dest.current_layout() == vk::ImageLayout::UNDEFINED {
+                if dl == 1 && da == 1 && dest.settled_layout() == vk::ImageLayout::UNDEFINED {
                     (
                         vk::ImageLayout::UNDEFINED,
                         dest.upload_target_layout_for(persistent_optimal),
@@ -3793,7 +3741,6 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                     let max_y = src_ext[1].max(src_ext[3]);
                     let rw = u32::try_from(max_x - min_x).unwrap_or(1).max(1);
                     let rh = u32::try_from(max_y - min_y).unwrap_or(1).max(1);
-                    let (_, _, sbpb) = vk_format_block_info(self.vk_format);
                     if let Ok((tmp_img, tmp_alloc)) = self.device.create_image_2d(
                         rw,
                         rh,
@@ -3865,10 +3812,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
                                 allow_linear,
                             )
                             .expect("VulkanTexture::copy_to_region resolved blit");
-                        self.device.defer_drop(
-                            crate::cb_pool::DeferredResource::Image(tmp_img, Some(tmp_alloc)),
-                            u64::from(rw) * u64::from(rh) * u64::from(sbpb),
-                        );
+                        defer_image_drop(&self.device, tmp_img, Some(tmp_alloc));
                         self.layout.set(src_uniform);
                         dest.layout.set(dst_uniform);
                     }
@@ -4225,7 +4169,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             .expect("init srgb_to_linear src");
         let (dst_in_layout, dst_post_layout) = {
             let (dl, da) = dest.layout.backing_subresource_counts();
-            if dl == 1 && da == 1 && dest.current_layout() == vk::ImageLayout::UNDEFINED {
+            if dl == 1 && da == 1 && dest.settled_layout() == vk::ImageLayout::UNDEFINED {
                 (vk::ImageLayout::UNDEFINED, dest.upload_target_layout())
             } else {
                 let u = dest
@@ -4851,7 +4795,7 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
         let _stamp = UseStamp(self);
         if let Some(ref backing) = self.backing {
             if let Some(ref sparse) = backing.sparse {
-                let _ = sparse.lock().ensure_regions_bound(&[(
+                let _ = sparse.state.lock().ensure_regions_bound(&[(
                     arr_layer,
                     self.base_level + lvl,
                     ux,
@@ -4862,11 +4806,11 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             }
         }
         let uniform = self
-            .ensure_initialized_for_partial_op()
+            .ensure_initialized_for_upload(PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE)
             .expect("init set_data_region");
         self.device
             .upload_pixels_region(
-                self.image,
+                self.upload_image(),
                 uniform,
                 uniform,
                 self.aspect,
@@ -4892,83 +4836,62 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             Vec<u8>,
         )>,
     ) {
-        type SparseValidIndex = (usize, u32, u32, i32, i32, i32, u32, u32);
         type PixelRegionBatch<'a> = (u32, u32, i32, i32, i32, u32, u32, &'a [u8]);
         if self.image == vk::Image::null() || regions.is_empty() {
             return;
         }
-        let (bw, bh, _) = vk_format_block_info(self.vk_format);
-        let mut bind_rects: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::with_capacity(regions.len());
-        let mut valid_indices: Vec<SparseValidIndex> = Vec::with_capacity(regions.len());
-        for (idx, (layer, level, region, data)) in regions.iter().enumerate() {
-            if data.is_empty() || *level < 0 || *layer < 0 {
+        let mut bind_rects: Vec<SparseRegion> = Vec::with_capacity(regions.len());
+        let mut batch: Vec<PixelRegionBatch<'_>> = Vec::with_capacity(regions.len());
+        for (layer, level, region, data) in &regions {
+            if data.is_empty() {
                 continue;
             }
-            let Ok(lvl) = u32::try_from(*level) else {
+            let Some((rect, z_off)) = self.sparse_region(*layer, *level, region) else {
                 continue;
             };
-            if lvl >= self.levels {
-                continue;
-            }
-            let (arr_layer, z_off) = self.resolve_slice_layer_z(*layer, lvl);
-            let mip_w = (self.width >> lvl).max(1);
-            let mip_h = (self.height >> lvl).max(1);
-            let Ok(ux) = u32::try_from(region.x.max(0)) else {
-                continue;
-            };
-            let Ok(uy) = u32::try_from(region.y.max(0)) else {
-                continue;
-            };
-            if ux >= mip_w || uy >= mip_h {
-                continue;
-            }
-            let w = u32::try_from(region.width).unwrap_or(0).min(mip_w - ux);
-            let h = u32::try_from(region.height).unwrap_or(0).min(mip_h - uy);
-            if w == 0 || h == 0 {
-                continue;
-            }
-            if (bw > 1 || bh > 1) && (ux % bw != 0 || uy % bh != 0) {
-                continue;
-            }
-            bind_rects.push((arr_layer, self.base_level + lvl, ux, uy, w, h));
-            valid_indices.push((
-                idx,
-                self.base_level + lvl,
+            let (arr_layer, lvl, x, y, w, h) = rect;
+            bind_rects.push(rect);
+            batch.push((
+                lvl,
                 arr_layer,
-                i32::try_from(ux).unwrap_or(i32::MAX),
-                i32::try_from(uy).unwrap_or(i32::MAX),
+                i32::try_from(x).unwrap_or(i32::MAX),
+                i32::try_from(y).unwrap_or(i32::MAX),
                 z_off,
                 w,
                 h,
+                data.as_slice(),
             ));
         }
-        if valid_indices.is_empty() {
+        if batch.is_empty() {
             return;
         }
         let _stamp = UseStamp(self);
-        if let Some(ref backing) = self.backing {
-            if let Some(ref sparse) = backing.sparse {
-                let bind_res = sparse.lock().ensure_regions_bound(&bind_rects);
-                if let Err(err) = bind_res {
-                    tracing::warn!(
-                        target: "gpu",
-                        "VulkanTexture::upload_sparse_regions bind failed: {err}"
-                    );
-                    return;
-                }
+        let sparse = self.backing.as_ref().and_then(|b| b.sparse.as_ref());
+        // The frontend tries these again.
+        let note_failure = || {
+            if let Some(sparse) = sparse {
+                let failed = regions
+                    .iter()
+                    .map(|&(layer, level, region, _)| (layer, level, region));
+                sparse.failed_regions.lock().extend(failed);
+            }
+        };
+        if let Some(sparse) = sparse {
+            let bind_res = sparse.state.lock().map_regions(&bind_rects);
+            if let Err(err) = bind_res {
+                tracing::warn!(
+                    target: "gpu",
+                    "VulkanTexture::upload_sparse_regions bind failed: {err}"
+                );
+                note_failure();
+                return;
             }
         }
-        let batch: Vec<PixelRegionBatch<'_>> = valid_indices
-            .iter()
-            .map(|&(idx, lvl, layer, x, y, z, w, h)| {
-                (lvl, layer, x, y, z, w, h, regions[idx].3.as_slice())
-            })
-            .collect();
         let (backing_levels, backing_layers) = self.layout.backing_subresource_counts();
         let target_layout = self.upload_target_layout();
-        if let Ok(new_layout) = self.device.upload_pixels_regions_batch(
-            self.image,
-            self.current_layout(),
+        match self.device.upload_pixels_regions_batch(
+            self.upload_image(),
+            self.settled_layout(),
             target_layout,
             self.aspect,
             self.vk_format,
@@ -4976,8 +4899,39 @@ impl ryujinx_graphics_gal::Texture for VulkanTexture {
             backing_layers,
             &batch,
         ) {
-            let _ = self.transition_whole_image(new_layout, target_layout);
+            Ok(new_layout) => {
+                let _ = self.transition_whole_image(new_layout, target_layout);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "gpu",
+                    "VulkanTexture::upload_sparse_regions upload failed: {err}"
+                );
+                note_failure();
+            }
         }
+    }
+
+    fn unbind_sparse_regions(&self, regions: Vec<TextureRegion>) {
+        let Some(sparse) = self.backing.as_ref().and_then(|b| b.sparse.as_ref()) else {
+            return;
+        };
+        let rects: Vec<SparseRegion> = regions
+            .iter()
+            .filter_map(|(layer, level, region)| self.sparse_region(*layer, *level, region))
+            .map(|(rect, _)| rect)
+            .collect();
+        if sparse.state.lock().unmap_regions(&rects) {
+            self.device.queue_sparse_release(&sparse.state);
+        }
+    }
+
+    fn take_failed_sparse_regions(&self) -> Vec<TextureRegion> {
+        self.backing
+            .as_ref()
+            .and_then(|b| b.sparse.as_ref())
+            .map(|sparse| std::mem::take(&mut *sparse.failed_regions.lock()))
+            .unwrap_or_default()
     }
 
     fn set_storage(&self, buffer: ryujinx_graphics_gal::BufferRange) {
@@ -5105,10 +5059,13 @@ impl Drop for VulkanTexture {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageCreation, VulkanTexture};
-    use crate::device::VulkanDevice;
+    use super::{ImageCreation, TextureRegion, VulkanTexture};
+    use crate::device::{SPARSE_BIND_FAILURE, VulkanDevice};
     use ash::vk;
-    use ryujinx_graphics_gal::{TextureCreateInfo, TextureHostCaps};
+    use ryujinx_graphics_gal::{
+        DepthStencilMode, Format, Rectangle, SwizzleComponent, Target, TextureCreateInfo,
+        TextureHostCaps,
+    };
     use std::sync::Arc;
 
     const ALL_CAPS: TextureHostCaps = TextureHostCaps {
@@ -5492,9 +5449,10 @@ mod tests {
         );
     }
 
-    /// Leave the open command buffer one byte short of the deferred-drop flush threshold, so
-    /// that the next `defer_drop` outside a render pass submits it. Returns its submission id.
-    fn fill_deferred_byte_weight(device: &VulkanDevice) -> u64 {
+    /// Leave the open command buffer `left` bytes short of the deferred-drop flush threshold,
+    /// so that a `defer_drop` of as many outside a render pass submits it. Returns its
+    /// submission id.
+    fn fill_deferred_byte_weight(device: &VulkanDevice, left: u64) -> u64 {
         use crate::cb_pool::{DeferredResource, MIN_BYTE_WEIGHT_FOR_FLUSH};
         use ash::vk;
 
@@ -5507,12 +5465,94 @@ mod tests {
             .expect("host buffer");
         let mut rec = device.recorder();
         rec.ensure_recording(device).expect("command buffer");
-        rec.defer_drop(
-            device,
-            DeferredResource::Buffer(buf, Some(alloc)),
-            MIN_BYTE_WEIGHT_FOR_FLUSH - 1,
-        );
+        let weight = MIN_BYTE_WEIGHT_FOR_FLUSH - left - rec.deferred_byte_weight();
+        rec.defer_drop(device, DeferredResource::Buffer(buf, Some(alloc)), weight);
         rec.current_submission_id()
+    }
+
+    #[test]
+    fn dropped_images_count_with_all_of_their_memory() {
+        use ryujinx_graphics_gal::{Target, TextureCreateInfo};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let base = TextureCreateInfo {
+            width: 256,
+            height: 256,
+            target: Target::Texture2D,
+            ..big_array_info(1)
+        };
+        // Each with more texels than its largest level has in one layer, slice and sample.
+        let cases = [
+            ("single", base, 256 * 256),
+            ("mipmapped", TextureCreateInfo { levels: 9, ..base }, 87_381),
+            (
+                "array",
+                TextureCreateInfo {
+                    depth: 6,
+                    target: Target::Texture2DArray,
+                    ..base
+                },
+                6 * 256 * 256,
+            ),
+            (
+                "3D",
+                TextureCreateInfo {
+                    depth: 16,
+                    target: Target::Texture3D,
+                    ..base
+                },
+                16 * 256 * 256,
+            ),
+            (
+                "multisampled",
+                TextureCreateInfo {
+                    samples: 4,
+                    target: Target::Texture2DMultisample,
+                    ..base
+                },
+                4 * 256 * 256,
+            ),
+        ];
+        for (name, info, texels) in cases {
+            let create = || {
+                let tex = VulkanTexture::from_create_info(Arc::clone(&device), &info)
+                    .expect("create texture");
+                let backing = tex.backing.as_ref().expect("image");
+                let size = backing.allocation.as_ref().expect("memory").size();
+                assert!(size >= texels * 4, "{name}: {size} bytes");
+                // Such as a draw that samples it.
+                backing.mark_handed_out();
+                (tex, size)
+            };
+
+            let (tex, size) = create();
+            let before = {
+                let mut rec = device.recorder();
+                rec.ensure_recording(&device).expect("command buffer");
+                rec.deferred_byte_weight()
+            };
+            drop(tex);
+            assert_eq!(
+                device.recorder().deferred_byte_weight() - before,
+                size,
+                "{name}"
+            );
+
+            // Enough of them are freed early.
+            for (left, submits) in [(size + 1, false), (size, true)] {
+                let (tex, _) = create();
+                device.flush().expect("submit");
+                let open = fill_deferred_byte_weight(&device, left);
+                drop(tex);
+                let submitted = device.recorder().current_submission_id() > open;
+                assert_eq!(submitted, submits, "{name}: {left} bytes left");
+            }
+        }
+        device.flush_and_wait().expect("drain");
     }
 
     /// Bytes that differ between the 16 MiB layers of the batched upload tests.
@@ -5565,7 +5605,7 @@ mod tests {
             .expect("create texture");
         let pixels = layered_pattern(3 * LAYER_LEN, LAYER_LEN);
 
-        let before = fill_deferred_byte_weight(&device);
+        let before = fill_deferred_byte_weight(&device, 1);
         tex.upload(&pixels).expect("upload");
         assert!(
             device.recorder().current_submission_id() > before,
@@ -5596,7 +5636,7 @@ mod tests {
             .map(|(data, layer)| (0, layer, 0, 0, 0, 2048, 2048, data))
             .collect();
 
-        let before = fill_deferred_byte_weight(&device);
+        let before = fill_deferred_byte_weight(&device, 1);
         let layout = device
             .upload_pixels_regions_batch(
                 tex.image,
@@ -5729,6 +5769,209 @@ mod tests {
                 assert_eq!(got, expected, "sparse ASTC 8x8 tile (1,1) row {r} mismatch");
             }
         }
+    }
+
+    /// A 512x512x2 BC6H image with sparse memory, which has 2x2 tiles of 64 KiB in the
+    /// first level of a layer. `None` without support for that.
+    fn sparse_bc6h_texture() -> Option<(Arc<VulkanDevice>, VulkanTexture)> {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return None;
+        };
+        if !device.sparse_image_2d_supported()
+            || !device.query_capabilities().supports_bc67_compression
+        {
+            eprintln!("skipping: sparse BC6H images unsupported");
+            return None;
+        }
+        let device = Arc::new(device);
+        let info = TextureCreateInfo {
+            width: 512,
+            height: 512,
+            depth: 2,
+            levels: 10,
+            samples: 1,
+            block_width: 4,
+            block_height: 4,
+            bytes_per_pixel: 16,
+            format: Format::Bc6HUfloat,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2DArray,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::One,
+        };
+        let tex = VulkanTexture::from_create_info_sparse(Arc::clone(&device), &info)
+            .expect("create sparse BC6H");
+        if tex.backing.as_ref().is_none_or(|b| b.sparse.is_none()) {
+            eprintln!("skipping: the image has no sparse memory");
+            return None;
+        }
+        Some((device, tex))
+    }
+
+    /// Layer, level and rectangle of tile `idx` of the first levels in
+    /// [`sparse_bc6h_texture`].
+    fn bc6h_tile(idx: i32) -> TextureRegion {
+        let (x, y) = (idx % 2 * 256, idx / 2 % 2 * 256);
+        (idx / 4 % 2, 0, Rectangle::new(x, y, 256, 256))
+    }
+
+    fn upload_bc6h_tile(tex: &VulkanTexture, idx: i32, value: u8) {
+        use ryujinx_graphics_gal::Texture as _;
+        let (layer, level, rect) = bc6h_tile(idx);
+        tex.upload_sparse_regions(vec![(layer, level, rect, vec![value; 65_536])]);
+    }
+
+    /// What all bytes of tile `idx` are.
+    fn read_bc6h_tile(tex: &VulkanTexture, idx: i32) -> u8 {
+        use ryujinx_graphics_gal::Texture as _;
+        let (layer, _, rect) = bc6h_tile(idx);
+        let [x, y] = [rect.x / 4 * 16, rect.y / 4].map(|at| usize::try_from(at).unwrap());
+        let data = tex.get_data_layer_level(layer, 0);
+        let rows = (y..y + 64).map(|row| &data[row * 2048 + x..][..1024]);
+        let bytes: Vec<u8> = rows.flatten().copied().collect();
+        assert!(bytes.iter().all(|&byte| byte == bytes[0]), "tile {idx}");
+        bytes[0]
+    }
+
+    /// Bytes that are allocated for and bound to the blocks of a sparse image.
+    fn sparse_memory_usage(tex: &VulkanTexture) -> (u64, u64) {
+        let sparse = tex.backing.as_ref().and_then(|b| b.sparse.as_ref());
+        sparse.expect("sparse image").state.lock().memory_usage()
+    }
+
+    /// Has the GPU finish the current submission, which there is one of even if nothing
+    /// was recorded since the last.
+    fn finish_submission(device: &Arc<VulkanDevice>) {
+        let _ = device.recorder().ensure_recording(device).expect("record");
+        device.flush_and_wait().expect("retire");
+    }
+
+    #[test]
+    fn unmapped_sparse_tiles_are_unbound_once_the_gpu_is_done() {
+        use ryujinx_graphics_gal::Texture as _;
+        let Some((device, tex)) = sparse_bc6h_texture() else {
+            return;
+        };
+        let (metadata, _) = sparse_memory_usage(&tex);
+        upload_bc6h_tile(&tex, 0, 1);
+        upload_bc6h_tile(&tex, 7, 2);
+        assert_eq!(sparse_memory_usage(&tex).1, 2 * 65_536);
+
+        // The uploads are still recorded, and need the memory.
+        tex.unbind_sparse_regions(vec![bc6h_tile(0)]);
+        device.release_unused_sparse_memory();
+        assert_eq!(sparse_memory_usage(&tex).1, 2 * 65_536);
+
+        // A tile that is mapped again before that keeps its memory.
+        upload_bc6h_tile(&tex, 0, 3);
+        device.flush_and_wait().expect("retire");
+        device.release_unused_sparse_memory();
+        assert_eq!(sparse_memory_usage(&tex).1, 2 * 65_536);
+        assert_eq!((read_bc6h_tile(&tex, 0), read_bc6h_tile(&tex, 7)), (3, 2));
+
+        // Nobody needs it here anymore.
+        tex.unbind_sparse_regions(vec![bc6h_tile(0), bc6h_tile(0)]);
+        finish_submission(&device);
+        device.release_unused_sparse_memory();
+        assert_eq!(sparse_memory_usage(&tex).1, 65_536);
+        assert_eq!(read_bc6h_tile(&tex, 7), 2);
+
+        // Other tiles can have the memory.
+        let (allocated, _) = sparse_memory_usage(&tex);
+        upload_bc6h_tile(&tex, 2, 4);
+        assert_eq!(sparse_memory_usage(&tex), (allocated, 2 * 65_536));
+        assert_eq!((read_bc6h_tile(&tex, 2), read_bc6h_tile(&tex, 7)), (4, 2));
+
+        // Without any tile, all of it is freed, which the VRAM statistics get to know.
+        let live_bytes = device.sparse_vram_bytes();
+        tex.unbind_sparse_regions(vec![bc6h_tile(2), bc6h_tile(7)]);
+        for _ in 0..2 {
+            finish_submission(&device);
+            device.release_unused_sparse_memory();
+            device.wait_idle().expect("unbind");
+        }
+        let (allocated_last, bound) = sparse_memory_usage(&tex);
+        assert_eq!((allocated_last, bound), (metadata, 0));
+        assert_eq!(
+            live_bytes - device.sparse_vram_bytes(),
+            allocated - metadata
+        );
+
+        // And it is allocated again if necessary.
+        upload_bc6h_tile(&tex, 0, 5);
+        assert_eq!(read_bc6h_tile(&tex, 0), 5);
+        drop(tex);
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn remapping_sparse_tiles_does_not_add_up() {
+        use ryujinx_graphics_gal::Texture as _;
+        let Some((device, tex)) = sparse_bc6h_texture() else {
+            return;
+        };
+        let mut largest = (0, 0);
+        for i in 0..200 {
+            let value = u8::try_from(i).expect("value");
+            upload_bc6h_tile(&tex, i, value);
+            tex.unbind_sparse_regions(vec![bc6h_tile(i - 1)]);
+            if i % 50 == 49 {
+                assert_eq!(read_bc6h_tile(&tex, i), value);
+            }
+            device.flush_unpresented_frame().expect("flush");
+            if i % 4 == 3 {
+                device.flush_and_wait().expect("retire");
+            }
+            let (allocated, bound) = sparse_memory_usage(&tex);
+            largest = (allocated.max(largest.0), bound.max(largest.1));
+        }
+        // There are only 8 tiles, which fit into the first slab with room to spare. What the
+        // loop uploads would not without the unbinds.
+        assert!(largest.1 <= 8 * 65_536, "{largest:?}");
+        assert!(largest.0 <= 8 * 1024 * 1024, "{largest:?}");
+        device.flush_and_wait().expect("retire");
+        device.release_unused_sparse_memory();
+        assert_eq!(sparse_memory_usage(&tex).1, 65_536);
+        assert_eq!(read_bc6h_tile(&tex, 199), 199);
+    }
+
+    #[test]
+    fn failed_sparse_binds_change_nothing() {
+        use ryujinx_graphics_gal::Texture as _;
+        let Some((device, tex)) = sparse_bc6h_texture() else {
+            return;
+        };
+        upload_bc6h_tile(&tex, 1, 1);
+        let before = sparse_memory_usage(&tex);
+        assert_eq!(tex.take_failed_sparse_regions(), []);
+
+        let failure = Some(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        SPARSE_BIND_FAILURE.set(failure);
+        upload_bc6h_tile(&tex, 2, 2);
+        assert_eq!(SPARSE_BIND_FAILURE.take(), None);
+        assert_eq!(sparse_memory_usage(&tex), before);
+        // The frontend gets to know it once.
+        assert_eq!(tex.take_failed_sparse_regions(), [bc6h_tile(2)]);
+        assert_eq!(tex.take_failed_sparse_regions(), []);
+
+        // It works the next time, with the memory that the first try would have used.
+        upload_bc6h_tile(&tex, 2, 3);
+        assert_eq!(sparse_memory_usage(&tex), (before.0, before.1 + 65_536));
+        assert_eq!((read_bc6h_tile(&tex, 1), read_bc6h_tile(&tex, 2)), (1, 3));
+
+        // What cannot be unbound stays there until that works.
+        tex.unbind_sparse_regions(vec![bc6h_tile(2)]);
+        finish_submission(&device);
+        SPARSE_BIND_FAILURE.set(failure);
+        device.release_unused_sparse_memory();
+        assert_eq!(SPARSE_BIND_FAILURE.take(), None);
+        assert_eq!(sparse_memory_usage(&tex).1, before.1 + 65_536);
+        device.release_unused_sparse_memory();
+        assert_eq!(sparse_memory_usage(&tex).1, before.1);
+        assert_eq!(read_bc6h_tile(&tex, 1), 1);
     }
 
     #[test]
@@ -6727,6 +6970,96 @@ mod tests {
         };
         VulkanTexture::from_create_info_with_mode(Arc::clone(device), &info, true)
             .expect("optimal texture")
+    }
+
+    #[test]
+    fn failed_uploads_leave_the_texture_usable() {
+        use crate::device::UPLOAD_STAGING_BUDGET;
+
+        const STRIP: usize = 2048 * 512 * 4;
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let texture = VulkanTexture::new(Arc::clone(&device), 2048, 1088).expect("texture");
+        texture
+            .upload(&vec![1; 2048 * 1088 * 4])
+            .expect("first upload");
+        let layout = texture.current_layout();
+
+        // The second of three strips does not get any memory.
+        UPLOAD_STAGING_BUDGET.set(Some(1));
+        texture
+            .upload(&vec![2; 2048 * 1088 * 4])
+            .expect_err("out of memory");
+        assert_eq!(texture.current_layout(), layout);
+        let texels = texture.download().expect("download");
+        assert!(texels[..STRIP].iter().all(|&byte| byte == 2), "uploaded");
+        assert!(texels[STRIP..].iter().all(|&byte| byte == 1), "kept");
+    }
+
+    #[test]
+    fn slices_left_in_two_layouts_by_a_failed_upload_are_discarded() {
+        use crate::device::UPLOAD_STAGING_BUDGET;
+        use ryujinx_graphics_gal::Format;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        // D24S8 on GPUs that only have D32FS8 is uploaded one slice at a time.
+        let aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        let Ok(texture) = VulkanTexture::create_image_texture(
+            Arc::new(device),
+            8,
+            8,
+            1,
+            1,
+            2,
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::TYPE_2D_ARRAY,
+            vk::Format::D32_SFLOAT_S8_UINT,
+            Format::D24UnormS8Uint,
+            aspect,
+            vk::ImageAspectFlags::DEPTH,
+            1,
+            vk::SampleCountFlags::TYPE_1,
+            ImageCreation::new(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageCreateFlags::empty(),
+            ),
+            vk::ComponentMapping::default(),
+        ) else {
+            eprintln!("skipping: D32_SFLOAT_S8_UINT unsupported");
+            return;
+        };
+        let pixels = [0x5a; 8 * 8 * 4 * 2];
+        texture.upload_with_mode(&pixels, false).expect("upload");
+        assert_eq!(texture.current_layout(), vk::ImageLayout::GENERAL);
+
+        // No slice was touched yet.
+        UPLOAD_STAGING_BUDGET.set(Some(0));
+        let result = texture.upload_with_mode(&pixels, true);
+        result.expect_err("out of memory");
+        assert_eq!(texture.current_layout(), vk::ImageLayout::GENERAL);
+
+        UPLOAD_STAGING_BUDGET.set(Some(1));
+        let result = texture.upload_with_mode(&pixels, true);
+        result.expect_err("out of memory");
+        assert_eq!(texture.current_layout(), vk::ImageLayout::UNDEFINED);
+
+        texture.upload_with_mode(&pixels, true).expect("upload");
+        assert_eq!(
+            texture.current_layout(),
+            texture.upload_target_layout_for(true)
+        );
+        let uploaded = texture.download().expect("download");
+        texture.upload_with_mode(&pixels, false).expect("upload");
+        assert_eq!(texture.download().expect("download"), uploaded);
     }
 
     #[test]

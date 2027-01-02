@@ -142,6 +142,16 @@ impl<'a> MacroArgs<'a> {
         Self::Fifo(fifo)
     }
 
+    /// Returns how many argument words remain.
+    #[inline]
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        match self {
+            Self::Slice { words, pos, .. } => words.len().saturating_sub(*pos),
+            Self::Fifo(fifo) => fifo.len(),
+        }
+    }
+
     /// Peeks the next argument word without consuming it.
     #[inline]
     #[must_use]
@@ -2443,7 +2453,64 @@ fn ampere_draw_mesh_tasks_indirect_args<R: Renderer + 'static>(
     let gpu_va = words[0].gpu_va;
     let is_contiguous = mesh_entries_address(&[words], INDIRECT_MESH_DATA_ENTRY_SIZE).is_some();
     // Most draws are direct ones, with their parameters in the command buffer.
-    if !is_contiguous || is_modified_cached(threed, gpu_va, INDIRECT_MESH_DATA_ENTRY_SIZE, deps) {
+    let in_page = is_contiguous && (gpu_va & 0xFFF) + INDIRECT_MESH_DATA_ENTRY_SIZE <= 0x1000;
+    let is_clean_fast = if in_page {
+        use crate::engine::threed::threed_class::IndirectPageProbe;
+        match threed.probe_indirect_page(
+            gpu_va,
+            INDIRECT_MESH_DATA_ENTRY_SIZE,
+            deps.memory_manager,
+            deps.buffer_cache,
+        ) {
+            IndirectPageProbe::Clean => true,
+            IndirectPageProbe::KnownModified { pa } => !deps
+                .buffer_cache
+                .may_range_be_modified(pa, INDIRECT_MESH_DATA_ENTRY_SIZE),
+            IndirectPageProbe::Unknown { pa } => {
+                if deps
+                    .buffer_cache
+                    .may_range_be_modified(pa, INDIRECT_MESH_DATA_ENTRY_SIZE)
+                {
+                    threed.note_indirect_page_modified(gpu_va, pa, deps.memory_manager);
+                    false
+                } else {
+                    threed.note_indirect_page_clean(
+                        gpu_va,
+                        pa,
+                        deps.memory_manager,
+                        deps.buffer_cache,
+                    );
+                    true
+                }
+            }
+            IndirectPageProbe::Miss => {
+                let pa = threed.translate_indirect_cached(deps.memory_manager, gpu_va);
+                if pa == PTE_UNMAPPED {
+                    true
+                } else if deps
+                    .buffer_cache
+                    .may_range_be_modified(pa, INDIRECT_MESH_DATA_ENTRY_SIZE)
+                {
+                    threed.note_indirect_page_modified(gpu_va, pa, deps.memory_manager);
+                    false
+                } else {
+                    threed.note_indirect_page_clean(
+                        gpu_va,
+                        pa,
+                        deps.memory_manager,
+                        deps.buffer_cache,
+                    );
+                    true
+                }
+            }
+        }
+    } else {
+        false
+    };
+    if !is_clean_fast
+        && (!is_contiguous
+            || is_modified_cached(threed, gpu_va, INDIRECT_MESH_DATA_ENTRY_SIZE, deps))
+    {
         let commands = (is_contiguous && threed.is_mesh_shader_enabled())
             .then(|| indirect_range(gpu_va, INDIRECT_MESH_DATA_ENTRY_SIZE, deps))
             .flatten();
@@ -2836,7 +2903,7 @@ fn modified_address<R: Renderer + 'static>(
     deps: &StateUpdaterDeps<'_, R>,
 ) -> Option<u64> {
     let address = deps.memory_manager.translate(gpu_va);
-    (address != PTE_UNMAPPED && deps.buffer_cache.is_range_modified(address, size))
+    (address != PTE_UNMAPPED && deps.buffer_cache.may_range_be_modified(address, size))
         .then_some(address)
 }
 
@@ -2887,7 +2954,7 @@ where
     R::Program: 'static,
 {
     let address = threed.translate_indirect_cached(deps.memory_manager, gpu_va);
-    (address != PTE_UNMAPPED && deps.buffer_cache.is_range_modified(address, size))
+    (address != PTE_UNMAPPED && deps.buffer_cache.may_range_be_modified(address, size))
         .then_some(address)
 }
 
@@ -2972,7 +3039,7 @@ fn read_modified_params<R: Renderer + 'static>(
             let next_pa = deps.memory_manager.translate(params[j].gpu_va);
             if next_pa != PTE_UNMAPPED
                 && next_pa == run_end
-                && deps.buffer_cache.is_range_modified(next_pa, SIZE)
+                && deps.buffer_cache.may_range_be_modified(next_pa, SIZE)
             {
                 run_end = run_end.wrapping_add(SIZE);
                 j += 1;
@@ -3222,13 +3289,21 @@ fn draw_arrays_indirect_args<R: Renderer + 'static>(
         let t_ind = crate::engine::threed::state_updater::draw_diag::sample_start(
             crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
         );
-        if (gpu_va & 0xFFF) + INDIRECT_DATA_ENTRY_SIZE <= 0x1000
-            && threed.is_pb_page_buffer_unmodified(
-                gpu_va & !0xFFF,
+        let in_page = (gpu_va & 0xFFF) + INDIRECT_DATA_ENTRY_SIZE <= 0x1000;
+        let probe = if in_page {
+            threed.probe_indirect_page(
+                gpu_va,
+                INDIRECT_DATA_ENTRY_SIZE,
                 deps.memory_manager,
                 deps.buffer_cache,
             )
-        {
+        } else {
+            crate::engine::threed::threed_class::IndirectPageProbe::Miss
+        };
+        if matches!(
+            probe,
+            crate::engine::threed::threed_class::IndirectPageProbe::Clean
+        ) {
             crate::engine::threed::state_updater::draw_diag::sample_end(
                 crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
                 t_ind,
@@ -3249,13 +3324,41 @@ fn draw_arrays_indirect_args<R: Renderer + 'static>(
             );
             return;
         }
-        if let Some(address) =
-            translate_contiguous_indirect_cached(threed, gpu_va, INDIRECT_DATA_ENTRY_SIZE, deps)
-        {
+        let (contig_pa, known_mod) = match probe {
+            crate::engine::threed::threed_class::IndirectPageProbe::KnownModified { pa } => {
+                (Some(pa), true)
+            }
+            crate::engine::threed::threed_class::IndirectPageProbe::Unknown { pa } => {
+                (Some(pa), false)
+            }
+            crate::engine::threed::threed_class::IndirectPageProbe::Miss
+            | crate::engine::threed::threed_class::IndirectPageProbe::Clean => (
+                translate_contiguous_indirect_cached(
+                    threed,
+                    gpu_va,
+                    INDIRECT_DATA_ENTRY_SIZE,
+                    deps,
+                ),
+                false,
+            ),
+        };
+        if let Some(address) = contig_pa {
             if supports_draw_arrays_indirect(threed, topology) {
                 let resolved = deps
                     .buffer_cache
                     .resolve_modified_indirect_buffer(address, INDIRECT_DATA_ENTRY_SIZE);
+                if in_page && !known_mod {
+                    if resolved.is_some() {
+                        threed.note_indirect_page_modified(gpu_va, address, deps.memory_manager);
+                    } else {
+                        threed.note_indirect_page_clean(
+                            gpu_va,
+                            address,
+                            deps.memory_manager,
+                            deps.buffer_cache,
+                        );
+                    }
+                }
                 crate::engine::threed::state_updater::draw_diag::sample_end(
                     crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
                     t_ind,
@@ -3293,7 +3396,19 @@ fn draw_arrays_indirect_args<R: Renderer + 'static>(
             }
             let is_mod = deps
                 .buffer_cache
-                .is_range_modified(address, INDIRECT_DATA_ENTRY_SIZE);
+                .may_range_be_modified(address, INDIRECT_DATA_ENTRY_SIZE);
+            if in_page && !known_mod {
+                if is_mod {
+                    threed.note_indirect_page_modified(gpu_va, address, deps.memory_manager);
+                } else {
+                    threed.note_indirect_page_clean(
+                        gpu_va,
+                        address,
+                        deps.memory_manager,
+                        deps.buffer_cache,
+                    );
+                }
+            }
             crate::engine::threed::state_updater::draw_diag::sample_end(
                 crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
                 t_ind,
@@ -3381,7 +3496,7 @@ fn draw_arrays_indirect_args<R: Renderer + 'static>(
             }
         } else if deps
             .buffer_cache
-            .is_range_modified(address, INDIRECT_DATA_ENTRY_SIZE)
+            .may_range_be_modified(address, INDIRECT_DATA_ENTRY_SIZE)
         {
             read_modified_params(&mut params, deps, flush_range_diag::Site::IndArr);
         }
@@ -3512,13 +3627,21 @@ fn draw_elements_indirect_args<R: Renderer + 'static>(
         let t_ind = crate::engine::threed::state_updater::draw_diag::sample_start(
             crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
         );
-        if (gpu_va & 0xFFF) + INDIRECT_INDEXED_DATA_ENTRY_SIZE <= 0x1000
-            && threed.is_pb_page_buffer_unmodified(
-                gpu_va & !0xFFF,
+        let in_page = (gpu_va & 0xFFF) + INDIRECT_INDEXED_DATA_ENTRY_SIZE <= 0x1000;
+        let probe = if in_page {
+            threed.probe_indirect_page(
+                gpu_va,
+                INDIRECT_INDEXED_DATA_ENTRY_SIZE,
                 deps.memory_manager,
                 deps.buffer_cache,
             )
-        {
+        } else {
+            crate::engine::threed::threed_class::IndirectPageProbe::Miss
+        };
+        if matches!(
+            probe,
+            crate::engine::threed::threed_class::IndirectPageProbe::Clean
+        ) {
             crate::engine::threed::state_updater::draw_diag::sample_end(
                 crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
                 t_ind,
@@ -3539,15 +3662,40 @@ fn draw_elements_indirect_args<R: Renderer + 'static>(
             );
             return;
         }
-        if let Some(address) = translate_contiguous_indirect_cached(
-            threed,
-            gpu_va,
-            INDIRECT_INDEXED_DATA_ENTRY_SIZE,
-            deps,
-        ) {
+        let (contig_pa, known_mod) = match probe {
+            crate::engine::threed::threed_class::IndirectPageProbe::KnownModified { pa } => {
+                (Some(pa), true)
+            }
+            crate::engine::threed::threed_class::IndirectPageProbe::Unknown { pa } => {
+                (Some(pa), false)
+            }
+            crate::engine::threed::threed_class::IndirectPageProbe::Miss
+            | crate::engine::threed::threed_class::IndirectPageProbe::Clean => (
+                translate_contiguous_indirect_cached(
+                    threed,
+                    gpu_va,
+                    INDIRECT_INDEXED_DATA_ENTRY_SIZE,
+                    deps,
+                ),
+                false,
+            ),
+        };
+        if let Some(address) = contig_pa {
             let resolved = deps
                 .buffer_cache
                 .resolve_modified_indirect_buffer(address, INDIRECT_INDEXED_DATA_ENTRY_SIZE);
+            if in_page && !known_mod {
+                if resolved.is_some() {
+                    threed.note_indirect_page_modified(gpu_va, address, deps.memory_manager);
+                } else {
+                    threed.note_indirect_page_clean(
+                        gpu_va,
+                        address,
+                        deps.memory_manager,
+                        deps.buffer_cache,
+                    );
+                }
+            }
             crate::engine::threed::state_updater::draw_diag::sample_end(
                 crate::engine::threed::state_updater::draw_diag::IND_RESOLVE,
                 t_ind,
@@ -3693,6 +3841,9 @@ fn draw_elements_indirect_args<R: Renderer + 'static>(
 }
 
 /// Draws from an indirect buffer, as many as a parameter buffer says.
+///
+/// The maximum draw count and the words between entries can be anything, so there are at
+/// most as many draws as there are entries among the arguments.
 fn multi_draw_indirect_count_args<R: Renderer + 'static>(
     indexed: bool,
     arg0: i32,
@@ -3709,7 +3860,7 @@ fn multi_draw_indirect_count_args<R: Renderer + 'static>(
     let start_draw = arg0;
     let end_draw = arg1;
     let topology = topology_from_arg(arg2);
-    let padding_words = arg3;
+    let padding_words = arg3.max(0) as usize;
     let (entry_size, draw_type) = if indexed {
         (
             INDIRECT_INDEXED_DATA_ENTRY_SIZE,
@@ -3721,10 +3872,10 @@ fn multi_draw_indirect_count_args<R: Renderer + 'static>(
             IndirectDrawType::DRAW_INDIRECT_COUNT,
         )
     };
-    let stride = padding_words * 4 + entry_size as i32;
+    let stride = padding_words as u64 * 4 + entry_size;
 
     let parameter_buffer_gpu_va = args.next_fifo_word().gpu_va;
-    let mut max_draw_count = end_draw - start_draw;
+    let mut max_draw_count = end_draw.saturating_sub(start_draw);
 
     if start_draw != 0 {
         let t0 = flush_range_diag::enabled().then(std::time::Instant::now);
@@ -3750,10 +3901,15 @@ fn multi_draw_indirect_count_args<R: Renderer + 'static>(
         }
     }
 
-    if max_draw_count <= 0 {
+    // There is no padding after the last entry.
+    let entry_words = (entry_size / 4) as usize;
+    let entry_count = (args.remaining() + padding_words) / (entry_words + padding_words);
+    max_draw_count = max_draw_count.min(i32::try_from(entry_count).unwrap_or(i32::MAX));
+
+    let Some(host_stride) = i32::try_from(stride).ok().filter(|_| max_draw_count > 0) else {
         args.clear();
         return;
-    }
+    };
 
     let mut indirect_buffer_gpu_va = 0u64;
     let mut index_count = 0i32;
@@ -3774,11 +3930,11 @@ fn multi_draw_indirect_count_args<R: Renderer + 'static>(
         index_count = index_count.max(count.word.wrapping_add(first_index));
 
         if i != max_draw_count - 1 {
-            args.skip(padding_words.max(0) as usize);
+            args.skip(padding_words);
         }
     }
 
-    let indirect_buffer_size = (max_draw_count as u64) * (stride as u64);
+    let indirect_buffer_size = (max_draw_count as u64 - 1) * stride + entry_size;
     let indirect_range = deps.buffer_cache.translate_and_create_multi_buffers(
         deps.memory_manager,
         indirect_buffer_gpu_va,
@@ -3797,7 +3953,7 @@ fn multi_draw_indirect_count_args<R: Renderer + 'static>(
         &indirect_range,
         &param_range,
         max_draw_count,
-        stride,
+        host_stride,
         index_count,
         draw_type,
         None,
@@ -5138,6 +5294,51 @@ mod mesh_draw_tests {
         );
     }
 
+    /// Nothing but the epoch tells that shaders wrote through the address of a buffer.
+    #[test]
+    fn mesh_draws_do_not_take_what_was_fetched_after_raw_writes() {
+        use std::sync::atomic::Ordering;
+
+        use crate::memory::buffer::BufferRendererOps;
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        for is_exposed in [false, true] {
+            let mut fx = Fx::new();
+            let renderer = Arc::new(MockRendererOps::new());
+            let context = Arc::new(MockContextOps::new());
+            context.is_gpu_thread.store(true, Ordering::Relaxed);
+            fx.bc = BufferCache::new(renderer.clone(), Arc::clone(&fx.phys), context.clone());
+            fx.bc
+                .create_buffer(PARAMS_PA, 2 * PAGE_SIZE, BufferStage::Compute);
+            let buffer = fx.bc.find_buffer_arc(PARAMS_PA, 2 * PAGE_SIZE);
+            let buffer = buffer.expect("buffer exists");
+            buffer.synchronize_memory(PARAMS_PA, 2 * PAGE_SIZE);
+            if is_exposed {
+                fx.bc.expose_buffer_to_bda(&buffer);
+            }
+            assert!(!fx.is_modified(PARAMS_VA, 8));
+            assert_eq!(fx.draw(PARAMS_VA, [3, 2]), one_batch(&[(2, 3)]));
+
+            let words: Vec<u8> = [6i32, 1].into_iter().flat_map(i32::to_le_bytes).collect();
+            renderer.set_buffer_data(buffer.handle(), 0, &words);
+            context.bda_write_epoch.fetch_add(1, Ordering::Release);
+            assert_eq!(fx.is_modified(PARAMS_VA, 8), is_exposed);
+            let calls = fx.draw(PARAMS_VA, [3, 2]);
+            if !is_exposed {
+                assert_eq!(calls, one_batch(&[(2, 3)]));
+                continue;
+            }
+            assert_eq!(indirect_draw(&calls), (8, None, 1, 8, true));
+            assert_eq!(renderer.get_buffer_data(buffer.handle(), 0, 8), words);
+
+            // The first task is on a page that is not next to the one of the count, so the
+            // host cannot read both.
+            let addresses = [PARAMS_VA, PARAMS_VA + PARAMS_PAGES * PAGE_SIZE];
+            assert_eq!(fx.draw_from(addresses, [3, 2]), one_batch(&[(2, 6)]));
+            assert!(!fx.is_modified(PARAMS_VA, 4));
+        }
+    }
+
     #[test]
     fn mesh_draws_without_a_mesh_shader_are_read_back() {
         let mut fx = Fx::new();
@@ -5296,6 +5497,78 @@ mod mesh_draw_tests {
         };
         assert_eq!(Fx::new().multi_draw(&draws), one_batch(&entries[..2]));
         assert_eq!(Fx::new().multi_draw(&MultiDraw::new(0, &entries)), []);
+    }
+
+    /// The maximum draw count and the padding that the macro gets can be anything.
+    #[test]
+    fn indirect_count_draws_are_limited_to_their_entries() {
+        for (name, entry_words) in [
+            (MacroHleFunctionName::MultiDrawElementsIndirectCount, 5),
+            (MacroHleFunctionName::MultiDrawArraysIndirectCount, 4),
+        ] {
+            // The first draw, the end of the draws, the words between entries, the words
+            // of entries that there are, and the draws and the stride that this results in.
+            for (start, end, padding, words, draws) in [
+                (0, 3, 0, 3 * entry_words, Some((3, 0))),
+                (0, 2, 0, 3 * entry_words, Some((2, 0))),
+                (0, 3, 2, 3 * entry_words + 4, Some((3, 2))),
+                // There is padding after the last entry too.
+                (0, 9, 2, 3 * entry_words + 6, Some((3, 2))),
+                (0, i32::MAX, 0, 3 * entry_words, Some((3, 0))),
+                (0, i32::MAX, 2, 3 * entry_words + 4, Some((3, 2))),
+                // The third entry is incomplete.
+                (0, i32::MAX, 0, 3 * entry_words - 1, Some((2, 0))),
+                (0, 3, -1, 3 * entry_words, Some((3, 0))),
+                (0, 3, i32::MIN, 3 * entry_words, Some((3, 0))),
+                // All but the first entry would be beyond the arguments.
+                (0, 3, 0x1000_0000, 3 * entry_words, Some((1, 0x1000_0000))),
+                // The stride does not fit into an `i32`.
+                (0, 3, i32::MAX, 3 * entry_words, None),
+                (0, i32::MAX, 0, entry_words - 1, None),
+                (0, 0, 0, 3 * entry_words, None),
+                (0, i32::MIN, 0, 3 * entry_words, None),
+                (i32::MIN, i32::MAX, 0, 3 * entry_words, None),
+                // The draw count is 12.
+                (10, i32::MAX, 0, 3 * entry_words, Some((2, 0))),
+                (12, i32::MAX, 0, 3 * entry_words, None),
+            ] {
+                let mut fx = Fx::new();
+                fx.phys.write_untracked(COUNT_PA, &12i32.to_le_bytes());
+                let direct = |word| FifoWord::new(u64::MAX, word);
+                let mut args = VecDeque::from([
+                    direct(end),
+                    direct(4),
+                    direct(padding),
+                    FifoWord::new(COUNT_VA, 12),
+                ]);
+                let entries = (PARAMS_VA..).step_by(4).take(words);
+                args.extend(entries.map(|va| FifoWord::new(va, 1)));
+                let calls = fx.run(name, direct(start), args);
+
+                let case = (name, start, end, padding, words);
+                let Some((draw_count, padding)) = draws else {
+                    assert_eq!(calls, [], "{case:?}");
+                    continue;
+                };
+                let entry_size = entry_words as i32 * 4;
+                let stride = entry_size + 4 * padding;
+                let size = (draw_count - 1) * stride + entry_size;
+                let MeshCall::DrawIndirect {
+                    commands,
+                    max_draw_count,
+                    stride: drawn_stride,
+                    ..
+                } = calls[1]
+                else {
+                    panic!("expected an indirect draw for {case:?}: {calls:?}");
+                };
+                assert_eq!(
+                    (commands.size, max_draw_count, drawn_stride),
+                    (size, draw_count, stride),
+                    "{case:?}"
+                );
+            }
+        }
     }
 
     #[test]

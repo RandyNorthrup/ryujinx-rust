@@ -40,6 +40,46 @@ const HOT_UBO_PAGES: usize = 32;
 /// alternating VS <-> FS <-> GS <-> TESC dirty-flush ping-pong).
 pub(crate) const PENDING_DIRTY_SLOTS: usize = 8;
 
+/// Maximum contiguous GPU VA/PA/host span eagerly probed forward on a cold
+/// L0 hot UBO miss (256 KiB = 64 pages; coalescing can extend further up to
+/// the enclosing buffer, 64 MiB L0 VA slot, and 64 MiB physical texture bucket).
+const MAX_HOT_SPAN_PROBE_BYTES: u64 = 256 * 1024;
+
+/// Maximum contiguous pages eagerly probed backward on a cold L0 hot UBO miss
+/// (64 KiB = 16 pages).
+const MAX_HOT_SPAN_BACK_BYTES: u64 = 64 * 1024;
+
+/// Computes the single-bit 64-bit bloom filter mask for a 4 KiB page address.
+#[inline]
+#[must_use]
+pub(crate) const fn page_bloom_bit(page: u64) -> u64 {
+    1u64 << (((page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63)
+}
+
+/// Computes the 64-bit cache-line mask (1 bit per 64 B cache line of a 4 KiB
+/// page) touched by `[pa_start, pa_end)`.
+///
+/// Returns `0` for empty ranges and `u64::MAX` conservatively if `[pa_start, pa_end)`
+/// spans more than one 4 KiB page.
+#[inline]
+#[must_use]
+pub(crate) const fn page_64b_line_mask(pa_start: u64, pa_end: u64) -> u64 {
+    if pa_start >= pa_end {
+        return 0;
+    }
+    if (pa_start ^ (pa_end - 1)) >= 0x1000 {
+        return u64::MAX;
+    }
+    let first_line = ((pa_start & 0xFFF) >> 6) as u32;
+    let last_line = (((pa_end - 1) & 0xFFF) >> 6) as u32;
+    let width = last_line - first_line + 1;
+    if width >= 64 {
+        u64::MAX
+    } else {
+        ((1u64 << width) - 1) << first_line
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 #[inline]
 fn has_avx2() -> bool {
@@ -245,35 +285,36 @@ impl UboPageEntry {
     };
 }
 
-/// L0 hot 4 KiB UBO page entry caching both the linear-DRAM backing host
-/// pointer and the sole enclosing [`Buffer`] covering `[pa_page, pa_page + 0x1000)`.
+/// Empty tag sentinel for `ConstantBufferUpdater::hot_tags` (`(va_start, va_end, remap_gen)`).
+const HOT_UBO_TAG_EMPTY: (u64, u64, u64) = (u64::MAX, 0, u64::MAX);
+
+/// Cold payload parallel to `ConstantBufferUpdater::hot_tags[i]` (`(va_start, va_end, remap_gen)`),
+/// storing the physical start, texture bucket generations, linear-DRAM host base
+/// pointer, and sole enclosing [`Buffer`] covering `[pa_start, pa_end)`.
 ///
-/// While `BufferCache::removal_generation() == buf_gen`, the enclosing buffer
-/// is guaranteed live and the only physical buffer overlapping the 4 KiB page
-/// (`NonOverlappingRangeList`), so `!buf.is_modified(pa_page, 0x1000)` checks
-/// GPU modification live in a single `AtomicBool::load(Acquire)` across draws
-/// and compute dispatches with zero per-draw invalidation churn.
-struct HotUboPage {
-    va_page: u64,
-    pa_page: u64,
-    remap_gen: u64,
-    no_tex_gen: u64,
-    host_page_ptr: usize,
-    buf_gen: u64,
+/// Splitting hot search tags (`[(u64, u64, u64); 32]` = 768 B) away from
+/// `HotUboData` keeps L0 tag scans L1D-resident, and swapping with slot 0 on
+/// hit avoids `rotate_right(1)` shifting up to 31 `Arc<Buffer>` payloads.
+struct HotUboData {
+    pa_start: u64,
+    /// Per-64-MiB physical bucket texture generation at verification time.
+    no_tex_bucket_gen: u64,
+    /// Last global `TextureCache::generation()` at which `no_tex_bucket_gen`
+    /// was verified current (O(1) check avoiding bucket lookup when unchanged).
+    last_global_tex_gen: u64,
+    host_base: usize,
     buf_start: u64,
     buf_end: u64,
     enclosing_buf: Option<Arc<Buffer>>,
 }
 
-impl HotUboPage {
+impl HotUboData {
     const fn empty() -> Self {
         Self {
-            va_page: u64::MAX,
-            pa_page: PTE_UNMAPPED,
-            remap_gen: u64::MAX,
-            no_tex_gen: u64::MAX,
-            host_page_ptr: 0,
-            buf_gen: u64::MAX,
+            pa_start: PTE_UNMAPPED,
+            no_tex_bucket_gen: u64::MAX,
+            last_global_tex_gen: u64::MAX,
+            host_base: 0,
             buf_start: 0,
             buf_end: 0,
             enclosing_buf: None,
@@ -281,69 +322,108 @@ impl HotUboPage {
     }
 }
 
-/// Active 4 KiB hot UBO page hoisted into locals inside a single uninterrupted
-/// inline UBO update run (`ThreeDClass::consume_ubo_update_run`).
+/// Active contiguous hot UBO span hoisted into locals inside an uninterrupted
+/// inline UBO update run (`ThreeDClass::consume_ubo_update_run`) and preserved
+/// across non-indirect inline HLEs while unmodified.
 ///
-/// Within one uninterrupted UBO update run (zero draws, compute dispatches, or
-/// GPU copies), `enclosing_buf.is_modified` cannot flip `false -> true`, so
-/// consecutive packets targeting the same 4 KiB page bypass `hot_pages` search,
-/// `Arc` deref, and `AtomicBool::load(Acquire)` as long as `buf_gen` still
-/// matches `BufferCache::removal_generation()`.
+/// Within one uninterrupted UBO update run, `enclosing_buf.is_modified` cannot
+/// flip `false -> true`, so consecutive packets anywhere in `[va_start, va_end)`
+/// bypass `hot_pages` search, `Arc` deref, and `AtomicBool::load(Acquire)`.
 #[derive(Clone, Copy)]
 pub(crate) struct ActiveHotUboPage {
-    va_page: u64,
-    pa_page: u64,
-    host_page_ptr: usize,
+    va_start: u64,
+    va_end: u64,
+    pa_start: u64,
+    host_base: usize,
     buf_start: u64,
     buf_end: u64,
-    buf_gen: u64,
-    /// Hoisted slot index into `ConstantBufferUpdater::pending_dirty` for
-    /// `pa_page` (`usize::MAX` until placed/invalidated), letting consecutive
-    /// writes to the same 4 KiB page widen `[pa_start, pa_end)` in 2 branches
-    /// with zero linear search or array rotation.
+    no_tex_bucket_gen: u64,
+    /// Hoisted slot index into `ConstantBufferUpdater::pending_dirty` for the
+    /// most recently dirtied 4 KiB page (`usize::MAX` until placed/invalidated).
     pending_slot: usize,
+    /// True when the enclosing buffer may hold unflushed raw BDA shader writes
+    /// across this span: keep the zero-lock L0 direct-copy path active, but
+    /// never skip marking written words dirty when guest RAM already matches.
+    may_hold_bda_writes: bool,
 }
 
 impl ActiveHotUboPage {
     pub(crate) const EMPTY: Self = Self {
-        va_page: u64::MAX,
-        pa_page: PTE_UNMAPPED,
-        host_page_ptr: 0,
+        va_start: u64::MAX,
+        va_end: 0,
+        pa_start: PTE_UNMAPPED,
+        host_base: 0,
         buf_start: 0,
         buf_end: 0,
-        buf_gen: u64::MAX,
+        no_tex_bucket_gen: u64::MAX,
         pending_slot: usize::MAX,
+        may_hold_bda_writes: false,
     };
 
-    /// Returns whether this cached active page matches `(va_page, buf_gen)`.
+    /// Returns whether this cached active span is empty (`va_start == u64::MAX`).
     #[inline]
     #[must_use]
-    pub(crate) const fn is_valid_for(&self, va_page: u64, buf_gen: u64) -> bool {
-        self.va_page == va_page && self.buf_gen == buf_gen
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.va_start == u64::MAX
     }
 
-    /// Physical 4 KiB page base of this active hot UBO page.
+    /// Returns whether this cached active span covers `[gpu_va, gpu_va + byte_size)`.
     #[inline]
     #[must_use]
-    pub(crate) const fn pa_page(&self) -> u64 {
-        self.pa_page
+    pub(crate) const fn covers_range(&self, gpu_va: u64, byte_size: u64) -> bool {
+        self.va_start != u64::MAX
+            && gpu_va >= self.va_start
+            && gpu_va.saturating_add(byte_size) <= self.va_end
     }
 
-    /// GPU virtual 4 KiB page base (`u64::MAX` when empty).
+    /// Byte offset of `gpu_va` relative to `va_start` / `host_base`.
     #[inline]
     #[must_use]
-    pub(crate) const fn va_page(&self) -> u64 {
-        self.va_page
+    pub(crate) const fn off_for(&self, gpu_va: u64) -> usize {
+        (gpu_va - self.va_start) as usize
+    }
+
+    /// Physical address corresponding to `gpu_va` inside this contiguous span.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn pa_for(&self, gpu_va: u64) -> u64 {
+        self.pa_start + (gpu_va - self.va_start)
+    }
+
+    /// Physical span start of this active hot UBO span.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn pa_start(&self) -> u64 {
+        self.pa_start
+    }
+
+    /// Per-64-MiB physical bucket texture generation cached on this span.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn no_tex_bucket_gen(&self) -> u64 {
+        self.no_tex_bucket_gen
+    }
+
+    /// Clears the hoisted `pending_dirty` slot hint (e.g. after a flush or
+    /// non-indirect inline HLE that may have rotated `pending_dirty`).
+    #[inline]
+    pub(crate) fn invalidate_pending_slot(&mut self) {
+        self.pending_slot = usize::MAX;
     }
 }
 
 /// Coalesced physical dirty span `[pa_start, pa_end)` already written to guest
 /// RAM by the direct linear-DRAM path within a single 4 KiB page, awaiting a
-/// batched `guest_writes.record` + `force_dirty_ubo_inline` flush.
+/// batched `guest_writes.record` + `force_dirty_ubo_inline_with_line_mask` flush.
 #[derive(Clone, Copy)]
 struct PendingDirtySpan {
     pa_start: u64,
     pa_end: u64,
+    /// Exact 64-byte cache-line bitmask within the 4 KiB page (`1 bit / 64 B`)
+    /// OR-ed across coalesced writes so `UBO_DIRTY_RING` preserves untouched
+    /// interior cache lines instead of falsely invalidating them via the
+    /// convex hull `[pa_start, pa_end)`.
+    dirty_64b_mask: u64,
     /// GPU VA 4 KiB page (`u64::MAX` if aliased across multiple VA pages).
     gpu_page: u64,
     /// Single-enclosing-buffer physical bounds `[bound_start, bound_end)` and
@@ -357,6 +437,7 @@ impl PendingDirtySpan {
     const EMPTY: Self = Self {
         pa_start: 0,
         pa_end: 0,
+        dirty_64b_mask: 0,
         gpu_page: u64::MAX,
         bound_start: 0,
         bound_end: 0,
@@ -391,9 +472,25 @@ pub struct ConstantBufferUpdater {
     pending_dirty: [PendingDirtySpan; PENDING_DIRTY_SLOTS],
     /// Number of active coalesced dirty spans in `pending_dirty`.
     pending_dirty_len: usize,
-    /// 16-way MRU L0 hot UBO page cache with live enclosing [`Buffer`] refs
-    /// (cleared immediately on `BufferCache::removal_generation()` change).
-    hot_pages: [HotUboPage; HOT_UBO_PAGES],
+    /// 64-bit page bloom mask covering the physical and GPU virtual 4 KiB pages
+    /// of `pending_dirty[..pending_dirty_len]` (`u64::MAX` when any slot is
+    /// VA-aliased, `0` when `pending_dirty_len == 0`).
+    pending_dirty_bloom: u64,
+    /// Dense 32-way L0 hot UBO span tags `(va_start, va_end, remap_gen)`
+    /// (768 B, L1D-resident) scanned ahead of parallel [`Self::hot_data`].
+    hot_tags: [(u64, u64, u64); HOT_UBO_PAGES],
+    /// Parallel payload for [`Self::hot_tags`] holding linear-DRAM host base
+    /// pointers and live enclosing [`Buffer`] refs (swapped with slot 0 on hit).
+    hot_data: [HotUboData; HOT_UBO_PAGES],
+    /// Round-robin eviction cursor in `0..HOT_UBO_PAGES - 1` (selecting
+    /// slots `1..HOT_UBO_PAGES` so slot 0 is never evicted by cold promotions).
+    hot_evict_cursor: usize,
+    /// Last `BufferCache::removal_generation()` at which disposed `Arc<Buffer>`
+    /// entries were pruned from `hot_data`.
+    hot_pages_prune_gen: u64,
+    /// Cached x86-64 AVX2 CPU support flag (eliminates per-packet `OnceLock` check).
+    #[allow(dead_code)]
+    avx2: bool,
     /// L0 single-page GPU VA -> PA translation cache (keyed on
     /// `MemoryManager::remap_generation`) for fallback/staged paths.
     last_page: UboPageEntry,
@@ -428,7 +525,15 @@ impl ConstantBufferUpdater {
             ub_data: [0i32; UNIFORM_DATA_CACHE_SIZE],
             pending_dirty: [PendingDirtySpan::EMPTY; PENDING_DIRTY_SLOTS],
             pending_dirty_len: 0,
-            hot_pages: [const { HotUboPage::empty() }; HOT_UBO_PAGES],
+            pending_dirty_bloom: 0,
+            hot_tags: [HOT_UBO_TAG_EMPTY; HOT_UBO_PAGES],
+            hot_data: [const { HotUboData::empty() }; HOT_UBO_PAGES],
+            hot_evict_cursor: 0,
+            hot_pages_prune_gen: u64::MAX,
+            #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+            avx2: has_avx2(),
+            #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+            avx2: false,
             last_page: UboPageEntry::EMPTY,
             page_cache: Box::new([UboPageEntry::EMPTY; UBO_PAGE_CACHE_LEN]),
             backing_mm_id: u64::MAX,
@@ -445,48 +550,277 @@ impl ConstantBufferUpdater {
         self.diag_local.flush();
     }
 
-    /// Releases cached `Arc<Buffer>` references whose `removal_generation` is
-    /// no longer current so evicted or merged buffers are dropped immediately.
+    /// Recomputes `pending_dirty_bloom` from `pending_dirty[..pending_dirty_len]`.
     #[inline]
-    fn clear_stale_hot_bufs(&mut self, cur_removal_gen: u64) {
-        for slot in &mut self.hot_pages {
-            if slot.buf_gen != cur_removal_gen && slot.enclosing_buf.is_some() {
-                slot.enclosing_buf = None;
-                slot.buf_gen = u64::MAX;
+    fn recompute_pending_dirty_bloom(&mut self) {
+        let mut bloom = 0u64;
+        let mut i = 0;
+        while i < self.pending_dirty_len {
+            let s = self.pending_dirty[i];
+            bloom |= page_bloom_bit(s.pa_start & !0xFFF);
+            if s.gpu_page == u64::MAX {
+                bloom = u64::MAX;
+                break;
+            }
+            bloom |= page_bloom_bit(s.gpu_page);
+            i += 1;
+        }
+        self.pending_dirty_bloom = bloom;
+    }
+
+    /// Releases only disposed `Arc<Buffer>` references from `hot_data` when
+    /// `cur_removal_gen` advances, preserving all live hot UBO spans across
+    /// unrelated buffer creations, merges, or evictions.
+    #[inline]
+    fn prune_disposed_hot_bufs(&mut self, cur_removal_gen: u64) {
+        if self.hot_pages_prune_gen == cur_removal_gen {
+            return;
+        }
+        self.hot_pages_prune_gen = cur_removal_gen;
+        for i in 0..HOT_UBO_PAGES {
+            if self.hot_data[i]
+                .enclosing_buf
+                .as_deref()
+                .is_some_and(Buffer::is_disposed)
+            {
+                self.hot_tags[i] = HOT_UBO_TAG_EMPTY;
+                self.hot_data[i] = HotUboData::empty();
             }
         }
     }
 
-    /// Inserts or promotes a verified hot UBO page into `self.hot_pages[0]`.
+    /// Inserts, coalesces, or promotes a verified contiguous hot UBO span
+    /// `[va_start, va_end)` into slot 0 of `hot_tags`/`hot_data` using an O(1)
+    /// swap instead of `rotate_right(1)`.
+    ///
+    /// Adjacent contiguous spans sharing `(remap_gen, no_tex_bucket_gen, 64 MiB
+    /// physical bucket, enclosing buffer)` are merged in place so sequential
+    /// UBO ring writes coalesce into a single L0 hot span.
     #[inline]
-    fn promote_hot_page(
+    #[allow(clippy::too_many_arguments)]
+    fn promote_hot_span(
         &mut self,
-        va_page: u64,
-        pa_page: u64,
+        mut va_start: u64,
+        mut va_end: u64,
+        mut pa_start: u64,
         remap_gen: u64,
-        no_tex_gen: u64,
-        host_page_ptr: usize,
-        buf_gen: u64,
+        no_tex_bucket_gen: u64,
+        last_global_tex_gen: u64,
+        mut host_base: usize,
         buf: Arc<Buffer>,
     ) {
         let buf_start = buf.address();
         let buf_end = buf.end_address();
-        let existing = self.hot_pages.iter().position(|hp| hp.va_page == va_page);
-        let idx = existing.unwrap_or(HOT_UBO_PAGES - 1);
-        if idx != 0 {
-            self.hot_pages[..=idx].rotate_right(1);
+        let bucket = pa_start >> 26;
+        let va_l0 = va_start >> 26;
+        let mut target_idx: Option<usize> = None;
+        let mut first_empty: Option<usize> = None;
+
+        for i in 0..HOT_UBO_PAGES {
+            let (hp_va_start, hp_va_end, hp_remap_gen) = self.hot_tags[i];
+            if hp_va_start == u64::MAX {
+                if first_empty.is_none() {
+                    first_empty = Some(i);
+                }
+                continue;
+            }
+            let hd = &self.hot_data[i];
+            let same_meta = hp_remap_gen == remap_gen
+                && hd.no_tex_bucket_gen == no_tex_bucket_gen
+                && (hd.pa_start >> 26) == bucket
+                && (hp_va_start >> 26) == va_l0
+                && hd
+                    .enclosing_buf
+                    .as_ref()
+                    .is_some_and(|b| Arc::ptr_eq(b, &buf) && !b.is_disposed());
+            if !same_meta {
+                if hp_va_start < va_end && va_start < hp_va_end {
+                    target_idx.get_or_insert(i);
+                }
+                continue;
+            }
+            let hp_len = hp_va_end.saturating_sub(hp_va_start);
+            let hp_pa_end = hd.pa_start.saturating_add(hp_len);
+            let hp_host_end = hd.host_base.saturating_add(hp_len as usize);
+            let cur_len = va_end.saturating_sub(va_start);
+            let cur_pa_end = pa_start.saturating_add(cur_len);
+            let cur_host_end = host_base.saturating_add(cur_len as usize);
+            // Overlapping or directly adjacent with consistent VA/PA/host delta:
+            // merge `[hp_va_start, hp_va_end)` and `[va_start, va_end)` into one span.
+            let can_merge = if hp_va_end == va_start {
+                hp_pa_end == pa_start && hp_host_end == host_base
+            } else if va_end == hp_va_start {
+                cur_pa_end == hd.pa_start && cur_host_end == hd.host_base
+            } else if hp_va_start <= va_end && va_start <= hp_va_end {
+                let d_va = va_start.wrapping_sub(hp_va_start);
+                let d_pa = pa_start.wrapping_sub(hd.pa_start);
+                let d_host = host_base.wrapping_sub(hd.host_base) as u64;
+                d_va == d_pa && d_va == d_host
+            } else {
+                false
+            };
+            if can_merge {
+                if hp_va_start < va_start {
+                    va_start = hp_va_start;
+                    pa_start = hd.pa_start;
+                    host_base = hd.host_base;
+                }
+                if hp_va_end > va_end {
+                    va_end = hp_va_end;
+                }
+                if target_idx.is_none() {
+                    target_idx = Some(i);
+                } else {
+                    self.hot_tags[i] = HOT_UBO_TAG_EMPTY;
+                    self.hot_data[i] = HotUboData::empty();
+                }
+            }
         }
-        self.hot_pages[0] = HotUboPage {
-            va_page,
-            pa_page,
-            remap_gen,
-            no_tex_gen,
-            host_page_ptr,
-            buf_gen,
+
+        let idx = target_idx.or(first_empty).unwrap_or_else(|| {
+            let victim = 1 + (self.hot_evict_cursor % (HOT_UBO_PAGES - 1));
+            self.hot_evict_cursor = (self.hot_evict_cursor + 1) % (HOT_UBO_PAGES - 1);
+            victim
+        });
+        self.hot_tags[idx] = (va_start, va_end, remap_gen);
+        self.hot_data[idx] = HotUboData {
+            pa_start,
+            no_tex_bucket_gen,
+            last_global_tex_gen,
+            host_base,
             buf_start,
             buf_end,
             enclosing_buf: Some(buf),
         };
+        if idx != 0 {
+            self.hot_tags.swap(0, idx);
+            self.hot_data.swap(0, idx);
+        }
+    }
+
+    /// Probes the maximal contiguous VA/PA/linear-DRAM span around a verified
+    /// 4 KiB page `(va_page, pa_page, host_page_ptr)` within `buf`, the
+    /// enclosing 64 MiB L0 VA slot, the enclosing 64 MiB physical texture
+    /// bucket, and zero-texture-overlap bounds.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn probe_contiguous_hot_span(
+        &mut self,
+        va_page: u64,
+        pa_page: u64,
+        host_page_ptr: usize,
+        buf_start: u64,
+        buf_end: u64,
+        memory_manager: &MemoryManager,
+        has_tex_overlap_range: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> (u64, u64, u64, usize) {
+        let bucket_start = pa_page & !0x3FF_FFFF;
+        let bucket_end = bucket_start.saturating_add(0x400_0000);
+        let va_l0_start = va_page & !0x3FF_FFFF;
+        let va_l0_end = va_l0_start.saturating_add(0x400_0000);
+
+        // Forward probe: bounded by buffer end, 64 MiB PA bucket, 64 MiB L0 VA,
+        // and `MAX_HOT_SPAN_PROBE_BYTES`.
+        let buf_end_aligned = buf_end & !0xFFF;
+        let max_fwd_pa = buf_end_aligned.min(bucket_end).saturating_sub(pa_page);
+        let max_fwd_va = va_l0_end.saturating_sub(va_page);
+        let max_fwd = max_fwd_pa.min(max_fwd_va).min(MAX_HOT_SPAN_PROBE_BYTES);
+
+        let mut fwd_len = 0x1000u64;
+        if max_fwd > 0x1000 {
+            // Confirm linear-DRAM backing contiguity first in one call.
+            let backing_fwd = memory_manager
+                .physical()
+                .translate_contiguous_backing_run(pa_page, max_fwd)
+                .map_or(0x1000, |(_, len)| (len & !0xFFF).max(0x1000));
+            let limit = max_fwd.min(backing_fwd);
+            if limit > 0x1000 {
+                // Fast check: try full `limit` with `translate_contiguous`,
+                // else step 4 KiB pages until VA->PA breaks.
+                let va_contig_fwd = if memory_manager.translate_contiguous(va_page, limit as usize)
+                    == Some(pa_page)
+                {
+                    limit
+                } else {
+                    let mut off = 0x1000u64;
+                    while off < limit {
+                        if memory_manager.translate(va_page + off) != pa_page + off {
+                            break;
+                        }
+                        off += 0x1000;
+                    }
+                    off
+                };
+                if va_contig_fwd > 0x1000 {
+                    // Verify zero texture overlap across the extra forward pages.
+                    let extra = va_contig_fwd - 0x1000;
+                    if has_tex_overlap_range(pa_page + 0x1000, extra) {
+                        let mut off = 0x1000u64;
+                        while off < va_contig_fwd {
+                            if has_tex_overlap_range(pa_page + off, 0x1000) {
+                                break;
+                            }
+                            off += 0x1000;
+                        }
+                        fwd_len = off;
+                    } else {
+                        fwd_len = va_contig_fwd;
+                    }
+                }
+            }
+        }
+
+        // Backward probe (up to 64 KiB) so cold hits mid-buffer also cover
+        // preceding pages inside the same UBO ring.
+        let buf_start_aligned = (buf_start.saturating_add(0xFFF)) & !0xFFF;
+        let max_back_pa = pa_page.saturating_sub(buf_start_aligned.max(bucket_start));
+        let max_back_va = va_page.saturating_sub(va_l0_start);
+        let max_back = max_back_pa.min(max_back_va).min(MAX_HOT_SPAN_BACK_BYTES);
+
+        let mut back_len = 0u64;
+        if max_back >= 0x1000 {
+            let cand_va = va_page - max_back;
+            let cand_pa = pa_page - max_back;
+            let full_back_ok = memory_manager.translate_contiguous(cand_va, max_back as usize)
+                == Some(cand_pa)
+                && memory_manager
+                    .physical()
+                    .translate_contiguous_backing_run(cand_pa, max_back + 0x1000)
+                    .is_some_and(|(_, len)| len >= max_back + 0x1000)
+                && !has_tex_overlap_range(cand_pa, max_back);
+            if full_back_ok {
+                back_len = max_back;
+            } else {
+                let mut off = 0x1000u64;
+                while off <= max_back {
+                    let prev_va = va_page - off;
+                    let prev_pa = pa_page - off;
+                    if memory_manager.translate(prev_va) != prev_pa {
+                        break;
+                    }
+                    let prev_host = Self::resolve_backing_page_ptr(
+                        &mut self.backing_mm_id,
+                        &mut self.backing_host,
+                        memory_manager,
+                        prev_pa,
+                    );
+                    if prev_host != host_page_ptr.wrapping_sub(off as usize) {
+                        break;
+                    }
+                    if has_tex_overlap_range(prev_pa, 0x1000) {
+                        break;
+                    }
+                    back_len = off;
+                    off += 0x1000;
+                }
+            }
+        }
+
+        let span_va_start = va_page - back_len;
+        let span_pa_start = pa_page - back_len;
+        let span_va_end = va_page + fwd_len;
+        let span_host_base = host_page_ptr - (back_len as usize);
+        (span_va_start, span_va_end, span_pa_start, span_host_base)
     }
 
     #[inline]
@@ -941,6 +1275,15 @@ impl ConstantBufferUpdater {
         self.pending_dirty_len
     }
 
+    /// 64-bit page bloom mask covering every active coalesced direct dirty
+    /// span's physical and GPU virtual 4 KiB pages (`u64::MAX` when any slot
+    /// is VA-aliased, `0` when `pending_dirty_len == 0`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn pending_dirty_page_bloom(&self) -> u64 {
+        self.pending_dirty_bloom
+    }
+
     /// Returns `true` when there is no staged UBO data (`ub_follow_up_address == 0`)
     /// and every active coalesced direct dirty span (`pending_dirty_len <= PENDING_DIRTY_SLOTS`)
     /// is strictly disjoint from `(va_page, pa_page)`.
@@ -1025,8 +1368,10 @@ impl ConstantBufferUpdater {
     }
 
     /// Flushes a single coalesced direct inline-dirty `span` in one
-    /// `guest_writes.record` + `force_dirty_ubo_inline` call, bypassing
-    /// `BufferCache` lookup when a live `hot_pages` buffer encloses it.
+    /// `guest_writes.record` + `force_dirty_ubo_inline_with_line_mask` call,
+    /// preserving the conservative `[span.pa_start, span.pa_end)` Vulkan UBO
+    /// upload span while forwarding the exact 64B cache-line mask
+    /// `span.dirty_64b_mask` into `UBO_DIRTY_RING`.
     #[inline(never)]
     fn flush_one_pending_dirty_span(
         &mut self,
@@ -1040,30 +1385,22 @@ impl ConstantBufferUpdater {
         if len == 0 {
             return;
         }
+        let line_mask = if span.dirty_64b_mask == 0 {
+            u64::MAX
+        } else {
+            span.dirty_64b_mask
+        };
         self.guest_writes.record(start, len);
         let diag = ubo_diag::enabled();
         let sample = diag && ubo_diag::begin_dirty_flush();
         let t_dirty = sample.then(std::time::Instant::now);
         let cur_gen = buffer_cache.removal_generation();
-        let mut flushed_direct = false;
-        for hp in &self.hot_pages {
-            if hp.buf_gen != cur_gen || start < hp.buf_start || end > hp.buf_end {
-                continue;
-            }
-            if let Some(ref buf) = hp.enclosing_buf {
-                buf.force_dirty_ubo_inline(start, len);
-                flushed_direct = true;
-                break;
-            }
-        }
-        if !flushed_direct {
-            self.clear_stale_hot_bufs(cur_gen);
-            if !buffer_cache.force_dirty_ubo_inline(start, len) {
-                // Shaders that read guest RAM by address need a buffer as well:
-                // only updates of that are ordered with the draws around them.
-                buffer_cache.create_buffer(start, len, BufferStage::Internal);
-                buffer_cache.force_dirty_ubo_inline(start, len);
-            }
+        self.prune_disposed_hot_bufs(cur_gen);
+        if !buffer_cache.force_dirty_ubo_inline_with_line_mask(start, len, line_mask) {
+            // Shaders that read guest RAM by address need a buffer as well:
+            // only updates of that are ordered with the draws around them.
+            buffer_cache.create_buffer(start, len, BufferStage::Internal);
+            buffer_cache.force_dirty_ubo_inline_with_line_mask(start, len, line_mask);
         }
         if let Some(t) = t_dirty {
             ubo_diag::record_dirty_ns_sampled(
@@ -1084,6 +1421,7 @@ impl ConstantBufferUpdater {
     ) {
         let addr_page = address & !0xFFF;
         let addr_end = address.saturating_add(size);
+        let mut removed = false;
         let mut i = 0;
         while i < self.pending_dirty_len {
             let p = self.pending_dirty[i].gpu_page;
@@ -1091,10 +1429,14 @@ impl ConstantBufferUpdater {
                 let span = self.pending_dirty[i];
                 self.pending_dirty_len -= 1;
                 self.pending_dirty[i] = self.pending_dirty[self.pending_dirty_len];
+                removed = true;
                 self.flush_one_pending_dirty_span(span, buffer_cache);
             } else {
                 i += 1;
             }
+        }
+        if removed {
+            self.recompute_pending_dirty_bloom();
         }
     }
 
@@ -1108,19 +1450,23 @@ impl ConstantBufferUpdater {
         }
         let spans = self.pending_dirty;
         self.pending_dirty_len = 0;
+        self.pending_dirty_bloom = 0;
         for &span in &spans[..count] {
             self.flush_one_pending_dirty_span(span, buffer_cache);
         }
     }
 
-    /// Records a changed L0-hot direct inline UBO write `[pa, end)` into the
-    /// 4-slot per-page `pending_dirty` table, coalescing alternating per-stage
-    /// pages into one dirty flush per page per draw.
+    /// Records a changed L0-hot direct inline UBO write `[pa, end)` (with exact
+    /// 64B cache-line mask `dirty_64b_mask`) into the per-page `pending_dirty`
+    /// table, coalescing alternating per-stage pages into one dirty flush per
+    /// page per draw while OR-ing exact modified 64B line bits.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn record_direct_dirty_l0_hot(
         &mut self,
         pa: u64,
         end: u64,
+        dirty_64b_mask: u64,
         va_page: u64,
         buf_start: u64,
         buf_end: u64,
@@ -1140,8 +1486,10 @@ impl ConstantBufferUpdater {
                     if end > slot.pa_end {
                         slot.pa_end = end;
                     }
+                    slot.dirty_64b_mask |= dirty_64b_mask;
                     if slot.gpu_page != va_page {
                         slot.gpu_page = u64::MAX;
+                        self.pending_dirty_bloom = u64::MAX;
                     }
                     if i != 0 {
                         self.pending_dirty[..=i].rotate_right(1);
@@ -1155,6 +1503,7 @@ impl ConstantBufferUpdater {
                 self.pending_dirty[i] = PendingDirtySpan {
                     pa_start: pa,
                     pa_end: end,
+                    dirty_64b_mask,
                     gpu_page: va_page,
                     bound_start: if post_gen == cur_buf_gen {
                         buf_start
@@ -1167,6 +1516,7 @@ impl ConstantBufferUpdater {
                 if i != 0 {
                     self.pending_dirty[..=i].rotate_right(1);
                 }
+                self.recompute_pending_dirty_bloom();
                 return;
             }
         }
@@ -1177,12 +1527,19 @@ impl ConstantBufferUpdater {
             self.pending_dirty[0] = PendingDirtySpan {
                 pa_start: pa,
                 pa_end: end,
+                dirty_64b_mask,
                 gpu_page: va_page,
                 bound_start: buf_start,
                 bound_end: buf_end,
                 bound_gen: cur_buf_gen,
             };
             self.pending_dirty_len = count + 1;
+            self.pending_dirty_bloom |= page_bloom_bit(pa & !0xFFF)
+                | if va_page == u64::MAX {
+                    u64::MAX
+                } else {
+                    page_bloom_bit(va_page)
+                };
         } else {
             let evicted = self.pending_dirty[PENDING_DIRTY_SLOTS - 1];
             self.flush_one_pending_dirty_span(evicted, buffer_cache);
@@ -1192,6 +1549,7 @@ impl ConstantBufferUpdater {
             self.pending_dirty[0] = PendingDirtySpan {
                 pa_start: pa,
                 pa_end: end,
+                dirty_64b_mask,
                 gpu_page: va_page,
                 bound_start: if post_gen == cur_buf_gen {
                     buf_start
@@ -1201,14 +1559,15 @@ impl ConstantBufferUpdater {
                 bound_end: if post_gen == cur_buf_gen { buf_end } else { 0 },
                 bound_gen: post_gen,
             };
+            self.recompute_pending_dirty_bloom();
         }
     }
 
     /// Coalesces a changed direct inline UBO write `[pa, pa + byte_len)` into
-    /// the 4-slot per-page `pending_dirty` table when writes stay on a tracked
-    /// 4 KiB page and within the same single enclosing `Buffer` (with zero
-    /// modified ranges in any gap when `page_no_mod` is true, or strictly
-    /// adjoining otherwise).
+    /// the per-page `pending_dirty` table when writes stay on a tracked 4 KiB
+    /// page and within the same single enclosing `Buffer` (with zero modified
+    /// ranges in any gap when `page_no_mod` is true, or strictly adjoining
+    /// otherwise), OR-ing exact 64B cache-line bits into `dirty_64b_mask`.
     #[inline]
     fn record_direct_dirty(
         &mut self,
@@ -1219,17 +1578,25 @@ impl ConstantBufferUpdater {
         buffer_cache: &mut BufferCache,
     ) {
         let end = pa + byte_len;
+        let line_mask = page_64b_line_mask(pa, end);
         let count = self.pending_dirty_len;
         if count == 0 {
             self.pending_dirty[0] = PendingDirtySpan {
                 pa_start: pa,
                 pa_end: end,
+                dirty_64b_mask: line_mask,
                 gpu_page: va_page,
                 bound_start: 0,
                 bound_end: 0,
                 bound_gen: u64::MAX,
             };
             self.pending_dirty_len = 1;
+            self.pending_dirty_bloom = page_bloom_bit(pa & !0xFFF)
+                | if va_page == u64::MAX {
+                    u64::MAX
+                } else {
+                    page_bloom_bit(va_page)
+                };
             return;
         }
         let slot0 = &mut self.pending_dirty[0];
@@ -1246,12 +1613,14 @@ impl ConstantBufferUpdater {
             if end > slot0.pa_end {
                 slot0.pa_end = end;
             }
+            slot0.dirty_64b_mask |= line_mask;
             if slot0.gpu_page != va_page {
                 slot0.gpu_page = u64::MAX;
+                self.pending_dirty_bloom = u64::MAX;
             }
             return;
         }
-        self.record_direct_dirty_slow(pa, end, va_page, page_no_mod, buffer_cache);
+        self.record_direct_dirty_slow(pa, end, line_mask, va_page, page_no_mod, buffer_cache);
     }
 
     #[inline(never)]
@@ -1259,6 +1628,7 @@ impl ConstantBufferUpdater {
         &mut self,
         pa: u64,
         end: u64,
+        line_mask: u64,
         va_page: u64,
         page_no_mod: bool,
         buffer_cache: &mut BufferCache,
@@ -1291,8 +1661,10 @@ impl ConstantBufferUpdater {
                         if end > slot.pa_end {
                             slot.pa_end = end;
                         }
+                        slot.dirty_64b_mask |= line_mask;
                         if slot.gpu_page != va_page {
                             slot.gpu_page = u64::MAX;
+                            self.pending_dirty_bloom = u64::MAX;
                         }
                         if i != 0 {
                             self.pending_dirty[..=i].rotate_right(1);
@@ -1305,6 +1677,7 @@ impl ConstantBufferUpdater {
                 self.pending_dirty[i] = PendingDirtySpan {
                     pa_start: pa,
                     pa_end: end,
+                    dirty_64b_mask: line_mask,
                     gpu_page: va_page,
                     bound_start: 0,
                     bound_end: 0,
@@ -1313,6 +1686,7 @@ impl ConstantBufferUpdater {
                 if i != 0 {
                     self.pending_dirty[..=i].rotate_right(1);
                 }
+                self.recompute_pending_dirty_bloom();
                 return;
             }
         }
@@ -1321,12 +1695,19 @@ impl ConstantBufferUpdater {
             self.pending_dirty[0] = PendingDirtySpan {
                 pa_start: pa,
                 pa_end: end,
+                dirty_64b_mask: line_mask,
                 gpu_page: va_page,
                 bound_start: 0,
                 bound_end: 0,
                 bound_gen: u64::MAX,
             };
             self.pending_dirty_len = count + 1;
+            self.pending_dirty_bloom |= page_bloom_bit(pa & !0xFFF)
+                | if va_page == u64::MAX {
+                    u64::MAX
+                } else {
+                    page_bloom_bit(va_page)
+                };
         } else {
             let evicted = self.pending_dirty[PENDING_DIRTY_SLOTS - 1];
             self.flush_one_pending_dirty_span(evicted, buffer_cache);
@@ -1334,11 +1715,13 @@ impl ConstantBufferUpdater {
             self.pending_dirty[0] = PendingDirtySpan {
                 pa_start: pa,
                 pa_end: end,
+                dirty_64b_mask: line_mask,
                 gpu_page: va_page,
                 bound_start: 0,
                 bound_end: 0,
                 bound_gen: u64::MAX,
             };
+            self.recompute_pending_dirty_bloom();
         }
     }
 
@@ -1380,8 +1763,10 @@ impl ConstantBufferUpdater {
     }
 
     /// AVX2 implementation of [`Self::compare_and_store_words_le`] for
-    /// `data.len() >= 8` (32+ bytes), comparing 8 `i32` words per iteration and
-    /// skipping stores on full-chunk matches.
+    /// `data.len() >= 8` (32+ bytes), comparing 8 `i32` words per iteration,
+    /// skipping stores on full-chunk matches, and returning exact changed word
+    /// bounds `Some((first_changed, last_changed_excl))` (or `None` if all
+    /// words matched).
     ///
     /// # Safety
     /// The CPU must support AVX2, and `dst.len() >= data.len()`.
@@ -1391,7 +1776,7 @@ impl ConstantBufferUpdater {
     unsafe fn compare_and_store_words_le_avx2(
         dst: &[std::sync::atomic::AtomicU32],
         data: &[i32],
-    ) -> bool {
+    ) -> Option<(usize, usize)> {
         use std::arch::x86_64::{
             __m256i, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
             _mm256_storeu_si256,
@@ -1399,7 +1784,8 @@ impl ConstantBufferUpdater {
 
         let len = data.len().min(dst.len());
         let mut idx = 0usize;
-        let mut changed = false;
+        let mut first = usize::MAX;
+        let mut last_excl = 0usize;
 
         while idx + 8 <= len {
             // SAFETY: Caller verified AVX2 and `dst.len() >= len`; `idx + 8 <= len`
@@ -1410,92 +1796,128 @@ impl ConstantBufferUpdater {
                 let cur_v = _mm256_loadu_si256(dst_ptr);
                 let want_v = _mm256_loadu_si256(src_ptr);
                 let cmp = _mm256_cmpeq_epi32(cur_v, want_v);
-                if _mm256_movemask_epi8(cmp) != -1 {
+                let eq_mask = _mm256_movemask_epi8(cmp) as u32;
+                if eq_mask != u32::MAX {
                     _mm256_storeu_si256(dst_ptr, want_v);
-                    changed = true;
+                    // Each differing 32-bit lane sets 4 consecutive bits in `diff_mask`.
+                    let diff_mask = !eq_mask;
+                    let first_lane = (diff_mask.trailing_zeros() >> 2) as usize;
+                    let last_lane = 7 - (diff_mask.leading_zeros() >> 2) as usize;
+                    if first == usize::MAX {
+                        first = idx + first_lane;
+                    }
+                    last_excl = idx + last_lane + 1;
                 }
             }
             idx += 8;
         }
 
+        if idx == len {
+            return (first != usize::MAX).then_some((first, last_excl));
+        }
+
         let rem = &data[idx..len];
         let rem_dst = &dst[idx..len];
-        if !rem.is_empty() {
-            let (rest_dst, rest) = if (rem_dst.as_ptr() as usize).trailing_zeros() >= 3 {
-                (rem_dst, rem)
-            } else {
-                let slot = &rem_dst[0];
-                let want = rem[0] as u32;
-                if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
-                    slot.store(want, std::sync::atomic::Ordering::Relaxed);
-                    changed = true;
+        let mut pos = idx;
+        let (rest_dst, rest) = if (rem_dst.as_ptr() as usize).trailing_zeros() >= 3 {
+            (rem_dst, rem)
+        } else {
+            let slot = &rem_dst[0];
+            let want = rem[0] as u32;
+            if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
+                slot.store(want, std::sync::atomic::Ordering::Relaxed);
+                if first == usize::MAX {
+                    first = pos;
                 }
-                (&rem_dst[1..], &rem[1..])
+                last_excl = pos + 1;
+            }
+            pos += 1;
+            (&rem_dst[1..], &rem[1..])
+        };
+        let pairs = rest.len() / 2;
+        if pairs != 0 {
+            let (pair_src, tail_src) = rest.split_at(pairs * 2);
+            // SAFETY: `rest_dst.as_ptr()` is 8-byte aligned and `pairs * 2`
+            // `AtomicU32` elements (`pairs * 8` bytes) lie inside `rest_dst`.
+            let dst64 = unsafe {
+                std::slice::from_raw_parts(
+                    rest_dst.as_ptr().cast::<std::sync::atomic::AtomicU64>(),
+                    pairs,
+                )
             };
-            let pairs = rest.len() / 2;
-            if pairs != 0 {
-                let (pair_src, tail_src) = rest.split_at(pairs * 2);
-                // SAFETY: `rest_dst.as_ptr()` is 8-byte aligned and `pairs * 2`
-                // `AtomicU32` elements (`pairs * 8` bytes) lie inside `rest_dst`.
-                let dst64 = unsafe {
-                    std::slice::from_raw_parts(
-                        rest_dst.as_ptr().cast::<std::sync::atomic::AtomicU64>(),
-                        pairs,
-                    )
-                };
-                for (slot, chunk) in dst64.iter().zip(pair_src.chunks_exact(2)) {
-                    let want = u64::from(chunk[0] as u32) | (u64::from(chunk[1] as u32) << 32);
-                    if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
-                        slot.store(want, std::sync::atomic::Ordering::Relaxed);
-                        changed = true;
+            for (slot, chunk) in dst64.iter().zip(pair_src.chunks_exact(2)) {
+                let want = u64::from(chunk[0] as u32) | (u64::from(chunk[1] as u32) << 32);
+                let cur = slot.load(std::sync::atomic::Ordering::Relaxed);
+                let diff = cur ^ want;
+                if diff != 0 {
+                    slot.store(want, std::sync::atomic::Ordering::Relaxed);
+                    let lo_chg = (diff as u32) != 0;
+                    let hi_chg = (diff >> 32) != 0;
+                    if first == usize::MAX {
+                        first = if lo_chg { pos } else { pos + 1 };
                     }
+                    last_excl = if hi_chg { pos + 2 } else { pos + 1 };
                 }
-                if let Some(&last) = tail_src.first() {
-                    let slot = &rest_dst[pairs * 2];
-                    let want = last as u32;
-                    if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
-                        slot.store(want, std::sync::atomic::Ordering::Relaxed);
-                        changed = true;
-                    }
-                }
-            } else if let Some(&last) = rest.first() {
-                let slot = &rest_dst[0];
+                pos += 2;
+            }
+            if let Some(&last) = tail_src.first() {
+                let slot = &rest_dst[pairs * 2];
                 let want = last as u32;
                 if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                     slot.store(want, std::sync::atomic::Ordering::Relaxed);
-                    changed = true;
+                    if first == usize::MAX {
+                        first = pos;
+                    }
+                    last_excl = pos + 1;
                 }
             }
+        } else if let Some(&last) = rest.first() {
+            let slot = &rest_dst[0];
+            let want = last as u32;
+            if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
+                slot.store(want, std::sync::atomic::Ordering::Relaxed);
+                if first == usize::MAX {
+                    first = pos;
+                }
+                last_excl = pos + 1;
+            }
         }
-        changed
+        (first != usize::MAX).then_some((first, last_excl))
     }
 
     /// Compares `data` against 4-byte-aligned linear-DRAM backing memory in
     /// `dst` using AVX2 for `len >= 8` (32+ bytes) on x86-64 or relaxed
     /// atomics (64-bit aligned pairs on little-endian when `data.len() >= 2`),
-    /// skipping stores on match and returning whether any word changed.
+    /// skipping stores on match and returning exact changed word bounds
+    /// `Some((first_changed, last_changed_excl))` (or `None` when unchanged).
     #[inline(always)]
     #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
-    fn compare_and_store_words_le(dst: &[std::sync::atomic::AtomicU32], data: &[i32]) -> bool {
+    fn compare_and_store_words_le(
+        dst: &[std::sync::atomic::AtomicU32],
+        data: &[i32],
+        avx2: bool,
+    ) -> Option<(usize, usize)> {
         debug_assert_eq!(dst.len(), data.len());
         let len = data.len().min(dst.len());
         if len == 0 {
-            return false;
+            return None;
         }
         if len == 1 {
             let slot = &dst[0];
             let want = (data[0] as u32).to_le();
             if slot.load(std::sync::atomic::Ordering::Relaxed) == want {
-                return false;
+                return None;
             }
             slot.store(want, std::sync::atomic::Ordering::Relaxed);
-            return true;
+            return Some((0, 1));
         }
         #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
-        if len >= 8 && has_avx2() {
-            // SAFETY: `has_avx2()` verified AVX2 support and `dst.len() >= len`.
+        if len >= 8 && avx2 {
+            // SAFETY: `avx2` verified AVX2 support and `dst.len() >= len`.
             return unsafe { Self::compare_and_store_words_le_avx2(&dst[..len], &data[..len]) };
         }
+        #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+        let _ = avx2;
         #[cfg(target_endian = "little")]
         {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -1505,26 +1927,37 @@ impl ConstantBufferUpdater {
                         // SAFETY: `dst` is 8-byte aligned and holds 2 `AtomicU32`s (8 bytes).
                         let slot = unsafe { &*dst.as_ptr().cast::<AtomicU64>() };
                         let want = u64::from(data[0] as u32) | (u64::from(data[1] as u32) << 32);
-                        if slot.load(Ordering::Relaxed) == want {
-                            return false;
+                        let diff = slot.load(Ordering::Relaxed) ^ want;
+                        if diff == 0 {
+                            return None;
                         }
                         slot.store(want, Ordering::Relaxed);
-                        return true;
+                        let first = usize::from((diff as u32) == 0);
+                        let last_excl = if (diff >> 32) != 0 { 2 } else { 1 };
+                        return Some((first, last_excl));
                     }
                     let w0 = data[0] as u32;
                     let w1 = data[1] as u32;
                     let c0 = dst[0].load(Ordering::Relaxed);
                     let c1 = dst[1].load(Ordering::Relaxed);
                     if ((c0 ^ w0) | (c1 ^ w1)) == 0 {
-                        return false;
+                        return None;
                     }
+                    let mut first = usize::MAX;
+                    let mut last_excl = 0usize;
                     if c0 != w0 {
                         dst[0].store(w0, Ordering::Relaxed);
+                        first = 0;
+                        last_excl = 1;
                     }
                     if c1 != w1 {
                         dst[1].store(w1, Ordering::Relaxed);
+                        if first == usize::MAX {
+                            first = 1;
+                        }
+                        last_excl = 2;
                     }
-                    return true;
+                    return Some((first, last_excl));
                 }
                 3 => {
                     if (dst.as_ptr() as usize).trailing_zeros() >= 3 {
@@ -1534,16 +1967,25 @@ impl ConstantBufferUpdater {
                         let w2 = data[2] as u32;
                         let c01 = d01.load(Ordering::Relaxed);
                         let c2 = dst[2].load(Ordering::Relaxed);
-                        if ((c01 ^ w01) | u64::from(c2 ^ w2)) == 0 {
-                            return false;
+                        let diff01 = c01 ^ w01;
+                        if (diff01 | u64::from(c2 ^ w2)) == 0 {
+                            return None;
                         }
-                        if c01 != w01 {
+                        let mut first = usize::MAX;
+                        let mut last_excl = 0usize;
+                        if diff01 != 0 {
                             d01.store(w01, Ordering::Relaxed);
+                            first = usize::from((diff01 as u32) == 0);
+                            last_excl = if (diff01 >> 32) != 0 { 2 } else { 1 };
                         }
                         if c2 != w2 {
                             dst[2].store(w2, Ordering::Relaxed);
+                            if first == usize::MAX {
+                                first = 2;
+                            }
+                            last_excl = 3;
                         }
-                        return true;
+                        return Some((first, last_excl));
                     }
                     // SAFETY: `dst` is 4-byte aligned and not 8-byte aligned, so `dst[1..3]`
                     // starts on an 8-byte boundary and spans 8 bytes within `dst`.
@@ -1552,16 +1994,25 @@ impl ConstantBufferUpdater {
                     let w12 = u64::from(data[1] as u32) | (u64::from(data[2] as u32) << 32);
                     let c0 = dst[0].load(Ordering::Relaxed);
                     let c12 = d12.load(Ordering::Relaxed);
-                    if (u64::from(c0 ^ w0) | (c12 ^ w12)) == 0 {
-                        return false;
+                    let diff12 = c12 ^ w12;
+                    if (u64::from(c0 ^ w0) | diff12) == 0 {
+                        return None;
                     }
+                    let mut first = usize::MAX;
+                    let mut last_excl = 0usize;
                     if c0 != w0 {
                         dst[0].store(w0, Ordering::Relaxed);
+                        first = 0;
+                        last_excl = 1;
                     }
-                    if c12 != w12 {
+                    if diff12 != 0 {
                         d12.store(w12, Ordering::Relaxed);
+                        if first == usize::MAX {
+                            first = 1 + usize::from((diff12 as u32) == 0);
+                        }
+                        last_excl = if (diff12 >> 32) != 0 { 3 } else { 2 };
                     }
-                    return true;
+                    return Some((first, last_excl));
                 }
                 4 => {
                     if (dst.as_ptr() as usize).trailing_zeros() >= 3 {
@@ -1574,16 +2025,26 @@ impl ConstantBufferUpdater {
                         let w1 = u64::from(data[2] as u32) | (u64::from(data[3] as u32) << 32);
                         let c0 = d0.load(Ordering::Relaxed);
                         let c1 = d1.load(Ordering::Relaxed);
-                        if ((c0 ^ w0) | (c1 ^ w1)) == 0 {
-                            return false;
+                        let diff0 = c0 ^ w0;
+                        let diff1 = c1 ^ w1;
+                        if (diff0 | diff1) == 0 {
+                            return None;
                         }
-                        if c0 != w0 {
+                        let mut first = usize::MAX;
+                        let mut last_excl = 0usize;
+                        if diff0 != 0 {
                             d0.store(w0, Ordering::Relaxed);
+                            first = usize::from((diff0 as u32) == 0);
+                            last_excl = if (diff0 >> 32) != 0 { 2 } else { 1 };
                         }
-                        if c1 != w1 {
+                        if diff1 != 0 {
                             d1.store(w1, Ordering::Relaxed);
+                            if first == usize::MAX {
+                                first = 2 + usize::from((diff1 as u32) == 0);
+                            }
+                            last_excl = if (diff1 >> 32) != 0 { 4 } else { 3 };
                         }
-                        return true;
+                        return Some((first, last_excl));
                     }
                     // SAFETY: `dst` is 4-byte aligned and not 8-byte aligned, so `dst[1..3]`
                     // starts on an 8-byte boundary and spans 8 bytes within `dst`.
@@ -1594,23 +2055,38 @@ impl ConstantBufferUpdater {
                     let c0 = dst[0].load(Ordering::Relaxed);
                     let c12 = d12.load(Ordering::Relaxed);
                     let c3 = dst[3].load(Ordering::Relaxed);
-                    if (u64::from((c0 ^ w0) | (c3 ^ w3)) | (c12 ^ w12)) == 0 {
-                        return false;
+                    let diff12 = c12 ^ w12;
+                    if (u64::from((c0 ^ w0) | (c3 ^ w3)) | diff12) == 0 {
+                        return None;
                     }
+                    let mut first = usize::MAX;
+                    let mut last_excl = 0usize;
                     if c0 != w0 {
                         dst[0].store(w0, Ordering::Relaxed);
+                        first = 0;
+                        last_excl = 1;
                     }
-                    if c12 != w12 {
+                    if diff12 != 0 {
                         d12.store(w12, Ordering::Relaxed);
+                        if first == usize::MAX {
+                            first = 1 + usize::from((diff12 as u32) == 0);
+                        }
+                        last_excl = if (diff12 >> 32) != 0 { 3 } else { 2 };
                     }
                     if c3 != w3 {
                         dst[3].store(w3, Ordering::Relaxed);
+                        if first == usize::MAX {
+                            first = 3;
+                        }
+                        last_excl = 4;
                     }
-                    return true;
+                    return Some((first, last_excl));
                 }
                 _ => {}
             }
-            let mut changed = false;
+            let mut first = usize::MAX;
+            let mut last_excl = 0usize;
+            let mut pos = 0usize;
             let (rest_dst, rest) = if (dst.as_ptr() as usize).trailing_zeros() >= 3 {
                 (&dst[..len], &data[..len])
             } else {
@@ -1618,8 +2094,10 @@ impl ConstantBufferUpdater {
                 let want = data[0] as u32;
                 if slot.load(Ordering::Relaxed) != want {
                     slot.store(want, Ordering::Relaxed);
-                    changed = true;
+                    first = 0;
+                    last_excl = 1;
                 }
+                pos = 1;
                 (&dst[1..len], &data[1..len])
             };
             let pairs = rest.len() / 2;
@@ -1632,162 +2110,245 @@ impl ConstantBufferUpdater {
                 };
                 for (slot, chunk) in dst64.iter().zip(pair_src.chunks_exact(2)) {
                     let want = u64::from(chunk[0] as u32) | (u64::from(chunk[1] as u32) << 32);
-                    if slot.load(Ordering::Relaxed) != want {
+                    let diff = slot.load(Ordering::Relaxed) ^ want;
+                    if diff != 0 {
                         slot.store(want, Ordering::Relaxed);
-                        changed = true;
+                        if first == usize::MAX {
+                            first = pos + usize::from((diff as u32) == 0);
+                        }
+                        last_excl = pos + if (diff >> 32) != 0 { 2 } else { 1 };
                     }
+                    pos += 2;
                 }
                 if let Some(&last) = tail_src.first() {
                     let slot = &rest_dst[pairs * 2];
                     let want = last as u32;
                     if slot.load(Ordering::Relaxed) != want {
                         slot.store(want, Ordering::Relaxed);
-                        changed = true;
+                        if first == usize::MAX {
+                            first = pos;
+                        }
+                        last_excl = pos + 1;
                     }
                 }
-                return changed;
+                return (first != usize::MAX).then_some((first, last_excl));
             }
             if let Some(&last) = rest.first() {
                 let slot = &rest_dst[0];
                 let want = last as u32;
                 if slot.load(Ordering::Relaxed) != want {
                     slot.store(want, Ordering::Relaxed);
-                    changed = true;
+                    if first == usize::MAX {
+                        first = pos;
+                    }
+                    last_excl = pos + 1;
                 }
             }
-            changed
+            (first != usize::MAX).then_some((first, last_excl))
         }
         #[cfg(not(target_endian = "little"))]
         {
-            let mut any = false;
-            for (slot, &w) in dst[..len].iter().zip(&data[..len]) {
+            let mut first = usize::MAX;
+            let mut last_excl = 0usize;
+            for (i, (slot, &w)) in dst[..len].iter().zip(&data[..len]).enumerate() {
                 let want = (w as u32).to_le();
                 if slot.load(std::sync::atomic::Ordering::Relaxed) != want {
                     slot.store(want, std::sync::atomic::Ordering::Relaxed);
-                    any = true;
+                    if first == usize::MAX {
+                        first = i;
+                    }
+                    last_excl = i + 1;
                 }
             }
-            any
+            (first != usize::MAX).then_some((first, last_excl))
         }
     }
 
-    /// Resolves `va_page` from the 16-way MRU `hot_pages` cache and verifies
-    /// live `!buf.is_modified(pa_page, 0x1000)` once for the page.
+    /// Resolves `[gpu_va, gpu_va + byte_size)` from the dense 32-way
+    /// `hot_tags`/`hot_data` contiguous span cache, swapping hits into slot 0
+    /// and validating `remap_gen`, live `!buf.is_disposed()`, per-64-MiB
+    /// `no_tex_bucket_gen` (short-circuiting on matching global
+    /// `global_tex_gen`), and `!buf.may_be_gpu_modified(...)`: words can only
+    /// be skipped for being in guest memory already if that is up to date.
     #[inline]
-    fn resolve_hot_page(
+    pub(crate) fn resolve_active_hot_page_with_bucket<F>(
         &mut self,
-        va_page: u64,
+        gpu_va: u64,
+        byte_size: u64,
         remap_gen: u64,
-        tex_gen: u64,
-        cur_buf_gen: u64,
-    ) -> Option<ActiveHotUboPage> {
-        let slot_idx = if self.hot_pages[0].va_page == va_page
-            && self.hot_pages[0].remap_gen == remap_gen
-            && self.hot_pages[0].no_tex_gen == tex_gen
-            && self.hot_pages[0].buf_gen == cur_buf_gen
-            && self.hot_pages[0].host_page_ptr != 0
-        {
-            0
+        global_tex_gen: u64,
+        mut get_bucket_gen: F,
+    ) -> Option<ActiveHotUboPage>
+    where
+        F: FnMut(u64) -> Option<u64>,
+    {
+        let end_va = gpu_va.saturating_add(byte_size);
+        let mut found = HOT_UBO_PAGES;
+        let t0 = self.hot_tags[0];
+        if t0.2 == remap_gen && gpu_va >= t0.0 && end_va <= t0.1 {
+            found = 0;
         } else {
-            let mut found = HOT_UBO_PAGES;
             for i in 1..HOT_UBO_PAGES {
-                let hp = &self.hot_pages[i];
-                if hp.va_page == va_page
-                    && hp.remap_gen == remap_gen
-                    && hp.no_tex_gen == tex_gen
-                    && hp.buf_gen == cur_buf_gen
-                    && hp.host_page_ptr != 0
-                {
+                let t = self.hot_tags[i];
+                if t.2 == remap_gen && gpu_va >= t.0 && end_va <= t.1 {
                     found = i;
                     break;
                 }
             }
-            if found == HOT_UBO_PAGES {
+        }
+        if found == HOT_UBO_PAGES {
+            return None;
+        }
+        if found != 0 {
+            self.hot_tags.swap(0, found);
+            self.hot_data.swap(0, found);
+        }
+        let (va_start, va_end, _) = self.hot_tags[0];
+        let hd = &mut self.hot_data[0];
+        if hd.host_base == 0 {
+            return None;
+        }
+        let buf = hd.enclosing_buf.as_ref()?;
+        if buf.is_disposed() {
+            self.hot_tags[0] = HOT_UBO_TAG_EMPTY;
+            *hd = HotUboData::empty();
+            return None;
+        }
+        if hd.last_global_tex_gen != global_tex_gen {
+            let cur_bkt = get_bucket_gen(hd.pa_start)?;
+            if cur_bkt != hd.no_tex_bucket_gen {
                 return None;
             }
-            self.hot_pages[..=found].rotate_right(1);
-            0
-        };
-        let hp = &self.hot_pages[slot_idx];
-        let buf = hp.enclosing_buf.as_ref()?;
-        if buf.is_modified(hp.pa_page, 0x1000) {
+            hd.last_global_tex_gen = global_tex_gen;
+        }
+        let span_len = va_end.saturating_sub(va_start);
+        if !buf.is_modified(hd.pa_start, span_len) {
+            return Some(ActiveHotUboPage {
+                va_start,
+                va_end,
+                pa_start: hd.pa_start,
+                host_base: hd.host_base,
+                buf_start: hd.buf_start,
+                buf_end: hd.buf_end,
+                no_tex_bucket_gen: hd.no_tex_bucket_gen,
+                pending_slot: usize::MAX,
+                may_hold_bda_writes: buf.may_hold_bda_writes_for(hd.pa_start, span_len),
+            });
+        }
+        // Enclosing span has a GPU-modified sub-range elsewhere; check whether
+        // the specifically requested 4 KiB page(s) are unmodified and scope the
+        // active window strictly to them.
+        let req_va_start = gpu_va & !0xFFF;
+        let req_va_end = (gpu_va.saturating_add(byte_size.saturating_sub(1)) & !0xFFF)
+            .saturating_add(0x1000)
+            .min(va_end);
+        let req_delta = req_va_start - va_start;
+        let req_pa_start = hd.pa_start + req_delta;
+        let req_len = req_va_end.saturating_sub(req_va_start);
+        if req_len == 0 || buf.is_modified(req_pa_start, req_len) {
             return None;
         }
         Some(ActiveHotUboPage {
-            va_page,
-            pa_page: hp.pa_page,
-            host_page_ptr: hp.host_page_ptr,
-            buf_start: hp.buf_start,
-            buf_end: hp.buf_end,
-            buf_gen: cur_buf_gen,
+            va_start: req_va_start,
+            va_end: req_va_end,
+            pa_start: req_pa_start,
+            host_base: hd.host_base + (req_delta as usize),
+            buf_start: hd.buf_start,
+            buf_end: hd.buf_end,
+            no_tex_bucket_gen: hd.no_tex_bucket_gen,
             pending_slot: usize::MAX,
+            may_hold_bda_writes: buf.may_hold_bda_writes_for(req_pa_start, req_len),
         })
     }
 
-    /// Resolves `va_page` from `hot_pages` for callers that hoist `active`
-    /// validation and defer `pending_dirty` widening across a same-page run.
+    /// Resolves `[gpu_va, gpu_va + byte_size)` from `hot_pages` using a single
+    /// `tex_gen` value (used when no per-64-MiB bucket probe is provided).
     #[inline]
     pub(crate) fn resolve_active_hot_page(
         &mut self,
-        va_page: u64,
+        gpu_va: u64,
+        byte_size: u64,
         remap_gen: u64,
         tex_gen: u64,
-        cur_buf_gen: u64,
     ) -> Option<ActiveHotUboPage> {
-        self.resolve_hot_page(va_page, remap_gen, tex_gen, cur_buf_gen)
+        self.resolve_active_hot_page_with_bucket(gpu_va, byte_size, remap_gen, tex_gen, |_| {
+            Some(tex_gen)
+        })
     }
 
     /// Returns `true` when `active`'s enclosing hot UBO buffer is still live
-    /// and unmodified on the GPU, letting non-UBO split draws preserve
-    /// `active_ubo_page` safely across draws.
+    /// (`!is_disposed()`) and unmodified on the GPU across `[va_start, va_end)`,
+    /// letting non-indirect inline HLEs and split draws preserve
+    /// `active_ubo_page` safely.
     #[inline]
     #[must_use]
     pub(crate) fn is_active_hot_page_unmodified(&self, active: &ActiveHotUboPage) -> bool {
-        if active.va_page == u64::MAX {
+        if active.va_start == u64::MAX {
             return true;
         }
-        if self.hot_pages[0].va_page == active.va_page
-            && self.hot_pages[0].buf_gen == active.buf_gen
+        let span_len = active.va_end.saturating_sub(active.va_start);
+        let t0 = self.hot_tags[0];
+        if t0.0 <= active.va_start
+            && t0.1 >= active.va_end
+            && self.hot_data[0].buf_start == active.buf_start
+            && self.hot_data[0].buf_end == active.buf_end
         {
-            return self.hot_pages[0]
-                .enclosing_buf
-                .as_ref()
-                .is_some_and(|b| !b.is_modified(active.pa_page, 0x1000));
+            return self.hot_data[0].enclosing_buf.as_ref().is_some_and(|b| {
+                !b.is_disposed()
+                    && !b.is_modified(active.pa_start, span_len)
+                    && (active.may_hold_bda_writes
+                        || !b.may_hold_bda_writes_for(active.pa_start, span_len))
+            });
         }
-        for hp in &self.hot_pages[1..] {
-            if hp.va_page == active.va_page && hp.buf_gen == active.buf_gen {
-                return hp
-                    .enclosing_buf
-                    .as_ref()
-                    .is_some_and(|b| !b.is_modified(active.pa_page, 0x1000));
+        for i in 1..HOT_UBO_PAGES {
+            let t = self.hot_tags[i];
+            if t.0 <= active.va_start
+                && t.1 >= active.va_end
+                && self.hot_data[i].buf_start == active.buf_start
+                && self.hot_data[i].buf_end == active.buf_end
+            {
+                return self.hot_data[i].enclosing_buf.as_ref().is_some_and(|b| {
+                    !b.is_disposed()
+                        && !b.is_modified(active.pa_start, span_len)
+                        && (active.may_hold_bda_writes
+                            || !b.may_hold_bda_writes_for(active.pa_start, span_len))
+                });
             }
         }
         false
     }
 
     /// Writes a single 4-byte-aligned word into a pre-validated [`ActiveHotUboPage`]
-    /// at byte offset `off` (`<= 0xFFC`), returning `true` if the word changed.
+    /// at byte offset `span_off` relative to `active.va_start`, returning `true`
+    /// if the word changed.
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub(crate) fn write_immd_word_active(
         &mut self,
         active: &ActiveHotUboPage,
-        off: usize,
+        span_off: usize,
         val: i32,
         diag: bool,
     ) -> bool {
-        debug_assert!((off & 3) == 0 && off <= 0xFFC);
-        // SAFETY: `active.host_page_ptr` was validated 4-byte aligned with a
-        // full 4 KiB page inside the linear DRAM backing view, and
-        // `(off & 3) == 0 && off <= 0xFFC`.
-        let slot =
-            unsafe { &*((active.host_page_ptr + off) as *const std::sync::atomic::AtomicU32) };
+        debug_assert!(
+            (span_off & 3) == 0
+                && (span_off as u64) + 4 <= active.va_end.saturating_sub(active.va_start)
+        );
+        // SAFETY: `active.host_base` was validated 4-byte aligned covering
+        // `[va_start, va_end)` contiguously inside the linear DRAM backing view,
+        // and `(span_off & 3) == 0 && span_off + 4 <= va_end - va_start`.
+        let slot = &unsafe {
+            std::slice::from_raw_parts(
+                (active.host_base + span_off) as *const std::sync::atomic::AtomicU32,
+                1,
+            )
+        }[0];
         let want = (val as u32).to_le();
         if diag {
             let sample = self.diag_local.next_is_sample();
             let t_write = sample.then(std::time::Instant::now);
             let changed = if slot.load(std::sync::atomic::Ordering::Relaxed) == want {
-                false
+                active.may_hold_bda_writes
             } else {
                 slot.store(want, std::sync::atomic::Ordering::Relaxed);
                 true
@@ -1800,62 +2361,77 @@ impl ConstantBufferUpdater {
             self.diag_local.record_l0_hot(1, changed);
             changed
         } else if slot.load(std::sync::atomic::Ordering::Relaxed) == want {
-            false
+            active.may_hold_bda_writes
         } else {
             slot.store(want, std::sync::atomic::Ordering::Relaxed);
             true
         }
     }
 
-    /// Writes `data` (`1..=64` words) into a pre-validated [`ActiveHotUboPage`]
-    /// at 4-byte-aligned byte offset `off` (`off + data.len() * 4 <= 0x1000`),
-    /// returning `true` if any word changed.
+    /// Writes `data` (`1..=1024` words) into a pre-validated [`ActiveHotUboPage`]
+    /// at 4-byte-aligned byte offset `span_off` relative to `active.va_start`,
+    /// returning exact changed word bounds `Some((first, last_excl))` (or `None`
+    /// if all words matched).
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub(crate) fn write_bulk_active(
         &mut self,
         active: &ActiveHotUboPage,
-        off: usize,
+        span_off: usize,
         data: &[i32],
         diag: bool,
-    ) -> bool {
+    ) -> Option<(usize, usize)> {
         let len = data.len();
-        debug_assert!((off & 3) == 0 && off + len * 4 <= 0x1000);
+        debug_assert!(
+            (span_off & 3) == 0
+                && (span_off as u64) + (len as u64) * 4
+                    <= active.va_end.saturating_sub(active.va_start)
+        );
         let sample = diag && self.diag_local.next_is_sample();
         let t_write = sample.then(std::time::Instant::now);
-        let word_off = off >> 2;
-        // SAFETY: `active.host_page_ptr` was validated 4-byte aligned with a
-        // full 4 KiB page inside the linear DRAM backing view, and
-        // `word_off + len <= 0x400`.
-        let page = unsafe {
+        // SAFETY: `active.host_base` was validated 4-byte aligned covering
+        // `[va_start, va_end)` contiguously inside the linear DRAM backing view,
+        // `(span_off & 3) == 0`, and `span_off + len * 4 <= va_end - va_start`.
+        let dst = unsafe {
             std::slice::from_raw_parts(
-                active.host_page_ptr as *const std::sync::atomic::AtomicU32,
-                0x400,
+                (active.host_base + span_off) as *const std::sync::atomic::AtomicU32,
+                len,
             )
         };
-        let changed = Self::compare_and_store_words_le(&page[word_off..word_off + len], data);
+        let changed = Self::compare_and_store_words_le(dst, data, self.avx2);
+        let dirty = if active.may_hold_bda_writes {
+            Some((0, len))
+        } else {
+            changed
+        };
         if let Some(t) = t_write {
             ubo_diag::record_write_ns_sampled(
                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
         }
         if diag {
-            self.diag_local.record_l0_hot(len as u64, changed);
+            self.diag_local.record_l0_hot(len as u64, dirty.is_some());
         }
-        changed
+        dirty
     }
 
-    /// Merges a run-deferred dirty physical span `[pa_start, pa_end)` belonging
-    /// to `active` into `self.pending_dirty` once at page-switch or run-exit.
+    /// Merges a single-4-KiB-page run-deferred dirty physical span
+    /// `[pa_start, pa_end)` (mapped at 4 KiB GPU VA page `va_page`, with exact
+    /// 64B cache-line mask `dirty_64b_mask`) belonging to `active` into
+    /// `self.pending_dirty` once at page-switch or run-exit.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_active_dirty_span(
         &mut self,
+        va_page: u64,
         pa_start: u64,
         pa_end: u64,
+        dirty_64b_mask: u64,
         buf_removal_gen: &mut u64,
         buffer_cache: &mut BufferCache,
         active: &mut ActiveHotUboPage,
     ) {
+        debug_assert!((pa_start ^ pa_end.saturating_sub(1)) < 0x1000);
         let cur_buf_gen = *buf_removal_gen;
         let slot_idx = active.pending_slot;
         if slot_idx < self.pending_dirty_len {
@@ -1871,8 +2447,10 @@ impl ConstantBufferUpdater {
                 if pa_end > slot.pa_end {
                     slot.pa_end = pa_end;
                 }
-                if slot.gpu_page != active.va_page {
+                slot.dirty_64b_mask |= dirty_64b_mask;
+                if slot.gpu_page != va_page {
                     slot.gpu_page = u64::MAX;
+                    self.pending_dirty_bloom = u64::MAX;
                 }
                 return;
             }
@@ -1880,7 +2458,8 @@ impl ConstantBufferUpdater {
         self.record_direct_dirty_l0_hot(
             pa_start,
             pa_end,
-            active.va_page,
+            dirty_64b_mask,
+            va_page,
             active.buf_start,
             active.buf_end,
             buf_removal_gen,
@@ -1893,11 +2472,63 @@ impl ConstantBufferUpdater {
         };
     }
 
+    /// Records a changed active-span write `[gpu_va, gpu_va + byte_size)`
+    /// (`byte_size <= 4096`), splitting across at most two 4 KiB physical pages
+    /// when the write crosses a page boundary inside the contiguous span.
+    #[inline]
+    pub(crate) fn record_active_dirty_range(
+        &mut self,
+        gpu_va: u64,
+        byte_size: u64,
+        buf_removal_gen: &mut u64,
+        buffer_cache: &mut BufferCache,
+        active: &mut ActiveHotUboPage,
+    ) {
+        let pa = active.pa_for(gpu_va);
+        let end = pa + byte_size;
+        let va_page0 = gpu_va & !0xFFF;
+        if (pa ^ (end - 1)) < 0x1000 {
+            let line_mask = page_64b_line_mask(pa, end);
+            self.record_active_dirty_span(
+                va_page0,
+                pa,
+                end,
+                line_mask,
+                buf_removal_gen,
+                buffer_cache,
+                active,
+            );
+        } else {
+            let mid_pa = (pa & !0xFFF) + 0x1000;
+            let mask0 = page_64b_line_mask(pa, mid_pa);
+            let mask1 = page_64b_line_mask(mid_pa, end);
+            self.record_active_dirty_span(
+                va_page0,
+                pa,
+                mid_pa,
+                mask0,
+                buf_removal_gen,
+                buffer_cache,
+                active,
+            );
+            self.record_active_dirty_span(
+                va_page0 + 0x1000,
+                mid_pa,
+                end,
+                mask1,
+                buf_removal_gen,
+                buffer_cache,
+                active,
+            );
+        }
+    }
+
     /// Zero-closure L0 hot fast path with a run-local [`ActiveHotUboPage`].
     ///
-    /// Consecutive UBO update packets on the same 4 KiB page bypass `hot_pages`
-    /// search, `Arc` deref, `buf.is_modified(Acquire)`, and `pending_dirty`
-    /// linear search/rotation completely.
+    /// Supports writes up to 1024 words (4 KiB) anywhere within a cached
+    /// contiguous hot span (including writes crossing a 4 KiB boundary inside
+    /// the span). Consecutive packets within the active span bypass `hot_tags`
+    /// search, `Arc` deref, and `buf.may_be_gpu_modified(..)`.
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub(crate) fn try_update_bulk_l0_hot_with_active(
@@ -1911,94 +2542,32 @@ impl ConstantBufferUpdater {
         active: &mut ActiveHotUboPage,
     ) -> Option<i32> {
         let len = data.len();
-        if len == 0 || len > 64 || self.ub_follow_up_address != 0 || (address & 3) != 0 {
+        if len == 0 || len > 1024 || self.ub_follow_up_address != 0 || (address & 3) != 0 {
             return None;
         }
         let size = (len as u64) * 4;
-        if (address ^ address.wrapping_add(size - 1)) >= 0x1000 {
-            return None;
+        if !active.covers_range(address, size) {
+            let hp = self.resolve_active_hot_page(address, size, remap_gen, tex_gen)?;
+            *active = hp;
         }
-        let va_page = address & !0xFFF;
-        let cur_buf_gen = *buf_removal_gen;
-        let (pa_page, host_page_ptr, buf_start, buf_end) =
-            if active.va_page == va_page && active.buf_gen == cur_buf_gen {
-                (
-                    active.pa_page,
-                    active.host_page_ptr,
-                    active.buf_start,
-                    active.buf_end,
-                )
-            } else {
-                let hp = self.resolve_hot_page(va_page, remap_gen, tex_gen, cur_buf_gen)?;
-                *active = hp;
-                (hp.pa_page, hp.host_page_ptr, hp.buf_start, hp.buf_end)
-            };
         let diag = ubo_diag::enabled();
-        let sample = diag && self.diag_local.next_is_sample();
-        let t_write = sample.then(std::time::Instant::now);
-        let off = (address & 0xFFF) as usize;
-        let word_off = off >> 2;
-        // SAFETY: `host_page_ptr` was validated 4-byte aligned with a full
-        // 4 KiB page inside the linear DRAM backing view, `off` is 4-byte
-        // aligned, and `word_off + len <= 0x400`.
-        let page = unsafe {
-            std::slice::from_raw_parts(host_page_ptr as *const std::sync::atomic::AtomicU32, 0x400)
-        };
-        let changed = Self::compare_and_store_words_le(&page[word_off..word_off + len], data);
-        if let Some(t) = t_write {
-            ubo_diag::record_write_ns_sampled(
-                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
-        }
-        if diag {
-            self.diag_local.record_l0_hot(len as u64, changed);
-        }
-        if changed {
-            let pa = pa_page | (off as u64);
-            let end = pa + size;
-            let slot_idx = active.pending_slot;
-            if slot_idx < self.pending_dirty_len {
-                let slot = &mut self.pending_dirty[slot_idx];
-                if (slot.pa_start ^ pa) < 0x1000
-                    && slot.bound_gen == cur_buf_gen
-                    && pa >= slot.bound_start
-                    && end <= slot.bound_end
-                {
-                    if pa < slot.pa_start {
-                        slot.pa_start = pa;
-                    }
-                    if end > slot.pa_end {
-                        slot.pa_end = end;
-                    }
-                    if slot.gpu_page != va_page {
-                        slot.gpu_page = u64::MAX;
-                    }
-                    return Some((len as i32) * 4);
-                }
-            }
-            self.record_direct_dirty_l0_hot(
-                pa,
-                end,
-                va_page,
-                buf_start,
-                buf_end,
+        let span_off = active.off_for(address);
+        if let Some((first, last_excl)) = self.write_bulk_active(active, span_off, data, diag) {
+            let dirty_va = address + (first as u64) * 4;
+            let dirty_size = ((last_excl - first) as u64) * 4;
+            self.record_active_dirty_range(
+                dirty_va,
+                dirty_size,
                 buf_removal_gen,
                 buffer_cache,
+                active,
             );
-            active.pending_slot = if *buf_removal_gen == cur_buf_gen {
-                0
-            } else {
-                usize::MAX
-            };
         }
         Some((len as i32) * 4)
     }
 
     /// Ultra-tight 1-word `ImmdDataMethod` specialization of
-    /// [`Self::try_update_bulk_l0_hot_with_active`]: caller hoists
-    /// `!self.has_staged_data()` and `diag = ubo_diag::enabled()` outside the
-    /// run loop; a single 4-byte-aligned word cannot cross a 4 KiB page boundary
-    /// and exits immediately on `AtomicU32::load(Relaxed) == want`.
+    /// [`Self::try_update_bulk_l0_hot_with_active`].
     #[inline(always)]
     #[allow(clippy::inline_always, clippy::too_many_arguments)]
     #[allow(dead_code)]
@@ -2017,101 +2586,25 @@ impl ConstantBufferUpdater {
         if (address & 3) != 0 {
             return false;
         }
-        let va_page = address & !0xFFF;
-        let cur_buf_gen = *buf_removal_gen;
-        let (pa_page, host_page_ptr, buf_start, buf_end) = if active.va_page == va_page
-            && active.buf_gen == cur_buf_gen
-        {
-            (
-                active.pa_page,
-                active.host_page_ptr,
-                active.buf_start,
-                active.buf_end,
-            )
-        } else {
-            let Some(hp) = self.resolve_hot_page(va_page, remap_gen, tex_gen, cur_buf_gen) else {
+        if !active.covers_range(address, 4) {
+            let Some(hp) = self.resolve_active_hot_page(address, 4, remap_gen, tex_gen) else {
                 return false;
             };
             *active = hp;
-            (hp.pa_page, hp.host_page_ptr, hp.buf_start, hp.buf_end)
-        };
-        let off = (address & 0xFFF) as usize;
-        // SAFETY: `host_page_ptr` was validated 4-byte aligned with a full
-        // 4 KiB page inside the linear DRAM backing view, and `(off & 3) == 0`
-        // with `off <= 0xFFC`.
-        let slot = unsafe { &*((host_page_ptr + off) as *const std::sync::atomic::AtomicU32) };
-        let want = (val as u32).to_le();
-        if diag {
-            let sample = self.diag_local.next_is_sample();
-            let t_write = sample.then(std::time::Instant::now);
-            let changed = if slot.load(std::sync::atomic::Ordering::Relaxed) == want {
-                false
-            } else {
-                slot.store(want, std::sync::atomic::Ordering::Relaxed);
-                true
-            };
-            if let Some(t) = t_write {
-                ubo_diag::record_write_ns_sampled(
-                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                );
-            }
-            self.diag_local.record_l0_hot(1, changed);
-            if !changed {
-                return true;
-            }
-        } else {
-            if slot.load(std::sync::atomic::Ordering::Relaxed) == want {
-                return true;
-            }
-            slot.store(want, std::sync::atomic::Ordering::Relaxed);
         }
-        let pa = pa_page | (off as u64);
-        let end = pa + 4;
-        let slot_idx = active.pending_slot;
-        if slot_idx < self.pending_dirty_len {
-            let slot = &mut self.pending_dirty[slot_idx];
-            if (slot.pa_start ^ pa) < 0x1000
-                && slot.bound_gen == cur_buf_gen
-                && pa >= slot.bound_start
-                && end <= slot.bound_end
-            {
-                if pa < slot.pa_start {
-                    slot.pa_start = pa;
-                }
-                if end > slot.pa_end {
-                    slot.pa_end = end;
-                }
-                if slot.gpu_page != va_page {
-                    slot.gpu_page = u64::MAX;
-                }
-                return true;
-            }
+        let span_off = active.off_for(address);
+        if !self.write_immd_word_active(active, span_off, val, diag) {
+            return true;
         }
-        self.record_direct_dirty_l0_hot(
-            pa,
-            end,
-            va_page,
-            buf_start,
-            buf_end,
-            buf_removal_gen,
-            buffer_cache,
-        );
-        active.pending_slot = if *buf_removal_gen == cur_buf_gen {
-            0
-        } else {
-            usize::MAX
-        };
+        self.record_active_dirty_range(address, 4, buf_removal_gen, buffer_cache, active);
         true
     }
 
-    /// Zero-closure 16-way L0 hot fast path for single-page non-replay inline
-    /// UBO writes with hoisted `(remap_gen, buf_removal_gen, tex_gen)`.
-    ///
-    /// Validates GPU modification live via `enclosing_buf.is_modified(pa_page, 0x1000)`
-    /// (single `AtomicBool::load(Acquire)`), surviving across arbitrary draws
-    /// and alternating per-stage UBO pages with zero per-draw invalidation.
+    /// Zero-closure 32-way L0 hot fast path for non-replay inline UBO writes
+    /// with hoisted `(remap_gen, buf_removal_gen, tex_gen)`.
     #[inline(always)]
     #[allow(clippy::inline_always)]
+    #[allow(dead_code)]
     pub(crate) fn try_update_bulk_l0_hot_hoisted(
         &mut self,
         address: u64,
@@ -2136,6 +2629,7 @@ impl ConstantBufferUpdater {
     /// Convenience wrapper over [`Self::try_update_bulk_l0_hot_hoisted`] for
     /// single-packet call sites without pre-hoisted generations.
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn try_update_bulk_l0_hot(
         &mut self,
         address: u64,
@@ -2161,12 +2655,14 @@ impl ConstantBufferUpdater {
     /// - `no_tex_overlap` is verified for `pa_page` at the current `TextureCache`
     ///   generation (no read-tracked texture can live on this page), and
     /// - either `page_no_mod` is already proven for the whole 4 KiB page or
-    ///   `!buffer_cache.is_range_modified(pa, byte_len)`.
+    ///   `!buffer_cache.may_range_be_modified(pa, byte_len)`.
     ///
-    /// Returns `Some(changed)` on success (leaving the caller to coalesce
-    /// `guest_writes` + `force_dirty_ubo_inline` when `changed == true`), or
-    /// `None` if fallback is required.
+    /// Returns `Some(changed_word_bounds)` on success (leaving the caller to
+    /// coalesce `guest_writes` + `force_dirty_ubo_inline_with_line_mask` on the
+    /// exact changed sub-range when `Some((first, last_excl))`), or `None` if
+    /// fallback is required.
     #[inline]
+    #[allow(clippy::too_many_arguments, clippy::option_option)]
     fn try_write_words_backing_direct(
         backing_mm_id: &mut u64,
         backing_host: &mut Option<(usize, usize)>,
@@ -2175,24 +2671,29 @@ impl ConstantBufferUpdater {
         no_tex_overlap: bool,
         cached_host_page_ptr: usize,
         page_no_mod: bool,
+        force_dirty_for_bda: bool,
+        avx2: bool,
         memory_manager: &MemoryManager,
         buffer_cache: &BufferCache,
         diag: bool,
         sample: bool,
-    ) -> Option<bool> {
+    ) -> Option<Option<(usize, usize)>> {
         if !no_tex_overlap || (pa & 3) != 0 {
             return None;
         }
         let byte_len = words.len() * 4;
         let byte_len_u64 = byte_len as u64;
         let t_write = sample.then(std::time::Instant::now);
-        // If any buffer has GPU-modified bytes in `[pa, pa + byte_len)`, fall
-        // back so `OverwriteScope` + `write_with_redundancy_check` runs the
-        // buffer-overwrite handshake and forces the range dirty even when guest
-        // RAM already matches `words`.
+        // If any buffer has explicit GPU-modified bytes in `[pa, pa + byte_len)`,
+        // fall back so `OverwriteScope` + `write_with_redundancy_check` runs the
+        // buffer-overwrite handshake. For potential raw BDA shader writes without
+        // explicit modified ranges, stay on the zero-overhead direct path and
+        // unconditionally mark the written span dirty so the GPU copy is overwritten.
         if !page_no_mod && buffer_cache.is_range_modified(pa, byte_len_u64) {
             return None;
         }
+        let force_dirty = force_dirty_for_bda
+            || (!page_no_mod && buffer_cache.may_range_hold_bda_writes(pa, byte_len_u64));
         let dst = if cached_host_page_ptr == 0 {
             let mm_id = memory_manager.id();
             if *backing_mm_id != mm_id {
@@ -2234,17 +2735,22 @@ impl ConstantBufferUpdater {
             };
             &page[word_off..word_off + words.len()]
         };
-        let changed = Self::compare_and_store_words_le(dst, words);
+        let changed = Self::compare_and_store_words_le(dst, words, avx2);
+        let dirty = if force_dirty {
+            Some((0, words.len()))
+        } else {
+            changed
+        };
         if let Some(t) = t_write {
             ubo_diag::record_write_ns_sampled(
                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
         }
         if diag {
-            ubo_diag::record_outcome(changed);
+            ubo_diag::record_outcome(dirty.is_some());
             ubo_diag::record_path(true);
         }
-        Some(changed)
+        Some(dirty)
     }
 
     /// Fallback single-page write using `PhysicalMemoryOps::write_with_redundancy_check`
@@ -2264,11 +2770,11 @@ impl ConstantBufferUpdater {
         // SAFETY: `words` are initialized `i32`s; byte view matches guest layout.
         let data = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), byte_len) };
         let t_write = sample.then(std::time::Instant::now);
-        // Sample `is_range_modified` ahead of `write_with_redundancy_check`:
+        // Sample `may_range_be_modified` ahead of `write_with_redundancy_check`:
         // `OverwriteScope` inside `write_with_redundancy_check` may clear a
         // buffer's modified range via `host_access_needs_flush` while guest RAM
         // already matches `data`.
-        let was_modified = buffer_cache.is_range_modified(pa, byte_len_u64);
+        let was_modified = buffer_cache.may_range_be_modified(pa, byte_len_u64);
         let changed = memory_manager
             .physical()
             .write_with_redundancy_check(pa, data)
@@ -2288,11 +2794,11 @@ impl ConstantBufferUpdater {
         if changed {
             let t_dirty =
                 (sample || (diag && ubo_diag::begin_dirty_flush())).then(std::time::Instant::now);
-            if !buffer_cache.force_dirty_ubo_inline(pa, byte_len_u64) {
+            if !buffer_cache.force_dirty_ubo_inline_with_line_mask(pa, byte_len_u64, u64::MAX) {
                 // Shaders that read guest RAM by address need a buffer as well:
                 // only updates of that are ordered with the draws around them.
                 buffer_cache.create_buffer(pa, byte_len_u64, BufferStage::Internal);
-                buffer_cache.force_dirty_ubo_inline(pa, byte_len_u64);
+                buffer_cache.force_dirty_ubo_inline_with_line_mask(pa, byte_len_u64, u64::MAX);
             }
             if let Some(t) = t_dirty {
                 ubo_diag::record_dirty_ns_sampled(
@@ -2355,19 +2861,31 @@ impl ConstantBufferUpdater {
                     no_tex_overlap,
                     0,
                     false,
+                    false,
+                    self.avx2,
                     memory_manager,
                     buffer_cache,
                     diag,
                     sample,
                 ) {
-                    if changed {
-                        let byte_len_u64 = self.ub_byte_count;
-                        self.guest_writes.record(pa, byte_len_u64);
+                    if let Some((first, last_excl)) = changed {
+                        let dirty_pa = pa + (first as u64) * 4;
+                        let dirty_len = ((last_excl - first) as u64) * 4;
+                        let line_mask = page_64b_line_mask(dirty_pa, dirty_pa + dirty_len);
+                        self.guest_writes.record(dirty_pa, dirty_len);
                         let t_dirty = (sample || (diag && ubo_diag::begin_dirty_flush()))
                             .then(std::time::Instant::now);
-                        if !buffer_cache.force_dirty_ubo_inline(pa, byte_len_u64) {
-                            buffer_cache.create_buffer(pa, byte_len_u64, BufferStage::Internal);
-                            buffer_cache.force_dirty_ubo_inline(pa, byte_len_u64);
+                        if !buffer_cache
+                            .force_dirty_ubo_inline_with_line_mask(dirty_pa, dirty_len, line_mask)
+                        {
+                            buffer_cache.create_buffer(
+                                pa,
+                                self.ub_byte_count,
+                                BufferStage::Internal,
+                            );
+                            buffer_cache.force_dirty_ubo_inline_with_line_mask(
+                                dirty_pa, dirty_len, line_mask,
+                            );
                         }
                         if let Some(t) = t_dirty {
                             ubo_diag::record_dirty_ns_sampled(
@@ -2403,7 +2921,8 @@ impl ConstantBufferUpdater {
                 let sub = regions.get_sub_range(i);
                 let len = sub.size() as usize;
                 if sub.address() != PTE_UNMAPPED && len > 0 {
-                    let was_modified = buffer_cache.is_range_modified(sub.address(), sub.size());
+                    let was_modified =
+                        buffer_cache.may_range_be_modified(sub.address(), sub.size());
                     if memory_manager
                         .physical()
                         .write_with_redundancy_check(sub.address(), &data[offset..offset + len])
@@ -2504,11 +3023,206 @@ impl ConstantBufferUpdater {
     }
 
     /// Direct fast path for a non-replay inline UBO bulk packet (`OneInc`,
-    /// `Inc`, `NonInc`): when `data` fits in a single 4 KiB page (`<= 64`
-    /// words) and does not continue an already-buffered contiguous batch,
-    /// writes directly through the linear DRAM backing view without copying
-    /// into `self.ub_data` and coalesces `force_dirty_ubo_inline` across
-    /// same-page writes.
+    /// `Inc`, `NonInc`): handles writes up to 1024 words (4 KiB), promotes
+    /// enclosing contiguous VA/PA/linear-DRAM spans into `hot_pages` keyed on
+    /// per-64-MiB `tex_bucket_gen` + live `!buf.is_disposed()`, and writes
+    /// directly through linear DRAM backing when unmodified and free of
+    /// overlapping textures.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_bulk_direct_with_bucket(
+        &mut self,
+        address: u64,
+        data: &[i32],
+        memory_manager: &MemoryManager,
+        buffer_cache: &mut BufferCache,
+        global_tex_gen: u64,
+        mut get_bucket_gen: impl FnMut(u64) -> u64,
+        mut has_tex_overlap_range: impl FnMut(u64, u64) -> bool,
+    ) -> i32 {
+        let len = data.len();
+        if len == 0 {
+            return 0;
+        }
+        let size = (len as u64) * 4;
+        let same_page = (address ^ address.wrapping_add(size - 1)) < 0x1000;
+        if len <= 1024 && self.ub_follow_up_address != address && (same_page || (address & 3) == 0)
+        {
+            if self.ub_follow_up_address != 0 {
+                let mut page_ov = |pa: u64| has_tex_overlap_range(pa, 0x1000);
+                self.flush_ubo_dirty_inner_with_tex(
+                    memory_manager,
+                    buffer_cache,
+                    Some((global_tex_gen, &mut page_ov)),
+                );
+            }
+            let (pa, no_tex_overlap, host_page_ptr, remap_gen) = {
+                let mut page_ov = |pa: u64| has_tex_overlap_range(pa, 0x1000);
+                self.translate_cached_with_tex(
+                    memory_manager,
+                    address,
+                    Some((global_tex_gen, &mut page_ov)),
+                )
+            };
+            if pa == PTE_UNMAPPED {
+                if same_page {
+                    return (len as i32) * 4;
+                }
+                return self.update_bulk_at(address, data, memory_manager, buffer_cache);
+            }
+            let va_page = address & !0xFFF;
+            let pa_page = pa & !0xFFF;
+            let cur_removal_gen = buffer_cache.removal_generation();
+            self.prune_disposed_hot_bufs(cur_removal_gen);
+
+            let mut page_no_mod = false;
+            let mut page_may_hold_bda = false;
+            let mut promoted_covers_cross = false;
+            if no_tex_overlap && host_page_ptr != 0 {
+                if let Some(buf) = buffer_cache
+                    .find_buffer_arc(pa_page, 0x1000)
+                    .filter(|b| b.fully_contains(pa_page, 0x1000))
+                {
+                    let buf_start = buf.address();
+                    let buf_end = buf.end_address();
+                    let (span_va_start, span_va_end, span_pa_start, span_host_base) = self
+                        .probe_contiguous_hot_span(
+                            va_page,
+                            pa_page,
+                            host_page_ptr,
+                            buf_start,
+                            buf_end,
+                            memory_manager,
+                            &mut has_tex_overlap_range,
+                        );
+                    let bucket_gen = get_bucket_gen(span_pa_start);
+                    let (unmodified, may_bda) = if same_page {
+                        (
+                            !buf.is_modified(pa_page, 0x1000),
+                            buf.may_hold_bda_writes_for(pa, size),
+                        )
+                    } else if address >= span_va_start
+                        && address.saturating_add(size) <= span_va_end
+                    {
+                        let req_pa = span_pa_start + (address - span_va_start);
+                        promoted_covers_cross = true;
+                        (
+                            !buf.is_modified(req_pa, size),
+                            buf.may_hold_bda_writes_for(req_pa, size),
+                        )
+                    } else {
+                        (false, false)
+                    };
+                    self.promote_hot_span(
+                        span_va_start,
+                        span_va_end,
+                        span_pa_start,
+                        remap_gen,
+                        bucket_gen,
+                        global_tex_gen,
+                        span_host_base,
+                        buf,
+                    );
+                    page_no_mod = unmodified;
+                    page_may_hold_bda = may_bda;
+                } else if same_page && !buffer_cache.is_range_modified(pa_page, 0x1000) {
+                    page_no_mod = true;
+                    page_may_hold_bda = buffer_cache.may_range_hold_bda_writes(pa, size);
+                }
+            }
+
+            if !same_page {
+                if promoted_covers_cross && page_no_mod {
+                    let (va_start, va_end, _) = self.hot_tags[0];
+                    let hd = &self.hot_data[0];
+                    if va_start != u64::MAX
+                        && address >= va_start
+                        && address.saturating_add(size) <= va_end
+                        && hd.host_base != 0
+                    {
+                        let mut active = ActiveHotUboPage {
+                            va_start,
+                            va_end,
+                            pa_start: hd.pa_start,
+                            host_base: hd.host_base,
+                            buf_start: hd.buf_start,
+                            buf_end: hd.buf_end,
+                            no_tex_bucket_gen: hd.no_tex_bucket_gen,
+                            pending_slot: usize::MAX,
+                            may_hold_bda_writes: page_may_hold_bda,
+                        };
+                        let diag = ubo_diag::enabled();
+                        let span_off = active.off_for(address);
+                        if let Some((first, last_excl)) =
+                            self.write_bulk_active(&active, span_off, data, diag)
+                        {
+                            let mut rem_gen = cur_removal_gen;
+                            let dirty_va = address + (first as u64) * 4;
+                            let dirty_size = ((last_excl - first) as u64) * 4;
+                            self.record_active_dirty_range(
+                                dirty_va,
+                                dirty_size,
+                                &mut rem_gen,
+                                buffer_cache,
+                                &mut active,
+                            );
+                        }
+                        return (len as i32) * 4;
+                    }
+                }
+                return self.update_bulk_at(address, data, memory_manager, buffer_cache);
+            }
+
+            let diag = ubo_diag::enabled();
+            let sample = diag && ubo_diag::begin_flush(len as u64, true, true);
+            if let Some(changed) = Self::try_write_words_backing_direct(
+                &mut self.backing_mm_id,
+                &mut self.backing_host,
+                pa,
+                data,
+                no_tex_overlap,
+                host_page_ptr,
+                page_no_mod,
+                page_may_hold_bda,
+                self.avx2,
+                memory_manager,
+                buffer_cache,
+                diag,
+                sample,
+            ) {
+                if let Some((first, last_excl)) = changed {
+                    let dirty_pa = pa + (first as u64) * 4;
+                    let dirty_len = ((last_excl - first) as u64) * 4;
+                    self.record_direct_dirty(
+                        dirty_pa,
+                        dirty_len,
+                        va_page,
+                        page_no_mod,
+                        buffer_cache,
+                    );
+                }
+            } else {
+                if self.pending_dirty_len != 0 {
+                    self.flush_pending_inline_dirty(buffer_cache);
+                }
+                Self::write_same_page_fallback(
+                    &self.guest_writes,
+                    pa,
+                    data,
+                    memory_manager,
+                    buffer_cache,
+                    diag,
+                    sample,
+                );
+            }
+            return (len as i32) * 4;
+        }
+        self.update_bulk_at(address, data, memory_manager, buffer_cache)
+    }
+
+    /// Direct fast path for a non-replay inline UBO bulk packet (`OneInc`,
+    /// `Inc`, `NonInc`) when only a single global `tex_gen` and 4 KiB overlap
+    /// probe are available.
     #[inline]
     pub(crate) fn update_bulk_direct(
         &mut self,
@@ -2516,90 +3230,56 @@ impl ConstantBufferUpdater {
         data: &[i32],
         memory_manager: &MemoryManager,
         buffer_cache: &mut BufferCache,
-        mut tex_check: Option<(u64, &mut dyn FnMut(u64) -> bool)>,
+        tex_check: Option<(u64, &mut dyn FnMut(u64) -> bool)>,
     ) -> i32 {
+        if let Some((tex_gen, has_tex_overlap)) = tex_check {
+            return self.update_bulk_direct_with_bucket(
+                address,
+                data,
+                memory_manager,
+                buffer_cache,
+                tex_gen,
+                |_| tex_gen,
+                |pa_start, range_len| {
+                    let mut off = 0u64;
+                    while off < range_len {
+                        if has_tex_overlap(pa_start + off) {
+                            return true;
+                        }
+                        off += 0x1000;
+                    }
+                    false
+                },
+            );
+        }
         let len = data.len();
         if len == 0 {
             return 0;
         }
         let size = (len as u64) * 4;
-        if len <= 64
+        if len <= 1024
             && self.ub_follow_up_address != address
             && (address ^ address.wrapping_add(size - 1)) < 0x1000
         {
             if self.ub_follow_up_address != 0 {
-                if let Some((g, ref mut f)) = tex_check {
-                    let mut fwd = |pa: u64| f(pa);
-                    self.flush_ubo_dirty_inner_with_tex(
-                        memory_manager,
-                        buffer_cache,
-                        Some((g, &mut fwd)),
-                    );
-                } else {
-                    self.flush_ubo_dirty_inner_with_tex(memory_manager, buffer_cache, None);
-                }
+                self.flush_ubo_dirty_inner_with_tex(memory_manager, buffer_cache, None);
             }
-            let tex_gen = tex_check.as_ref().map_or(u64::MAX, |t| t.0);
-            let (pa, no_tex_overlap, host_page_ptr, remap_gen) =
-                self.translate_cached_with_tex(memory_manager, address, tex_check);
+            let (pa, _, _, _) = self.translate_cached_with_tex(memory_manager, address, None);
             if pa != PTE_UNMAPPED {
-                let va_page = address & !0xFFF;
-                let pa_page = pa & !0xFFF;
-                let cur_removal_gen = buffer_cache.removal_generation();
-                self.clear_stale_hot_bufs(cur_removal_gen);
-                let mut page_no_mod = false;
-                if no_tex_overlap && host_page_ptr != 0 {
-                    if let Some(buf) = buffer_cache
-                        .find_buffer_arc(pa_page, 0x1000)
-                        .filter(|b| b.fully_contains(pa_page, 0x1000))
-                    {
-                        let unmodified = !buf.is_modified(pa_page, 0x1000);
-                        self.promote_hot_page(
-                            va_page,
-                            pa_page,
-                            remap_gen,
-                            tex_gen,
-                            host_page_ptr,
-                            cur_removal_gen,
-                            buf,
-                        );
-                        page_no_mod = unmodified;
-                    } else if !buffer_cache.is_range_modified(pa_page, 0x1000) {
-                        page_no_mod = true;
-                    }
+                if self.pending_dirty_len != 0 {
+                    self.flush_pending_inline_dirty(buffer_cache);
                 }
                 let diag = ubo_diag::enabled();
                 let sample = diag && ubo_diag::begin_flush(len as u64, true, true);
-                if let Some(changed) = Self::try_write_words_backing_direct(
-                    &mut self.backing_mm_id,
-                    &mut self.backing_host,
+                Self::write_same_page_fallback(
+                    &self.guest_writes,
                     pa,
                     data,
-                    no_tex_overlap,
-                    host_page_ptr,
-                    page_no_mod,
                     memory_manager,
                     buffer_cache,
                     diag,
                     sample,
-                ) {
-                    if changed {
-                        self.record_direct_dirty(pa, size, va_page, page_no_mod, buffer_cache);
-                    }
-                } else {
-                    if self.pending_dirty_len != 0 {
-                        self.flush_pending_inline_dirty(buffer_cache);
-                    }
-                    Self::write_same_page_fallback(
-                        &self.guest_writes,
-                        pa,
-                        data,
-                        memory_manager,
-                        buffer_cache,
-                        diag,
-                        sample,
-                    );
-                }
+                );
             }
             return (len as i32) * 4;
         }
@@ -3149,6 +3829,80 @@ mod tests {
         }
     }
 
+    /// Shaders may have replaced uniforms through the address of their buffer. The same
+    /// ones have to be uploaded again then, although guest memory has them already.
+    #[test]
+    fn unchanged_updates_are_not_skipped_after_raw_writes() {
+        use std::sync::atomic::Ordering;
+
+        use crate::memory::PteKind;
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+        use crate::memory::buffer::{BOUND_KIND_UBO, BufferRendererOps};
+        use crate::memory::physical_memory::PhysicalMemory;
+
+        const PA: u64 = 0x2000;
+        const VA: u64 = 0x8000_0000;
+        const TEX_GEN: u64 = 5;
+        const WORDS: [i32; 4] = [10, 20, 30, 40];
+
+        let renderer = Arc::new(MockRendererOps::new());
+        let context = Arc::new(MockContextOps::new());
+        context.is_gpu_thread.store(true, Ordering::Relaxed);
+        let phys = Arc::new(PhysicalMemory::new(Box::new(LinearCpuMemory::new(0x8000))));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(PA, VA, 0x1000, PteKind::Pitch);
+        let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), context.clone());
+        cache.create_buffer(PA, 0x1000, BufferStage::Internal);
+        let buf = cache.find_buffer_arc(PA, 0x1000).expect("buffer");
+        buf.synchronize_memory(PA, 0x1000);
+        buf.mark_bound_kind(BOUND_KIND_UBO);
+
+        let mut updater = ConstantBufferUpdater::new();
+        // Returns whether there is anything to upload.
+        let update = |updater: &mut ConstantBufferUpdater, cache: &mut BufferCache| {
+            let mut no_tex = |_p: u64| false;
+            updater.update_bulk_direct(VA, &WORDS, &mm, cache, Some((TEX_GEN, &mut no_tex)));
+            updater.flush_ubo_dirty(&mm, cache);
+            let is_dirty = buf.has_pending_cpu_sync();
+            buf.sync_inline_dirty_only(PA, 0x1000);
+            is_dirty
+        };
+        let find_hot = |updater: &mut ConstantBufferUpdater| {
+            updater.resolve_active_hot_page(VA, 16, mm.remap_generation(), TEX_GEN)
+        };
+        assert!(update(&mut updater, &mut cache));
+        assert!(!update(&mut updater, &mut cache));
+
+        // That only matters once shaders have the address.
+        context.bda_write_epoch.fetch_add(1, Ordering::Release);
+        assert!(!update(&mut updater, &mut cache));
+        cache.expose_buffer_to_bda(&buf);
+        assert!(!update(&mut updater, &mut cache));
+        let active = find_hot(&mut updater).expect("page is hot");
+        assert!(updater.is_active_hot_page_unmodified(&active));
+
+        for _ in 0..2 {
+            renderer.set_buffer_data(buf.handle(), 0, &[0xFF; 0x20]);
+            context.bda_write_epoch.fetch_add(1, Ordering::Release);
+            assert!(!updater.is_active_hot_page_unmodified(&active));
+            let bda_active = find_hot(&mut updater).expect("BDA page stays on L0 hot path");
+            assert!(bda_active.may_hold_bda_writes);
+            assert!(updater.is_active_hot_page_unmodified(&bda_active));
+
+            assert!(update(&mut updater, &mut cache));
+            let mut expected: Vec<u8> = WORDS.into_iter().flat_map(i32::to_le_bytes).collect();
+            expected.extend([0xFF; 0x10]);
+            assert_eq!(renderer.get_buffer_data(buf.handle(), 0, 0x20), expected);
+            // The host has them now, unlike the rest of the page.
+            assert!(!update(&mut updater, &mut cache));
+            let partial = find_hot(&mut updater).expect("partial page stays on L0 hot path");
+            assert!(partial.may_hold_bda_writes);
+        }
+        assert!(buf.flush_bda_writes(PA, 0x1000, (PA, PA + 0x1000)));
+        let clean = find_hot(&mut updater).expect("flushed page stays hot");
+        assert!(!clean.may_hold_bda_writes);
+    }
+
     #[test]
     fn l0_hot_64bit_compare_first_skips_unchanged_aligned_and_unaligned_writes() {
         use crate::memory::PteKind;
@@ -3379,5 +4133,318 @@ mod tests {
         updater.bind_stage(0, 1, ub0, &mm, &mut eager_bm, &mut cache);
         assert_eq!(updater.pending_dirty_len(), PENDING_DIRTY_SLOTS - 1);
         assert!(bufs[0].has_pending_cpu_sync());
+    }
+
+    #[test]
+    fn wave_21_81_hot_contiguous_span_survives_unrelated_gens_and_supports_1024_words_and_bloom() {
+        use crate::memory::PteKind;
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+        use crate::memory::buffer::{BOUND_KIND_UBO, BufferRendererOps};
+        use crate::memory::physical_memory::PhysicalMemory;
+
+        const PA_BASE: u64 = 0x2000;
+        const VA_BASE: u64 = 0x8000_0000;
+        const SPAN_SIZE: u64 = 0x4000; // 4 contiguous 4 KiB pages
+
+        let renderer = Arc::new(MockRendererOps::new());
+        let renderer_ops: Arc<dyn BufferRendererOps> = renderer.clone();
+        let phys = Arc::new(PhysicalMemory::new(Box::new(LinearCpuMemory::new(
+            0x2_0000,
+        ))));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(PA_BASE, VA_BASE, SPAN_SIZE, PteKind::Pitch);
+        let mut cache = BufferCache::new(
+            renderer_ops,
+            Arc::clone(&phys),
+            Arc::new(MockContextOps::new()),
+        );
+        cache.create_buffer(PA_BASE, SPAN_SIZE, BufferStage::Internal);
+        let buf = cache.find_buffer_arc(PA_BASE, SPAN_SIZE).expect("span buf");
+        buf.synchronize_memory(PA_BASE, SPAN_SIZE);
+        buf.mark_bound_kind(BOUND_KIND_UBO);
+
+        let mut updater = ConstantBufferUpdater::new();
+        let mut bucket_gen = 3u64;
+        let global_tex_gen0 = 10u64;
+
+        // Cold hit on page 0 probes and promotes the entire 4-page contiguous span!
+        let written = updater.update_bulk_direct_with_bucket(
+            VA_BASE,
+            &[11, 22, 33, 44],
+            &mm,
+            &mut cache,
+            global_tex_gen0,
+            |_| bucket_gen,
+            |_, _| false,
+        );
+        assert_eq!(written, 16);
+        assert_eq!(updater.hot_tags[0].0, VA_BASE);
+        assert_eq!(updater.hot_tags[0].1, VA_BASE + SPAN_SIZE);
+        assert_ne!(updater.pending_dirty_page_bloom(), 0);
+        assert_ne!(
+            updater.pending_dirty_page_bloom() & page_bloom_bit(VA_BASE),
+            0
+        );
+        assert_ne!(
+            updater.pending_dirty_page_bloom() & page_bloom_bit(PA_BASE),
+            0
+        );
+        updater.flush_ubo_dirty(&mm, &mut cache);
+        assert_eq!(updater.pending_dirty_page_bloom(), 0);
+        buf.synchronize_memory(PA_BASE, SPAN_SIZE);
+
+        // Merge two unrelated buffers far away to bump `BufferCache::removal_generation()`.
+        let rem0 = cache.removal_generation();
+        cache.create_buffer(0x1_0000, 0x1000, BufferStage::Compute);
+        cache.create_buffer(0x1_0800, 0x1000, BufferStage::Compute);
+        assert_ne!(cache.removal_generation(), rem0);
+
+        // Live span MUST survive BOTH unrelated `removal_generation()` bump AND
+        // unrelated global `tex_gen` bump (same 64 MiB `bucket_gen`)!
+        let remap_gen = mm.remap_generation();
+        let active = updater
+            .resolve_active_hot_page_with_bucket(
+                VA_BASE + 0x1800,
+                512 * 4,
+                remap_gen,
+                global_tex_gen0 + 99,
+                |_| Some(bucket_gen),
+            )
+            .expect("contiguous span must survive unrelated buffer & global tex gens");
+        assert!(active.covers_range(VA_BASE + 0x1800, 1024 * 4));
+        assert!(updater.is_active_hot_page_unmodified(&active));
+
+        // 512-word (2 KiB) write crossing the 4 KiB page boundary at +0x1C00..+0x2400
+        // MUST succeed on the L0 hot fast path and dirty both 4 KiB pages.
+        let payload: Vec<i32> = (0..512i32).map(|i| 1000 + i).collect();
+        let mut active_mut = active;
+        let mut buf_gen = cache.removal_generation();
+        assert_eq!(
+            updater.try_update_bulk_l0_hot_with_active(
+                VA_BASE + 0x1C00,
+                &payload,
+                remap_gen,
+                &mut buf_gen,
+                global_tex_gen0 + 99,
+                &mut cache,
+                &mut active_mut,
+            ),
+            Some(512 * 4)
+        );
+        assert_eq!(updater.pending_dirty_len(), 2);
+        assert_ne!(
+            updater.pending_dirty_page_bloom() & page_bloom_bit(VA_BASE + 0x1000),
+            0
+        );
+        assert_ne!(
+            updater.pending_dirty_page_bloom() & page_bloom_bit(VA_BASE + 0x2000),
+            0
+        );
+        updater.flush_ubo_dirty(&mm, &mut cache);
+        buf.synchronize_memory(PA_BASE, SPAN_SIZE);
+        assert_eq!(
+            renderer.get_buffer_data(buf.handle(), 0x1C00, 8),
+            [1000_i32.to_le_bytes(), 1001_i32.to_le_bytes()].concat()
+        );
+        assert_eq!(
+            renderer.get_buffer_data(buf.handle(), 0x2000, 8),
+            [1256_i32.to_le_bytes(), 1257_i32.to_le_bytes()].concat()
+        );
+
+        // Changing the same 64 MiB bucket gen invalidates lookup on the next global gen bump.
+        bucket_gen += 1;
+        assert!(
+            updater
+                .resolve_active_hot_page_with_bucket(
+                    VA_BASE,
+                    16,
+                    remap_gen,
+                    global_tex_gen0 + 100,
+                    |_| Some(bucket_gen),
+                )
+                .is_none()
+        );
+
+        // Disposing the enclosing buffer immediately invalidates `is_active_hot_page_unmodified`
+        // and lookup.
+        cache.create_buffer(PA_BASE + 0x3800, 0x2000, BufferStage::Compute);
+        assert!(buf.is_disposed());
+        assert!(!updater.is_active_hot_page_unmodified(&active_mut));
+        assert!(
+            updater
+                .resolve_active_hot_page_with_bucket(
+                    VA_BASE,
+                    16,
+                    remap_gen,
+                    global_tex_gen0 + 99,
+                    |_| Some(bucket_gen - 1),
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn compare_and_store_words_le_returns_exact_changed_bounds_scalar_and_avx2() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let run_cases = |avx2: bool| {
+            for align_off in [0usize, 1] {
+                for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 32, 33] {
+                    let storage: Vec<AtomicU32> = (0..(len + 2))
+                        .map(|i| AtomicU32::new((100 + i) as u32))
+                        .collect();
+                    let dst = &storage[align_off..align_off + len];
+                    let orig: Vec<i32> = (0..len).map(|i| (100 + align_off + i) as i32).collect();
+
+                    // All equal -> None.
+                    assert_eq!(
+                        ConstantBufferUpdater::compare_and_store_words_le(dst, &orig, avx2),
+                        None,
+                        "avx2={avx2} align={align_off} len={len}: unchanged"
+                    );
+                    if len == 0 {
+                        continue;
+                    }
+
+                    // Single changed word at start, middle, and end.
+                    for target in [0usize, len / 2, len - 1] {
+                        for (s, &v) in dst.iter().zip(&orig) {
+                            s.store(v as u32, Ordering::Relaxed);
+                        }
+                        let mut data = orig.clone();
+                        data[target] = data[target].wrapping_add(0x1000);
+                        assert_eq!(
+                            ConstantBufferUpdater::compare_and_store_words_le(dst, &data, avx2),
+                            Some((target, target + 1)),
+                            "avx2={avx2} align={align_off} len={len} single target={target}"
+                        );
+                        for (s, &v) in dst.iter().zip(&data) {
+                            assert_eq!(s.load(Ordering::Relaxed), v as u32);
+                        }
+                    }
+
+                    // Two separated changed words -> exact [lo, hi + 1).
+                    if len >= 3 {
+                        for (s, &v) in dst.iter().zip(&orig) {
+                            s.store(v as u32, Ordering::Relaxed);
+                        }
+                        let lo = 1usize;
+                        let hi = len - 2;
+                        let mut data = orig;
+                        data[lo] ^= 0x55AA_00FF;
+                        data[hi] ^= 0x00FF_AA55;
+                        assert_eq!(
+                            ConstantBufferUpdater::compare_and_store_words_le(dst, &data, avx2),
+                            Some((lo, hi + 1)),
+                            "avx2={avx2} align={align_off} len={len} pair ({lo}, {hi})"
+                        );
+                        for (s, &v) in dst.iter().zip(&data) {
+                            assert_eq!(s.load(Ordering::Relaxed), v as u32);
+                        }
+                    }
+                }
+            }
+        };
+
+        run_cases(false);
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        if has_avx2() {
+            run_cases(true);
+        }
+    }
+
+    #[test]
+    fn dirty_64b_mask_trims_unchanged_tail_and_preserves_gaps_on_coalesce() {
+        use crate::memory::PteKind;
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+        use crate::memory::buffer::{BOUND_KIND_UBO, BufferRendererOps};
+        use crate::memory::physical_memory::PhysicalMemory;
+
+        // Pure helper boundary checks.
+        assert_eq!(page_64b_line_mask(0x4000, 0x4000), 0);
+        assert_eq!(page_64b_line_mask(0x4000, 0x4004), 1u64 << 0);
+        assert_eq!(
+            page_64b_line_mask(0x403C, 0x4044),
+            (1u64 << 0) | (1u64 << 1)
+        );
+        assert_eq!(page_64b_line_mask(0x4FC0, 0x5000), 1u64 << 63);
+        assert_eq!(page_64b_line_mask(0x4000, 0x5000), u64::MAX);
+        assert_eq!(page_64b_line_mask(0x4FC0, 0x5004), u64::MAX);
+
+        const PA: u64 = 0x2000;
+        const VA: u64 = 0x8000_0000;
+        let renderer = Arc::new(MockRendererOps::new());
+        let renderer_ops: Arc<dyn BufferRendererOps> = renderer;
+        let phys = Arc::new(PhysicalMemory::new(Box::new(LinearCpuMemory::new(0x8000))));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(PA, VA, 0x1000, PteKind::Pitch);
+        let mut cache = BufferCache::new(
+            renderer_ops,
+            Arc::clone(&phys),
+            Arc::new(MockContextOps::new()),
+        );
+        cache.create_buffer(PA, 0x1000, BufferStage::Internal);
+        let buf = cache.find_buffer_arc(PA, 0x1000).expect("buffer");
+        buf.synchronize_memory(PA, 0x1000);
+        buf.mark_bound_kind(BOUND_KIND_UBO);
+
+        let mut updater = ConstantBufferUpdater::new();
+        let tex_gen = 3u64;
+        // Seed 32 words (lines 0 and 1, offsets 0x000..0x080) cleanly into hot cache.
+        let initial: Vec<i32> = (0..32i32).map(|i| i + 1).collect();
+        {
+            let mut no_tex = |_p: u64| false;
+            updater.update_bulk_direct(VA, &initial, &mm, &mut cache, Some((tex_gen, &mut no_tex)));
+        }
+        updater.flush_ubo_dirty(&mm, &mut cache);
+        buf.synchronize_memory(PA, 0x1000);
+
+        // Bulk overwrite of 32 words where ONLY word 2 (offset 0x008, line 0)
+        // changed while trailing words in line 1 (0x040..0x080) are identical:
+        // pending span must tighten to [PA + 0x008, PA + 0x00C) and line 0 only!
+        let mut modified = initial;
+        modified[2] = 9999;
+        let remap_gen = mm.remap_generation();
+        let mut buf_gen = cache.removal_generation();
+        let mut active = ActiveHotUboPage::EMPTY;
+        assert_eq!(
+            updater.try_update_bulk_l0_hot_with_active(
+                VA,
+                &modified,
+                remap_gen,
+                &mut buf_gen,
+                tex_gen,
+                &mut cache,
+                &mut active,
+            ),
+            Some(32 * 4)
+        );
+        assert_eq!(updater.pending_dirty_len, 1);
+        assert_eq!(updater.pending_dirty[0].pa_start, PA + 8);
+        assert_eq!(updater.pending_dirty[0].pa_end, PA + 12);
+        assert_eq!(updater.pending_dirty[0].dirty_64b_mask, 1u64 << 0);
+
+        // Coalesce a disjoint write at offset 0x300..0x308 (line 12): convex hull
+        // spans [PA + 8, PA + 0x308), while `dirty_64b_mask` keeps ONLY bits 0
+        // and 12 set (lines 1..11 untouched!).
+        assert_eq!(
+            updater.try_update_bulk_l0_hot_with_active(
+                VA + 0x300,
+                &[777, 888],
+                remap_gen,
+                &mut buf_gen,
+                tex_gen,
+                &mut cache,
+                &mut active,
+            ),
+            Some(8)
+        );
+        assert_eq!(updater.pending_dirty_len, 1);
+        assert_eq!(updater.pending_dirty[0].pa_start, PA + 8);
+        assert_eq!(updater.pending_dirty[0].pa_end, PA + 0x308);
+        assert_eq!(
+            updater.pending_dirty[0].dirty_64b_mask,
+            (1u64 << 0) | (1u64 << 12)
+        );
     }
 }

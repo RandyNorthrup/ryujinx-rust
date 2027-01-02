@@ -261,8 +261,8 @@ impl DeviceMemory for Host1xSmmu {
 /// `ryujinx_graphics_device::SynchronizationManager` so Host1x THI syncpoint
 /// increments advance the exact same syncpoints `nvdrv` waits on.
 ///
-/// Command buffers carry 8-bit syncpoint ids, which the GPU side panics on if they
-/// are out of range. Those increments are ignored, and those waits over at once.
+/// Command buffers carry 8-bit syncpoint ids, some of which are out of range. Those
+/// increments are ignored, and those waits over at once.
 struct Host1xSyncAdapter(Arc<GpuSyncManager>);
 
 impl Host1xSyncAdapter {
@@ -324,21 +324,38 @@ impl Host1xWorker {
             Host1xWork::Submit { words, context_id } => {
                 self.guard(|device| device.bind_context(context_id));
                 // A panic costs the command that caused it, but not the syncpoint
-                // increments behind it, which the guest waits for. Step word-by-word
-                // within the buffer and drop any truncated tail only after the whole
-                // submission finishes.
-                let mut words = words.iter();
+                // increments behind it, which the guest waits for.
+                let mut words = &words[..];
                 while !self.guard(|device| {
-                    for &word in words.by_ref() {
-                        device.step_word(word);
+                    while let Some(&header) = words.first() {
+                        let len = Self::command_len(header).min(words.len());
+                        let (command, rest) = words.split_at(len);
+                        words = rest;
+                        device.submit(command);
                     }
-                }) {}
-                self.device.finish_buffer();
+                }) {
+                    // Has the device forget about the data that it did not get to.
+                    self.guard(|device| device.submit(&[]));
+                }
             }
             Host1xWork::DestroyContext(id) => {
                 self.guard(|device| device.destroy_context(id));
             }
         }
+    }
+
+    /// Number of words in the command starting with `header`, including its data. The
+    /// device takes a command as incomplete at the end of what is submitted at once.
+    const fn command_len(header: i32) -> usize {
+        let data = match (header >> 28) & 0xF {
+            // `SetClass` and `Mask` have a word for each bit that is set.
+            0 => (header & 0x3F).count_ones(),
+            3 => (header & 0xFFFF).count_ones(),
+            // `Incr` and `NonIncr`.
+            1 | 2 => (header & 0xFFFF).unsigned_abs(),
+            _ => 0,
+        };
+        1 + data as usize
     }
 
     /// Returns `false` if `run` panicked.
@@ -444,8 +461,15 @@ impl Host1xExecutor {
         if id < 0 {
             return;
         }
+        self.enqueue(Host1xWork::DestroyContext(id));
+    }
+
+    /// Hands `work` to `Host1x.Processor`, which takes none after [`Self::stop`].
+    fn enqueue(&self, work: Host1xWork) {
         if let Some(tx) = self.queue_tx.lock().as_ref() {
-            let _ = tx.send(Host1xWork::DestroyContext(id));
+            if tx.send(work).is_err() {
+                tracing::error!("Host1x: the processor thread is gone, work dropped");
+            }
         }
     }
 
@@ -460,12 +484,10 @@ impl Host1xExecutor {
         if words.is_empty() {
             return;
         }
-        if let Some(tx) = self.queue_tx.lock().as_ref() {
-            let _ = tx.send(Host1xWork::Submit {
-                words: words.to_vec(),
-                context_id,
-            });
-        }
+        self.enqueue(Host1xWork::Submit {
+            words: words.to_vec(),
+            context_id,
+        });
     }
 
     /// Reads `words_count` 32-bit Host1x words from guest `cpu_va` immediately
@@ -484,9 +506,7 @@ impl Host1xExecutor {
     ) {
         let words = self.smmu.read_guest_words(cpu_va, words_count);
         if !words.is_empty() {
-            if let Some(tx) = self.queue_tx.lock().as_ref() {
-                let _ = tx.send(Host1xWork::Submit { words, context_id });
-            }
+            self.enqueue(Host1xWork::Submit { words, context_id });
         }
     }
 
@@ -757,6 +777,8 @@ mod tests {
         words.push(host1x_incr_syncpt_done(5));
         words.extend(host1x_thi_method(0x300, u32::MAX));
         words.extend(host1x_thi_method(0x400, 7));
+        // `NonIncr` write of 3 words to Method1, which panics on the first of them.
+        words.extend([(2 << 28) | (0x11 << 16) | 3, -1, 8, 9]);
         words.push(host1x_incr_syncpt_done(5));
         worker.process(Host1xWork::Submit {
             words: words.clone(),
@@ -764,7 +786,7 @@ mod tests {
         });
         assert_eq!(sync.get_syncpoint_value(5), 2);
         assert_eq!(last_write.load(Ordering::Relaxed), 7);
-        assert_eq!(worker.panics, 2);
+        assert_eq!(worker.panics, 3);
 
         // Neither do panics outside of the commands.
         worker.process(Host1xWork::Submit {
@@ -773,7 +795,7 @@ mod tests {
         });
         worker.process(Host1xWork::DestroyContext(1));
         assert_eq!(sync.get_syncpoint_value(5), 4);
-        assert_eq!(worker.panics, 6);
+        assert_eq!(worker.panics, 8);
     }
 
     #[test]

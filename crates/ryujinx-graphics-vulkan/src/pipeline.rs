@@ -37,12 +37,12 @@ use crate::device::{
 };
 use crate::pipeline_cache::{
     BindingSpec, ColorBlendAttachmentKey, ComputePipelineKey, GraphicsPipelineCreateInputs,
-    LayoutUsage, PipelineLayoutEntry, PipelineLayoutKey, VertexAttribKey, VertexBindingKey,
-    make_graphics_pipeline_key, parse_spirv_compute_local_size,
+    InlineImageUsage, LayoutUsage, PipelineLayoutEntry, PipelineLayoutKey, VertexAttribKey,
+    VertexBindingKey, make_graphics_pipeline_key,
 };
 use crate::program::MAX_TRACKED_UBO_BINDINGS;
 use crate::queries::{
-    ActiveRpQuery, BIT_OCC, BIT_PRIM, BIT_TF, COUNTER_TYPES, VulkanCounters, counter_bit,
+    BIT_OCC, BIT_PRIM, BIT_TF, COUNTER_TYPES, ReservedQuery, VulkanCounters, counter_bit,
     counter_index,
 };
 use crate::render_pass::{FramebufferKey, MAX_COLOR_ATTACHMENTS, RenderPassKey};
@@ -341,12 +341,12 @@ const fn layout_sets_has(sets_mask: u64, set: u32) -> bool {
 
 /// Bitmask constants for [`PipelineState::stage_mask`] avoiding per-draw linear
 /// scans of `state.modules`.
-const STAGE_BIT_VERTEX: u8 = 1 << 0;
-const STAGE_BIT_FRAGMENT: u8 = 1 << 1;
-const STAGE_BIT_GEOMETRY: u8 = 1 << 2;
-const STAGE_BIT_TCS: u8 = 1 << 3;
-const STAGE_BIT_COMPUTE: u8 = 1 << 4;
-const STAGE_BIT_TES: u8 = 1 << 5;
+pub(crate) const STAGE_BIT_VERTEX: u8 = 1 << 0;
+pub(crate) const STAGE_BIT_FRAGMENT: u8 = 1 << 1;
+pub(crate) const STAGE_BIT_GEOMETRY: u8 = 1 << 2;
+pub(crate) const STAGE_BIT_TCS: u8 = 1 << 3;
+pub(crate) const STAGE_BIT_COMPUTE: u8 = 1 << 4;
+pub(crate) const STAGE_BIT_TES: u8 = 1 << 5;
 const STAGE_BITS_TESS: u8 = STAGE_BIT_TCS | STAGE_BIT_TES;
 
 /// Enforce Vulkan's strict `PATCH_LIST <-> (TCS && TES)` invariant for a draw.
@@ -1005,65 +1005,6 @@ impl StageTextureBindings {
     }
 }
 
-/// Inline (`set < 4`) image bindings a program can access, as bitmasks over the
-/// binding index. Bindings that do not fit a mask count as used.
-///
-/// Textures bound for earlier programs stay in place, and transitioning those would
-/// split render passes for nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InlineImageUsage {
-    /// Bindings accessed as sampled images or samplers.
-    sampled: [u128; 2],
-    /// Bindings accessed as storage images.
-    storage: u128,
-}
-
-impl InlineImageUsage {
-    /// Usage of a program without layout information.
-    const ANY: Self = Self {
-        sampled: [u128::MAX; 2],
-        storage: u128::MAX,
-    };
-
-    /// Collect the usage declared by `key`.
-    fn from_key(key: &PipelineLayoutKey) -> Self {
-        let mut usage = Self {
-            sampled: [0; 2],
-            storage: 0,
-        };
-        for spec in key.sets.iter().take(4).flatten() {
-            let end = spec.binding.saturating_add(spec.count.max(1));
-            match spec.descriptor_type() {
-                vk::DescriptorType::COMBINED_IMAGE_SAMPLER | vk::DescriptorType::SAMPLED_IMAGE => {
-                    for binding in spec.binding..end.min(2 * u128::BITS) {
-                        usage.sampled[(binding / u128::BITS) as usize] |=
-                            1u128 << (binding % u128::BITS);
-                    }
-                }
-                vk::DescriptorType::STORAGE_IMAGE => {
-                    for binding in spec.binding..end.min(u128::BITS) {
-                        usage.storage |= 1u128 << binding;
-                    }
-                }
-                _ => {}
-            }
-        }
-        usage
-    }
-
-    #[inline]
-    const fn uses_sampled(&self, binding: u32) -> bool {
-        binding >= 2 * u128::BITS
-            || self.sampled[(binding / u128::BITS) as usize] & (1u128 << (binding % u128::BITS))
-                != 0
-    }
-
-    #[inline]
-    const fn uses_storage(&self, binding: u32) -> bool {
-        LayoutUsage::has_binding(self.storage, binding)
-    }
-}
-
 /// The next [`PipelineState::target_gen`]. No two pipelines share one, because the
 /// recorder that they do share remembers targets by it.
 static NEXT_TARGET_GEN: AtomicU64 = AtomicU64::new(1);
@@ -1109,6 +1050,25 @@ fn pso_fast_slot(program_id: u64, target_gen: u64, topo_key: vk::PrimitiveTopolo
     direct_mapped_slot(key, PSO_FAST_RING_BITS)
 }
 
+/// Whether a graphics program with the layout `key` may sample images in a stage other than
+/// fragment shading. Bindless arrays are declared for every stage.
+fn samples_before_raster(key: &PipelineLayoutKey) -> bool {
+    key.sets.iter().flatten().any(|spec| {
+        matches!(
+            spec.descriptor_type(),
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER | vk::DescriptorType::SAMPLED_IMAGE
+        ) && !vk::ShaderStageFlags::FRAGMENT.contains(spec.stage_flags())
+    })
+}
+
+/// Whether draws with a program of the layout `usage` read memory that no inter-pass
+/// barrier can be narrowed down to: whatever is in a bindless array (`set >= 4`) or behind a
+/// buffer device address.
+#[inline]
+const fn reads_untracked(usage: &LayoutUsage, uses_bda: bool) -> bool {
+    uses_bda || usage.sets & !0xFu64 != 0
+}
+
 /// Accumulated draw and compute state on [`VulkanPipeline`].
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
@@ -1131,6 +1091,8 @@ struct PipelineState {
     /// Inline image bindings the bound program can access. Layout transitions go
     /// through [`Self::inline_image_usage`].
     inline_images: InlineImageUsage,
+    /// Whether the bound program may sample images before rasterization.
+    samples_before_raster: bool,
     /// Vertex input locations the bound program reads (see [`reads_input`]).
     vertex_input_mask: u64,
     /// Shader modules of the bound program, by stage.
@@ -1322,6 +1284,7 @@ impl Default for PipelineState {
             program_uses_viewport_index: true,
             program_usage: LayoutUsage::ANY,
             inline_images: InlineImageUsage::ANY,
+            samples_before_raster: true,
             vertex_input_mask: u64::MAX,
             modules: Vec::new(),
             stage_mask: 0,
@@ -3769,25 +3732,26 @@ impl CachedIbEntry {
 
 /// Fallback payload returned when `try_execute_draw_fast` hands off to
 /// `execute_draw_inner`.
-struct FastDrawFallback {
+struct FastDrawFallback<'a> {
     /// `(sub_id, retired)` when buffer resolution already completed cleanly.
     pre_resolved: Option<(u64, u64)>,
     /// Queries already reserved in `self.counters` (after recording their chunk
-    /// resets outside the render pass) that `execute_draw_inner` must begin in
-    /// the draw's submission without flushing or draining first.
-    reserved_queries: [Option<ActiveRpQuery>; 3],
+    /// resets outside the render pass) that `execute_draw_inner` should begin
+    /// with the draw, without flushing or draining first. Their slots are given
+    /// back if it has to bail out.
+    reserved_queries: [Option<ReservedQuery<'a>>; 3],
 }
 
-impl FastDrawFallback {
+impl FastDrawFallback<'_> {
     const EMPTY: Self = Self {
         pre_resolved: None,
-        reserved_queries: [None; 3],
+        reserved_queries: [None, None, None],
     };
 
     const fn with_resolved(sub_id: u64, retired: u64) -> Self {
         Self {
             pre_resolved: Some((sub_id, retired)),
-            reserved_queries: [None; 3],
+            reserved_queries: [None, None, None],
         }
     }
 
@@ -4143,10 +4107,11 @@ impl BindlessTextures<'_> {
 }
 
 impl BindlessArray<'_> {
-    /// Contents for a slot with the buffer view `wanted`, with `dummy` in its place if it
-    /// is missing or was destroyed.
+    /// Contents for a slot with the buffer view `wanted` of ID `view_id`, with `dummy` in
+    /// its place if it is missing or was destroyed.
     fn resolve_texel_view(
         wanted: vk::BufferView,
+        view_id: u64,
         dummy: BindlessDescriptor,
         live: &crate::device::LiveHandlesGuard<'_>,
     ) -> BindlessElement {
@@ -4156,18 +4121,19 @@ impl BindlessArray<'_> {
             dead: false,
         };
         if wanted != vk::BufferView::null() && wanted.as_raw() != dummy.view {
-            let view = live.buffer_view_or_dummy(wanted);
+            let view = live.identified_buffer_view_or_dummy(wanted, view_id);
             element.descriptor.view = view.as_raw();
             element.dead = view != wanted;
         }
         element
     }
 
-    /// Image view for a slot that names `wanted`, or `None` if it gets that of `dummy`,
-    /// and whether that is because `wanted` was destroyed.
+    /// Image view for a slot that names `wanted` of ID `view_id`, or `None` if it gets that
+    /// of `dummy`, and whether that is because `wanted` was destroyed.
     fn resolve_image_view(
         &self,
         wanted: vk::ImageView,
+        view_id: u64,
         dummy: BindlessDescriptor,
         live: &crate::device::LiveHandlesGuard<'_>,
     ) -> (Option<vk::ImageView>, bool) {
@@ -4177,7 +4143,7 @@ impl BindlessArray<'_> {
         {
             return (None, false);
         }
-        let dead = live.image_view_or(wanted, vk::ImageView::null()) != wanted;
+        let dead = live.identified_image_view_or(wanted, view_id, vk::ImageView::null()) != wanted;
         ((!dead).then_some(wanted), dead)
     }
 
@@ -4192,7 +4158,7 @@ impl BindlessArray<'_> {
     ) -> BindlessElement {
         let ty = self.spec.descriptor_type();
         if ty == vk::DescriptorType::UNIFORM_TEXEL_BUFFER {
-            return Self::resolve_texel_view(slot.buffer_view, dummy, live);
+            return Self::resolve_texel_view(slot.buffer_view, slot.view_id, dummy, live);
         }
         let mut element = BindlessElement {
             descriptor: dummy,
@@ -4200,7 +4166,7 @@ impl BindlessArray<'_> {
             dead: false,
         };
         if ty != vk::DescriptorType::SAMPLER {
-            let (view, dead) = self.resolve_image_view(slot.image_view, dummy, live);
+            let (view, dead) = self.resolve_image_view(slot.image_view, slot.view_id, dummy, live);
             element.dead = dead;
             if let Some(view) = view {
                 element.aliased = textures.is_aliased(slot);
@@ -4233,9 +4199,9 @@ impl BindlessArray<'_> {
         live: &crate::device::LiveHandlesGuard<'_>,
     ) -> BindlessElement {
         if self.spec.descriptor_type() == vk::DescriptorType::STORAGE_TEXEL_BUFFER {
-            return Self::resolve_texel_view(slot.buffer_view, dummy, live);
+            return Self::resolve_texel_view(slot.buffer_view, slot.view_id, dummy, live);
         }
-        let (view, dead) = self.resolve_image_view(slot.image_view, dummy, live);
+        let (view, dead) = self.resolve_image_view(slot.image_view, slot.view_id, dummy, live);
         BindlessElement {
             // Shaders access storage images in the layout of the dummy, `GENERAL`.
             descriptor: BindlessDescriptor {
@@ -6764,13 +6730,11 @@ impl VulkanPipelineCore {
         if counter_type == CounterType::SamplesPassed && !self.device.is_shutting_down() {
             if let Some(reducer) = self.cond_pred_reducer.as_ref() {
                 if let Some((_pool, segs)) = span.own_multi_occlusion_segments() {
-                    let dst_slot = reducer.next_dst_slot();
-                    self.device.recorder().queue_occ_reduction(
-                        &self.device,
-                        Arc::clone(&span),
-                        segs,
-                        dst_slot,
-                    );
+                    let mut rec = self.device.recorder();
+                    if rec.conditional_render_in_use() {
+                        let dst_slot = reducer.next_dst_slot();
+                        rec.queue_occ_reduction(&self.device, Arc::clone(&span), segs, dst_slot);
+                    }
                 }
             }
         }
@@ -7564,7 +7528,7 @@ impl VulkanPipelineCore {
             let composite = if range.write || is_compute {
                 None
             } else {
-                bg.mirrored_storage(&self.device, range.handle, sub_id, off_usize)
+                bg.mirrored_storage(&self.device, range.handle, sub_id, off_usize, req_usize)
             };
             if let Some((buf, off, len)) = composite {
                 bg.note_storage_read(range.handle, sub_id, off_usize);
@@ -11523,7 +11487,10 @@ impl VulkanPipelineCore {
         // Leave enough command buffers for everyone else.
         rec.current_submission_id() == sub_id
             && rec.queued_len() < BDA_SPLIT_MAX_QUEUED
-            && matches!(rec.flush(&self.device), Ok(Some(_)))
+            && matches!(
+                rec.flush_tagged(&self.device, crate::cb_pool::FlushRpCause::Other),
+                Ok(Some(_))
+            )
     }
 
     /// Deduplicate a pending layout transition by `vk::Image` (`GENERAL` wins on
@@ -11545,8 +11512,8 @@ impl VulkanPipelineCore {
     }
 
     /// Emit all collected `pending_transitions` as ONE batched `vkCmdPipelineBarrier`
-    /// coalesced with any pending buffer-upload, compute-post, and (when
-    /// `coalesce_dr_inter_pass`) dynamic-rendering inter-pass memory barriers,
+    /// coalesced with any pending buffer-upload, compute-post, and (ahead of a
+    /// dynamic-rendering pass to `next_pass`) inter-pass memory barriers,
     /// updating every transitioned image's [`ImageUseCell`] and
     /// `CommandRecorder::dirty_optimal_rts`. An open render pass is ended with `end_reason`.
     fn emit_pending_layout_transitions(
@@ -11554,7 +11521,7 @@ impl VulkanPipelineCore {
         rec: &mut crate::cb_pool::CommandRecorder,
         pending: &mut Vec<PendingLayoutTransition>,
         barriers: &mut Vec<vk::ImageMemoryBarrier<'static>>,
-        coalesce_dr_inter_pass: bool,
+        next_pass: Option<&RenderPassTarget>,
         end_reason: u8,
     ) -> EmittedTransitions {
         let mut emitted = EmittedTransitions::default();
@@ -11568,9 +11535,15 @@ impl VulkanPipelineCore {
         barriers.clear();
         let mut src_stages = vk::PipelineStageFlags::empty();
         let mut dst_stages = vk::PipelineStageFlags::empty();
+        // Lets the vertex work of the next pass overlap with the passes it samples from.
+        let fragment_only = next_pass.is_some() && rec.samples_targets_in_fragment_only();
         for t in pending.iter() {
             let (s_st, s_acc) = layout_stage_and_access(t.actual_cur_layout, t.aspect, true);
-            let (d_st, d_acc) = layout_stage_and_access(t.new_layout, t.aspect, false);
+            let (mut d_st, d_acc) = layout_stage_and_access(t.new_layout, t.aspect, false);
+            if fragment_only && t.new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+                d_st = vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COMPUTE_SHADER;
+            }
             let (levels, layers) = t.cell.backing_subresource_counts();
             barriers.push(
                 vk::ImageMemoryBarrier::default()
@@ -11598,7 +11571,7 @@ impl VulkanPipelineCore {
                 src_stages,
                 dst_stages,
                 barriers,
-                coalesce_dr_inter_pass,
+                next_pass.map(|target| (target, crate::cb_pool::ALL_ATTACHMENTS)),
             )
             .is_err()
         {
@@ -11716,10 +11689,13 @@ impl VulkanPipelineCore {
         if rec.has_pending_clear() && !rec.pending_clear_fuses_with(target) {
             rec.flush_pending_clear(&self.device);
         }
-        let fused_clear_mask = rec.fused_pending_clear_mask(target);
-        let continuing_active_rp = rec.can_continue_known_render_pass(target, state.target_gen);
         let use_dr = self.device.dynamic_rendering_supported()
             && target.base.render_pass == vk::RenderPass::null();
+        if use_dr && state.samples_before_raster {
+            rec.sync_pre_raster_sampling(&self.device);
+        }
+        let fused_clear_mask = rec.fused_pending_clear_mask(target);
+        let continuing_active_rp = rec.can_continue_known_render_pass(target, state.target_gen);
         let color_count = usize::from(target.base.rp_key.color_count).min(MAX_COLOR_ATTACHMENTS);
 
         let layout_gen_before = rec.layout_transition_gen();
@@ -12093,7 +12069,7 @@ impl VulkanPipelineCore {
             rec,
             &mut scratch.pending_transitions,
             &mut scratch.layout_barriers,
-            use_dr,
+            use_dr.then_some(target),
             if continuing_active_rp { 11 } else { 0 },
         );
         check.layout_gen = rec.layout_transition_gen();
@@ -12415,7 +12391,7 @@ impl VulkanPipelineCore {
             rec,
             &mut scratch.pending_transitions,
             &mut scratch.layout_barriers,
-            use_dr,
+            use_dr.then_some(target),
             0,
         );
         scratch
@@ -15424,7 +15400,7 @@ impl VulkanPipelineCore {
                                     {
                                         spec_dummy
                                     } else {
-                                        live.image_view_or(slot.image_view, spec_dummy)
+                                        slot.live_image_view_or(live, spec_dummy)
                                     };
                                     let sampler = if slot.sampler == vk::Sampler::null()
                                         || slot.sampler == dummy_sampler
@@ -15496,7 +15472,11 @@ impl VulkanPipelineCore {
                                             } else {
                                                 slot.descriptor_image_layout(false)
                                             };
-                                            (slot.image_view, slot.sampler, l)
+                                            let view =
+                                                live_opt.as_ref().map_or(slot.image_view, |live| {
+                                                    slot.live_image_view_or(live, spec_dummy)
+                                                });
+                                            (view, slot.sampler, l)
                                         },
                                     )
                                 } else {
@@ -15571,7 +15551,7 @@ impl VulkanPipelineCore {
                                     {
                                         spec_dummy
                                     } else {
-                                        live.image_view_or(slot.image_view, spec_dummy)
+                                        slot.live_image_view_or(live, spec_dummy)
                                     };
                                     let img_layout = if view == spec_dummy
                                         || (PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE
@@ -15634,7 +15614,11 @@ impl VulkanPipelineCore {
                                             } else {
                                                 slot.descriptor_image_layout(false)
                                             };
-                                            (slot.image_view, l)
+                                            let view =
+                                                live_opt.as_ref().map_or(slot.image_view, |live| {
+                                                    slot.live_image_view_or(live, spec_dummy)
+                                                });
+                                            (view, l)
                                         },
                                     )
                                 } else {
@@ -15790,7 +15774,7 @@ impl VulkanPipelineCore {
                                     {
                                         spec_dummy
                                     } else {
-                                        live.image_view_or(slot.image_view, spec_dummy)
+                                        slot.live_image_view_or(live, spec_dummy)
                                     };
                                     let pos = img_infos.len();
                                     img_infos.push(
@@ -15835,9 +15819,14 @@ impl VulkanPipelineCore {
                             let start = img_infos.len();
                             for i in 0..count {
                                 let raw_view = if is_extra_set {
-                                    sep_img
-                                        .and_then(|slots| slots.get(&(i as usize)))
-                                        .map_or(spec_dummy, |slot| slot.image_view)
+                                    sep_img.and_then(|slots| slots.get(&(i as usize))).map_or(
+                                        spec_dummy,
+                                        |slot| {
+                                            live_opt.as_ref().map_or(slot.image_view, |live| {
+                                                slot.live_image_view_or(live, spec_dummy)
+                                            })
+                                        },
+                                    )
                                 } else {
                                     let b = spec.binding + i;
                                     tb.images.get(&b).map_or(spec_dummy, |e| e.view)
@@ -15890,7 +15879,7 @@ impl VulkanPipelineCore {
                                     {
                                         dummy_bv
                                     } else {
-                                        live.buffer_view_or_dummy(slot.buffer_view)
+                                        slot.live_buffer_view_or_dummy(live)
                                     };
                                     let pos = texel_views.len();
                                     texel_views.push(bv);
@@ -15938,7 +15927,11 @@ impl VulkanPipelineCore {
                                 let bv = if is_extra_set {
                                     let raw_bv = sep_tex
                                         .and_then(|slots| slots.get(i as usize))
-                                        .map_or(dummy_bv, |slot| slot.buffer_view);
+                                        .map_or(dummy_bv, |slot| {
+                                            live_opt.as_ref().map_or(slot.buffer_view, |live| {
+                                                slot.live_buffer_view_or_dummy(live)
+                                            })
+                                        });
                                     if raw_bv == vk::BufferView::null() || raw_bv == dummy_bv {
                                         dummy_bv
                                     } else if let Some(ref l) = live_opt {
@@ -15993,7 +15986,7 @@ impl VulkanPipelineCore {
                                     {
                                         dummy_bv
                                     } else {
-                                        live.buffer_view_or_dummy(slot.buffer_view)
+                                        slot.live_buffer_view_or_dummy(live)
                                     };
                                     let pos = texel_views.len();
                                     texel_views.push(bv);
@@ -16030,9 +16023,14 @@ impl VulkanPipelineCore {
                             let start = texel_views.len();
                             for i in 0..count {
                                 let raw_bv = if is_extra_set {
-                                    sep_img
-                                        .and_then(|slots| slots.get(&(i as usize)))
-                                        .map_or(dummy_bv, |slot| slot.buffer_view)
+                                    sep_img.and_then(|slots| slots.get(&(i as usize))).map_or(
+                                        dummy_bv,
+                                        |slot| {
+                                            live_opt.as_ref().map_or(slot.buffer_view, |live| {
+                                                slot.live_buffer_view_or_dummy(live)
+                                            })
+                                        },
+                                    )
                                 } else {
                                     let b = spec.binding + i;
                                     tb.image_buffers
@@ -16231,7 +16229,7 @@ impl VulkanPipelineCore {
         state: &mut PipelineState,
         target: &RenderPassTarget,
         scratch: &mut DrawScratch,
-    ) -> (bool, [Option<ActiveRpQuery>; 3]) {
+    ) -> (bool, [Option<ReservedQuery<'_>>; 3]) {
         let mut missing = needed;
         if rp_continues && !rec.tex_barrier_restarts_pass() {
             for counter_type in COUNTER_TYPES {
@@ -16241,13 +16239,13 @@ impl VulkanPipelineCore {
             }
             missing &= !rec.active_rp_query_mask();
         }
-        let mut queries = [None; 3];
+        let mut queries = [None, None, None];
         while missing != 0 {
-            let batch =
-                self.counters
-                    .begin_rp_queries(missing, rec.current_submission_id(), rp_continues);
-            for &query in batch.queries() {
-                queries[counter_index(query.counter_type)] = Some(query);
+            let mut batch = self.counters.begin_rp_queries(missing, rp_continues);
+            let reserved_mask = batch.mask();
+            for query in batch.take_queries() {
+                let index = counter_index(query.counter_type());
+                queries[index] = Some(query);
             }
             if batch.resets().is_empty() {
                 break;
@@ -16259,7 +16257,7 @@ impl VulkanPipelineCore {
             }
             // That ended the render pass, and with it the queries that could have gone on.
             rp_continues = self.transition_draw_layouts(rec, state, target, scratch);
-            missing = needed & !batch.mask();
+            missing = needed & !reserved_mask;
         }
         (rp_continues, queries)
     }
@@ -16730,9 +16728,17 @@ impl VulkanPipelineCore {
                             bound.depth_bias_enable = bias_enable;
                             e2.cmd_set_depth_bias_enable(cmd, bias_enable);
                         }
-                        if dynamic_rasterizer_discard && (force_all || bound.discard != cur_discard)
-                        {
-                            e2.cmd_set_rasterizer_discard_enable(cmd, cur_discard);
+                        if dynamic_rasterizer_discard {
+                            if force_all || bound.discard != Some(cur_discard) {
+                                bound.discard = Some(cur_discard);
+                                e2.cmd_set_rasterizer_discard_enable(cmd, cur_discard);
+                            }
+                        } else {
+                            // Pipelines without a fragment shader have
+                            // `RASTERIZER_DISCARD_ENABLE` as static state, and binding one
+                            // leaves the dynamic state undefined until the next draw with
+                            // a fragment shader sets it again.
+                            bound.discard = None;
                         }
                         if use_dr && caps.eds2_patch_control_points && has_active_tess {
                             let max_patch = self.device.max_tessellation_patch_size().max(1);
@@ -16748,7 +16754,6 @@ impl VulkanPipelineCore {
                             bound.patch_control_points = 0;
                         }
                     }
-                    bound.discard = cur_discard;
 
                     if let Some(e1) = eds1 {
                         let cull_raw = state.rasterizer.cull_mode.as_raw();
@@ -17185,7 +17190,7 @@ impl VulkanPipelineCore {
         use_vids: bool,
         prof: bool,
         draw_t0: Option<std::time::Instant>,
-    ) -> Option<FastDrawFallback> {
+    ) -> Option<FastDrawFallback<'_>> {
         const STRICT_RB_MASK: u32 = VulkanDevice::REC_FLAG_STRICT_FLUSH_PENDING
             | VulkanDevice::REC_FLAG_ACTIVE_SLOT_HAS_READBACKS;
         let is_simple_draw = matches!(
@@ -17422,7 +17427,10 @@ impl VulkanPipelineCore {
             && (!dyn_unchanged
                 || (rec.bound_graphics_pipeline() == Some(vk_pipeline)
                     && rec.bound_graphics_dyn().is_some()))
-            && (!shader_writes || !rec.has_pending_readback_copies())
+            && !(shader_writes && rec.has_pending_readback_copies())
+            && !((shader_writes || reads_untracked(&layout_entry.usage, state.program_uses_bda))
+                && rec.open_pass_overlaps_earlier())
+            && !(state.samples_before_raster && rec.has_fragment_only_targets())
             && !Self::resolved_buffers_stale_for_rec(&self.device, &rec, sub_id, &scratch.resolved);
         if !rec_ok {
             drop(rec);
@@ -17667,7 +17675,7 @@ impl VulkanPipelineCore {
             None
         };
 
-        let mut fast_begin_queries: [Option<ActiveRpQuery>; 3] = [None; 3];
+        let mut fast_begin_queries: [Option<ReservedQuery>; 3] = [None, None, None];
         if rec.active_rp_query_mask() != needed_queries {
             let extra_active = rec.active_rp_query_mask() & !needed_queries;
             if extra_active != 0 {
@@ -17679,11 +17687,10 @@ impl VulkanPipelineCore {
             }
             let missing_queries = needed_queries & !rec.active_rp_query_mask();
             if missing_queries != 0 {
-                let batch = self
-                    .counters
-                    .begin_rp_queries(missing_queries, sub_id, true);
-                for &query in batch.queries() {
-                    fast_begin_queries[counter_index(query.counter_type)] = Some(query);
+                let mut batch = self.counters.begin_rp_queries(missing_queries, true);
+                for query in batch.take_queries() {
+                    let index = counter_index(query.counter_type());
+                    fast_begin_queries[index] = Some(query);
                 }
                 if !batch.resets().is_empty() {
                     desc.extra_set_prep_mask = 0;
@@ -17732,7 +17739,7 @@ impl VulkanPipelineCore {
             .expect("active render pass verified");
         self.attach_pending_transient_buffers(&mut rec, resolved);
         for query in fast_begin_queries.into_iter().flatten() {
-            rec.begin_rp_query(&self.device, query);
+            query.begin(&self.device, &mut rec);
         }
         if let Some((
             vp_count,
@@ -18664,11 +18671,16 @@ impl VulkanPipelineCore {
         // buffer writes.
         if shader_writes || use_tf {
             rec.finish_snapshots_before_buffer_writes(&self.device);
+            rec.sync_pass_before_writes(&self.device, &target);
+        }
+        let untracked_reads = reads_untracked(&layout_entry.usage, state.program_uses_bda);
+        if untracked_reads {
+            rec.sync_pass_before_untracked_reads(&self.device, &target);
         }
 
         let mut shader_writes = shader_writes;
         let mut use_tf = use_tf;
-        let mut new_queries: [Option<ActiveRpQuery>; 3] = fallback.reserved_queries;
+        let mut new_queries = fallback.reserved_queries;
         let (rp_continues, later_sets) = loop {
             if Self::resolved_buffers_stale_for_rec(&self.device, &rec, sub_id, &scratch.resolved) {
                 if re_resolve_attempts >= Self::MAX_REC_RE_RESOLVE_ATTEMPTS {
@@ -18704,6 +18716,10 @@ impl VulkanPipelineCore {
                 rec = self.device.recorder();
                 if shader_writes || use_tf {
                     rec.finish_snapshots_before_buffer_writes(&self.device);
+                    rec.sync_pass_before_writes(&self.device, &target);
+                }
+                if untracked_reads {
+                    rec.sync_pass_before_untracked_reads(&self.device, &target);
                 }
                 continue;
             }
@@ -18780,7 +18796,7 @@ impl VulkanPipelineCore {
             // render pass. Others start new ones.
             let mut reserved_mask = 0u8;
             for query in new_queries.iter().flatten() {
-                reserved_mask |= counter_bit(query.counter_type);
+                reserved_mask |= counter_bit(query.counter_type());
             }
             let extra_active_queries = rec.active_rp_query_mask() & !needed_queries;
             let active_kept = if rp_continues && !rec.tex_barrier_restarts_pass() {
@@ -18805,7 +18821,8 @@ impl VulkanPipelineCore {
                 );
                 rp_continues = next_rp_continues;
                 for query in batch_queries.into_iter().flatten() {
-                    new_queries[counter_index(query.counter_type)] = Some(query);
+                    let index = counter_index(query.counter_type());
+                    new_queries[index] = Some(query);
                 }
                 features |= DRAW_QUERIES;
                 if Self::resolved_buffers_stale_for_rec(
@@ -18858,7 +18875,7 @@ impl VulkanPipelineCore {
         }
         if features & DRAW_QUERIES != 0 {
             for query in new_queries.into_iter().flatten() {
-                rec.begin_rp_query(&self.device, query);
+                query.begin(&self.device, &mut rec);
             }
         }
 
@@ -21412,29 +21429,15 @@ impl VulkanPipeline {
         let mut buf_usage_changed = prev_vim != new_vim;
         state.modules.clear();
         state.modules.extend_from_slice(program.modules());
-        let mut stage_mask = 0u8;
-        for &(stage, _) in &state.modules {
-            match stage {
-                ShaderStage::Vertex => stage_mask |= STAGE_BIT_VERTEX,
-                ShaderStage::Fragment => stage_mask |= STAGE_BIT_FRAGMENT,
-                ShaderStage::Geometry => stage_mask |= STAGE_BIT_GEOMETRY,
-                ShaderStage::TessellationControl => stage_mask |= STAGE_BIT_TCS,
-                ShaderStage::TessellationEvaluation => stage_mask |= STAGE_BIT_TES,
-                ShaderStage::Compute => stage_mask |= STAGE_BIT_COMPUTE,
-            }
-        }
+        let stage_mask = program.stage_mask();
         state.stage_mask = stage_mask;
-        // Programs with the same layout share the entry and all that follows from it.
+        // Programs with the same layout share the entry and all that follows from it;
+        // borrow `&Arc<PipelineLayoutEntry>` so shared-layout switches do 0 Arc ops.
         let layout_entry = program.layout_entry();
-        if layout_entry.as_ref().map(Arc::as_ptr) != state.layout_entry.as_ref().map(Arc::as_ptr) {
-            let new_usage = layout_entry
-                .as_ref()
-                .map_or(LayoutUsage::ANY, |entry| entry.usage);
-            let new_inline = layout_entry
-                .as_ref()
-                .map_or(InlineImageUsage::ANY, |entry| {
-                    InlineImageUsage::from_key(&entry.key)
-                });
+        if layout_entry.map(Arc::as_ptr) != state.layout_entry.as_ref().map(Arc::as_ptr) {
+            let new_usage = layout_entry.map_or(LayoutUsage::ANY, |entry| entry.usage);
+            let new_inline =
+                layout_entry.map_or(InlineImageUsage::ANY, |entry| entry.inline_images);
             if new_usage.sets != state.program_usage.sets || new_inline != state.inline_images {
                 state.layout_usage_gen = state.layout_usage_gen.wrapping_add(1);
             }
@@ -21444,7 +21447,9 @@ impl VulkanPipeline {
                 || new_usage.sets != state.program_usage.sets;
             state.program_usage = new_usage;
             state.inline_images = new_inline;
-            state.layout_entry = layout_entry;
+            state.samples_before_raster =
+                layout_entry.is_none_or(|entry| samples_before_raster(&entry.key));
+            state.layout_entry = layout_entry.cloned();
         }
         state.set_ubo_used_sizes(program.ubo_used_sizes_hash(), || program.ubo_used_sizes());
         state.cached_pso = None;
@@ -21466,22 +21471,9 @@ impl VulkanPipeline {
             && (stage_mask & STAGE_BIT_COMPUTE) != 0
             && state.compute_local_sizes_registered.insert(pid)
         {
-            let bin = ryujinx_graphics_gal::Program::get_binary(program);
-            let local_size = crate::program::deserialize_program_binary(&bin)
-                .into_iter()
-                .find(|s| s.stage == ShaderStage::Compute)
-                .and_then(|s| s.binary_code)
-                .filter(|b| b.len() >= 20 && b.len() % 4 == 0)
-                .and_then(|bytes| {
-                    let words: Vec<u32> = bytes
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    parse_spirv_compute_local_size(&words)
-                });
             device
                 .pso_cache()
-                .register_compute_local_size(pid, local_size);
+                .register_compute_local_size(pid, program.compute_local_size());
         }
     }
 
@@ -21822,6 +21814,83 @@ impl VulkanPipeline {
             tb.image_buffers.insert(binding, texel);
             tb.sync_populated_texel_bit(binding);
             tb.images_gen = tb.images_gen.wrapping_add(1);
+            tb.texel_gen = tb.texel_gen.wrapping_add(1);
+        }
+    }
+
+    /// [`Pipeline::set_images`] with the state already borrowed.
+    fn set_images_inner(
+        device: &VulkanDevice,
+        draw_state: &mut DrawState,
+        stage: ShaderStage,
+        bindings: &[(i32, &VulkanTexture)],
+    ) {
+        if bindings.is_empty() {
+            return;
+        }
+        let st = &mut draw_state.state;
+        let tb = st.bindings_mut(stage == ShaderStage::Compute);
+        let mut images_changed = false;
+        let mut texel_changed = false;
+        for &(raw_binding, texture) in bindings {
+            let Ok(binding) = u32::try_from(raw_binding) else {
+                continue;
+            };
+            let texel = texel_binding_of(texture);
+            if texel.view == vk::BufferView::null() {
+                let view = texture.storage_view();
+                let img = texture.image();
+                let aspect = texture.aspect();
+                let had_buf = tb.image_buffers.get(&binding).is_some();
+                if !had_buf {
+                    if let Some(existing) = tb.images.get(&binding) {
+                        let same_layout = existing.layout.as_ref().map_or_else(
+                            || img == vk::Image::null(),
+                            |cell| img != vk::Image::null() && cell.is_same(texture.layout_cell()),
+                        );
+                        if existing.view == view
+                            && existing.image == img
+                            && existing.aspect == aspect
+                            && same_layout
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if had_buf {
+                    tb.image_buffers.remove(&binding);
+                    tb.sync_populated_texel_bit(binding);
+                    texel_changed = true;
+                }
+                texture.note_used(device.current_submission_id_fast());
+                tb.images.insert(
+                    binding,
+                    InlineImageEntry {
+                        view,
+                        image: img,
+                        aspect,
+                        layout: (img != vk::Image::null()).then(|| ImageUseCell::of(texture)),
+                    },
+                );
+                images_changed = true;
+            } else {
+                let had_img = tb.images.get(&binding).is_some();
+                if !had_img && tb.image_buffers.get(&binding).copied() == Some(texel) {
+                    continue;
+                }
+                if had_img {
+                    tb.images.remove(&binding);
+                }
+                tb.image_buffers.insert(binding, texel);
+                tb.sync_populated_texel_bit(binding);
+                images_changed = true;
+                texel_changed = true;
+            }
+        }
+        if images_changed {
+            tb.images_gen = tb.images_gen.wrapping_add(1);
+        }
+        if texel_changed {
             tb.texel_gen = tb.texel_gen.wrapping_add(1);
         }
     }
@@ -23815,6 +23884,7 @@ impl Pipeline for VulkanPipeline {
         Self::set_stencil_test_inner(&self.core.device, self.state.get_mut(), stencil_test);
     }
 
+    // The shaders write 0.0 to disabled clip distances, see `SupportBuffer`.
     fn set_user_clip_distance(&self, _index: i32, _enable_clip: bool) {}
 
     fn set_vertex_attribs(&self, vertex_attribs: &[VertexAttribDescriptor]) {
@@ -23853,11 +23923,19 @@ impl Pipeline for VulkanPipeline {
         );
     }
 
+    fn set_images(&self, stage: ShaderStage, bindings: &[(i32, &Self::Texture)]) {
+        Self::set_images_inner(&self.core.device, &mut self.state.lock(), stage, bindings);
+    }
+
+    fn set_images_mut(&mut self, stage: ShaderStage, bindings: &[(i32, &Self::Texture)]) {
+        Self::set_images_inner(&self.core.device, self.state.get_mut(), stage, bindings);
+    }
+
     fn set_image_array(&self, stage: ShaderStage, binding: i32, array: &Self::ImageArray) {
         let Ok(base) = u32::try_from(binding) else {
             return;
         };
-        let snapshot = array.snapshot();
+        let snapshot = array.live_snapshot(&self.core.device);
         let mut st = self.state.lock();
         let tb = st.bindings_mut(stage == ShaderStage::Compute);
         let mut images_changed = false;
@@ -24002,7 +24080,7 @@ impl Pipeline for VulkanPipeline {
         let Ok(base) = u32::try_from(binding) else {
             return;
         };
-        let snapshot = array.snapshot();
+        let snapshot = array.live_snapshot(&self.core.device);
         let mut draw_state = self.state.lock();
         let st = &mut draw_state.state;
         let rt_image_bloom = st.rt_image_bloom;
@@ -24253,7 +24331,7 @@ impl Pipeline for VulkanPipeline {
             }
             return;
         }
-        if !rec.has_unsynced_graphics_writes() {
+        if !rec.has_unsynced_graphics_writes() || rec.has_pending_dr_post_barrier() {
             return;
         }
         // Defer outside-render-pass full graphics/compute/transfer synchronization
@@ -24356,7 +24434,6 @@ impl Pipeline for VulkanPipeline {
         {
             return;
         }
-        let rt_current = rt_layout.get();
         let note_images_used = || {
             let sub_id = self.core.device.current_submission_id_fast();
             texture.note_used(sub_id);
@@ -24440,15 +24517,16 @@ impl Pipeline for VulkanPipeline {
             };
         // Preserve whole-image uniform layout invariant on multi-mip/multi-layer
         // images: initialize `UNDEFINED` whole-images first before single-slice blit.
-        let src_uniform = if !src_is_whole && texture.current_layout() == vk::ImageLayout::UNDEFINED
-        {
+        let src_uniform = if src_is_whole {
+            texture.settled_layout()
+        } else {
             texture
                 .ensure_initialized_for_partial_op()
                 .unwrap_or(vk::ImageLayout::GENERAL)
-        } else {
-            texture.current_layout()
         };
-        let rt_uniform = if !rt_is_whole && rt_layout.get() == vk::ImageLayout::UNDEFINED {
+        // The render target is likely to have a clear queued that no draw picked up.
+        let rt_current = self.core.device.settled_layout(&rt_layout);
+        let rt_uniform = if !rt_is_whole && rt_current == vk::ImageLayout::UNDEFINED {
             let target_l = if PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE {
                 rt_layout.preferred_sampled_layout()
             } else {
@@ -24467,9 +24545,8 @@ impl Pipeline for VulkanPipeline {
             rt_layout.set(target_l);
             target_l
         } else {
-            rt_layout.get()
+            rt_current
         };
-        let _ = rt_current;
         if self
             .core
             .device
@@ -24864,8 +24941,8 @@ impl VulkanPipelineCore {
             rec.set_pending_conditional_render(Some((pred_buf, pred_offset, inverted)));
             return true;
         }
-        // Query was recorded inside the currently open render pass (or prior to
-        // shadow tracking): close the pass (which batch-copies all ended occlusion
+        // Query was recorded inside the currently open render pass (or while nothing
+        // was predicated): close the pass (which batch-copies the ended occlusion
         // queries in one shot), then fallback-copy only if still not marked copied.
         rec.end_render_pass_reason(&self.device, 2);
         if !rec.is_occ_slot_copied(pool, slot) {
@@ -24873,9 +24950,12 @@ impl VulkanPipelineCore {
                 return false;
             };
             let dev = self.device.device();
+            // For a later reduction as well, which does not copy the slot again.
             let barrier = vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT)
+                .dst_access_mask(
+                    vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT | vk::AccessFlags::SHADER_READ,
+                )
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .buffer(pred_buf)
@@ -24898,13 +24978,16 @@ impl VulkanPipelineCore {
                 dev.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT,
+                    vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT
+                        | vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[barrier],
                     &[],
                 );
             }
+            #[cfg(test)]
+            crate::cb_pool::note_rp_command(crate::cb_pool::RpCommand::CopyQueryResults);
             rec.mark_occ_slot_copied(pool, slot);
             let _ = rec.note_command(&self.device);
         }
@@ -24956,6 +25039,8 @@ impl VulkanPipelineCore {
                         vk::QueryResultFlags::WAIT,
                     );
                 }
+                #[cfg(test)]
+                crate::cb_pool::note_rp_command(crate::cb_pool::RpCommand::CopyQueryResults);
                 for s in first..first + count {
                     rec.mark_occ_slot_copied(pool, s);
                 }
@@ -24963,9 +25048,12 @@ impl VulkanPipelineCore {
             }
         }
         if copied_any {
+            // Single slots can also serve as predicates, which does not copy them again.
             let xfer_barrier = vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT,
+                )
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .buffer(pred_buf)
@@ -24976,7 +25064,8 @@ impl VulkanPipelineCore {
                 dev.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[xfer_barrier],
@@ -25036,6 +25125,8 @@ impl VulkanPipelineCore {
                 &[],
             );
         }
+        #[cfg(test)]
+        crate::cb_pool::note_rp_command(crate::cb_pool::RpCommand::ReduceQueryResults);
         rec.clear_bound_compute_pipeline();
         let _ = rec.note_command(&self.device);
         rec.set_pending_conditional_render(Some((pred_buf, dst_offset, inverted)));
@@ -27277,6 +27368,210 @@ mod tests {
     }
 
     #[test]
+    fn image_operations_keep_the_result_of_a_queued_clear() {
+        use crate::VulkanSampler;
+        use ryujinx_graphics_gal::types::{Extents2D, Rectangle};
+        use ryujinx_graphics_gal::{
+            Extents2DF, MagFilter, MinFilter, SamplerCreateInfo, Texture as _,
+        };
+
+        type ImageOperation<'a> = &'a dyn Fn(&VulkanPipeline, &VulkanTexture, &VulkanTexture);
+        const RED_TEXEL: [u8; 4] = [255, 0, 0, 255];
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let registry = Arc::new(BufferRegistry::default());
+        let readback = registry.create(&device, 8 * 8 * 4).expect("buffer");
+        let sampler = VulkanSampler::new(
+            Arc::clone(&device),
+            &SamplerCreateInfo::create(MinFilter::Nearest, MagFilter::Nearest),
+        )
+        .expect("sampler");
+        let whole = Extents2D {
+            x1: 0,
+            y1: 0,
+            x2: 8,
+            y2: 8,
+        };
+        let flipped = Extents2D {
+            y1: 8,
+            y2: 0,
+            ..whole
+        };
+        let texel = Extents2D {
+            x2: 1,
+            y2: 1,
+            ..whole
+        };
+        let whole_f = Extents2DF {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 8.0,
+            y2: 8.0,
+        };
+        let texel_f = Extents2DF {
+            x2: 1.0,
+            y2: 1.0,
+            ..whole_f
+        };
+        let texel_rect = Rectangle {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+
+        // Each reads the cleared texture, or writes at most its first texel. Those that
+        // copy from it fill `other`.
+        let operations: [(&str, bool, ImageOperation<'_>); 11] = [
+            ("download", false, &|_, cleared, _| {
+                let pixels = cleared.download().expect("download");
+                assert_eq!(pixels, RED_TEXEL.repeat(64));
+            }),
+            ("get_data_layer_level", false, &|_, cleared, _| {
+                assert_eq!(cleared.get_data_layer_level(0, 0), RED_TEXEL.repeat(64));
+            }),
+            ("copy_to_buffer", false, &|_, cleared, _| {
+                cleared.copy_to_buffer(BufferRange::new(readback, 0, 8 * 8 * 4), 0, 0, 0);
+                let pixels = registry.get_data(readback, 0, 8 * 8 * 4);
+                assert_eq!(pixels, RED_TEXEL.repeat(64));
+            }),
+            ("copy_to", true, &|_, cleared, other| {
+                cleared.copy_to(other, 0, 0);
+            }),
+            ("copy_to_layer", true, &|_, cleared, other| {
+                cleared.copy_to_layer(other, 0, 0, 0, 0);
+            }),
+            ("copy_to_region", true, &|_, cleared, other| {
+                cleared.copy_to_region(other, whole, whole, false);
+            }),
+            ("blit", true, &|_, cleared, other| {
+                cleared.copy_to_region(other, whole, flipped, false);
+            }),
+            ("draw_texture from", true, &|pipeline, cleared, other| {
+                pipeline.set_render_targets(&[Some(other)], None);
+                pipeline.draw_texture(cleared, &sampler, whole_f, whole_f);
+            }),
+            ("set_data_region", false, &|_, cleared, _| {
+                cleared.set_data_region(vec![9; 4], 0, 0, texel_rect);
+            }),
+            ("copy_to_region onto", false, &|_, cleared, other| {
+                other.copy_to_region(cleared, texel, texel, false);
+            }),
+            ("draw_texture onto", false, &|pipeline, _, other| {
+                pipeline.draw_texture(other, &sampler, texel_f, texel_f);
+            }),
+        ];
+        for (name, fills_other, operation) in operations {
+            let cleared = VulkanTexture::new(Arc::clone(&device), 8, 8)
+                .expect("texture")
+                .with_buffer_registry(Arc::clone(&registry));
+            let other = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("texture");
+            other.upload(&[9; 8 * 8 * 4]).expect("upload");
+            let pipeline = VulkanPipeline::new(Arc::clone(&device), Arc::clone(&registry));
+            pipeline.set_render_targets(&[Some(&cleared)], None);
+            pipeline.clear_render_target_color(0, 0, 1, 0xF, RED);
+            assert!(device.recorder().has_pending_clear(), "{name}");
+            crate::device::take_barrier_trace();
+
+            operation(&pipeline, &cleared, &other);
+            let trace = crate::device::take_barrier_trace();
+            assert!(
+                trace
+                    .iter()
+                    .all(|&(old, _)| old != ash::vk::ImageLayout::UNDEFINED),
+                "{name} discards the cleared texels: {trace:?}"
+            );
+            assert!(!device.recorder().has_pending_clear(), "{name}");
+            assert_ne!(
+                cleared.current_layout(),
+                ash::vk::ImageLayout::UNDEFINED,
+                "{name}"
+            );
+            let pixels = cleared.download().expect("download");
+            assert_eq!(pixels[4..], RED_TEXEL.repeat(63), "{name}");
+            if fills_other {
+                let pixels = other.download().expect("download");
+                assert_eq!(pixels, RED_TEXEL.repeat(64), "{name}");
+            }
+        }
+        device.flush_and_wait().expect("drain");
+        registry.clear(&device);
+    }
+
+    #[test]
+    fn only_looking_up_the_layout_of_the_cleared_image_records_the_clear() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let texture = || VulkanTexture::new(Arc::clone(&device), 8, 8).expect("texture");
+        let (cleared, other) = (texture(), texture());
+        let pipeline =
+            VulkanPipeline::new(Arc::clone(&device), Arc::new(BufferRegistry::default()));
+        pipeline.set_render_targets(&[Some(&cleared)], None);
+        pipeline.clear_render_target_color(0, 0, 1, 0xF, RED);
+
+        let undefined = ash::vk::ImageLayout::UNDEFINED;
+        assert_eq!(other.settled_layout(), undefined);
+        assert_eq!(cleared.current_layout(), undefined, "still queued");
+        assert!(device.recorder().has_pending_clear(), "may still fuse");
+
+        assert_ne!(cleared.settled_layout(), undefined);
+        assert!(!device.recorder().has_pending_clear());
+        assert_eq!(cleared.settled_layout(), cleared.current_layout());
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn rasterizer_discard_is_set_again_after_a_draw_without_fragment_shader() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        if !device.dynamic_rendering_supported()
+            || device.extended_dynamic_state2_loader().is_none()
+        {
+            eprintln!("skipping: rasterizer discard is not dynamic");
+            return;
+        }
+        let device = Arc::new(device);
+        let (program, pipeline, rt) = covering_triangle(&device);
+        let vertex_only = VulkanProgram::new(
+            Arc::clone(&device),
+            &[spirv_source(
+                crate::shaders::TRIANGLE_VERT_SPV,
+                ShaderStage::Vertex,
+            )],
+        )
+        .expect("program");
+        let draw_with = |program: &VulkanProgram| {
+            pipeline.set_program(program);
+            pipeline.draw(3, 1, 0, 0);
+            let mut rec = device.recorder();
+            let (bound, unset) = rec.bound_graphics_dyn_or_init();
+            let discard = bound.discard;
+            drop(rec);
+            assert!(!unset, "the draw was recorded");
+            discard
+        };
+
+        for discard in [false, true, false] {
+            pipeline.set_rasterizer_discard(discard);
+            assert_eq!(draw_with(&program), Some(discard));
+            // Binding its pipeline leaves the dynamic state undefined, whatever it is.
+            assert_eq!(draw_with(&vertex_only), None, "{discard}");
+            assert_eq!(draw_with(&program), Some(discard), "{discard}");
+        }
+        let pixels = download_tex(&device, &rt, 8, 8);
+        assert_eq!(pixels, [0, 255, 0, 255].repeat(64));
+    }
+
+    #[test]
     fn clears_and_late_transitions_stamp_their_images() {
         let Ok(device) = VulkanDevice::new() else {
             eprintln!("skipping: Vulkan unavailable");
@@ -27741,8 +28036,9 @@ mod tests {
             VulkanPipeline::new(Arc::clone(&device), Arc::new(BufferRegistry::default()));
         pipeline.set_program(&program);
 
-        // 40 submissions > MAX_COMMAND_BUFFERS (16), dropping a fresh RT on each iteration.
-        for _ in 0..40 {
+        // MAX_COMMAND_BUFFERS + 8 (72) submissions > MAX_COMMAND_BUFFERS (64),
+        // dropping a fresh RT on each iteration.
+        for _ in 0..crate::cb_pool::MAX_COMMAND_BUFFERS + 8 {
             let rt = VulkanTexture::new(Arc::clone(&device), 4, 4).expect("rt");
             pipeline.set_render_targets(&[Some(&rt)], None);
             pipeline.clear_render_target_color(0, 0, 1, 0xF, BLACK);
@@ -28392,10 +28688,10 @@ mod tests {
         let state = pipeline.state.lock();
         let resolved = super::ResolvedBindings::default();
         let key =
-            VulkanPipeline::descriptor_set_cache_key(&layout, &state.gfx, &resolved, set, None)
+            VulkanPipeline::descriptor_set_cache_key(layout, &state.gfx, &resolved, set, None)
                 .expect("cache key");
         let (ring, source) = pipeline
-            .bindless_ring_source(&layout, &state.gfx, None, set, key, None)
+            .bindless_ring_source(layout, &state.gfx, None, set, key, None)
             .expect("ring");
         assert_eq!((ring.layout, ring.count, ring.alt), (key.0, 64, false));
         assert!(
@@ -28481,7 +28777,12 @@ mod tests {
             assert!(!element.aliased && !element.dead);
         }
 
-        // An image that is gone leaves the dummy, and the sets get that as well.
+        // An image that is gone leaves the dummy, and the sets get that as well. The same
+        // goes for one whose handle was given to another image.
+        device.renew_image_view(unused.storage_view());
+        let (found, _) = resolve_image_elements(&pipeline, &program, 5, &[0, 63]);
+        assert!(!found[0].dead && found[1].dead);
+        assert_eq!(found[1].descriptor, dummy);
         drop(unused);
         let (found, _) = resolve_image_elements(&pipeline, &program, 5, &[0, 63]);
         assert!(!found[0].dead && found[1].dead);
@@ -28498,6 +28799,13 @@ mod tests {
                 "{pixels:?}"
             );
         }
+
+        // So does a cleared slot.
+        array.clear_images(&[0]);
+        draw();
+        let (found, _) = resolve_image_elements(&pipeline, &program, 5, &[0]);
+        assert_eq!(found[0].descriptor, dummy);
+        assert!(!found[0].dead);
         device.flush_and_wait().expect("drain");
     }
 
@@ -28672,6 +28980,111 @@ mod tests {
             assert_eq!(draws_are_skipped(), !met, "{case}, events");
         }
         device.recorder().set_pending_conditional_render(None);
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn occlusion_results_are_reduced_early_only_while_draws_depend_on_them() {
+        use crate::cb_pool::{CONDITIONAL_RENDER_RECENT_FRAMES, RpCommand, take_rp_commands};
+        use crate::resources::VulkanCounterEvent;
+        use ryujinx_graphics_gal::CounterType::SamplesPassed;
+        use ryujinx_graphics_gal::Face;
+
+        const COPY: RpCommand = RpCommand::CopyQueryResults;
+        const REDUCE: RpCommand = RpCommand::ReduceQueryResults;
+        const RED_TEXEL: [u8; 4] = [255, 0, 0, 255];
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let (_program, pipeline, rt) = covering_triangle(&device);
+        if pipeline.core.cond_pred_reducer.is_none() {
+            eprintln!("skipping: no conditional rendering");
+            return;
+        }
+        let take_query_work = || {
+            let mut commands = take_rp_commands();
+            commands.retain(|command| matches!(*command, COPY | REDUCE));
+            commands
+        };
+        // Count the samples of two render passes, of which only the last may have any.
+        let count = |visible: bool| {
+            pipeline.reset_counter(SamplesPassed);
+            for culled in [true, !visible] {
+                pipeline.set_face_culling(culled, Face::FrontAndBack);
+                pipeline.draw(3, 1, 0, 0);
+                device.recorder().end_render_pass(&device);
+            }
+            pipeline.set_face_culling(false, Face::FrontAndBack);
+            let event = pipeline.report_counter_async(SamplesPassed, 1.0);
+            let span = event.async_span().expect("hardware counter");
+            assert!(span.own_multi_occlusion_segments().is_some());
+            event
+        };
+        // Arm a condition on the counter, and return the work it takes along with whether
+        // a draw happens under it.
+        let draw_if = |event: &VulkanCounterEvent, is_zero: bool| {
+            pipeline.clear_render_target_color(0, 0, 1, 0xF, RED);
+            let _ = take_query_work();
+            assert!(pipeline.try_host_conditional_rendering_value(event, 0, is_zero));
+            let work = take_query_work();
+            pipeline.draw(3, 1, 0, 0);
+            pipeline.end_host_conditional_rendering();
+            let pixels = download_tex(&device, &rt, 8, 8);
+            (work, pixels.chunks_exact(4).any(|texel| texel != RED_TEXEL))
+        };
+
+        // Nothing has been predicated so far.
+        let _ = take_query_work();
+        assert!(!device.recorder().conditional_render_in_use());
+        let barriers = device.recorder().inter_pass_barrier_stats();
+        for _ in 0..2 {
+            let _ = count(true);
+        }
+        assert_eq!(take_query_work(), []);
+        assert_eq!(
+            device.recorder().inter_pass_barrier_stats().full,
+            barriers.full,
+            "nothing to wait for"
+        );
+
+        // The first condition takes the work that has not been done, and the next ones on
+        // the same counter reuse it.
+        let event = count(true);
+        assert_eq!(take_query_work(), []);
+        assert_eq!(draw_if(&event, false), (vec![COPY, REDUCE], true));
+        assert_eq!(draw_if(&event, true), (vec![], false));
+
+        // Later ones find it done.
+        for visible in [false, true] {
+            let _ = take_query_work();
+            let event = count(visible);
+            assert_eq!(take_query_work(), [COPY, COPY, REDUCE], "visible {visible}");
+            assert_eq!(draw_if(&event, false), (vec![], visible));
+            assert_eq!(draw_if(&event, true), (vec![], !visible));
+        }
+
+        // Until nothing has been predicated for a while.
+        for (frames, expected) in [
+            (
+                CONDITIONAL_RENDER_RECENT_FRAMES / 2,
+                &[COPY, COPY, REDUCE][..],
+            ),
+            (CONDITIONAL_RENDER_RECENT_FRAMES, &[]),
+        ] {
+            for _ in 0..frames {
+                let frame = device.advance_frame_number();
+                device.recorder().set_frame_number(frame);
+            }
+            let _ = take_query_work();
+            let _ = count(true);
+            assert_eq!(take_query_work(), expected, "{frames} more frames");
+        }
+        let event = count(false);
+        assert_eq!(draw_if(&event, false), (vec![COPY, REDUCE], false));
+        assert!(device.recorder().conditional_render_in_use());
         device.flush_and_wait().expect("drain");
     }
 
@@ -32398,6 +32811,706 @@ mod tests {
         device.flush_and_wait().expect("drain");
         assert_eq!(read(), [12; 16]);
         buffers.clear(&device);
+    }
+
+    /// Inter-pass barriers since `before`, as `(omitted, narrowed, full)`.
+    fn inter_pass_barriers_since(
+        device: &VulkanDevice,
+        before: crate::cb_pool::InterPassBarrierStats,
+    ) -> (u64, u64, u64) {
+        let stats = device.recorder().inter_pass_barrier_stats();
+        (
+            stats.omitted - before.omitted,
+            stats.narrowed - before.narrowed,
+            stats.full - before.full,
+        )
+    }
+
+    /// Whether a barrier makes all graphics work wait for earlier graphics work.
+    fn is_global_barrier(
+        (src, dst): (super::vk::PipelineStageFlags, super::vk::PipelineStageFlags),
+    ) -> bool {
+        use super::vk::PipelineStageFlags as Stages;
+        src.contains(Stages::ALL_GRAPHICS) && dst.contains(Stages::ALL_GRAPHICS)
+    }
+
+    #[test]
+    fn passes_with_disjoint_attachments_omit_the_inter_pass_barrier() {
+        use super::vk::PipelineStageFlags as Stages;
+        use crate::cb_pool::take_post_barrier_stages;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        if !device.dynamic_rendering_supported() {
+            eprintln!("skipping: no dynamic rendering");
+            return;
+        }
+        let (_program, pipeline, rt_a) = covering_triangle(&device);
+        let rt_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_b");
+        // Leave the undefined layout, which the first passes have to transition from.
+        pipeline.draw(3, 1, 0, 0);
+        pipeline.set_render_targets(&[Some(&rt_b)], None);
+        pipeline.draw(3, 1, 0, 0);
+        device.flush_and_wait().expect("first submission");
+
+        pipeline.set_render_targets(&[Some(&rt_a)], None);
+        pipeline.draw(3, 1, 0, 0);
+        let before = device.recorder().inter_pass_barrier_stats();
+        take_post_barrier_stages();
+        pipeline.set_render_targets(&[Some(&rt_b)], None);
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(inter_pass_barriers_since(&device, before), (1, 0, 0));
+        assert_eq!(take_post_barrier_stages(), []);
+
+        // `rt_a` was written two passes ago, and nothing has waited for that yet.
+        pipeline.set_render_targets(&[Some(&rt_a)], None);
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(inter_pass_barriers_since(&device, before), (1, 1, 0));
+        assert_eq!(
+            take_post_barrier_stages(),
+            [(
+                Stages::COLOR_ATTACHMENT_OUTPUT,
+                Stages::COLOR_ATTACHMENT_OUTPUT
+            )]
+        );
+
+        device.flush_and_wait().expect("second submission");
+        let pixels = download_tex(&device, &rt_a, 8, 8);
+        assert_ne!(pixels[..4], [0; 4], "the triangle covers everything");
+        assert_eq!(download_tex(&device, &rt_b, 8, 8), pixels);
+    }
+
+    #[test]
+    fn sampling_an_earlier_target_only_holds_back_fragment_work() {
+        use super::vk::PipelineStageFlags as Stages;
+        use crate::cb_pool::take_post_barrier_stages;
+        use ryujinx_graphics_gal::{ResourceType, Texture as _};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        if !device.dynamic_rendering_supported() {
+            eprintln!("skipping: no dynamic rendering");
+            return;
+        }
+        let textured = program_with_layout(
+            &device,
+            crate::shaders::TEXTURED_VERT_SPV,
+            crate::shaders::TEXTURED_FRAG_SPV,
+            &[(0, 0, ResourceType::TextureAndSampler)],
+        );
+        let sampler = nearest_sampler(&device);
+        // Without a layout, it might sample anything before rasterization.
+        let program = program_with_layout(
+            &device,
+            crate::shaders::TRIANGLE_VERT_SPV,
+            crate::shaders::TRIANGLE_FRAG_SPV,
+            &[(0, 0, ResourceType::UniformBuffer)],
+        );
+        let (_unused, pipeline, rt_a) = covering_triangle(&device);
+        let rt_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_b");
+        pipeline.set_program(&program);
+        pipeline.set_render_targets(&[Some(&rt_b)], None);
+        pipeline.draw(3, 1, 0, 0);
+        device.flush_and_wait().expect("first submission");
+
+        pipeline.set_render_targets(&[Some(&rt_a)], None);
+        pipeline.draw(3, 1, 0, 0);
+        let before = device.recorder().inter_pass_barrier_stats();
+        take_post_barrier_stages();
+        pipeline.set_program(&textured);
+        pipeline.set_render_targets(&[Some(&rt_b)], None);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &rt_a, Some(&sampler));
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(inter_pass_barriers_since(&device, before), (0, 1, 0));
+        let barriers = take_post_barrier_stages();
+        let [(src, dst)] = barriers[..] else {
+            panic!("one coalesced barrier: {barriers:?}");
+        };
+        assert!(src.contains(Stages::COLOR_ATTACHMENT_OUTPUT), "{src:?}");
+        assert!(!src.contains(Stages::ALL_GRAPHICS), "{src:?}");
+        assert!(dst.contains(Stages::FRAGMENT_SHADER), "{dst:?}");
+        assert!(
+            !dst.intersects(Stages::ALL_GRAPHICS | Stages::VERTEX_SHADER),
+            "{dst:?}"
+        );
+
+        // Writing the sampled target again has to wait for the fragments reading it.
+        pipeline.set_program(&program);
+        pipeline.set_render_targets(&[Some(&rt_a)], None);
+        pipeline.draw(3, 1, 0, 0);
+        let barriers = take_post_barrier_stages();
+        assert!(
+            barriers.iter().any(|(src, dst)| {
+                src.intersects(Stages::FRAGMENT_SHADER | Stages::ALL_GRAPHICS)
+                    && dst.contains(Stages::COLOR_ATTACHMENT_OUTPUT)
+            }),
+            "{barriers:?}"
+        );
+
+        device.flush_and_wait().expect("second submission");
+        let pixels = rt_a.get_data();
+        assert_ne!(pixels[..4], [0; 4]);
+        assert_eq!(rt_b.get_data()[..4], pixels[..4], "sampled from `rt_a`");
+    }
+
+    #[test]
+    fn passes_after_memory_writes_keep_the_full_barrier() {
+        use crate::cb_pool::take_post_barrier_stages;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        if !device.dynamic_rendering_supported() {
+            eprintln!("skipping: no dynamic rendering");
+            return;
+        }
+        let (_program, pipeline, rt_a) = covering_triangle(&device);
+        let rt_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_b");
+        pipeline.draw(3, 1, 0, 0);
+        pipeline.set_render_targets(&[Some(&rt_b)], None);
+        pipeline.draw(3, 1, 0, 0);
+
+        for transform_feedback in [false, true] {
+            device.flush_and_wait().expect("submission");
+            pipeline.set_render_targets(&[Some(&rt_a)], None);
+            pipeline.draw(3, 1, 0, 0);
+            if transform_feedback {
+                device.recorder().note_transform_feedback_writes();
+            } else {
+                // Storage buffers, images and buffer device addresses are noted alike.
+                device.recorder().note_graphics_shader_writes();
+            }
+            let before = device.recorder().inter_pass_barrier_stats();
+            take_post_barrier_stages();
+            pipeline.set_render_targets(&[Some(&rt_b)], None);
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(inter_pass_barriers_since(&device, before), (0, 0, 1));
+            let barriers = take_post_barrier_stages();
+            assert!(
+                barriers.iter().copied().any(is_global_barrier),
+                "{barriers:?}"
+            );
+        }
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    fn memory_writes_split_a_pass_that_overlaps_earlier_ones() {
+        use crate::cb_pool::{RpCommand, take_post_barrier_stages, take_rp_commands};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        if !device.dynamic_rendering_supported() {
+            eprintln!("skipping: no dynamic rendering");
+            return;
+        }
+        let (_program, pipeline, rt_a) = covering_triangle(&device);
+        let rt_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_b");
+        let set_writes = |writes| {
+            let mut state = pipeline.state.lock();
+            state.program_uses_bda = writes;
+            state.program_writes_bda = writes;
+        };
+        pipeline.draw(3, 1, 0, 0);
+        pipeline.set_render_targets(&[Some(&rt_b)], None);
+        pipeline.draw(3, 1, 0, 0);
+        device.flush_and_wait().expect("first submission");
+
+        pipeline.set_render_targets(&[Some(&rt_a)], None);
+        pipeline.draw(3, 1, 0, 0);
+        pipeline.set_render_targets(&[Some(&rt_b)], None);
+        pipeline.draw(3, 1, 0, 0);
+        assert!(device.recorder().open_pass_overlaps_earlier());
+        take_post_barrier_stages();
+        take_rp_commands();
+
+        // The pass to `rt_a` may read what this draw writes.
+        set_writes(true);
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(take_rp_commands(), [RpCommand::EndPass]);
+        let barriers = take_post_barrier_stages();
+        assert!(
+            barriers.iter().copied().any(is_global_barrier),
+            "{barriers:?}"
+        );
+        assert!(!device.recorder().open_pass_overlaps_earlier());
+
+        // From now on passes wait up front, so that they need not be split.
+        set_writes(false);
+        pipeline.set_render_targets(&[Some(&rt_a)], None);
+        pipeline.draw(3, 1, 0, 0);
+        take_rp_commands();
+        set_writes(true);
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(take_rp_commands(), []);
+        device.flush_and_wait().expect("drain");
+    }
+
+    /// Programs that draw the same triangle, one without and one with a bindless array.
+    fn inline_and_bindless_programs(device: &Arc<VulkanDevice>) -> [VulkanProgram; 2] {
+        use ryujinx_graphics_gal::ResourceType;
+        [2, 5].map(|set| {
+            program_with_layout(
+                device,
+                crate::shaders::TRIANGLE_VERT_SPV,
+                crate::shaders::TRIANGLE_FRAG_SPV,
+                &[(set, 0, ResourceType::TextureAndSampler)],
+            )
+        })
+    }
+
+    /// Make the next draws read memory that nothing keeps track of, or not: through a
+    /// bindless array if there are `programs`, and otherwise through addresses that they do
+    /// not write to.
+    fn set_untracked_reads(
+        pipeline: &VulkanPipeline,
+        programs: Option<&[VulkanProgram; 2]>,
+        untracked: bool,
+    ) {
+        if let Some(programs) = programs {
+            pipeline.set_program(&programs[usize::from(untracked)]);
+        } else {
+            pipeline.state.lock().program_uses_bda = untracked;
+        }
+    }
+
+    #[test]
+    fn passes_with_untracked_reads_wait_for_everything() {
+        use crate::cb_pool::take_post_barrier_stages;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        if !device.dynamic_rendering_supported() {
+            eprintln!("skipping: no dynamic rendering");
+            return;
+        }
+        let bindless = inline_and_bindless_programs(&device);
+        for programs in [None, Some(&bindless)] {
+            device.recorder().forget_untracked_reads();
+            let (_program, pipeline, rt_a) = covering_triangle(&device);
+            let rt_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_b");
+            set_untracked_reads(&pipeline, programs, false);
+            pipeline.draw(3, 1, 0, 0);
+            pipeline.set_render_targets(&[Some(&rt_b)], None);
+            pipeline.draw(3, 1, 0, 0);
+            device.flush_and_wait().expect("first submission");
+
+            pipeline.set_render_targets(&[Some(&rt_a)], None);
+            pipeline.draw(3, 1, 0, 0);
+            let before = device.recorder().inter_pass_barrier_stats();
+            pipeline.set_render_targets(&[Some(&rt_b)], None);
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(inter_pass_barriers_since(&device, before), (1, 0, 0));
+
+            // The next draw may read both targets. The end of the open pass drops the guest
+            // barrier that orders them.
+            pipeline.texture_barrier();
+            take_post_barrier_stages();
+            let rt_c = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_c");
+            set_untracked_reads(&pipeline, programs, true);
+            pipeline.set_render_targets(&[Some(&rt_c)], None);
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(inter_pass_barriers_since(&device, before), (1, 0, 1));
+            let barriers = take_post_barrier_stages();
+            assert!(
+                barriers.iter().copied().any(is_global_barrier),
+                "{barriers:?}"
+            );
+
+            // Such draws may follow in any of the next passes too.
+            set_untracked_reads(&pipeline, programs, false);
+            pipeline.set_render_targets(&[Some(&rt_b)], None);
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(inter_pass_barriers_since(&device, before), (1, 0, 2));
+            device.flush_and_wait().expect("drain");
+        }
+    }
+
+    #[test]
+    fn untracked_reads_split_a_pass_that_overlaps_earlier_ones() {
+        use crate::cb_pool::{RpCommand, take_post_barrier_stages, take_rp_commands};
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        if !device.dynamic_rendering_supported() {
+            eprintln!("skipping: no dynamic rendering");
+            return;
+        }
+        let bindless = inline_and_bindless_programs(&device);
+        for programs in [None, Some(&bindless)] {
+            device.recorder().forget_untracked_reads();
+            let (_program, pipeline, rt_a) = covering_triangle(&device);
+            let rt_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_b");
+            set_untracked_reads(&pipeline, programs, false);
+            pipeline.draw(3, 1, 0, 0);
+            pipeline.set_render_targets(&[Some(&rt_b)], None);
+            pipeline.draw(3, 1, 0, 0);
+            device.flush_and_wait().expect("first submission");
+
+            pipeline.set_render_targets(&[Some(&rt_a)], None);
+            pipeline.draw(3, 1, 0, 0);
+            pipeline.set_render_targets(&[Some(&rt_b)], None);
+            pipeline.draw(3, 1, 0, 0);
+            assert!(device.recorder().open_pass_overlaps_earlier());
+            take_post_barrier_stages();
+            take_rp_commands();
+
+            // The draw may read `rt_a`, which the open pass did not wait for.
+            set_untracked_reads(&pipeline, programs, true);
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(take_rp_commands(), [RpCommand::EndPass]);
+            let barriers = take_post_barrier_stages();
+            assert!(
+                barriers.iter().copied().any(is_global_barrier),
+                "{barriers:?}"
+            );
+            assert!(!device.recorder().open_pass_overlaps_earlier());
+
+            // Passes that waited up front take any number of such draws.
+            set_untracked_reads(&pipeline, programs, false);
+            pipeline.set_render_targets(&[Some(&rt_a)], None);
+            pipeline.draw(3, 1, 0, 0);
+            take_rp_commands();
+            set_untracked_reads(&pipeline, programs, true);
+            pipeline.draw(3, 1, 0, 0);
+            pipeline.draw(3, 1, 0, 0);
+            assert_eq!(take_rp_commands(), []);
+            device.flush_and_wait().expect("drain");
+        }
+    }
+
+    // -- Image uploads ahead of the open render pass --
+
+    /// Pixels of an 8x8 texture that has the color `rgba` everywhere.
+    fn solid(rgba: [u8; 4]) -> Vec<u8> {
+        rgba.repeat(8 * 8)
+    }
+
+    /// An 8x8 texture with two levels and two layers that nothing used yet.
+    fn mipmapped_array(device: &Arc<VulkanDevice>) -> VulkanTexture {
+        use ryujinx_graphics_gal::{
+            DepthStencilMode, Format, SwizzleComponent, Target, TextureCreateInfo,
+        };
+        let info = TextureCreateInfo {
+            width: 8,
+            height: 8,
+            depth: 2,
+            levels: 2,
+            samples: 1,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_pixel: 4,
+            format: Format::R8G8B8A8Unorm,
+            depth_stencil_mode: DepthStencilMode::Depth,
+            target: Target::Texture2DArray,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        VulkanTexture::from_create_info(Arc::clone(device), &info).expect("array texture")
+    }
+
+    /// A program that fills the render target with the texture at binding 0.
+    fn textured_program(device: &Arc<VulkanDevice>) -> VulkanProgram {
+        use ryujinx_graphics_gal::ResourceType;
+        program_with_layout(
+            device,
+            crate::shaders::TEXTURED_VERT_SPV,
+            crate::shaders::TEXTURED_FRAG_SPV,
+            &[(0, 0, ResourceType::TextureAndSampler)],
+        )
+    }
+
+    #[test]
+    fn uploads_to_idle_images_go_ahead_of_the_open_pass() {
+        use crate::cb_pool::take_rp_commands;
+        use ryujinx_graphics_gal::Texture as _;
+        use ryujinx_graphics_gal::types::Rectangle;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let textured = textured_program(&device);
+        let sampler = nearest_sampler(&device);
+        let (_program, pipeline, rt) = covering_triangle(&device);
+        let retired = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("retired");
+        let in_flight = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("in flight");
+        let fresh = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("fresh");
+        retired.upload(&solid([1; 4])).expect("upload");
+        pipeline.draw(3, 1, 0, 0);
+        device.flush_and_wait().expect("first submission");
+        in_flight.upload(&solid([2; 4])).expect("upload");
+        device.recorder().flush(&device).expect("second submission");
+
+        pipeline.draw(3, 1, 0, 0);
+        take_rp_commands();
+        let pixels: Vec<u8> = (0..=u8::MAX).collect();
+        retired.set_data(pixels.clone());
+        in_flight.set_data_region(
+            solid([3; 4])[..4 * 2 * 4].to_vec(),
+            0,
+            0,
+            Rectangle {
+                x: 2,
+                y: 4,
+                width: 4,
+                height: 2,
+            },
+        );
+        fresh.set_data(solid([10, 20, 30, 255]));
+        let array = mipmapped_array(&device);
+        array.set_data_layer_level(solid([4; 4])[..4 * 4 * 4].to_vec(), 1, 1);
+        assert_eq!(take_rp_commands(), [], "the pass goes on");
+        assert!(device.recorder().has_active_render_pass());
+
+        // The same pass can sample what was uploaded.
+        pipeline.set_program(&textured);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &fresh, Some(&sampler));
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(take_rp_commands(), []);
+
+        assert_eq!(rt.get_data(), solid([10, 20, 30, 255]));
+        assert_eq!(fresh.get_data(), solid([10, 20, 30, 255]));
+        assert_eq!(retired.get_data(), pixels);
+        assert_eq!(array.get_data_layer_level(1, 1), [4; 4 * 4 * 4]);
+        let partly = in_flight.get_data();
+        for (i, texel) in partly.chunks_exact(4).enumerate() {
+            let inside = (2..6).contains(&(i % 8)) && (4..6).contains(&(i / 8));
+            assert_eq!(texel, [if inside { 3 } else { 2 }; 4], "texel {i}");
+        }
+    }
+
+    #[test]
+    fn uploads_to_images_the_open_pass_uses_end_it() {
+        use crate::cb_pool::{RpCommand, take_rp_commands};
+        use ryujinx_graphics_gal::Texture as _;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let textured = textured_program(&device);
+        let sampler = nearest_sampler(&device);
+        let (_program, pipeline, rt_a) = covering_triangle(&device);
+        let rt_b = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt_b");
+        let texture = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("texture");
+        device.flush_and_wait().expect("idle");
+        let [first, second, third] = [[1; 4], [2; 4], [3; 4]].map(solid);
+
+        pipeline.draw(3, 1, 0, 0);
+        take_rp_commands();
+        texture.set_data(first.clone());
+        assert_eq!(take_rp_commands(), [], "idle");
+        pipeline.set_program(&textured);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &texture, Some(&sampler));
+        pipeline.draw(3, 1, 0, 0);
+        assert_eq!(take_rp_commands(), []);
+
+        // The draw has to see the first contents, and the next one the second.
+        texture.set_data(second.clone());
+        assert_eq!(take_rp_commands(), [RpCommand::EndPass], "sampled");
+        pipeline.set_render_targets(&[Some(&rt_b)], None);
+        pipeline.draw(3, 1, 0, 0);
+        take_rp_commands();
+
+        // The open pass must not overwrite what is uploaded to its render target.
+        rt_b.set_data(third.clone());
+        assert_eq!(take_rp_commands(), [RpCommand::EndPass], "attachment");
+        assert_eq!(rt_a.get_data(), first);
+        assert_eq!(rt_b.get_data(), third);
+        assert_eq!(texture.get_data(), second);
+
+        // Without a draw in between, the order of two uploads still counts.
+        pipeline.set_render_targets(&[Some(&rt_a)], None);
+        pipeline.draw(3, 1, 0, 0);
+        take_rp_commands();
+        let fresh = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("fresh");
+        fresh.set_data(first);
+        assert_eq!(take_rp_commands(), []);
+        fresh.set_data(third.clone());
+        assert_eq!(take_rp_commands(), [RpCommand::EndPass], "uploaded before");
+        assert_eq!(fresh.get_data(), third);
+        assert_eq!(rt_a.get_data(), second);
+    }
+
+    #[test]
+    fn images_in_descriptor_arrays_are_not_uploaded_ahead_of_the_open_pass() {
+        use crate::cb_pool::{RpCommand, take_rp_commands};
+        use ryujinx_graphics_gal::Texture as _;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let (_program, pipeline, _rt) = covering_triangle(&device);
+        let texture = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("texture");
+        texture.mark_in_descriptor_array();
+        device.flush_and_wait().expect("idle");
+
+        pipeline.draw(3, 1, 0, 0);
+        take_rp_commands();
+        // Any draw may have sampled it.
+        texture.set_data(solid([5; 4]));
+        assert_eq!(take_rp_commands(), [RpCommand::EndPass]);
+        assert_eq!(texture.get_data(), solid([5; 4]));
+    }
+
+    #[test]
+    fn handed_out_images_are_not_uploaded_ahead_of_reused_binding_draws() {
+        use crate::cb_pool::{RpCommand, take_rp_commands};
+        use ryujinx_graphics_gal::Texture as _;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let textured = textured_program(&device);
+        let sampler = nearest_sampler(&device);
+        let (_program, pipeline, rt) = covering_triangle(&device);
+        let texture = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("texture");
+        let [first, second] = [[11, 22, 33, 255], [44, 55, 66, 255]].map(solid);
+        texture.set_data(first.clone());
+        pipeline.set_program(&textured);
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 0, &texture, Some(&sampler));
+        pipeline.draw(3, 1, 0, 0);
+        device.flush_and_wait().expect("first submission");
+
+        // Next submission reuses the bound texture without re-calling `set_texture_and_sampler`
+        // (so `last_used_submission` stays at the previous submission). Uploading new data
+        // afterward must NOT hoist ahead of the draw that expects `first`.
+        pipeline.draw(3, 1, 0, 0);
+        take_rp_commands();
+        texture.set_data(second.clone());
+        assert_eq!(take_rp_commands(), [RpCommand::EndPass]);
+        assert_eq!(rt.get_data(), first);
+        assert_eq!(texture.get_data(), second);
+    }
+
+    #[test]
+    fn failed_uploads_ahead_of_the_open_pass_leave_the_image_alone() {
+        use crate::cb_pool::take_rp_commands;
+        use crate::device::UPLOAD_STAGING_BUDGET;
+        use ryujinx_graphics_gal::Texture as _;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let (_program, pipeline, _rt) = covering_triangle(&device);
+        let texture = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("texture");
+        texture.upload(&solid([6; 4])).expect("upload");
+        device.flush_and_wait().expect("idle");
+        let fresh = mipmapped_array(&device);
+        let layouts = [&texture, &fresh].map(VulkanTexture::current_layout);
+
+        pipeline.draw(3, 1, 0, 0);
+        take_rp_commands();
+        for (image, texels) in [(&texture, 8 * 8), (&fresh, (8 * 8 + 4 * 4) * 2)] {
+            UPLOAD_STAGING_BUDGET.set(Some(0));
+            let pixels = vec![7; texels * 4];
+            image.upload(&pixels).expect_err("out of memory");
+        }
+        assert_eq!(take_rp_commands(), []);
+        assert_eq!(
+            [&texture, &fresh].map(VulkanTexture::current_layout),
+            layouts
+        );
+        device.flush_and_wait().expect("nothing is left over");
+        assert_eq!(texture.get_data(), solid([6; 4]));
+        fresh.set_data_layer_level(solid([8; 4]), 0, 0);
+        assert_eq!(fresh.get_data_layer_level(0, 0), solid([8; 4]));
+    }
+
+    // -- Failed submissions --
+
+    #[test]
+    fn failed_submissions_detach_their_slot_and_keep_the_sparse_wait() {
+        use super::vk;
+        use crate::cb_pool::{SUBMIT_FAILURE, SubmitStep};
+        use ryujinx_graphics_gal::Texture as _;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let (_program, pipeline, rt) = covering_triangle(&device);
+        pipeline.draw(3, 1, 0, 0);
+        device.flush_and_wait().expect("first submission");
+        let expected = rt.get_data();
+
+        // Act as if sparse memory was bound, which has finished already.
+        device.restore_pending_sparse_wait(1);
+        let sparse = device.take_pending_sparse_wait();
+        if let Some((semaphore, value)) = sparse {
+            let signal = vk::SemaphoreSignalInfo::default()
+                .semaphore(semaphore)
+                .value(value);
+            // SAFETY: nothing else signals the semaphore of this device.
+            unsafe { device.device().signal_semaphore(&signal) }.expect("signal");
+        }
+
+        for step in [
+            SubmitStep::RecordPrologue,
+            SubmitStep::EndCommandBuffer,
+            SubmitStep::QueueSubmit,
+        ] {
+            let texture = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("texture");
+            pipeline.draw(3, 1, 0, 0);
+            texture.set_data(solid([9; 4]));
+            assert!(device.recorder().has_active_render_pass(), "{step:?}");
+            assert_ne!(texture.current_layout(), vk::ImageLayout::UNDEFINED);
+            if let Some((_, value)) = sparse {
+                device.restore_pending_sparse_wait(value);
+            }
+            let submission = device.current_submission_id_fast();
+
+            SUBMIT_FAILURE.set(Some(step));
+            let result = device.recorder().flush(&device);
+            result.expect_err("out of memory");
+            assert_eq!(SUBMIT_FAILURE.get(), None, "{step:?} was reached");
+            assert!(!device.recorder().has_active_slot(), "{step:?}");
+            assert_eq!(
+                device.has_pending_sparse_wait(),
+                sparse.is_some(),
+                "{step:?}"
+            );
+            assert_eq!(device.current_submission_id_fast(), submission);
+            // The transition was lost along with the prologue.
+            assert_eq!(texture.current_layout(), vk::ImageLayout::UNDEFINED);
+
+            // The next commands go to a new command buffer, which waits instead.
+            texture.set_data(solid([10; 4]));
+            pipeline.draw(3, 1, 0, 0);
+            device.flush_and_wait().expect("next submission");
+            assert!(!device.has_pending_sparse_wait(), "{step:?}");
+            assert_eq!(texture.get_data(), solid([10; 4]), "{step:?}");
+            assert_eq!(rt.get_data(), expected, "{step:?}");
+        }
     }
 
     #[test]

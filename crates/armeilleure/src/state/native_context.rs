@@ -84,10 +84,11 @@ impl NativeContext {
     pub const MIN_COUNT_FOR_CHECK: i32 = 16_000;
 
     /// Most native host frames of guest calls JIT'd code nests before it unwinds
-    /// to the dispatcher instead. Frames are typically a few hundred bytes, so
-    /// this leaves nearly all of a guest thread's host stack to the supervisor
-    /// call handlers that run on top of them.
-    pub const MAX_CALL_DEPTH: i32 = 64;
+    /// to the dispatcher instead. Unwinding gives up every return in progress, so
+    /// the limit is high enough for ordinary recursion to stay below it. Frames are
+    /// typically a few hundred bytes, which leaves most of the 2 MiB host stack of a
+    /// guest thread to the supervisor call handlers that run on top of them.
+    pub const MAX_CALL_DEPTH: i32 = 256;
 
     /// Allocate a new zero-initialized native context.
     #[must_use]

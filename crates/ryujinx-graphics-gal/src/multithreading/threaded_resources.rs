@@ -11,7 +11,9 @@
 //! strict submission order. Mirrors the `Threaded*` resource classes in C#
 //! `Ryujinx.Graphics.GAL.Multithreading`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use crossbeam::queue::ArrayQueue;
@@ -19,7 +21,8 @@ use crossbeam::queue::ArrayQueue;
 use super::batch_stream::{AsyncCounterSlot, BatchStream, RenderCmd};
 use super::render_thread::RenderThread;
 use crate::traits::{
-    BackendRenderer, CounterEvent, ImageArray, Program, Sampler, Texture, TextureArray,
+    BackendRenderer, CounterEvent, CounterPollState, ImageArray, Program, Sampler, Texture,
+    TextureArray,
 };
 use crate::types::{Extents2D, Rectangle};
 use crate::{BufferRange, ProgramLinkStatus, TextureCreateInfo};
@@ -231,6 +234,16 @@ impl<R: BackendRenderer + 'static> Texture for ThreadedTexture<R> {
         let inner = Arc::clone(self.inner());
         self.target
             .run(move |_| inner.upload_sparse_regions(regions));
+    }
+
+    fn unbind_sparse_regions(&self, regions: Vec<(i32, i32, Rectangle<i32>)>) {
+        let inner = Arc::clone(self.inner());
+        self.target
+            .run(move |_| inner.unbind_sparse_regions(regions));
+    }
+
+    fn take_failed_sparse_regions(&self) -> Vec<(i32, i32, Rectangle<i32>)> {
+        self.inner().take_failed_sparse_regions()
     }
 
     fn get_data(&self) -> Vec<u8> {
@@ -462,29 +475,44 @@ impl<R: BackendRenderer + 'static> Drop for ThreadedSampler<R> {
 
 impl<R: BackendRenderer + 'static> Sampler for ThreadedSampler<R> {}
 
+/// Monotonic unique identifier generator for [`ThreadedProgram`] proxies
+/// (`0` is reserved as the sentinel for "no program bound").
+static NEXT_THREADED_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A render-thread-backed program proxy.
 pub struct ThreadedProgram<R: BackendRenderer + 'static> {
     inner: Option<Arc<R::Program>>,
+    id: u64,
     target: DispatchTarget<R>,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedProgram<R> {
     /// Wrap a backend program + the render thread.
     #[must_use]
-    pub const fn new(inner: Arc<R::Program>, thread: Arc<RenderThread<R>>) -> Self {
+    pub fn new(inner: Arc<R::Program>, thread: Arc<RenderThread<R>>) -> Self {
         Self {
             inner: Some(inner),
+            id: NEXT_THREADED_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
             target: DispatchTarget::Thread(thread),
         }
     }
 
     /// Wrap a backend program sharing the renderer's batched command stream.
     #[must_use]
-    pub(crate) const fn with_stream(inner: Arc<R::Program>, stream: Arc<BatchStream<R>>) -> Self {
+    pub(crate) fn with_stream(inner: Arc<R::Program>, stream: Arc<BatchStream<R>>) -> Self {
         Self {
             inner: Some(inner),
+            id: NEXT_THREADED_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
             target: DispatchTarget::Stream(stream),
         }
+    }
+
+    /// Monotonic non-zero identifier for producer-side deduplication without
+    /// retaining an extra `Arc` reference on the producer thread.
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
     }
 
     /// The underlying backend program.
@@ -504,7 +532,7 @@ impl<R: BackendRenderer + 'static> Drop for ThreadedProgram<R> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
             match &self.target {
-                DispatchTarget::Stream(s) => s.push(RenderCmd::DropProgram(inner)),
+                DispatchTarget::Stream(s) => s.push_drop_program(self.id, inner),
                 DispatchTarget::Thread(t) => t.run(move |_| drop(inner)),
             }
         }
@@ -579,10 +607,134 @@ pub(crate) type CounterSlotPool<R> = Arc<ArrayQueue<AsyncCounterSlot<R>>>;
 /// per-recycle `Weak::upgrade` CAS loops with zero reference cycles.
 pub(crate) type CounterEventPool<R> = Arc<ArrayQueue<Arc<ThreadedCounterEvent<R>>>>;
 
+/// Per-thread free-list capacity for recycled `Arc<ThreadedCounterEvent<R>>`
+/// handles, avoiding shared `ArrayQueue` atomic CAS traffic on the hot
+/// `GPU.MainThread` counter report/recycle path.
+const COUNTER_EVENT_TLS_CAP: usize = 2048;
+
+/// Type-erased, pool-tagged thread-local cache of recycled counter events.
+///
+/// Storing `Arc<dyn Any + Send + Sync>` performs an unsized coercion with zero
+/// heap allocations and zero atomic operations; tagging by `(TypeId, pool_addr)`
+/// prevents cross-session reuse and allows deterministic teardown cleanup.
+struct TlsCounterCache {
+    owner_type: Option<TypeId>,
+    owner_pool: usize,
+    is_closed: fn(&Arc<dyn Any + Send + Sync>) -> bool,
+    items: Vec<Arc<dyn Any + Send + Sync>>,
+}
+
+fn always_closed(_: &Arc<dyn Any + Send + Sync>) -> bool {
+    true
+}
+
+fn is_counter_event_closed<R: BackendRenderer + 'static>(any: &Arc<dyn Any + Send + Sync>) -> bool {
+    any.downcast_ref::<ThreadedCounterEvent<R>>()
+        .is_none_or(|ev| ev.target.is_closed())
+}
+
+thread_local! {
+    static COUNTER_EVENT_TLS: RefCell<TlsCounterCache> = const {
+        RefCell::new(TlsCounterCache {
+            owner_type: None,
+            owner_pool: 0,
+            is_closed: always_closed,
+            items: Vec::new(),
+        })
+    };
+}
+
+/// Pops a recycled `Arc<ThreadedCounterEvent<R>>` from the calling thread's
+/// local free-list when owned by `event_pool` (zero atomic CAS ops).
+#[inline]
+pub(crate) fn pop_tls_counter_event<R: BackendRenderer + 'static>(
+    event_pool: &CounterEventPool<R>,
+) -> Option<Arc<ThreadedCounterEvent<R>>> {
+    let pool_addr = Arc::as_ptr(event_pool).addr();
+    let ty = TypeId::of::<R>();
+    COUNTER_EVENT_TLS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.owner_pool == pool_addr && cache.owner_type == Some(ty) {
+            return cache
+                .items
+                .pop()
+                .and_then(|any| any.downcast::<ThreadedCounterEvent<R>>().ok());
+        }
+        // Drop stale entries belonging to a previously shut-down renderer.
+        if cache
+            .items
+            .first()
+            .is_some_and(|first| (cache.is_closed)(first))
+        {
+            cache.items.clear();
+            cache.owner_type = None;
+            cache.owner_pool = 0;
+        }
+        None
+    })
+}
+
+/// Pushes a reset `Arc<ThreadedCounterEvent<R>>` into the calling thread's
+/// local free-list (up to `COUNTER_EVENT_TLS_CAP`), returning `Err(ev)` if
+/// the thread-local cache is full or owned by a different live renderer so the
+/// caller can fall back to the shared `CounterEventPool`.
+#[inline]
+fn push_tls_counter_event<R: BackendRenderer + 'static>(
+    pool_addr: usize,
+    ev: Arc<ThreadedCounterEvent<R>>,
+) -> Result<(), Arc<ThreadedCounterEvent<R>>> {
+    let ty = TypeId::of::<R>();
+    COUNTER_EVENT_TLS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let matches_owner = cache.owner_pool == pool_addr && cache.owner_type == Some(ty);
+        if !matches_owner {
+            if !cache.items.is_empty()
+                && !cache
+                    .items
+                    .first()
+                    .is_some_and(|first| (cache.is_closed)(first))
+            {
+                return Err(ev);
+            }
+            cache.items.clear();
+            cache.owner_type = Some(ty);
+            cache.owner_pool = pool_addr;
+            cache.is_closed = is_counter_event_closed::<R>;
+        }
+        if cache.items.len() >= COUNTER_EVENT_TLS_CAP {
+            return Err(ev);
+        }
+        let erased: Arc<dyn Any + Send + Sync> = ev;
+        cache.items.push(erased);
+        Ok(())
+    })
+}
+
+/// Drops any thread-local recycled counter events belonging to `event_pool` on
+/// the calling thread (called during `ThreadedRenderer::stop_render_thread`).
+pub(crate) fn clear_tls_counter_events<R: BackendRenderer + 'static>(
+    event_pool: &CounterEventPool<R>,
+) {
+    let pool_addr = Arc::as_ptr(event_pool).addr();
+    let ty = TypeId::of::<R>();
+    let _ = COUNTER_EVENT_TLS.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.owner_pool == pool_addr && cache.owner_type == Some(ty) {
+            cache.items.clear();
+            cache.owner_type = None;
+            cache.owner_pool = 0;
+        }
+    });
+}
+
 /// A render-thread-backed counter-event proxy.
 pub struct ThreadedCounterEvent<R: BackendRenderer + 'static> {
     slot: Option<AsyncCounterSlot<R>>,
     invalid: AtomicBool,
+    /// When `true`, `slot` is shared across sibling handles created via
+    /// [`CounterEvent::share_pending`], so `invalid()` / `set_invalid()` only
+    /// touch `self.invalid` and never poison siblings' inner counter event.
+    shared_slot: AtomicBool,
     target: DispatchTarget<R>,
     slot_pool: Option<CounterSlotPool<R>>,
     event_pool: Option<CounterEventPool<R>>,
@@ -598,6 +750,7 @@ impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
         Self {
             slot: Some(slot),
             invalid: AtomicBool::new(invalid),
+            shared_slot: AtomicBool::new(false),
             target: DispatchTarget::Thread(thread),
             slot_pool: None,
             event_pool: None,
@@ -615,6 +768,7 @@ impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
         Self {
             slot: Some(slot),
             invalid: AtomicBool::new(false),
+            shared_slot: AtomicBool::new(false),
             target: DispatchTarget::Stream(stream),
             slot_pool,
             event_pool: None,
@@ -634,6 +788,7 @@ impl<R: BackendRenderer + 'static> ThreadedCounterEvent<R> {
         Self {
             slot: Some(slot),
             invalid: AtomicBool::new(false),
+            shared_slot: AtomicBool::new(false),
             target: DispatchTarget::Stream(stream),
             slot_pool,
             event_pool: event_pool.upgrade(),
@@ -695,6 +850,9 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
         if self.invalid.load(Ordering::Acquire) {
             return true;
         }
+        if self.shared_slot.load(Ordering::Acquire) {
+            return false;
+        }
         if self.target.direct_reads_safe() {
             if let Some(ev) = self.slot().get() {
                 return ev.invalid();
@@ -708,6 +866,9 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
 
     fn set_invalid(&self, value: bool) {
         self.invalid.store(value, Ordering::Release);
+        if self.shared_slot.load(Ordering::Acquire) {
+            return;
+        }
         if self.target.direct_reads_safe() {
             if let Some(ev) = self.slot().get() {
                 ev.set_invalid(value);
@@ -770,6 +931,73 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
             .invoke_tagged(3, move |_| slot.get().and_then(CounterEvent::poll_result))
     }
 
+    fn poll_if_valid(&self) -> CounterPollState {
+        if self.invalid.load(Ordering::Acquire) {
+            return CounterPollState::Invalid;
+        }
+        let shared = self.shared_slot.load(Ordering::Acquire);
+        if self.target.direct_reads_safe() {
+            let Some(ev) = self.slot().get() else {
+                return CounterPollState::Pending;
+            };
+            if !shared && ev.invalid() {
+                return CounterPollState::Invalid;
+            }
+            return ev
+                .poll_result()
+                .map_or(CounterPollState::Pending, CounterPollState::Ready);
+        }
+        if !shared && self.invalid() {
+            return CounterPollState::Invalid;
+        }
+        self.poll_result()
+            .map_or(CounterPollState::Pending, CounterPollState::Ready)
+    }
+
+    fn share_pending(&self) -> Option<Arc<dyn CounterEvent>> {
+        if self.invalid.load(Ordering::Acquire) {
+            return None;
+        }
+        // Isolate invalidation on both `self` and the new sibling so neither can
+        // poison the shared inner counter event.
+        self.shared_slot.store(true, Ordering::Release);
+        let shared_slot = Arc::clone(self.slot());
+        if self.target.direct_reads_safe() && !self.target.is_closed() {
+            if let Some(event_pool) = self.event_pool.as_ref() {
+                if let Some(mut recycled) =
+                    pop_tls_counter_event::<R>(event_pool).or_else(|| event_pool.pop())
+                {
+                    if let Some(ev) = Arc::get_mut(&mut recycled) {
+                        if let Some(old_slot) = ev.slot.replace(shared_slot) {
+                            if let Some(slot_pool) = self.slot_pool.as_ref() {
+                                let _ = slot_pool.push(old_slot);
+                            }
+                        }
+                        ev.invalid.store(false, Ordering::Relaxed);
+                        ev.shared_slot.store(true, Ordering::Relaxed);
+                        return Some(recycled as Arc<dyn CounterEvent>);
+                    }
+                    return Some(Arc::new(Self {
+                        slot: Some(Arc::clone(self.slot())),
+                        invalid: AtomicBool::new(false),
+                        shared_slot: AtomicBool::new(true),
+                        target: self.target.clone(),
+                        slot_pool: self.slot_pool.clone(),
+                        event_pool: self.event_pool.clone(),
+                    }));
+                }
+            }
+        }
+        Some(Arc::new(Self {
+            slot: Some(shared_slot),
+            invalid: AtomicBool::new(false),
+            shared_slot: AtomicBool::new(true),
+            target: self.target.clone(),
+            slot_pool: self.slot_pool.clone(),
+            event_pool: self.event_pool.clone(),
+        }))
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -778,14 +1006,26 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
         if !self.target.direct_reads_safe() || self.target.is_closed() {
             return;
         }
-        let pool = Arc::get_mut(&mut self).and_then(|ev| {
-            let cell = ev.slot.as_mut().and_then(Arc::get_mut)?;
-            let _ = cell.take();
+        // Extract pool address without cloning `Arc` on the hot TLS path.
+        let pool_addr = Arc::get_mut(&mut self).and_then(|ev| {
+            let pool_addr = ev.event_pool.as_ref().map(|p| Arc::as_ptr(p).addr())?;
+            if let Some(cell) = ev.slot.as_mut().and_then(Arc::get_mut) {
+                let _ = cell.take();
+            } else {
+                let spare = ev.slot_pool.as_ref().and_then(|p| p.pop())?;
+                ev.slot = Some(spare);
+            }
             ev.invalid.store(false, Ordering::Relaxed);
-            ev.event_pool.as_ref().map(Arc::clone)
+            ev.shared_slot.store(false, Ordering::Relaxed);
+            Some(pool_addr)
         });
-        if let Some(pool) = pool {
-            let _ = pool.push(self);
+        if let Some(pool_addr) = pool_addr {
+            if let Err(ev) = push_tls_counter_event(pool_addr, self) {
+                // Cold TLS-overflow branch: clone the pool `Arc` only here.
+                if let Some(pool) = ev.event_pool.as_ref().map(Arc::clone) {
+                    let _ = pool.push(ev);
+                }
+            }
         }
     }
 }
@@ -794,6 +1034,9 @@ impl<R: BackendRenderer + 'static> CounterEvent for ThreadedCounterEvent<R> {
 pub struct ThreadedImageArray<R: BackendRenderer + 'static> {
     inner: Option<Arc<R::ImageArray>>,
     target: DispatchTarget<R>,
+    /// Bumped on every content mutation so the GAL producer shadow never drops
+    /// a rebind of the same `Arc` after in-place slot updates.
+    mutation_seq: std::sync::atomic::AtomicU64,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedImageArray<R> {
@@ -803,6 +1046,7 @@ impl<R: BackendRenderer + 'static> ThreadedImageArray<R> {
         Self {
             inner: Some(inner),
             target: DispatchTarget::Thread(thread),
+            mutation_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -815,7 +1059,15 @@ impl<R: BackendRenderer + 'static> ThreadedImageArray<R> {
         Self {
             inner: Some(inner),
             target: DispatchTarget::Stream(stream),
+            mutation_seq: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Current content mutation sequence number for shadow de-duplication.
+    #[inline]
+    #[must_use]
+    pub(crate) fn mutation_seq(&self) -> u64 {
+        self.mutation_seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The underlying backend image array.
@@ -846,6 +1098,8 @@ impl<R: BackendRenderer + 'static> ImageArray for ThreadedImageArray<R> {
     type Texture = ThreadedTexture<R>;
 
     fn set_images(&self, index: i32, images: &[&Self::Texture]) {
+        self.mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let array = Arc::clone(self.inner());
         let textures = images.iter().map(|t| t.inner());
         match &self.target {
@@ -866,12 +1120,31 @@ impl<R: BackendRenderer + 'static> ImageArray for ThreadedImageArray<R> {
             }
         }
     }
+
+    fn clear_images(&self, indices: &[i32]) {
+        if indices.is_empty() {
+            return;
+        }
+        self.mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let array = Arc::clone(self.inner());
+        let indices: Box<[i32]> = indices.into();
+        match &self.target {
+            DispatchTarget::Stream(s) => {
+                s.push(RenderCmd::ImageArrayClearImages { array, indices });
+            }
+            DispatchTarget::Thread(t) => t.run(move |_| array.clear_images(&indices)),
+        }
+    }
 }
 
 /// A render-thread-backed texture+sampler-array proxy.
 pub struct ThreadedTextureArray<R: BackendRenderer + 'static> {
     inner: Option<Arc<R::TextureArray>>,
     target: DispatchTarget<R>,
+    /// Bumped on every content mutation so the GAL producer shadow never drops
+    /// a rebind of the same `Arc` after in-place slot updates.
+    mutation_seq: std::sync::atomic::AtomicU64,
 }
 
 impl<R: BackendRenderer + 'static> ThreadedTextureArray<R> {
@@ -881,6 +1154,7 @@ impl<R: BackendRenderer + 'static> ThreadedTextureArray<R> {
         Self {
             inner: Some(inner),
             target: DispatchTarget::Thread(thread),
+            mutation_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -893,7 +1167,15 @@ impl<R: BackendRenderer + 'static> ThreadedTextureArray<R> {
         Self {
             inner: Some(inner),
             target: DispatchTarget::Stream(stream),
+            mutation_seq: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Current content mutation sequence number for shadow de-duplication.
+    #[inline]
+    #[must_use]
+    pub(crate) fn mutation_seq(&self) -> u64 {
+        self.mutation_seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The underlying backend texture array.
@@ -925,6 +1207,8 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
     type Sampler = ThreadedSampler<R>;
 
     fn set_samplers(&self, index: i32, samplers: &[&Self::Sampler]) {
+        self.mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let array = Arc::clone(self.inner());
         let samplers = samplers.iter().map(|s| s.inner());
         match &self.target {
@@ -947,6 +1231,8 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
     }
 
     fn set_textures(&self, index: i32, textures: &[&Self::Texture]) {
+        self.mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let array = Arc::clone(self.inner());
         let textures = textures.iter().map(|t| t.inner());
         match &self.target {
@@ -972,6 +1258,8 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
         if updates.is_empty() {
             return;
         }
+        self.mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let array = Arc::clone(self.inner());
         let updates = updates.iter().map(|&(idx, s)| (idx, s.inner()));
         match &self.target {
@@ -997,6 +1285,8 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
         if updates.is_empty() {
             return;
         }
+        self.mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let array = Arc::clone(self.inner());
         let updates = updates.iter().map(|&(idx, t)| (idx, t.inner()));
         match &self.target {
@@ -1015,6 +1305,22 @@ impl<R: BackendRenderer + 'static> TextureArray for ThreadedTextureArray<R> {
                     array.set_textures_sparse(&refs);
                 });
             }
+        }
+    }
+
+    fn clear_textures(&self, indices: &[i32]) {
+        if indices.is_empty() {
+            return;
+        }
+        self.mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let array = Arc::clone(self.inner());
+        let indices: Box<[i32]> = indices.into();
+        match &self.target {
+            DispatchTarget::Stream(s) => {
+                s.push(RenderCmd::TextureArrayClearTextures { array, indices });
+            }
+            DispatchTarget::Thread(t) => t.run(move |_| array.clear_textures(&indices)),
         }
     }
 }
@@ -1104,9 +1410,21 @@ mod tests {
         }
     }
 
+    impl DropTracker {
+        /// Logs `kind` once for every one of `indices`.
+        fn log_indices(&self, kind: &'static str, indices: &[i32]) {
+            let entry = (kind, std::thread::current().id());
+            let entries = indices.iter().map(|_| entry);
+            self.log.lock().expect("drop log").extend(entries);
+        }
+    }
+
     impl ImageArray for DropTracker {
         type Texture = Self;
         fn set_images(&self, _: i32, _: &[&Self::Texture]) {}
+        fn clear_images(&self, indices: &[i32]) {
+            self.log_indices("clear_images", indices);
+        }
     }
 
     impl TextureArray for DropTracker {
@@ -1114,6 +1432,9 @@ mod tests {
         type Sampler = Self;
         fn set_samplers(&self, _: i32, _: &[&Self::Sampler]) {}
         fn set_textures(&self, _: i32, _: &[&Self::Texture]) {}
+        fn clear_textures(&self, indices: &[i32]) {
+            self.log_indices("clear_textures", indices);
+        }
     }
 
     struct DummyWindow;
@@ -1488,5 +1809,107 @@ mod tests {
                 "backend resource must drop on the render thread, not the caller thread"
             );
         }
+    }
+
+    #[test]
+    fn array_slots_are_cleared_on_the_render_thread() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let rt = Arc::new(RenderThread::new({
+            let log = Arc::clone(&log);
+            move || TrackingRenderer {
+                log,
+                pipeline: DummyPipeline::default(),
+                window: DummyWindow,
+            }
+        }));
+        let stream = Arc::new(BatchStream::new(Arc::clone(&rt), false));
+        let render_tid = rt.invoke(|_| std::thread::current().id());
+        let tracker = |kind| {
+            Arc::new(DropTracker {
+                log: Arc::clone(&log),
+                kind,
+            })
+        };
+        for with_stream in [false, true] {
+            let (images, textures) = if with_stream {
+                (
+                    ThreadedImageArray::with_stream(tracker("image_array"), Arc::clone(&stream)),
+                    ThreadedTextureArray::with_stream(
+                        tracker("texture_array"),
+                        Arc::clone(&stream),
+                    ),
+                )
+            } else {
+                (
+                    ThreadedImageArray::new(tracker("image_array"), Arc::clone(&rt)),
+                    ThreadedTextureArray::new(tracker("texture_array"), Arc::clone(&rt)),
+                )
+            };
+
+            // Nothing changes, so the array does not have to be bound again either.
+            images.clear_images(&[]);
+            textures.clear_textures(&[]);
+            assert_eq!((images.mutation_seq(), textures.mutation_seq()), (0, 0));
+
+            images.clear_images(&[3]);
+            textures.clear_textures(&[1, 5]);
+            assert_eq!((images.mutation_seq(), textures.mutation_seq()), (1, 1));
+            drop((images, textures));
+            if with_stream {
+                stream.flush();
+            }
+            rt.invoke(|_| {});
+
+            let entries = std::mem::take(&mut *log.lock().expect("drop log"));
+            let kinds = [
+                "clear_images",
+                "clear_textures",
+                "clear_textures",
+                "image_array",
+                "texture_array",
+            ];
+            assert_eq!(entries, kinds.map(|kind| (kind, render_tid)));
+        }
+        stream.shutdown();
+    }
+
+    #[test]
+    fn threaded_program_ids_are_strictly_monotonic_and_nonzero() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let rt = Arc::new(RenderThread::new({
+            let log = Arc::clone(&log);
+            move || TrackingRenderer {
+                log,
+                pipeline: DummyPipeline::default(),
+                window: DummyWindow,
+            }
+        }));
+        let stream = Arc::new(BatchStream::new(Arc::clone(&rt), false));
+        let p1 = ThreadedProgram::new(
+            Arc::new(DropTracker {
+                log: Arc::clone(&log),
+                kind: "program",
+            }),
+            Arc::clone(&rt),
+        );
+        let p2 = ThreadedProgram::with_stream(
+            Arc::new(DropTracker {
+                log: Arc::clone(&log),
+                kind: "program",
+            }),
+            Arc::clone(&stream),
+        );
+        let p3 = ThreadedProgram::with_stream(
+            Arc::new(DropTracker {
+                log: Arc::clone(&log),
+                kind: "program",
+            }),
+            Arc::clone(&stream),
+        );
+        assert_ne!(p1.id(), 0);
+        assert!(p1.id() < p2.id());
+        assert!(p2.id() < p3.id());
+        drop((p1, p2, p3));
+        stream.shutdown();
     }
 }

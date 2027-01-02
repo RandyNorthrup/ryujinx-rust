@@ -20,11 +20,12 @@ use ryujinx_memory::range::{
     NonOverlappingRangeList,
 };
 
+use super::bda_page_table::ExcludedBlRanges;
 use super::buffer::{
     BOUND_KIND_TBO, BOUND_KIND_UBO, BdaDirtyQueue, Buffer, BufferContextOps, BufferRendererOps,
     RangeDirtyClass, VirtualBufferDependency,
 };
-use super::memory_manager::MemoryManager;
+use super::memory_manager::{MemoryManager, PendingUnmaps};
 use super::multi_range_buffer::MultiRangeBuffer;
 use super::physical_memory::PhysicalMemory;
 use super::{BufferStage, PTE_UNMAPPED};
@@ -213,6 +214,7 @@ impl BufferCacheEntry {
 
     fn is_valid(&self, end_gpu_va: u64) -> bool {
         self.end_gpu_address >= end_gpu_va
+            && !self.buffer.is_disposed()
             && self.unmapped_sequence == self.buffer.unmapped_sequence()
     }
 }
@@ -347,6 +349,10 @@ pub struct BufferCache {
 
     /// Process-unique identity of this cache.
     id: u64,
+    /// See [`Self::pending_unmaps`].
+    pending_unmaps: Arc<PendingUnmaps>,
+    /// See [`Self::check_excluded_bl_ranges`].
+    excluded_bl_ranges: ExcludedBlRanges,
     /// Members of `buffers` that shaders can reach through the BDA page table and that
     /// have, or may have, something to upload.
     bda_dirty_queue: Arc<BdaDirtyQueue>,
@@ -355,9 +361,13 @@ pub struct BufferCache {
     /// `true` when `bda_synced_sequence` was advanced via the CPU-idle skip
     /// rather than running [`BdaDirtyQueue::sync_tracked`].
     bda_synced_via_idle_skip: bool,
-    /// `true` when `last_bda_*` and `bda_exposed_watches` hold a valid post-sync
-    /// snapshot from the most recent [`BdaDirtyQueue::sync_tracked`] search.
+    /// `true` when `last_bda_*` hold a valid post-sync snapshot from the most
+    /// recent [`BdaDirtyQueue::sync_tracked`] search.
     bda_idle_snapshot_valid: bool,
+    /// `true` when per-entry generations inside `bda_exposed_watches` were
+    /// refreshed by a full watch walk (required before falling back to the
+    /// per-entry loop when `cur_cpu_gen` advances or a fault occurs).
+    bda_watch_entries_fresh: bool,
     /// `true` when the last BDA idle snapshot observed any exposed buffer with
     /// volatile pages, unaligned bounds, or non-empty tracked queue, requiring
     /// a search whenever `guest_cpu_write_gen` advances.
@@ -366,6 +376,26 @@ pub struct BufferCache {
     last_bda_cpu_write_gen: u64,
     /// [`Self::bda_expose_gen`] at the last full BDA tracked search.
     last_bda_expose_gen: u64,
+    /// `bda_dirty_queue.dirty_fault_gen()` at the last full BDA tracked search,
+    /// enabling O(1) [`Self::can_skip_bda_search_cpu_idle`] without walking
+    /// `bda_exposed_watches`.
+    last_bda_fault_gen: u64,
+    /// `ryujinx_memory::tracking::global_write_fault_gen()` at the last full
+    /// BDA tracked search, allowing O(1) skip even when volatile-mixed buffers
+    /// in `bda_dirty_queue.tracked` have unarmed one-shot dirty watchers.
+    last_bda_tracking_write_gen: u64,
+    /// Count of entries in `bda_exposed_watches` with `unaligned == true`.
+    /// When `0` and `dirty_fault_gen == last_bda_fault_gen`, same-`cpu_gen`
+    /// sequence advances skip in O(1).
+    bda_unaligned_exposed_count: u32,
+    /// Monotonic counter incremented ONLY when a cached buffer is marked
+    /// GPU-modified (`Buffer::signal_modified`) or when a buffer carrying
+    /// GPU-modified ranges is merged/inserted (never on inline UBO flushes).
+    gpu_mod_gen: Arc<AtomicU64>,
+    /// Per-4 MiB-bucket GPU-modification generations indexed by
+    /// `(pa >> 22) & 1023` (parallel to `struct_gen_by_4m`), bumped with
+    /// `Release` ordering in `Buffer::signal_modified` and modified merges.
+    gpu_mod_gen_4m: Arc<[AtomicU64; 1024]>,
     /// Monotonic counter incremented whenever [`Self::expose_buffer_to_bda`]
     /// exposes a buffer that was not previously exposed.
     bda_expose_gen: AtomicU64,
@@ -439,13 +469,29 @@ impl BufferCache {
             ubo_inline_cache_gen: u64::MAX,
             mru_buffers: std::array::from_fn(|_| None),
             id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            pending_unmaps: Arc::default(),
+            excluded_bl_ranges: ExcludedBlRanges::default(),
             bda_dirty_queue: Arc::new(BdaDirtyQueue::default()),
             bda_synced_sequence: None,
             bda_synced_via_idle_skip: false,
             bda_idle_snapshot_valid: false,
+            bda_watch_entries_fresh: false,
             bda_snapshot_has_volatile: true,
             last_bda_cpu_write_gen: 0,
             last_bda_expose_gen: 0,
+            last_bda_fault_gen: 0,
+            last_bda_tracking_write_gen: 0,
+            bda_unaligned_exposed_count: 0,
+            gpu_mod_gen: Arc::new(AtomicU64::new(0)),
+            gpu_mod_gen_4m: Arc::from(
+                Box::<[AtomicU64; 1024]>::try_from(
+                    (0..1024)
+                        .map(|_| AtomicU64::new(0))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                )
+                .expect("1024 AtomicU64 buckets"),
+            ),
             bda_expose_gen: AtomicU64::new(0),
             bda_newly_exposed: Mutex::new(Vec::new()),
             bda_exposed_watches: Vec::new(),
@@ -467,11 +513,61 @@ impl BufferCache {
         self.id
     }
 
+    /// Unmapped memory that this cache and the texture cache of the same process still
+    /// have to be told about, before they are used for anything else.
+    pub(crate) const fn pending_unmaps(&self) -> &Arc<PendingUnmaps> {
+        &self.pending_unmaps
+    }
+
+    /// The ranges that BDA page tables have no addresses for because of large block-linear
+    /// textures, for those to keep up to date.
+    pub(crate) const fn excluded_bl_ranges_mut(&mut self) -> &mut ExcludedBlRanges {
+        &mut self.excluded_bl_ranges
+    }
+
+    /// Tells BDA page tables to sync, through [`bl_range_removed_gen`], if a large
+    /// block-linear texture that they left anything out for is gone.
+    ///
+    /// To be called ahead of looking at that generation. Costs a single compare unless
+    /// `tex_gen` changed, see [`TextureCache::large_block_linear_generation`], and only
+    /// calls `collect_large_bl` if anything was left out.
+    ///
+    /// [`bl_range_removed_gen`]: super::bda_page_table::bl_range_removed_gen
+    /// [`TextureCache::large_block_linear_generation`]: crate::image::texture_cache::TextureCache::large_block_linear_generation
+    #[inline]
+    pub(crate) fn check_excluded_bl_ranges(
+        &mut self,
+        tex_gen: u64,
+        collect_large_bl: impl FnOnce() -> Vec<(u64, u64)>,
+    ) {
+        self.excluded_bl_ranges.check(tex_gen, collect_large_bl);
+    }
+
     /// Generation of in-place backing replacements, which are not part of
     /// [`Self::physical_deltas_since`].
     #[must_use]
     pub fn backing_generation(&self) -> u64 {
         self.context.buffer_generation()
+    }
+
+    /// Monotonic counter incremented ONLY when a cached buffer is marked
+    /// GPU-modified (`Buffer::signal_modified`) or when a buffer with existing
+    /// GPU-modified ranges is inserted/merged (NOT on inline UBO CPU-dirty
+    /// flushes).
+    #[inline]
+    #[must_use]
+    pub fn gpu_mod_generation(&self) -> u64 {
+        self.gpu_mod_gen.load(Ordering::Acquire)
+    }
+
+    /// GPU-modification generation for the 4 MiB physical bucket containing `pa`
+    /// (`(pa >> 22) & 1023`), bumped with `Release` ordering when a cached
+    /// buffer overlapping that bucket records a GPU write (`Buffer::signal_modified`)
+    /// or merges buffers carrying existing GPU-modified ranges.
+    #[inline]
+    #[must_use]
+    pub fn gpu_mod_gen_for_4m_bucket(&self, pa: u64) -> u64 {
+        self.gpu_mod_gen_4m[((pa >> 22) & 1023) as usize].load(Ordering::Acquire)
     }
 
     /// Cursor to pass to [`Self::physical_deltas_since`] later on.
@@ -984,21 +1080,23 @@ impl BufferCache {
 
         let range = memory_manager.get_physical_regions(gpu_va, size);
         let is_multi = range.count() > 1;
-        for i in 0..range.count() {
-            let sub = range.get_sub_range(i);
-            if sub.address() != PTE_UNMAPPED {
-                if is_multi {
-                    self.create_buffer_with_alignment(
-                        sub.address(),
-                        sub.size(),
-                        stage,
-                        SPARSE_BUFFER_ALIGNMENT_SIZE,
-                    );
-                } else {
-                    self.create_buffer(sub.address(), sub.size(), stage);
+        self.without_evictions(|this| {
+            for i in 0..range.count() {
+                let sub = range.get_sub_range(i);
+                if sub.address() != PTE_UNMAPPED {
+                    if is_multi {
+                        this.create_buffer_with_alignment(
+                            sub.address(),
+                            sub.size(),
+                            stage,
+                            SPARSE_BUFFER_ALIGNMENT_SIZE,
+                        );
+                    } else {
+                        this.create_buffer(sub.address(), sub.size(), stage);
+                    }
                 }
             }
-        }
+        });
         range
     }
 
@@ -1557,13 +1655,11 @@ impl BufferCache {
         while idx < self.bda_exposed_watches.len() {
             let entry = &self.bda_exposed_watches[idx];
             let Some(buf) = entry.buf.upgrade() else {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
                 continue;
             };
             if !buf.is_bda_exposed() {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
                 continue;
             }
             let last_used = buf.last_used_frame();
@@ -2267,6 +2363,10 @@ impl BufferCache {
                 false,
                 &[],
             );
+            buf.set_cache_gpu_mod_gen(
+                Arc::clone(&self.gpu_mod_gen),
+                Arc::clone(&self.gpu_mod_gen_4m),
+            );
             self.record_mru_buffer(&buf);
             self.buffers.add(BufferRef(Arc::clone(&buf)));
             self.bump_struct_gen_for_range(address, size);
@@ -2424,6 +2524,10 @@ impl BufferCache {
                 sparse_aligned,
                 &[],
             );
+            buf.set_cache_gpu_mod_gen(
+                Arc::clone(&self.gpu_mod_gen),
+                Arc::clone(&self.gpu_mod_gen_4m),
+            );
             self.buffers.add(BufferRef(buf));
             self.bump_struct_gen_for_range(address, size);
             self.record_physical_delta(address, address + size);
@@ -2502,15 +2606,27 @@ impl BufferCache {
             sparse_compatible,
             &base_refs,
         );
+        new_buffer.set_cache_gpu_mod_gen(
+            Arc::clone(&self.gpu_mod_gen),
+            Arc::clone(&self.gpu_mod_gen_4m),
+        );
 
+        let mut any_modified = false;
         for old_buf in overlaps {
             let dst_offset = (old_buf.address() - new_buffer.address()) as i32;
             old_buf.copy_to(&new_buffer, dst_offset);
+            if old_buf.is_modified(old_buf.address(), old_buf.size()) {
+                any_modified = true;
+            }
             new_buffer.inherit_modified_ranges(&old_buf.0);
             let old_key = Arc::as_ptr(&old_buf.0) as usize;
             self.bda_exposure_meta.remove(&old_key);
             old_buf.0.withdraw_from_bda();
             old_buf.decrement_reference_count();
+        }
+        if any_modified {
+            self.gpu_mod_gen.fetch_add(1, Ordering::Release);
+            super::buffer::bump_gpu_mod_gen_4m_for_range(&self.gpu_mod_gen_4m, address, size);
         }
         // Covers every buffer that was merged as well.
         self.record_physical_delta(address, address + size);
@@ -2536,6 +2652,13 @@ impl BufferCache {
     #[must_use]
     pub fn sequence_number(&self) -> i32 {
         self.context.sequence_number()
+    }
+
+    /// Number of the next guest sync point.
+    #[inline]
+    #[must_use]
+    pub(crate) fn sync_number(&self) -> u64 {
+        self.context.sync_number()
     }
 
     /// Current presented frame number, for [`Buffer::touch_used_frame`].
@@ -2753,12 +2876,19 @@ impl BufferCache {
 
     /// Synchronously flush any GPU-modified cached buffers overlapping
     /// `[address, address + size)` back to guest physical memory.
+    ///
+    /// On the GPU thread, that includes what shaders may have written through the address
+    /// of the buffer, see [`Self::may_range_be_modified`]. Others cannot tell whether such
+    /// a shader is running, and never counted on getting that.
     pub fn flush_range(&self, address: u64, size: u64) {
         if size == 0 {
             return;
         }
         for buf in self.buffers.find_overlaps(address, size) {
             buf.flush_modified_range(address, size);
+            if buf.may_hold_bda_writes_for(address, size) && self.context.is_gpu_thread() {
+                buf.flush_bda_writes(address, size, (address, address.saturating_add(size)));
+            }
         }
     }
 
@@ -2799,10 +2929,29 @@ impl BufferCache {
     /// [`Self::force_dirty`] for inline uniform buffer updates, see
     /// [`Buffer::force_dirty_ubo_inline`].
     pub fn force_dirty_ubo_inline(&mut self, address: u64, size: u64) -> bool {
-        self.force_dirty_with(address, size, Buffer::force_dirty_ubo_inline)
+        self.force_dirty_ubo_inline_with_line_mask(address, size, u64::MAX)
     }
 
-    fn force_dirty_with(&mut self, address: u64, size: u64, force_dirty: ForceDirtyFn) -> bool {
+    /// [`Self::force_dirty_ubo_inline`] tagged with an exact 64-byte cache-line
+    /// dirty mask (`dirty_64b_mask`) for single-page UBO dirty-ring filtering
+    /// (use `u64::MAX` for multi-page or conservative fallback writers).
+    pub fn force_dirty_ubo_inline_with_line_mask(
+        &mut self,
+        address: u64,
+        size: u64,
+        dirty_64b_mask: u64,
+    ) -> bool {
+        self.force_dirty_with(address, size, |buf, addr, sz| {
+            buf.force_dirty_ubo_inline_with_line_mask(addr, sz, dirty_64b_mask);
+        })
+    }
+
+    fn force_dirty_with(
+        &mut self,
+        address: u64,
+        size: u64,
+        force_dirty: impl Fn(&Buffer, u64, u64),
+    ) -> bool {
         if size == 0 {
             return true;
         }
@@ -2988,8 +3137,38 @@ impl BufferCache {
 
     /// Returns whether any cached buffer overlapping `[address, address + size)`
     /// has GPU-modified bytes not yet flushed to guest memory.
+    ///
+    /// Does not include what shaders may have written through the address of the buffer.
+    /// Whoever is about to rely on guest memory has to use [`Self::may_range_be_modified`].
     #[must_use]
     pub fn is_range_modified(&self, address: u64, size: u64) -> bool {
+        self.is_any_buffer_of_range(address, size, Buffer::is_modified)
+    }
+
+    /// Returns whether guest memory may lack anything that the GPU wrote to
+    /// `[address, address + size)`, see [`Buffer::may_be_gpu_modified`].
+    #[must_use]
+    pub fn may_range_be_modified(&self, address: u64, size: u64) -> bool {
+        self.is_any_buffer_of_range(address, size, Buffer::may_be_gpu_modified)
+    }
+
+    /// Returns whether shaders may have written to `[address, address + size)`
+    /// through a raw BDA pointer without guest memory having those bytes yet,
+    /// see [`Buffer::may_hold_bda_writes_for`].
+    #[must_use]
+    pub fn may_range_hold_bda_writes(&self, address: u64, size: u64) -> bool {
+        self.is_any_buffer_of_range(address, size, Buffer::may_hold_bda_writes_for)
+    }
+
+    /// Whether `is_modified` is true for the part of `[address, address + size)` that is
+    /// within any of the cached buffers.
+    #[inline]
+    fn is_any_buffer_of_range(
+        &self,
+        address: u64,
+        size: u64,
+        is_modified: impl Fn(&Buffer, u64, u64) -> bool,
+    ) -> bool {
         if size == 0 {
             return false;
         }
@@ -2997,17 +3176,17 @@ impl BufferCache {
         if self.ubo_inline_cache_gen == self.removal_generation {
             for (s, e, buf) in self.ubo_inline_cache.iter().flatten() {
                 if address >= *s && end <= *e {
-                    return buf.is_modified(address, size);
+                    return is_modified(buf, address, size);
                 }
             }
         }
         if let Some(buf) = self.lookup_mru_buffer(address, end) {
-            return buf.is_modified(address, size);
+            return is_modified(buf, address, size);
         }
         match self.buffers.with_overlap(address, size, |br| {
             let buf = br.inner();
             if address >= buf.address() && end <= buf.end_address() {
-                Some(buf.is_modified(address, size))
+                Some(is_modified(buf, address, size))
             } else {
                 None
             }
@@ -3019,7 +3198,7 @@ impl BufferCache {
                     let buf = buf_ref.inner();
                     let start = address.max(buf.address());
                     let overlap_end = end.min(buf.end_address());
-                    if start < overlap_end && buf.is_modified(start, overlap_end - start) {
+                    if start < overlap_end && is_modified(buf, start, overlap_end - start) {
                         return true;
                     }
                 }
@@ -3028,13 +3207,13 @@ impl BufferCache {
         }
     }
 
-    /// Checks whether `[address, address + size)` has GPU-modified bytes and,
-    /// when modified, ensures a covering host buffer exists, synchronizes the
-    /// range, and returns `(host_range, removal_generation)` in a single MRU
-    /// or `NonOverlappingRangeList` lookup.
+    /// Checks whether `[address, address + size)` may have GPU-modified bytes, like
+    /// [`Self::may_range_be_modified`], and, when modified, ensures a covering host
+    /// buffer exists, synchronizes the range, and returns `(host_range,
+    /// removal_generation)` in a single MRU or `NonOverlappingRangeList` lookup.
     ///
     /// Returns `None` when no cached buffer overlapping `[address, address + size)`
-    /// has GPU-modified bytes.
+    /// may have GPU-modified bytes.
     pub fn resolve_modified_indirect_buffer(
         &mut self,
         address: u64,
@@ -3047,21 +3226,7 @@ impl BufferCache {
         let cur_frame = self.context.frame_number();
         let cur_seq = self.context.sequence_number();
         if let Some(buf) = self.lookup_mru_buffer_mut(address, end) {
-            if !buf.is_modified(address, size) {
-                return None;
-            }
-            buf.touch_used_frame(cur_frame);
-            let has_vdeps = buf.has_virtual_deps();
-            if has_vdeps {
-                buf.copy_from_dependant_virtual_buffers();
-            }
-            if has_vdeps
-                || (!buf.is_whole_buffer_clean_fast()
-                    && !buf.is_synced_for_seq_after_clean_check(address, size, cur_seq))
-            {
-                buf.synchronize_memory(address, size);
-            }
-            let range = buf.get_range_untouched(address, size, false);
+            let range = Self::resolve_modified_range_of(buf, address, size, cur_frame, cur_seq)?;
             return Some((range, self.removal_generation()));
         }
         let single_enclosing = self.buffers.with_overlap(address, size, |br| {
@@ -3076,27 +3241,12 @@ impl BufferCache {
             None => None,
             Some(Some(buf)) => {
                 self.record_mru_buffer(&buf);
-                if !buf.is_modified(address, size) {
-                    return None;
-                }
-                buf.touch_used_frame(cur_frame);
-                let has_vdeps = buf.has_virtual_deps();
-                if has_vdeps {
-                    buf.copy_from_dependant_virtual_buffers();
-                }
-                if has_vdeps
-                    || (!buf.is_whole_buffer_clean_fast()
-                        && !buf.is_synced_for_seq_after_clean_check(address, size, cur_seq))
-                {
-                    buf.synchronize_memory(address, size);
-                }
-                Some((
-                    buf.get_range_untouched(address, size, false),
-                    self.removal_generation(),
-                ))
+                let range =
+                    Self::resolve_modified_range_of(&buf, address, size, cur_frame, cur_seq)?;
+                Some((range, self.removal_generation()))
             }
             Some(None) => {
-                if !self.is_range_modified(address, size) {
+                if !self.may_range_be_modified(address, size) {
                     return None;
                 }
                 self.create_buffer(address, size, BufferStage::Indirect);
@@ -3106,6 +3256,37 @@ impl BufferCache {
                 ))
             }
         }
+    }
+
+    /// [`Self::resolve_modified_indirect_buffer`] for a range that is all within `buf`.
+    #[inline]
+    fn resolve_modified_range_of(
+        buf: &Buffer,
+        address: u64,
+        size: u64,
+        cur_frame: u64,
+        cur_seq: i32,
+    ) -> Option<BufferRange> {
+        let may_hold_bda_writes = buf.may_hold_bda_writes_for(address, size);
+        if !may_hold_bda_writes && !buf.is_modified(address, size) {
+            return None;
+        }
+        buf.touch_used_frame(cur_frame);
+        let has_vdeps = buf.has_virtual_deps();
+        if has_vdeps {
+            buf.copy_from_dependant_virtual_buffers();
+        }
+        if has_vdeps
+            || (!buf.is_whole_buffer_clean_fast()
+                && !buf.is_synced_for_seq_after_clean_check(address, size, cur_seq))
+        {
+            if may_hold_bda_writes {
+                buf.synchronize_keeping_bda_writes(address, size);
+            } else {
+                buf.synchronize_memory(address, size);
+            }
+        }
+        Some(buf.get_range_untouched(address, size, false))
     }
 
     /// Check if a buffer region has been GPU-modified (cached lookup).
@@ -3282,23 +3463,32 @@ impl BufferCache {
             return;
         }
         // When the source range is purely CPU-sourced (fully covered by a
-        // single unmodified, non-BDA, non-virtual-dep buffer and non-overlapping
-        // with `dst`), upload the CPU bytes straight to `dst` via
+        // single unmodified, non-virtual-dep buffer that no shader may have
+        // written to through its address since, and non-overlapping with `dst`),
+        // upload the CPU bytes straight to `dst` via
         // `set_buffer_data` instead of uploading `src` and immediately issuing
         // a GPU `copy_buffer` that hits `RPE_BCP_COPY_SRC_GPU` and breaks the
         // active render pass.
         let src_end = src_address.saturating_add(size);
         let dst_end = dst_address.saturating_add(size);
         let non_overlapping = src_end <= dst_address || dst_end <= src_address;
+        if let Some(src_buffer) = self.buffers.find_overlap(src_address, size) {
+            // Volatile pages would be uploaded over what shaders wrote to them otherwise,
+            // whether the guest changed them or not. They are not checked once more below.
+            // What the guest wrote after the shaders is known to be in its memory then.
+            if src_buffer.may_hold_bda_writes_for(src_address, size) {
+                src_buffer.copy_from_dependant_virtual_buffers();
+                src_buffer.synchronize_keeping_bda_writes(src_address, size);
+            }
+        }
         let src_cpu_only = non_overlapping
             && self
                 .buffers
                 .with_overlap(src_address, size, |br| {
                     br.address() <= src_address
                         && br.end_address() >= src_end
-                        && br.cached_host_bda_raw() == 0
                         && !br.has_virtual_deps()
-                        && !br.is_modified(src_address, size)
+                        && !br.may_be_gpu_modified(src_address, size)
                 })
                 .unwrap_or(false);
         if src_cpu_only {
@@ -3339,8 +3529,20 @@ impl BufferCache {
             size as i32,
         );
 
-        if src_buffer.is_modified(src_address, size) {
+        // Guest memory does not have what shaders wrote to the source through its address,
+        // but nobody knows if they did. The guest only is to wait for that if it is known to
+        // read what gets copied there.
+        let may_hold_bda_writes = src_buffer.may_hold_bda_writes_for(src_address, size);
+        if src_buffer.is_modified(src_address, size)
+            || (may_hold_bda_writes && dst_buffer.had_guest_readback())
+        {
             dst_buffer.signal_modified(dst_address, size, BufferStage::Copy);
+            dst_buffer.copy_to_dependant_virtual_buffers(dst_address, size);
+        } else if may_hold_bda_writes {
+            let src_data = self
+                .physical_memory
+                .get_span(src_address, size as usize, false);
+            dst_buffer.note_copy_of_bda_writes(dst_address, &src_data);
             dst_buffer.copy_to_dependant_virtual_buffers(dst_address, size);
         } else {
             dst_buffer.clear_modified(dst_address, size);
@@ -3444,10 +3646,14 @@ impl BufferCache {
 
     /// Prune invalid entries from lookup caches.
     fn prune(&mut self) {
-        self.dirty_cache
-            .retain(|_, entry| entry.unmapped_sequence == entry.buffer.unmapped_sequence());
-        self.modified_cache
-            .retain(|_, entry| entry.unmapped_sequence == entry.buffer.unmapped_sequence());
+        self.dirty_cache.retain(|_, entry| {
+            !entry.buffer.is_disposed()
+                && entry.unmapped_sequence == entry.buffer.unmapped_sequence()
+        });
+        self.modified_cache.retain(|_, entry| {
+            !entry.buffer.is_disposed()
+                && entry.unmapped_sequence == entry.buffer.unmapped_sequence()
+        });
         self.prune_caches = false;
     }
 
@@ -3570,16 +3776,31 @@ impl BufferCache {
         }
     }
 
+    /// Removes `self.bda_exposed_watches[idx]` via swap-remove while keeping
+    /// `bda_unaligned_exposed_count` and `bda_exposure_meta` in sync.
+    #[inline]
+    fn remove_bda_exposed_watch(&mut self, idx: usize) {
+        let removed = self.bda_exposed_watches.swap_remove(idx);
+        if removed.unaligned {
+            self.bda_unaligned_exposed_count = self.bda_unaligned_exposed_count.saturating_sub(1);
+        }
+        self.bda_exposure_meta.remove(&removed.key);
+    }
+
     /// Moves buffers queued by `&self` [`Self::expose_buffer_to_bda`] into
     /// `self.bda_exposed_watches` and `self.bda_exposure_meta`.
-    fn drain_newly_exposed_bda(&mut self) {
+    ///
+    /// Returns `true` if any drained buffer updated an already-present entry
+    /// in `self.bda_exposed_watches` rather than appending at the tail.
+    fn drain_newly_exposed_bda(&mut self) -> bool {
         let mut pending = {
             let mut guard = self.bda_newly_exposed.lock();
             if guard.is_empty() {
-                return;
+                return false;
             }
             std::mem::take(&mut *guard)
         };
+        let mut updated_existing = false;
         #[allow(clippy::iter_with_drain)]
         for (weak, exposed_sync, exposed_frame) in pending.drain(..) {
             let Some(buf) = weak.upgrade() else {
@@ -3601,6 +3822,15 @@ impl BufferCache {
                 .is_some();
             if existed {
                 if let Some(entry) = self.bda_exposed_watches.iter_mut().find(|e| e.key == key) {
+                    if entry.unaligned != unaligned {
+                        if unaligned {
+                            self.bda_unaligned_exposed_count =
+                                self.bda_unaligned_exposed_count.saturating_add(1);
+                        } else {
+                            self.bda_unaligned_exposed_count =
+                                self.bda_unaligned_exposed_count.saturating_sub(1);
+                        }
+                    }
                     entry.buf = weak;
                     entry.exposed_sync = exposed_sync;
                     entry.exposed_frame = exposed_frame;
@@ -3609,8 +3839,13 @@ impl BufferCache {
                     entry.force_dirty_gen = force_dirty_gen;
                     entry.is_granular = is_granular;
                     entry.unaligned = unaligned;
+                    updated_existing = true;
                     continue;
                 }
+            }
+            if unaligned {
+                self.bda_unaligned_exposed_count =
+                    self.bda_unaligned_exposed_count.saturating_add(1);
             }
             self.bda_exposed_watches.push(BdaExposedWatch {
                 key,
@@ -3628,6 +3863,7 @@ impl BufferCache {
         if guard.is_empty() {
             *guard = pending;
         }
+        updated_existing
     }
 
     /// Drops dead or withdrawn entries from `self.bda_exposed_watches` and
@@ -3642,23 +3878,30 @@ impl BufferCache {
             if keep {
                 idx += 1;
             } else {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
             }
         }
     }
 
-    /// O(1) check that global CPU-write and BDA-exposure generations are
-    /// unchanged since the last full tracked search (or all exposed buffers
-    /// are write-tracked volatile-free with an empty tracked queue) and no
-    /// inline BDA queue entries are pending.
+    /// O(1) check that global CPU-write, BDA-exposure, and per-queue BDA
+    /// dirty/fault generations are unchanged since the last full tracked
+    /// search (or all exposed buffers are write-tracked volatile-free with an
+    /// empty tracked queue). Pending inline BDA queue entries are always
+    /// drained directly by [`Self::synchronize_bda_buffers`].
     #[inline]
     fn are_bda_idle_globals_unchanged(&self) -> bool {
         if !self.bda_idle_snapshot_valid || self.bda_synced_sequence.is_none() {
             return false;
         }
         if self.bda_expose_gen.load(Ordering::Acquire) != self.last_bda_expose_gen
-            || self.bda_dirty_queue.has_pending()
+            || self.bda_dirty_queue.dirty_fault_gen() != self.last_bda_fault_gen
+        {
+            return false;
+        }
+        if self.bda_snapshot_has_volatile
+            && ryujinx_memory::tracking::global_write_fault_gen()
+                != self.last_bda_tracking_write_gen
+            && !self.bda_dirty_queue.all_tracked_dirty_gens_unchanged()
         {
             return false;
         }
@@ -3677,18 +3920,14 @@ impl BufferCache {
                 || self.bda_dirty_queue.all_tracked_volatile_free_and_clean())
     }
 
-    /// Returns `true` when `sequence_number` advanced with zero newly exposed
-    /// BDA buffers, zero per-buffer `force_dirty` bumps, zero write-tracked
-    /// page faults across all live exposed buffers, and either zero guest CPU
-    /// visibility edges OR every exposed buffer (and `BdaDirtyQueue::tracked`)
-    /// is volatile-free and whole-buffer clean.
+    /// Returns `true` when `sequence_number` advanced with zero per-buffer
+    /// `force_dirty` bumps, zero write-tracked page faults across all live
+    /// exposed buffers, and either zero guest CPU visibility edges (including
+    /// aligned newly exposed buffers drained directly via `bda_dirty_queue.drain()`)
+    /// OR every exposed buffer (and `BdaDirtyQueue::tracked`) is volatile-free
+    /// and whole-buffer clean.
     fn can_skip_bda_search_cpu_idle(&mut self, sequence_number: i32) -> bool {
         if !self.bda_idle_snapshot_valid || self.bda_synced_sequence.is_none() {
-            return false;
-        }
-        if self.bda_expose_gen.load(Ordering::Acquire) != self.last_bda_expose_gen
-            || self.bda_dirty_queue.has_pending()
-        {
             return false;
         }
         let cur_cpu_gen = self.context.guest_cpu_write_gen();
@@ -3696,6 +3935,70 @@ impl BufferCache {
             return false;
         }
         let cpu_gen_same = cur_cpu_gen == self.last_bda_cpu_write_gen;
+        let cur_expose_gen = self.bda_expose_gen.load(Ordering::Acquire);
+        if cur_expose_gen != self.last_bda_expose_gen {
+            if !cpu_gen_same
+                || self.bda_dirty_queue.dirty_fault_gen() != self.last_bda_fault_gen
+                || self.bda_unaligned_exposed_count != 0
+            {
+                return false;
+            }
+            let prev_len = self.bda_exposed_watches.len();
+            let updated_existing = self.drain_newly_exposed_bda();
+            if self.bda_unaligned_exposed_count != 0 {
+                return false;
+            }
+            // Upload newly exposed dirty buffers immediately via `drain()` so
+            // their dirty watchers are armed and `bda_synced_dirty_gen` is
+            // stamped before any `all_tracked_dirty_gens_unchanged` check.
+            self.bda_dirty_queue.drain();
+            let mut any_new_vol_or_dirty = updated_existing;
+            for entry in &mut self.bda_exposed_watches[prev_len..] {
+                if let Some(buf) = entry.buf.upgrade() {
+                    if buf.is_bda_exposed() {
+                        entry.granular_dirty_gen = buf.granular_dirty_gen();
+                        entry.dirty_watch_gen = buf.dirty_watch_gen();
+                        entry.force_dirty_gen = buf.force_dirty_gen();
+                        if buf.has_volatile_pages() || !buf.is_whole_buffer_clean_with_refresh() {
+                            any_new_vol_or_dirty = true;
+                        }
+                    }
+                }
+            }
+            if any_new_vol_or_dirty {
+                self.bda_snapshot_has_volatile = true;
+                self.bda_watch_entries_fresh = false;
+            }
+            self.last_bda_expose_gen = cur_expose_gen;
+        }
+        let cur_fault_gen = self.bda_dirty_queue.dirty_fault_gen();
+        let cur_tracking_write_gen = ryujinx_memory::tracking::global_write_fault_gen();
+        // O(1) lock-free fast path (zero `Weak::upgrade` loop): when `cur_cpu_gen`
+        // did not advance, zero write-tracked CPU faults or `force_dirty` bumps
+        // occurred on any BDA-exposed buffer in this cache, and no exposed buffer
+        // is sub-page unaligned, no exposed buffer can have newly visible writes.
+        // When volatile-mixed buffers exist (whose one-shot `dirty_watcher` is
+        // unarmed), also check `global_write_fault_gen()` in O(1), falling back
+        // ONLY to `bda_dirty_queue.all_tracked_dirty_gens_unchanged()` if an
+        // unrelated write fault bumped the global counter.
+        if cpu_gen_same
+            && cur_fault_gen == self.last_bda_fault_gen
+            && self.bda_unaligned_exposed_count == 0
+        {
+            if !self.bda_snapshot_has_volatile
+                || cur_tracking_write_gen == self.last_bda_tracking_write_gen
+            {
+                return true;
+            }
+            if self.bda_dirty_queue.all_tracked_dirty_gens_unchanged() {
+                self.last_bda_tracking_write_gen = cur_tracking_write_gen;
+                return true;
+            }
+            return false;
+        }
+        if !self.bda_watch_entries_fresh {
+            return false;
+        }
         if !cpu_gen_same
             && self.bda_dirty_queue.has_tracked()
             && !self.bda_dirty_queue.all_tracked_volatile_free_and_clean()
@@ -3710,13 +4013,11 @@ impl BufferCache {
         while idx < self.bda_exposed_watches.len() {
             let entry = &self.bda_exposed_watches[idx];
             let Some(buf) = entry.buf.upgrade() else {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
                 continue;
             };
             if !buf.is_bda_exposed() {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
                 continue;
             }
             if entry.unaligned
@@ -3749,6 +4050,8 @@ impl BufferCache {
         }
         if !cpu_gen_same {
             self.last_bda_cpu_write_gen = cur_cpu_gen;
+            self.last_bda_fault_gen = cur_fault_gen;
+            self.last_bda_tracking_write_gen = cur_tracking_write_gen;
             self.bda_snapshot_has_volatile = false;
         }
         true
@@ -3760,8 +4063,7 @@ impl BufferCache {
         let mut idx = 0usize;
         while idx < self.bda_exposed_watches.len() {
             if self.bda_exposed_watches[idx].buf.strong_count() == 0 {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
                 continue;
             }
             idx += 1;
@@ -3772,13 +4074,20 @@ impl BufferCache {
     /// [`BdaDirtyQueue::sync_tracked`] + [`BdaDirtyQueue::drain`] pass so
     /// subsequent GPU-only or volatile-free submission advances can skip
     /// `sync_tracked` safely.
-    fn refresh_bda_idle_snapshot(&mut self, cpu_gen_before: u64, expose_before: u64) {
+    fn refresh_bda_idle_snapshot(
+        &mut self,
+        cpu_gen_before: u64,
+        expose_before: u64,
+        fault_gen_before: u64,
+        tracking_write_gen_before: u64,
+    ) {
         if cpu_gen_before == 0
             || self.context.guest_cpu_write_gen() != cpu_gen_before
             || self.bda_expose_gen.load(Ordering::Acquire) != expose_before
-            || self.bda_dirty_queue.has_pending()
+            || self.bda_dirty_queue.dirty_fault_gen() != fault_gen_before
         {
             self.bda_idle_snapshot_valid = false;
+            self.bda_watch_entries_fresh = false;
             self.bda_snapshot_has_volatile = true;
             return;
         }
@@ -3786,12 +4095,18 @@ impl BufferCache {
             && !self.bda_dirty_queue.all_tracked_volatile_free_and_clean();
         // On submission-driven searches (`cpu_gen` advanced) where tracked BDA
         // buffers are already known to have volatile/dirty pages, skip the
-        // full `bda_exposed_watches` walk and prune dead `Weak`s periodically.
+        // full `bda_exposed_watches` walk while KEEPING `bda_idle_snapshot_valid`
+        // armed so subsequent GPU-only sequence advances at the SAME `cur_cpu_gen`
+        // skip in O(1) via `last_bda_fault_gen` + `last_bda_tracking_write_gen`
+        // instead of re-searching!
         if any_volatile_or_dirty && cpu_gen_before != self.last_bda_cpu_write_gen {
             self.last_bda_cpu_write_gen = cpu_gen_before;
             self.last_bda_expose_gen = expose_before;
+            self.last_bda_fault_gen = fault_gen_before;
+            self.last_bda_tracking_write_gen = tracking_write_gen_before;
             self.bda_snapshot_has_volatile = true;
-            self.bda_idle_snapshot_valid = false;
+            self.bda_idle_snapshot_valid = true;
+            self.bda_watch_entries_fresh = false;
             if (self.bda_tracked_search_count & 63) == 0 {
                 self.prune_dead_bda_exposed_watches();
             }
@@ -3800,18 +4115,15 @@ impl BufferCache {
         let mut idx = 0usize;
         while idx < self.bda_exposed_watches.len() {
             if self.bda_exposed_watches[idx].buf.strong_count() == 0 {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
                 continue;
             }
             let Some(buf) = self.bda_exposed_watches[idx].buf.upgrade() else {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
                 continue;
             };
             if !buf.is_bda_exposed() {
-                let removed = self.bda_exposed_watches.swap_remove(idx);
-                self.bda_exposure_meta.remove(&removed.key);
+                self.remove_bda_exposed_watch(idx);
                 continue;
             }
             let entry = &mut self.bda_exposed_watches[idx];
@@ -3829,8 +4141,11 @@ impl BufferCache {
         }
         self.last_bda_cpu_write_gen = cpu_gen_before;
         self.last_bda_expose_gen = expose_before;
+        self.last_bda_fault_gen = fault_gen_before;
+        self.last_bda_tracking_write_gen = tracking_write_gen_before;
         self.bda_snapshot_has_volatile = any_volatile_or_dirty;
         self.bda_idle_snapshot_valid = true;
+        self.bda_watch_entries_fresh = true;
     }
 
     /// Whether [`Self::synchronize_bda_buffers`] is going to look for tracked CPU
@@ -3893,12 +4208,19 @@ impl BufferCache {
                 self.drain_newly_exposed_bda();
                 let cpu_gen_before = self.context.guest_cpu_write_gen();
                 let expose_before = self.bda_expose_gen.load(Ordering::Acquire);
+                let fault_gen_before = self.bda_dirty_queue.dirty_fault_gen();
+                let tracking_write_gen_before = ryujinx_memory::tracking::global_write_fault_gen();
                 self.bda_synced_sequence = Some(sequence_number);
                 self.bda_synced_via_idle_skip = false;
                 self.bda_tracked_search_count = self.bda_tracked_search_count.wrapping_add(1);
                 self.bda_dirty_queue.sync_tracked(sequence_number);
                 self.bda_dirty_queue.drain();
-                self.refresh_bda_idle_snapshot(cpu_gen_before, expose_before);
+                self.refresh_bda_idle_snapshot(
+                    cpu_gen_before,
+                    expose_before,
+                    fault_gen_before,
+                    tracking_write_gen_before,
+                );
                 return;
             }
         }
@@ -4606,6 +4928,309 @@ mod tests {
     }
 
     #[test]
+    fn idle_gpu_written_buffers_are_evicted_once_guest_memory_has_it_all() {
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        const SIZE: u64 = 0x1_0000;
+        const FLUSHED: u64 = SIZE;
+        const MODIFIED: u64 = SIZE * 2;
+        const UNMAPPED: u64 = SIZE * 3;
+
+        let (_, phys, _) = make_test_deps(0x10_0000);
+        let renderer = Arc::new(MockRendererOps::new());
+        let ctx = Arc::new(MockContextOps::new());
+        ctx.frame_number.store(1, Ordering::Relaxed);
+        let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), ctx.clone());
+        let written = vec![0x5A; SIZE as usize];
+        for address in [FLUSHED, MODIFIED, UNMAPPED] {
+            cache.create_buffer(address, SIZE, BufferStage::None);
+            let buf = cache.get_buffer(address, SIZE, BufferStage::Compute, true);
+            renderer.set_buffer_data(buf.handle(), 0, &written);
+        }
+        ctx.run_sync_actions();
+        cache.flush_range(FLUSHED, SIZE);
+        cache.memory_unmapped_handler(UNMAPPED, SIZE);
+        assert!(!cache.is_range_modified(FLUSHED, SIZE));
+        assert!(cache.is_range_modified(MODIFIED, SIZE));
+        assert!(!cache.is_range_modified(UNMAPPED, SIZE));
+
+        let sweep = |cache: &mut BufferCache, frame| {
+            ctx.frame_number.store(frame, Ordering::Relaxed);
+            cache.evict_idle_physical_buffers_with_limits(0, 100, SIZE, true)
+        };
+        assert_eq!(sweep(&mut cache, 100), 0, "used recently");
+        // The guest lacks what the GPU wrote to the other two.
+        renderer.current_sync.store(1, Ordering::Relaxed);
+        assert_eq!(sweep(&mut cache, 200), 1);
+        assert!(!cache.has_physical_buffer_overlap(FLUSHED, SIZE));
+        assert_eq!(cache.physical_total_bytes, SIZE * 2);
+
+        // Nothing is lost.
+        cache.create_buffer(FLUSHED, SIZE, BufferStage::None);
+        let buf = cache.get_buffer(FLUSHED, SIZE, BufferStage::None, false);
+        assert_eq!(
+            renderer.get_buffer_data(buf.handle(), 0, SIZE as i32),
+            written
+        );
+        drop(buf);
+
+        cache.flush_range(MODIFIED, SIZE);
+        phys.write_untracked(UNMAPPED, &written);
+        for address in [FLUSHED, MODIFIED, UNMAPPED] {
+            let _ = cache.find_buffer_arc(address, SIZE);
+        }
+        assert_eq!(sweep(&mut cache, 400), 3);
+        assert_eq!(cache.buffer_count(), 0);
+    }
+
+    #[test]
+    fn raw_writes_are_visible_to_whoever_relies_on_guest_memory() {
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        const SRC: u64 = 0x1_0000;
+        const DST: u64 = 0x3_0000;
+        const SIZE: u64 = 0x2000;
+
+        let (_, phys, _) = make_test_deps(0x10_0000);
+        let renderer = Arc::new(MockRendererOps::new());
+        let ctx = Arc::new(MockContextOps::new());
+        let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), ctx.clone());
+        for address in [SRC, DST] {
+            cache.create_buffer(address, SIZE, BufferStage::None);
+            cache.synchronize_buffer_range(address, SIZE);
+        }
+        let host = |cache: &BufferCache, address| {
+            let buf = cache.find_physical_buffer_overlaps(address, 1).pop();
+            renderer.get_buffer_data(buf.unwrap().handle(), 0, 1)[0]
+        };
+        let guest = |address| phys.get_span(address, 1, false)[0];
+
+        // Without any such shader, guest memory is used right away.
+        phys.write_untracked(SRC, &[1]);
+        cache.copy_buffer(SRC, DST, SIZE);
+        assert!(renderer.copy_log.lock().unwrap().is_empty());
+        assert_eq!((host(&cache, DST), guest(DST)), (1, 1));
+
+        // Neither the modified ranges nor guest memory have this.
+        let src = cache.find_buffer_arc(SRC, SIZE).unwrap();
+        cache.expose_buffer_to_bda(&src);
+        ctx.bda_write_epoch.fetch_add(1, Ordering::Release);
+        renderer.set_buffer_data(src.handle(), 0, &[2; SIZE as usize]);
+        assert!(!cache.is_range_modified(SRC, SIZE));
+        assert!(cache.may_range_be_modified(SRC, SIZE));
+        // Across the end of the buffer as well.
+        assert!(cache.may_range_be_modified(SRC + SIZE - 4, 8));
+        assert!(!cache.may_range_be_modified(SRC + SIZE, 8));
+        assert!(!cache.may_range_be_modified(DST, SIZE));
+        let (range, _) = cache
+            .resolve_modified_indirect_buffer(SRC + 0x10, 0x10)
+            .unwrap();
+        assert_eq!((range.handle, range.offset), (src.handle(), 0x10));
+        assert!(cache.resolve_modified_indirect_buffer(DST, 0x10).is_none());
+
+        cache.copy_buffer(SRC, DST, SIZE);
+        assert_eq!(renderer.copy_log.lock().unwrap().len(), 1);
+        assert_eq!((host(&cache, DST), guest(DST)), (2, 1));
+        assert!(cache.may_range_be_modified(DST, SIZE));
+        cache.flush_range(DST, SIZE);
+        assert_eq!(guest(DST), 2);
+        assert!(!cache.may_range_be_modified(DST, SIZE));
+
+        // Others than the GPU thread do not know if such a shader is running.
+        ctx.is_gpu_thread.store(false, Ordering::Relaxed);
+        cache.flush_range(SRC, 0x1000);
+        assert_eq!(guest(SRC), 1);
+        ctx.is_gpu_thread.store(true, Ordering::Relaxed);
+        cache.flush_range(SRC, 0x1000);
+        assert_eq!(guest(SRC), 2);
+        assert!(!cache.may_range_be_modified(SRC, 0x1000));
+        assert!(cache.may_range_be_modified(SRC, SIZE));
+        cache.flush_range(SRC, SIZE);
+
+        // All of it is in guest memory, which can be used again until the next one.
+        cache.copy_buffer(SRC, DST, SIZE);
+        assert!(!cache.may_range_be_modified(DST, SIZE));
+        assert_eq!((host(&cache, DST), guest(DST)), (2, 2));
+        ctx.bda_write_epoch.fetch_add(1, Ordering::Release);
+        assert!(cache.may_range_be_modified(SRC, 4));
+    }
+
+    /// Buffers of [`CopyFixture::SIZE`] bytes, each of which is synchronized.
+    struct CopyFixture {
+        cache: BufferCache,
+        renderer: Arc<crate::memory::buffer::tests_support::MockRendererOps>,
+        phys: Arc<PhysicalMemory>,
+        ctx: Arc<crate::memory::buffer::tests_support::MockContextOps>,
+    }
+
+    impl CopyFixture {
+        const SIZE: u64 = 0x4000;
+
+        fn new(addresses: &[u64]) -> Self {
+            use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+            let (_, phys, _) = make_test_deps(0x10_0000);
+            let renderer = Arc::new(MockRendererOps::new());
+            let ctx = Arc::new(MockContextOps::new());
+            let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), ctx.clone());
+            for &address in addresses {
+                cache.create_buffer(address, Self::SIZE, BufferStage::None);
+                cache.synchronize_buffer_range(address, Self::SIZE);
+            }
+            Self {
+                cache,
+                renderer,
+                phys,
+                ctx,
+            }
+        }
+
+        fn buffer(&self, address: u64) -> Arc<Buffer> {
+            self.cache.find_buffer_arc(address, Self::SIZE).unwrap()
+        }
+
+        fn host(&self, address: u64, offset: u64) -> u8 {
+            let buf = self.buffer(address);
+            self.renderer
+                .get_buffer_data(buf.handle(), offset as i32, 1)[0]
+        }
+
+        fn guest(&self, address: u64) -> u8 {
+            self.phys.get_span(address, 1, false)[0]
+        }
+
+        fn guest_write(&self, address: u64, data: &[u8]) {
+            self.phys.cpu_memory().signal_memory_tracking(
+                address,
+                data.len() as u64,
+                true,
+                false,
+                None,
+            );
+            self.phys.write_untracked(address, data);
+            self.ctx.sequence_number.fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// A shader fills the buffer through its address, if there is a value, and may have
+        /// written to it otherwise.
+        fn dispatch(&self, address: u64, value: Option<u8>) {
+            self.ctx.bda_write_epoch.fetch_add(1, Ordering::Release);
+            if let Some(value) = value {
+                let buf = self.buffer(address);
+                let data = [value; Self::SIZE as usize];
+                self.renderer.set_buffer_data(buf.handle(), 0, &data);
+            }
+        }
+
+        /// Returns whether that was done on the GPU.
+        fn copy(&mut self, from: u64, to: u64, size: u64) -> bool {
+            let before = self.renderer.copy_log.lock().unwrap().len();
+            self.cache.copy_buffer(from, to, size);
+            self.renderer.copy_log.lock().unwrap().len() != before
+        }
+    }
+
+    #[test]
+    fn copies_of_guest_writes_to_exposed_buffers_stay_on_the_cpu() {
+        const SRC: u64 = 0x1_0000;
+        const DST: u64 = 0x3_0000;
+        const NEXT: u64 = 0x5_0000;
+        let mut f = CopyFixture::new(&[SRC, DST, NEXT]);
+
+        // No shader wrote to anything while it was exposed.
+        f.dispatch(SRC, None);
+        f.cache.expose_buffer_to_bda(&f.buffer(SRC));
+        f.guest_write(SRC, &[1; 0x1000]);
+        assert!(!f.copy(SRC, DST, 0x1000));
+        assert_eq!((f.host(DST, 0), f.guest(DST)), (1, 1));
+
+        // The guest wrote after all of those that may have, as it does to what it uploads.
+        for value in 2..5 {
+            f.dispatch(SRC, None);
+            assert!(f.cache.may_range_be_modified(SRC, 0x1000));
+            f.guest_write(SRC, &[value; 0x1000]);
+            assert!(!f.copy(SRC, DST, 0x1000));
+            assert!(!f.copy(SRC + 0x10, DST + 0x1000, 0xC), "a part of it");
+            assert_eq!((f.host(DST, 0), f.guest(DST)), (value, value));
+            assert_eq!((f.host(DST, 0x1000), f.guest(DST + 0x1000)), (value, value));
+
+            // There is nothing to wait for in the destination, nor in copies of it.
+            assert!(!f.cache.may_range_be_modified(DST, CopyFixture::SIZE));
+            assert!(!f.copy(DST, NEXT, CopyFixture::SIZE));
+            assert!(!f.cache.may_range_be_modified(NEXT, CopyFixture::SIZE));
+            assert_eq!(f.host(NEXT, 0), value);
+        }
+
+        // Not for the page next to it, though.
+        assert!(f.copy(SRC, DST, 0x1001));
+    }
+
+    #[test]
+    fn possible_raw_writes_get_to_copies_without_making_them_modified() {
+        const SRC: u64 = 0x1_0000;
+        const DST: u64 = 0x3_0000;
+        const NEXT: u64 = 0x5_0000;
+        const CLEAN: u64 = 0x7_0000;
+        const SIZE: u64 = CopyFixture::SIZE;
+        let mut f = CopyFixture::new(&[SRC, DST, NEXT, CLEAN]);
+        f.cache.expose_buffer_to_bda(&f.buffer(SRC));
+        f.guest_write(CLEAN, &[9; SIZE as usize]);
+
+        for value in 1..4 {
+            // From one to the next, none of which guest memory has.
+            f.dispatch(SRC, Some(value));
+            for (from, to) in [(SRC, DST), (DST, NEXT)] {
+                assert!(f.copy(from, to, 0x100));
+                assert_eq!(f.host(to, 0), value);
+                assert_ne!(f.guest(to), value);
+                assert!(f.cache.may_range_be_modified(to, 0x100));
+                assert!(!f.cache.is_range_modified(to, SIZE));
+                // What was not copied has no part in that.
+                assert!(!f.cache.may_range_be_modified(to + 0x100, SIZE - 0x100));
+            }
+            assert!(!f.copy(DST + 0x100, NEXT + 0x100, 0x100));
+
+            // The guest does not get to see it by other means than a flush.
+            f.cache.flush_range(NEXT, 0x100);
+            assert_eq!(f.guest(NEXT), value);
+            assert!(!f.cache.may_range_be_modified(NEXT, SIZE));
+
+            // Copies of other things do away with it.
+            assert!(!f.copy(CLEAN, DST, 0x100));
+            assert!(!f.cache.may_range_be_modified(DST, SIZE));
+            assert!(!f.copy(DST, NEXT, 0x100));
+            assert_eq!((f.host(NEXT, 0), f.guest(NEXT)), (9, 9));
+        }
+
+        // The GPU certainly wrote to this one.
+        f.buffer(SRC)
+            .signal_modified(SRC, 0x100, BufferStage::Compute);
+        assert!(f.copy(SRC, DST, 0x100));
+        assert!(f.cache.is_range_modified(DST, 0x100));
+        assert!(!f.cache.is_range_modified(DST + 0x100, SIZE - 0x100));
+    }
+
+    #[test]
+    fn possible_raw_writes_are_flushed_where_the_guest_reads_them_back() {
+        use crate::memory::buffer::tests_support::note_guest_readback;
+
+        const SRC: u64 = 0x1_0000;
+        const DST: u64 = 0x3_0000;
+        let mut f = CopyFixture::new(&[SRC, DST]);
+        f.cache.expose_buffer_to_bda(&f.buffer(SRC));
+        note_guest_readback(&f.buffer(DST));
+        f.dispatch(SRC, Some(1));
+        assert!(f.copy(SRC, DST, 0x100));
+        assert!(f.cache.is_range_modified(DST, 0x100));
+
+        // But not if they were replaced before that.
+        f.guest_write(SRC, &[2; 0x1000]);
+        assert!(!f.copy(SRC, DST, 0x100));
+        assert!(!f.cache.may_range_be_modified(DST, 0x100));
+        assert_eq!((f.host(DST, 0), f.guest(DST)), (2, 2));
+    }
+
+    #[test]
     fn severe_eviction_reclaims_unmodified_exposed_idle_buffers() {
         use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
 
@@ -5269,13 +5894,16 @@ mod tests {
         assert_eq!(cache.bda_tracked_search_count(), 2);
         assert_eq!(cache.bda_idle_skip_count(), 5);
 
-        // Exposing a new BDA buffer MUST trigger a full search.
+        // Exposing a new aligned BDA buffer at unchanged `guest_cpu_write_gen`
+        // drains it via `bda_dirty_queue.drain()` on the idle-skip path without
+        // triggering a full `sync_tracked` over all other tracked buffers.
         cache.create_buffer(0x30000, 0x2000, BufferStage::None);
         let newly_exposed = cache.find_buffer_arc(0x30000, 0x2000).unwrap();
         phys.write_untracked(0x30000, &[0x55; 4]);
         cache.expose_buffer_to_bda(&newly_exposed);
         cache.synchronize_bda_buffers(7);
-        assert_eq!(cache.bda_tracked_search_count(), 3);
+        assert_eq!(cache.bda_tracked_search_count(), 2);
+        assert_eq!(cache.bda_idle_skip_count(), 6);
         assert_eq!(
             renderer.get_buffer_data(newly_exposed.handle(), 0, 4),
             vec![0x55; 4]
@@ -5285,7 +5913,7 @@ mod tests {
         phys.write_untracked(0x20000, &[0x77; 4]);
         cache.force_dirty(0x20000, 4);
         cache.synchronize_bda_buffers(8);
-        assert_eq!(cache.bda_tracked_search_count(), 4);
+        assert_eq!(cache.bda_tracked_search_count(), 3);
         assert_eq!(
             renderer.get_buffer_data(small.handle(), 0, 4),
             vec![0x77; 4]
@@ -5509,5 +6137,288 @@ mod tests {
         );
         assert_eq!(cache.buffer_count(), 1);
         assert!(cache.find_buffer_arc(LARGE_BASE, LARGE_SIZE).is_some());
+    }
+
+    #[test]
+    fn bda_cpu_idle_skip_works_immediately_after_search1_with_volatile_pages_and_wakes_on_fault() {
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        let (_, phys, _) = make_test_deps(0x40000);
+        let renderer = Arc::new(MockRendererOps::new());
+        let ctx = Arc::new(MockContextOps::new());
+        ctx.guest_cpu_write_gen.store(1, Ordering::Release);
+        let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), ctx.clone());
+
+        cache.create_buffer(0x10000, 0x4000, BufferStage::None);
+        let granular = cache.find_buffer_arc(0x10000, 0x4000).unwrap();
+        cache.expose_buffer_to_bda(&granular);
+        cache.synchronize_bda_buffers(0);
+
+        // Promote page 0 to volatile so `any_volatile_or_dirty == true`.
+        for step in 1..=6u8 {
+            let seq = i32::from(step);
+            ctx.sequence_number.store(seq, Ordering::Relaxed);
+            phys.cpu_memory()
+                .signal_memory_tracking(0x10000, 4, true, false, None);
+            phys.write_untracked(0x10000, &[0x20 + step; 4]);
+            cache.synchronize_bda_buffers(seq);
+        }
+        assert!(granular.has_volatile_pages());
+
+        // Advance `guest_cpu_write_gen` (`1 -> 2`): Search #1 runs `sync_tracked`
+        // and MUST keep `bda_idle_snapshot_valid = true` even when volatile pages
+        // are present so the very next GPU-only sequence advance at `cur_cpu_gen == 2`
+        // skips in O(1) without a second `sync_tracked`!
+        let searches_before = cache.bda_tracked_search_count();
+        let skips_before = cache.bda_idle_skip_count();
+        ctx.guest_cpu_write_gen.store(2, Ordering::Release);
+        phys.write_untracked(0x10000, &[0x99; 4]);
+        cache.synchronize_bda_buffers(7);
+        assert_eq!(cache.bda_tracked_search_count(), searches_before + 1);
+        assert_eq!(
+            renderer.get_buffer_data(granular.handle(), 0, 4),
+            vec![0x99; 4]
+        );
+
+        // Immediately on Search #2 (same `cur_cpu_gen == 2`, zero new faults):
+        // O(1) idle skip fires (`bda_idle_skip_count += 1`, zero extra search)!
+        cache.synchronize_bda_buffers(8);
+        assert_eq!(cache.bda_tracked_search_count(), searches_before + 1);
+        assert_eq!(cache.bda_idle_skip_count(), skips_before + 1);
+
+        // 1) A tracked CPU fault on clean page 1 of volatile-mixed `granular`
+        //    (whose one-shot `dirty_watcher` is unarmed because page 0 is
+        //    volatile) at the SAME `cur_cpu_gen == 2` MUST still wake Search
+        //    via `global_write_fault_gen()` + `all_tracked_dirty_gens_unchanged()`.
+        let granular_dirty_before = granular.granular_dirty_gen();
+        ctx.sequence_number.store(9, Ordering::Relaxed);
+        phys.cpu_memory()
+            .signal_memory_tracking(0x11000, 4, true, false, None);
+        phys.write_untracked(0x11000, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert!(granular.granular_dirty_gen() > granular_dirty_before);
+        cache.synchronize_bda_buffers(9);
+        assert_eq!(cache.bda_tracked_search_count(), searches_before + 2);
+        assert_eq!(
+            renderer.get_buffer_data(granular.handle(), 0x1000, 4),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+
+        // 2) A tracked CPU fault on a separate volatile-free exposed buffer
+        //    fires its armed `dirty_watcher`, directly bumping `dirty_fault_gen`
+        //    and waking the next search at the same `cur_cpu_gen == 2`.
+        cache.create_buffer(0x20000, 0x2000, BufferStage::None);
+        let clean_buf = cache.find_buffer_arc(0x20000, 0x2000).unwrap();
+        cache.expose_buffer_to_bda(&clean_buf);
+        ctx.sequence_number.store(10, Ordering::Relaxed);
+        cache.synchronize_bda_buffers(10);
+        let searches_after_expose = cache.bda_tracked_search_count();
+        let fault_gen_before = cache.bda_dirty_queue.dirty_fault_gen();
+        ctx.sequence_number.store(11, Ordering::Relaxed);
+        phys.cpu_memory()
+            .signal_memory_tracking(0x20000, 4, true, false, None);
+        phys.write_untracked(0x20000, &[0xCA, 0xFE, 0xBA, 0xBE]);
+        assert!(cache.bda_dirty_queue.dirty_fault_gen() > fault_gen_before);
+        cache.synchronize_bda_buffers(11);
+        assert_eq!(cache.bda_tracked_search_count(), searches_after_expose + 1);
+        assert_eq!(
+            renderer.get_buffer_data(clean_buf.handle(), 0, 4),
+            vec![0xCA, 0xFE, 0xBA, 0xBE]
+        );
+    }
+
+    #[test]
+    fn gpu_mod_generation_tracks_gpu_writes_and_merges_without_bumping_on_ubo_inline() {
+        let (renderer, phys, ctx) = make_test_deps(0x40000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+        assert_eq!(cache.gpu_mod_generation(), 0);
+
+        cache.create_buffer(0x10000, 0x2000, BufferStage::None);
+        let buf = cache.find_buffer_arc(0x10000, 0x2000).unwrap();
+        assert_eq!(cache.gpu_mod_generation(), 0);
+
+        // Inline UBO CPU-dirty flushes MUST NOT bump `gpu_mod_generation()`.
+        assert!(cache.force_dirty_ubo_inline(0x10000, 0x100));
+        assert!(cache.force_dirty_ubo_inline_with_line_mask(0x10000, 0x100, 1u64 << 0));
+        assert_eq!(cache.gpu_mod_generation(), 0);
+
+        // GPU modification via `Buffer::signal_modified` MUST bump `gpu_mod_generation()`.
+        buf.signal_modified(0x10000, 0x1000, BufferStage::Compute);
+        let gen_after_mod = cache.gpu_mod_generation();
+        assert!(gen_after_mod > 0);
+
+        // Merging a buffer that carries GPU-modified ranges MUST bump `gpu_mod_generation()`.
+        cache.create_buffer(0x10000, 0x4000, BufferStage::None);
+        assert!(cache.gpu_mod_generation() > gen_after_mod);
+    }
+
+    #[test]
+    fn force_dirty_ubo_inline_with_line_mask_records_exact_64b_mask() {
+        use crate::memory::buffer::{
+            UBO_DIRTY_RING_TEST_LOCK, global_buffer_fdg_for_kind, ubo_dirty_ring_overlaps_any_entry,
+        };
+        let _ring_guard = UBO_DIRTY_RING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let (renderer, phys, ctx) = make_test_deps(0x20000);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        // Uncached address returns `false`.
+        assert!(!cache.force_dirty_ubo_inline_with_line_mask(0x8000, 0x100, 1u64 << 1));
+
+        cache.create_buffer(0x8000, 0x2000, BufferStage::None);
+        let buf = cache.find_buffer_arc(0x8000, 0x2000).unwrap();
+        buf.mark_bound_kind(BOUND_KIND_UBO);
+        let uid = buf.uid();
+
+        let query_stable = |since: u64, entries: &[(u64, u64, u64, u64)]| -> bool {
+            for _ in 0..32 {
+                let cur = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+                if let Some(res) = ubo_dirty_ring_overlaps_any_entry(since, cur, entries) {
+                    return res;
+                }
+                std::thread::yield_now();
+            }
+            panic!("ubo_dirty_ring_overlaps_any_entry stayed None under contention");
+        };
+
+        let gen0 = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        // Mark only 64B cache line 1 (`+0x040..+0x080`) dirty inside `[0x8000, 0x8100)`.
+        assert!(cache.force_dirty_ubo_inline_with_line_mask(0x8000, 0x100, 1u64 << 1));
+        assert!(query_stable(gen0, &[(uid, 0x8040, 0x8080, 0)]));
+        assert!(!query_stable(gen0, &[(uid, 0x8000, 0x8040, 0)]));
+        assert!(!query_stable(gen0, &[(uid, 0x8080, 0x80C0, 0)]));
+
+        // Default `force_dirty_ubo_inline` passes `u64::MAX` matching every line.
+        let gen1 = global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        assert!(cache.force_dirty_ubo_inline(0x8000, 0x100));
+        assert!(query_stable(gen1, &[(uid, 0x8080, 0x80C0, 0)]));
+    }
+
+    #[test]
+    fn gpu_mod_gen_for_4m_bucket_isolates_buckets_and_tracks_multi_bucket_writes_and_merges() {
+        const FOUR_MIB: u64 = 4 * 1024 * 1024;
+        let (renderer, phys, ctx) = make_test_deps((4 * FOUR_MIB) as usize);
+        let mut cache = BufferCache::new(renderer, phys, ctx);
+
+        let b0_pa = 0x1_0000;
+        let b1_pa = FOUR_MIB + 0x1_0000;
+        let b2_pa = 2 * FOUR_MIB + 0x1_0000;
+        let b3_pa = 3 * FOUR_MIB + 0x1_0000;
+
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b0_pa), 0);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b1_pa), 0);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b2_pa), 0);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b3_pa), 0);
+
+        // Creating clean buffers and inline UBO flushes must NOT bump any 4 MiB gpu_mod bucket.
+        cache.create_buffer(b0_pa, 0x2000, BufferStage::None);
+        cache.create_buffer(b1_pa, 0x2000, BufferStage::None);
+        assert!(cache.force_dirty_ubo_inline(b0_pa, 0x100));
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b0_pa), 0);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b1_pa), 0);
+
+        // Merging strictly unmodified buffers must NOT bump any 4 MiB gpu_mod bucket.
+        cache.create_buffer(b0_pa, 0x4000, BufferStage::None);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b0_pa), 0);
+
+        // `Buffer::signal_modified` inside bucket 1 bumps ONLY bucket 1.
+        let buf1 = cache.find_buffer_arc(b1_pa, 0x2000).unwrap();
+        buf1.signal_modified(b1_pa, 0x1000, BufferStage::Compute);
+        let b1_after_mod = cache.gpu_mod_gen_for_4m_bucket(b1_pa);
+        assert!(b1_after_mod > 0);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b0_pa), 0);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b2_pa), 0);
+
+        // Multi-bucket `signal_modified` spanning buckets 1 and 2 bumps BOTH buckets 1 and 2,
+        // leaving buckets 0 and 3 untouched.
+        let span_start = 2 * FOUR_MIB - 0x2000;
+        cache.create_buffer(span_start, 0x4000, BufferStage::None);
+        let span_buf = cache.find_buffer_arc(span_start, 0x4000).unwrap();
+        let b1_before_span = cache.gpu_mod_gen_for_4m_bucket(b1_pa);
+        let b2_before_span = cache.gpu_mod_gen_for_4m_bucket(b2_pa);
+        span_buf.signal_modified(span_start, 0x4000, BufferStage::Compute);
+        assert!(cache.gpu_mod_gen_for_4m_bucket(b1_pa) > b1_before_span);
+        assert!(cache.gpu_mod_gen_for_4m_bucket(b2_pa) > b2_before_span);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b0_pa), 0);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b3_pa), 0);
+
+        // Merging a buffer carrying GPU-modified ranges across buckets 1..2 bumps
+        // both affected buckets without touching buckets 0 or 3.
+        let b1_before_merge = cache.gpu_mod_gen_for_4m_bucket(b1_pa);
+        let b2_before_merge = cache.gpu_mod_gen_for_4m_bucket(b2_pa);
+        cache.create_buffer(span_start, 0x8000, BufferStage::None);
+        assert!(cache.gpu_mod_gen_for_4m_bucket(b1_pa) > b1_before_merge);
+        assert!(cache.gpu_mod_gen_for_4m_bucket(b2_pa) > b2_before_merge);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b0_pa), 0);
+        assert_eq!(cache.gpu_mod_gen_for_4m_bucket(b3_pa), 0);
+    }
+
+    #[test]
+    fn bda_idle_skip_allows_pending_and_aligned_new_exposure_but_wakes_on_unaligned_or_fault() {
+        use crate::memory::buffer::tests_support::{MockContextOps, MockRendererOps};
+
+        let (_, phys, _) = make_test_deps(0x40000);
+        let renderer = Arc::new(MockRendererOps::new());
+        let ctx = Arc::new(MockContextOps::new());
+        ctx.guest_cpu_write_gen.store(1, Ordering::Release);
+        let mut cache = BufferCache::new(renderer.clone(), Arc::clone(&phys), ctx.clone());
+
+        cache.create_buffer(0x10000, 0x2000, BufferStage::None);
+        let base = cache.find_buffer_arc(0x10000, 0x2000).unwrap();
+        cache.expose_buffer_to_bda(&base);
+        cache.synchronize_bda_buffers(0);
+        assert_eq!(cache.bda_tracked_search_count(), 1);
+        assert_eq!(cache.bda_idle_skip_count(), 0);
+
+        // Expose a new page-aligned dirty buffer at unchanged `cur_cpu_gen`:
+        // sets both `bda_expose_gen != last_bda_expose_gen` and `has_pending() == true`,
+        // yet `can_skip_bda_search_cpu_idle` drains it without a full tracked search.
+        cache.create_buffer(0x20000, 0x2000, BufferStage::None);
+        let aligned_new = cache.find_buffer_arc(0x20000, 0x2000).unwrap();
+        phys.write_untracked(0x20000, &[0xAB, 0xCD, 0xEF, 0x01]);
+        cache.expose_buffer_to_bda(&aligned_new);
+        assert!(cache.bda_dirty_queue.has_pending());
+        cache.synchronize_bda_buffers(1);
+        assert_eq!(cache.bda_tracked_search_count(), 1);
+        assert_eq!(cache.bda_idle_skip_count(), 1);
+        assert_eq!(
+            renderer.get_buffer_data(aligned_new.handle(), 0, 4),
+            vec![0xAB, 0xCD, 0xEF, 0x01]
+        );
+
+        // A subsequent tracked write fault on the newly exposed buffer MUST fire
+        // its armed dirty watcher and wake a full search.
+        ctx.sequence_number.store(2, Ordering::Relaxed);
+        phys.cpu_memory()
+            .signal_memory_tracking(0x20000, 4, true, false, None);
+        phys.write_untracked(0x20000, &[0x12, 0x34, 0x56, 0x78]);
+        cache.synchronize_bda_buffers(2);
+        assert_eq!(cache.bda_tracked_search_count(), 2);
+        assert_eq!(
+            renderer.get_buffer_data(aligned_new.handle(), 0, 4),
+            vec![0x12, 0x34, 0x56, 0x78]
+        );
+
+        // Exposing an unaligned buffer (`address & 0xFFF != 0`) MUST NOT skip
+        // and MUST trigger a full tracked search.
+        phys.write_untracked(0x30100, &[0x99; 4]);
+        let unaligned_buf = Buffer::new(
+            renderer.clone(),
+            phys,
+            ctx,
+            0x30100,
+            0x400,
+            BufferStage::None,
+            false,
+            &[],
+        );
+        cache.expose_buffer_to_bda(&unaligned_buf);
+        cache.synchronize_bda_buffers(3);
+        assert_eq!(cache.bda_tracked_search_count(), 3);
+        assert_eq!(
+            renderer.get_buffer_data(unaligned_buf.handle(), 0, 4),
+            vec![0x99; 4]
+        );
     }
 }

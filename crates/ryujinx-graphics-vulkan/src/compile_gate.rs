@@ -588,20 +588,10 @@ fn private_memory_bytes(query: impl Fn(&mut ProcessMemoryCounters) -> bool) -> O
 
 /// Give memory that was freed, but that the allocator still holds on to, back to the OS.
 ///
-/// The threads of a driver's compiler each leave such memory behind with glibc. Other
-/// allocators cannot do this, or do not need it.
+/// Delegates to [`ryujinx_common::system_interop::trim_process_heap`].
 #[allow(clippy::missing_const_for_fn)]
 pub fn trim_process_heap() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
-
-        // SAFETY: may be called at any time and by any thread. It only touches memory that
-        // is not allocated.
-        unsafe { malloc_trim(0) };
-    }
+    ryujinx_common::system_interop::trim_process_heap();
 }
 
 /// Count a background compile that has just finished, and trim the heap after every

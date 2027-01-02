@@ -104,13 +104,19 @@ pub fn set_active_session_context(
     guard.graphics_backend = graphics_backend.map(str::to_owned);
 }
 
+/// The log file of the session that was started last.
+#[must_use]
+pub fn latest_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs").join("latest.log")
+}
+
 /// Configures the rotating log file path (`<data-dir>/logs/latest.log`) so
 /// tracing events recorded by [`RingLogLayer`] persist across restarts and
 /// crashes.
 pub fn configure_log_file(data_dir: &Path) {
     let log_dir = data_dir.join("logs");
     if std::fs::create_dir_all(&log_dir).is_ok() {
-        let log_path = log_dir.join("latest.log");
+        let log_path = latest_log_path(data_dir);
         // Rotate previous session log to `previous.log` so crash analysis keeps both.
         if log_path.exists() {
             let _ = std::fs::copy(&log_path, log_dir.join("previous.log"));

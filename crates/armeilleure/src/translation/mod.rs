@@ -30,7 +30,7 @@ pub mod translator;
 pub mod translator_cache;
 pub mod translator_queue;
 
-pub use arm_emitter_context::{ArmEmitterContext, CurrOp};
+pub use arm_emitter_context::{ArmEmitterContext, CompareGuard, CurrOp};
 pub use compiler::{Architecture, compile};
 pub use compiler_context::{CompilerContext, CompilerOptions};
 pub use control_flow_graph::{BlockListIter, BlockListIterRev, ControlFlowGraph};

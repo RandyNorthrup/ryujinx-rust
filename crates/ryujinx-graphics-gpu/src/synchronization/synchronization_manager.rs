@@ -4,7 +4,7 @@
 use super::SyncpointWaiterHandle;
 use super::syncpoint::{IncrementRun, Syncpoint, SyncpointOrigin};
 use parking_lot::RwLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -25,6 +25,9 @@ pub type SyncpointObserver = Arc<dyn Fn(u32, u32) + Send + Sync>;
 ///
 /// Manages `MAX_HARDWARE_SYNCPOINTS` syncpoints, exposing increment, query,
 /// callback registration, and blocking wait operations.
+///
+/// Ids come straight from the guest, whose commands have room for larger ones. Those
+/// name no syncpoint: increments of them are ignored, and any value counts as reached.
 pub struct SynchronizationManager {
     syncpoints: Vec<Syncpoint>,
     /// Observer mirroring the values into guest-visible shared memory.
@@ -47,6 +50,26 @@ impl SynchronizationManager {
             shm_observer: RwLock::new(None),
             fast_observer: OnceLock::new(),
             observer_state: AtomicU8::new(OBSERVER_NONE),
+        }
+    }
+
+    /// The syncpoint with the given `id`, or `None` with a warning if there is none.
+    #[inline]
+    fn syncpoint(&self, id: u32) -> Option<&Syncpoint> {
+        let syncpoint = self.syncpoints.get(id as usize);
+        if syncpoint.is_none() {
+            Self::warn_out_of_range(id);
+        }
+        syncpoint
+    }
+
+    #[cold]
+    fn warn_out_of_range(id: u32) {
+        static REJECTED: AtomicU64 = AtomicU64::new(0);
+
+        let rejected = REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if rejected.is_power_of_two() {
+            tracing::warn!(id, rejected, "syncpoint id out of range");
         }
     }
 
@@ -120,9 +143,6 @@ impl SynchronizationManager {
     }
 
     /// Increments the syncpoint with the given `id`.
-    ///
-    /// # Panics
-    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
     // Not `#[must_use]`: frequently called for its increment side effect, with
     // the returned value ignored.
     pub fn increment_syncpoint(&self, id: u32) -> u32 {
@@ -131,103 +151,67 @@ impl SynchronizationManager {
 
     /// [`Self::increment_syncpoint`] on behalf of `origin`, which can then find out if
     /// it was the only one to do so.
-    ///
-    /// # Panics
-    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
     pub fn increment_syncpoint_by(&self, id: u32, origin: SyncpointOrigin) -> u32 {
-        assert!(
-            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
-            "syncpoint id {id} out of range"
-        );
-        self.syncpoints[id as usize].increment_and_publish_value(origin, |syncpoint, current| {
-            self.publish_incremented(syncpoint, current);
+        self.syncpoint(id).map_or(0, |syncpoint| {
+            syncpoint.increment_and_publish_value(origin, |syncpoint, current| {
+                self.publish_incremented(syncpoint, current);
+            })
         })
     }
 
     /// Returns the last run of increments of the syncpoint with the given `id`.
-    ///
-    /// # Panics
-    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
     #[must_use]
     pub fn last_increment_run(&self, id: u32) -> IncrementRun {
-        assert!(
-            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
-            "syncpoint id {id} out of range"
-        );
-        self.syncpoints[id as usize].last_run()
+        self.syncpoint(id)
+            .map_or_else(|| Syncpoint::new(id).last_run(), Syncpoint::last_run)
     }
 
     /// Whether the syncpoint with the given `id` reached `threshold`, taking
     /// wrap-around of its value into account.
-    ///
-    /// # Panics
-    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
     #[must_use]
     pub fn is_syncpoint_reached(&self, id: u32, threshold: u32) -> bool {
-        assert!(
-            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
-            "syncpoint id {id} out of range"
-        );
-        self.syncpoints[id as usize].is_reached(threshold)
+        self.syncpoint(id)
+            .is_none_or(|syncpoint| syncpoint.is_reached(threshold))
     }
 
     /// Returns the current value of the syncpoint with the given `id`.
-    ///
-    /// # Panics
-    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
     #[must_use]
     pub fn get_syncpoint_value(&self, id: u32) -> u32 {
-        assert!(
-            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
-            "syncpoint id {id} out of range"
-        );
-        self.syncpoints[id as usize].value()
+        self.syncpoint(id).map_or(0, Syncpoint::value)
     }
 
     /// Registers a callback on a syncpoint at a target threshold.
     ///
     /// Returns a token for [`Self::unregister_callback`], or `None` if already
     /// past threshold.
-    ///
-    /// # Panics
-    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
     pub fn register_callback_on_syncpoint(
         &self,
         id: u32,
         threshold: u32,
         callback: Arc<dyn Fn(Option<&SyncpointWaiterHandle>) + Send + Sync>,
     ) -> Option<u64> {
-        assert!(
-            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
-            "syncpoint id {id} out of range"
-        );
-        self.syncpoints[id as usize].register_callback(threshold, callback)
+        if let Some(syncpoint) = self.syncpoint(id) {
+            return syncpoint.register_callback(threshold, callback);
+        }
+        callback(None);
+        None
     }
 
     /// Unregisters the callback on a syncpoint that `token` was returned for.
-    ///
-    /// # Panics
-    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
     pub fn unregister_callback(&self, id: u32, token: u64) {
-        assert!(
-            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
-            "syncpoint id {id} out of range"
-        );
-        self.syncpoints[id as usize].unregister_callback(token);
+        if let Some(syncpoint) = self.syncpoint(id) {
+            syncpoint.unregister_callback(token);
+        }
     }
 
     /// Blocks until the syncpoint reaches `threshold` or `timeout` elapses.
     ///
     /// Returns `true` if the wait timed out, `false` if the threshold was
     /// reached (or was already reached).
-    ///
-    /// # Panics
-    /// Panics if `id >= MAX_HARDWARE_SYNCPOINTS`.
     pub fn wait_on_syncpoint(&self, id: u32, threshold: u32, timeout: Duration) -> bool {
-        assert!(
-            (id as usize) < MAX_HARDWARE_SYNCPOINTS,
-            "syncpoint id {id} out of range"
-        );
+        let Some(syncpoint) = self.syncpoint(id) else {
+            return false;
+        };
 
         // Cap infinite timeouts to 1s as the C# impl does (pending GPU channel scheduling).
         let effective_timeout = if timeout.as_nanos() == 0 || timeout > Duration::from_secs(60) {
@@ -239,7 +223,7 @@ impl SynchronizationManager {
         let pair = Arc::new((Mutex::new(false), Condvar::new()));
         let pair_clone = Arc::clone(&pair);
 
-        let waiter = self.syncpoints[id as usize].register_callback(
+        let waiter = syncpoint.register_callback(
             threshold,
             Arc::new(move |_| {
                 let (lock, cvar) = &*pair_clone;
@@ -269,7 +253,7 @@ impl SynchronizationManager {
                 "Wait on syncpoint {id} for threshold {threshold} took more than {}ms, resuming",
                 effective_timeout.as_millis()
             );
-            self.syncpoints[id as usize].unregister_callback(token);
+            syncpoint.unregister_callback(token);
             true
         } else {
             false
@@ -411,6 +395,32 @@ mod tests {
         let timed_out = mgr.wait_on_syncpoint(20, 1, Duration::from_secs(5));
         assert!(!timed_out);
         handle.join().unwrap();
+    }
+
+    /// Host1x commands carry 8-bit ids and GPFIFO ones 12-bit ones.
+    #[test]
+    fn out_of_range_syncpoints_are_ignored_and_always_reached() {
+        let mgr = SynchronizationManager::new();
+        for id in [192, 255, 0xFFF, u32::MAX] {
+            assert_eq!(mgr.increment_syncpoint(id), 0);
+            assert_eq!(mgr.get_syncpoint_value(id), 0);
+            let _ = mgr.last_increment_run(id);
+            assert!(mgr.is_syncpoint_reached(id, 5));
+            assert!(!mgr.wait_on_syncpoint(id, 5, Duration::from_secs(60)));
+
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fired_clone = Arc::clone(&fired);
+            let token = mgr.register_callback_on_syncpoint(
+                id,
+                5,
+                Arc::new(move |_| fired_clone.store(true, Ordering::SeqCst)),
+            );
+            assert!(token.is_none());
+            assert!(fired.load(Ordering::SeqCst));
+            mgr.unregister_callback(id, 0);
+        }
+        assert_eq!(mgr.increment_syncpoint(191), 1);
+        assert!(!mgr.is_syncpoint_reached(191, 2));
     }
 
     #[test]

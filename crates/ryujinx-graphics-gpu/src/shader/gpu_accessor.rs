@@ -41,6 +41,7 @@ pub struct GpuAccessor {
     is_vulkan: bool,
     has_geometry_shader: bool,
     supports_quads: bool,
+    supports_subgroup_arithmetic: bool,
     /// Cached `(base_va, words)` for `get_code` so per-instruction fetches
     /// within the same 4 KiB page reuse the decoded slice without re-reading
     /// guest memory. Interior-mutable because the trait method takes `&self`.
@@ -62,6 +63,7 @@ impl GpuAccessor {
     ) -> Self {
         let is_vulkan = capabilities.api == TargetApi::Vulkan;
         let supports_quads = capabilities.supports_quads;
+        let supports_subgroup_arithmetic = capabilities.supports_subgroup_arithmetic;
         let specialization_state = state.specialization_state.clone();
         let resource_counts = state.resource_counts.clone();
         let base = GpuAccessorBase::new(capabilities, resource_counts, stage_index);
@@ -87,6 +89,7 @@ impl GpuAccessor {
             is_vulkan,
             has_geometry_shader,
             supports_quads,
+            supports_subgroup_arithmetic,
             code_cache: RefCell::new((0, Vec::new())),
             ampere_stage_memory: None,
         }
@@ -107,6 +110,7 @@ impl GpuAccessor {
         memory_manager: Arc<MemoryManager>,
         state: GpuAccessorState,
     ) -> Self {
+        let supports_subgroup_arithmetic = capabilities.supports_subgroup_arithmetic;
         let specialization_state = state.specialization_state.clone();
         let resource_counts = state.resource_counts.clone();
         let base = GpuAccessorBase::new(capabilities, resource_counts, 0);
@@ -122,6 +126,7 @@ impl GpuAccessor {
             is_vulkan: false,
             has_geometry_shader: false,
             supports_quads: false,
+            supports_subgroup_arithmetic,
             code_cache: RefCell::new((0, Vec::new())),
             ampere_stage_memory: None,
         }
@@ -536,6 +541,10 @@ impl GpuAccessorTrait for GpuAccessor {
         self.base.query_host_supports_subgroup_quad()
     }
 
+    fn query_host_supports_subgroup_arithmetic(&self) -> bool {
+        self.supports_subgroup_arithmetic
+    }
+
     fn query_host_supports_buffer_device_address(&self) -> bool {
         self.base.query_host_supports_buffer_device_address()
     }
@@ -808,6 +817,37 @@ mod tests {
         assert_eq!(accessor.query_compute_local_size_z(), 1);
         assert_eq!(accessor.query_compute_local_memory_size(), 0x400);
         assert_eq!(accessor.query_compute_shared_memory_size(), 0x2000);
+    }
+
+    #[test]
+    fn subgroup_arithmetic_is_forwarded_for_all_stages() {
+        assert!(!Capabilities::default().supports_subgroup_arithmetic);
+        for supports_subgroup_arithmetic in [false, true] {
+            let caps = Capabilities {
+                supports_subgroup_arithmetic,
+                ..test_caps()
+            };
+            let compute = GpuAccessor::new_compute(
+                caps.clone(),
+                test_buffer_manager(),
+                test_memory_manager(),
+                test_state(),
+            );
+            let fragment = GpuAccessor::new_graphics(
+                caps,
+                test_buffer_manager(),
+                test_memory_manager(),
+                test_state(),
+                ShaderStage::Fragment as i32 - 1,
+                false,
+            );
+            for accessor in [compute, fragment] {
+                assert_eq!(
+                    accessor.query_host_supports_subgroup_arithmetic(),
+                    supports_subgroup_arithmetic
+                );
+            }
+        }
     }
 
     #[test]

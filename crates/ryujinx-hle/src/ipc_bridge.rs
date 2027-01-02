@@ -948,7 +948,7 @@ pub fn dispatch_send_sync_request_threaded<'a>(
                 .filter_map(|(idx, &h)| server.event_readable(h).map(|ev| (idx, ev)))
                 .collect();
             if !resolved.is_empty() {
-                let mut rewrote = false;
+                let mut bridged = Vec::with_capacity(resolved.len());
                 {
                     let mut kernel_guard = kernel.lock();
                     for (idx, readable) in resolved {
@@ -967,13 +967,16 @@ pub fn dispatch_send_sync_request_threaded<'a>(
                                     *slot
                                 );
                             }
+                            bridged.push(*slot);
                             *slot = u32::from_ne_bytes(kernel_handle.to_ne_bytes());
-                            rewrote = true;
                         }
                     }
                 }
-                if rewrote {
+                if !bridged.is_empty() {
                     rewritten_reply = Some(encode_message(&m, &mut reply_buffer));
+                }
+                for handle in bridged {
+                    drop(server.take_event_or_memory(handle));
                 }
             }
         }
@@ -1031,7 +1034,8 @@ pub fn dispatch_send_sync_request_threaded<'a>(
 /// resolve. For each copy handle that names a service event, register the event's
 /// shared readable half in the guest process (`pid`)'s kernel handle table and
 /// replace the copy handle with that kernel handle, encoding the result into
-/// `buffer`. Returns the original bytes unchanged when the reply carries no such
+/// `buffer`. The guest never learns the service host's handle, so the host
+/// forgets it. Returns the original bytes unchanged when the reply carries no such
 /// handle (the common case) or cannot be parsed.
 fn bridge_event_handles<'a>(
     server: &ServerManager,
@@ -1063,6 +1067,7 @@ fn bridge_event_handles<'a>(
                     *handle
                 );
             }
+            drop(server.take_event_or_memory(*handle));
             *handle = u32::from_ne_bytes(kernel_handle.to_ne_bytes());
             rewrote = true;
         }
@@ -1175,10 +1180,13 @@ mod tests {
     use armeilleure::translation::Translator;
     use ryujinx_cpu::HostMappedAddressSpace;
     use ryujinx_horizon::sf::cmif::{self, CmifOutHeader};
+    use ryujinx_horizon::sf::event::ServiceEvent;
     use ryujinx_horizon::sf::hipc::{HipcBufferDescriptor, HipcMessage};
     use ryujinx_horizon::sf::server::{FnService, SM_HANDLE, ServerManager, service_name};
-    use ryujinx_horizon::sf::service::{ServiceContext, ServiceReply};
+    use ryujinx_horizon::sf::service::{IpcService, ServiceContext, ServiceReply};
+    use ryujinx_kernel::kernel::KernelContext;
     use ryujinx_kernel::memory::KMemoryPermission;
+    use ryujinx_kernel::process::KProcessCapabilities;
 
     /// Echo service: command 1 returns its `u32` input + 100.
     fn echo(ctx: &ServiceContext) -> ServiceReply {
@@ -1339,6 +1347,71 @@ mod tests {
         let encoded = encode_message(&message, &mut buffer);
         assert_eq!(*encoded, message.encode());
         assert!(encoded.len() > IPC_BUFFER_SIZE);
+    }
+
+    /// The guest gets a kernel handle to each event it asks for, and the service
+    /// host keeps no entry for the handle that one replaced.
+    #[test]
+    fn bridged_events_do_not_accumulate_in_the_server() {
+        const REQUESTS: u32 = 1000;
+
+        struct EventVendor;
+        impl IpcService for EventVendor {
+            fn dispatch(&mut self, _ctx: &ServiceContext) -> ServiceReply {
+                ServiceReply::ok(vec![])
+            }
+            fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+                vec![ServiceEvent::new()]
+            }
+        }
+
+        let mut space = HostMappedAddressSpace::new(8);
+        let ipc_buffer = space.guest_base();
+        space
+            .map_heap(ipc_buffer, 1, KMemoryPermission::READ_AND_WRITE)
+            .expect("map ipc page");
+        let view = space.memory_view();
+
+        let mut server = ServerManager::new();
+        server.register_service("evt", Box::new(EventVendor));
+        let get = hipc_request(1, &service_name("evt").to_le_bytes());
+        let sm_reply = server.process(SM_HANDLE, &get).expect("sm");
+        let session = HipcMessage::parse(&sm_reply).unwrap().move_handles[0];
+
+        let mut kernel = KernelContext::new(1);
+        let pid = kernel
+            .create_process(1, "title", KProcessCapabilities::default())
+            .expect("process");
+        let kernel = parking_lot::Mutex::new(kernel);
+        let request = hipc_request(1, &[]);
+        for round in 0..REQUESTS {
+            space.write_bytes(ipc_buffer, &request);
+            let result = if round % 2 == 0 {
+                let kernel = &mut kernel.lock();
+                dispatch_send_sync_request(
+                    &mut server,
+                    kernel,
+                    pid,
+                    &mut space,
+                    ipc_buffer,
+                    session,
+                )
+            } else {
+                dispatch_send_sync_request_threaded(
+                    &server, &kernel, pid, &view, ipc_buffer, session, None, None,
+                )
+                .result
+            };
+            assert_eq!(result, 0);
+
+            let mut reply = [0u8; IPC_BUFFER_SIZE];
+            space.read_bytes(ipc_buffer, &mut reply);
+            let handle = HipcMessage::parse(&reply).unwrap().copy_handles[0];
+            let handle = i32::from_ne_bytes(handle.to_ne_bytes());
+            assert!(kernel.lock().close_handle(pid, handle));
+        }
+        // The server hands out its handles in ascending order.
+        assert!((0..4 * REQUESTS).all(|handle| server.event_readable(handle).is_none()));
     }
 
     /// The M6<->M7 seam: a JIT'd guest executes `svcSendSyncRequest`; the handler

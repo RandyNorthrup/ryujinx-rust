@@ -10,6 +10,7 @@
 use super::instruction::Instruction;
 use super::intrinsic::Intrinsic;
 use super::operand::OperandId;
+use super::operand_list::OperandList;
 
 /// Lightweight handle to an operation stored in an `IrArena`.
 ///
@@ -49,7 +50,8 @@ impl Default for OperationId {
 /// Arena-stored data for a single IR operation (instruction node).
 ///
 /// Mirrors the C# `Operation.Data` struct. Linked-list pointers are replaced
-/// by arena index handles, and source/destination arrays use `Vec`.
+/// by arena index handles, and source/destination arrays use [`OperandList`],
+/// which keeps the operands of nearly all operations in place.
 #[derive(Debug, Clone)]
 pub struct OperationData {
     /// The IR instruction opcode.
@@ -62,9 +64,9 @@ pub struct OperationData {
     /// Next node in the basic block's operation list.
     pub list_next: OperationId,
     /// Destination operands (values written by this operation).
-    pub destinations: Vec<OperandId>,
+    pub destinations: OperandList<1>,
     /// Source operands (values read by this operation).
-    pub sources: Vec<OperandId>,
+    pub sources: OperandList<4>,
 }
 
 impl Default for OperationData {
@@ -74,8 +76,8 @@ impl Default for OperationData {
             intrinsic: Intrinsic::default(),
             list_prev: OperationId::NONE,
             list_next: OperationId::NONE,
-            destinations: Vec::new(),
-            sources: Vec::new(),
+            destinations: OperandList::new(),
+            sources: OperandList::new(),
         }
     }
 }
@@ -149,14 +151,14 @@ impl OperationData {
 ///
 /// These mirror the C# `Operation.Factory` static methods.
 pub mod factory {
-    use super::{Instruction, Intrinsic, OperandId, OperationData};
+    use super::{Instruction, Intrinsic, OperandId, OperandList, OperationData};
 
     /// Create a simple instruction with one destination and no sources.
     #[must_use]
     pub fn operation_0(inst: Instruction, dest: OperandId) -> OperationData {
         OperationData {
             instruction: inst,
-            destinations: vec![dest],
+            destinations: [dest].into(),
             ..OperationData::default()
         }
     }
@@ -166,8 +168,8 @@ pub mod factory {
     pub fn operation_1(inst: Instruction, dest: OperandId, src0: OperandId) -> OperationData {
         OperationData {
             instruction: inst,
-            destinations: vec![dest],
-            sources: vec![src0],
+            destinations: [dest].into(),
+            sources: [src0].into(),
             ..OperationData::default()
         }
     }
@@ -182,8 +184,8 @@ pub mod factory {
     ) -> OperationData {
         OperationData {
             instruction: inst,
-            destinations: vec![dest],
-            sources: vec![src0, src1],
+            destinations: [dest].into(),
+            sources: [src0, src1].into(),
             ..OperationData::default()
         }
     }
@@ -199,23 +201,19 @@ pub mod factory {
     ) -> OperationData {
         OperationData {
             instruction: inst,
-            destinations: vec![dest],
-            sources: vec![src0, src1, src2],
+            destinations: [dest].into(),
+            sources: [src0, src1, src2].into(),
             ..OperationData::default()
         }
     }
 
     /// Create an instruction with one destination and a variable number of sources.
     #[must_use]
-    pub fn operation_n(
-        inst: Instruction,
-        dest: OperandId,
-        sources: Vec<OperandId>,
-    ) -> OperationData {
+    pub fn operation_n(inst: Instruction, dest: OperandId, sources: &[OperandId]) -> OperationData {
         OperationData {
             instruction: inst,
-            destinations: vec![dest],
-            sources,
+            destinations: [dest].into(),
+            sources: OperandList::from_slice(sources),
             ..OperationData::default()
         }
     }
@@ -225,13 +223,13 @@ pub mod factory {
     pub fn intrinsic_op(
         intrin: Intrinsic,
         dest: OperandId,
-        sources: Vec<OperandId>,
+        sources: &[OperandId],
     ) -> OperationData {
         OperationData {
             instruction: Instruction::Extended,
             intrinsic: intrin,
-            destinations: vec![dest],
-            sources,
+            destinations: [dest].into(),
+            sources: OperandList::from_slice(sources),
             ..OperationData::default()
         }
     }
@@ -240,13 +238,13 @@ pub mod factory {
     #[must_use]
     pub fn operation_multi(
         inst: Instruction,
-        destinations: Vec<OperandId>,
-        sources: Vec<OperandId>,
+        destinations: &[OperandId],
+        sources: &[OperandId],
     ) -> OperationData {
         OperationData {
             instruction: inst,
-            destinations,
-            sources,
+            destinations: OperandList::from_slice(destinations),
+            sources: OperandList::from_slice(sources),
             ..OperationData::default()
         }
     }
@@ -259,8 +257,8 @@ pub mod factory {
     pub fn phi(dest: OperandId, source_count: usize) -> OperationData {
         OperationData {
             instruction: Instruction::Phi,
-            destinations: vec![dest],
-            sources: vec![OperandId::NONE; source_count * 2],
+            destinations: [dest].into(),
+            sources: OperandList::from_elem(OperandId::NONE, source_count * 2),
             ..OperationData::default()
         }
     }
@@ -297,7 +295,7 @@ mod tests {
         let op = factory::intrinsic_op(
             Intrinsic::X86_ADDPD,
             OperandId::new(0),
-            vec![OperandId::new(1), OperandId::new(2)],
+            &[OperandId::new(1), OperandId::new(2)],
         );
         assert_eq!(op.instruction, Instruction::Extended);
         assert_eq!(op.intrinsic, Intrinsic::X86_ADDPD);

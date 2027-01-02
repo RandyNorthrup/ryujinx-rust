@@ -3,8 +3,8 @@
 
 //! Vulkan hardware counter query pools with ring-buffered asynchronous readback.
 //!
-//! Each supported `CounterType` owns a 65,536-slot `VkQueryPool` split into
-//! eight 8,192-slot chunks. One query per counter stays open for as long as the
+//! Each supported `CounterType` owns a 131,072-slot `VkQueryPool` split into
+//! sixteen 8,192-slot chunks. One query per counter stays open for as long as the
 //! render pass that it was started in, or until the guest reports or resets the
 //! counter, so most draws record no query commands at all. `report_async()`
 //! captures the recorded slot range + submission ID into an `AsyncCounterSpan`
@@ -12,24 +12,25 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ash::vk;
 use ryujinx_graphics_gal::CounterType;
 
 use crate::VulkanError;
+use crate::cb_pool::CommandRecorder;
 use crate::device::{CounterReadyState, VulkanDevice};
 
 /// Number of chunks dividing each counter query pool for asynchronous ring reuse.
-const QUERY_NUM_CHUNKS: usize = 8;
+const QUERY_NUM_CHUNKS: usize = 16;
 /// Number of query slots reset per chunk (`8192` draws per reset).
 const QUERY_CHUNK_SLOTS: u32 = 8192;
-/// Total query slots allocated per counter type (`65,536` slots = 8 chunks).
+/// Total query slots allocated per counter type (`131,072` slots = 16 chunks).
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) const QUERY_POOL_SLOTS: u32 = QUERY_CHUNK_SLOTS * (QUERY_NUM_CHUNKS as u32);
 /// Once fewer slots than this are left in a chunk, the next one is reset as soon as no
 /// render pass is open, so that reports in the middle of a pass never have to end it.
-const QUERY_PRE_RESET_SLOTS: u32 = 64;
+const QUERY_PRE_RESET_SLOTS: u32 = 256;
 
 /// Bit of [`CounterType::SamplesPassed`] in masks of counters.
 pub(crate) const BIT_OCC: u8 = 1;
@@ -295,76 +296,71 @@ impl VulkanQueryPool {
     }
 
     /// Reads 64-bit results for slots `first..first + dst.len()` into `dst` with
-    /// one `vkGetQueryPoolResults` call (zero heap allocations for `<= 256` slots).
-    pub(crate) fn read_range_into(&self, first: u32, dst: &mut [u64]) -> Result<(), VulkanError> {
-        if dst.is_empty() {
-            return Ok(());
-        }
-        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+    /// one `vkGetQueryPoolResults` call per 256 slots (zero heap allocations).
+    ///
+    /// Call this once the submission with the queries retired. It never waits for results,
+    /// since the ones that are still missing by then might never come: `dst` gets `0` for
+    /// them. Returns how many those are.
+    pub(crate) fn read_range_into(&self, first: u32, dst: &mut [u64]) -> Result<u32, VulkanError> {
         if self.query_type == vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT {
             let idx = self.tf_result_index.min(1);
-            if dst.len() <= 256 {
-                let mut stack = [[0u64; 2]; 256];
-                let slice = &mut stack[..dst.len()];
-                // SAFETY: `first..first + dst.len()` is within the pool; each slot is 16 bytes.
-                unsafe {
-                    self.device
-                        .device()
-                        .get_query_pool_results(self.pool, first, slice, flags)
-                }?;
-                for (out, pair) in dst.iter_mut().zip(slice.iter()) {
-                    *out = pair[idx];
-                }
-            } else {
-                let mut data = vec![[0u64; 2]; dst.len()];
-                // SAFETY: `first..first + dst.len()` is within the pool; each slot is 16 bytes.
-                unsafe {
-                    self.device
-                        .device()
-                        .get_query_pool_results(self.pool, first, &mut data, flags)
-                }?;
-                for (out, pair) in dst.iter_mut().zip(data.iter()) {
-                    *out = pair[idx];
-                }
-            }
-            return Ok(());
+            return self.read_available(first, dst, |&[written, generated, _]| {
+                [written, generated][idx]
+            });
         }
         if self.query_type == vk::QueryType::PIPELINE_STATISTICS
             && self.pipeline_statistics.as_raw().count_ones() == 2
         {
-            if dst.len() <= 256 {
-                let mut stack = [[0u64; 2]; 256];
-                let slice = &mut stack[..dst.len()];
-                // SAFETY: `first..first + dst.len()` is within the pool; each slot is 16 bytes.
-                unsafe {
-                    self.device
-                        .device()
-                        .get_query_pool_results(self.pool, first, slice, flags)
-                }?;
-                for (out, pair) in dst.iter_mut().zip(slice.iter()) {
-                    *out = if pair[1] > 0 { pair[1] } else { pair[0] };
-                }
-            } else {
-                let mut data = vec![[0u64; 2]; dst.len()];
-                // SAFETY: `first..first + dst.len()` is within the pool; each slot is 16 bytes.
-                unsafe {
-                    self.device
-                        .device()
-                        .get_query_pool_results(self.pool, first, &mut data, flags)
-                }?;
-                for (out, pair) in dst.iter_mut().zip(data.iter()) {
-                    *out = if pair[1] > 0 { pair[1] } else { pair[0] };
-                }
-            }
-            return Ok(());
+            return self.read_available(first, dst, |&[assembled, geometry, _]| {
+                if geometry > 0 { geometry } else { assembled }
+            });
         }
-        // SAFETY: `first..first + dst.len()` is within the pool and submitted before waiting.
-        unsafe {
-            self.device
-                .device()
-                .get_query_pool_results(self.pool, first, dst, flags)
-        }?;
-        Ok(())
+        self.read_available(first, dst, |&[count, _]| count)
+    }
+
+    /// [`Self::read_range_into`] for queries with results of `N` words, including the one
+    /// that tells whether the others are available. `value` picks what to return of them.
+    fn read_available<const N: usize>(
+        &self,
+        first: u32,
+        dst: &mut [u64],
+        value: impl Fn(&[u64; N]) -> u64,
+    ) -> Result<u32, VulkanError> {
+        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
+        let mut results = [[0u64; N]; RESOLVE_BATCH_SLOTS];
+        let mut batch_first = first;
+        let mut unavailable = 0;
+        for dst in dst.chunks_mut(RESOLVE_BATCH_SLOTS) {
+            let results = &mut results[..dst.len()];
+            // SAFETY: the slots are within the pool, and each element of `results` has room
+            // for the whole result of one.
+            let read = unsafe {
+                self.device
+                    .device()
+                    .get_query_pool_results(self.pool, batch_first, results, flags)
+            };
+            match read {
+                // The available ones among them are there even if others are not.
+                Ok(()) | Err(vk::Result::NOT_READY) => {}
+                Err(err) => return Err(err.into()),
+            }
+            for (out, result) in dst.iter_mut().zip(results.iter()) {
+                let is_available = result[N - 1] != 0;
+                *out = if is_available { value(result) } else { 0 };
+                unavailable += u32::from(!is_available);
+                batch_first += 1;
+            }
+        }
+        if unavailable > 0 {
+            tracing::warn!(
+                query_type = ?self.query_type,
+                first,
+                count = dst.len(),
+                unavailable,
+                "retired counter queries without a result count as zero"
+            );
+        }
+        Ok(unavailable)
     }
 
     /// Reads and sums 64-bit results for slots `first..first + count`.
@@ -418,32 +414,83 @@ pub(crate) struct ActiveRpQuery {
     pub(crate) counter_type: CounterType,
 }
 
+/// A query slot that a draw is going to use.
+///
+/// Draws can still fail to be recorded after reserving it, and others may submit the open
+/// command buffer before. So the slot only counts as used, by the submission that is open
+/// then, once [`Self::begin`] started the query. Dropping this instead gives the slot back,
+/// and no report ever waits for it.
+pub(crate) struct ReservedQuery<'a> {
+    counters: &'a Mutex<CountersInner>,
+    active: ActiveRpQuery,
+}
+
+impl ReservedQuery<'_> {
+    /// The counter that the query belongs to.
+    pub(crate) const fn counter_type(&self) -> CounterType {
+        self.active.counter_type
+    }
+
+    /// Start the query in the open render pass of `rec`. The reset of its slot must have
+    /// been recorded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no render pass is open, or if the counter lock is poisoned.
+    pub(crate) fn begin(self, device: &VulkanDevice, rec: &mut CommandRecorder) {
+        rec.begin_rp_query(device, self.active);
+        self.note_begun(rec.current_submission_id());
+    }
+
+    /// Note that the query started in the open submission `submission_id`. The recorder must
+    /// still be locked since then.
+    fn note_begun(self, submission_id: u64) {
+        self.counters
+            .lock()
+            .expect("counter lock")
+            .counter_mut(self.active.counter_type)
+            .note_begun(self.active.query.slot, submission_id);
+    }
+}
+
+impl Drop for ReservedQuery<'_> {
+    fn drop(&mut self) {
+        self.counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .counter_mut(self.active.counter_type)
+            .release_slot(self.active.query.slot);
+    }
+}
+
 /// Queries to start in a render pass, and the resets that have to come before it.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct RpQueryBatch {
+#[derive(Default)]
+pub(crate) struct RpQueryBatch<'a> {
     /// Up to two chunks per counter: the one its query is in, and the next one.
     resets: [ChunkReset; 6],
     reset_len: usize,
-    queries: [Option<ActiveRpQuery>; 3],
+    queries: [Option<ReservedQuery<'a>>; 3],
 }
 
-impl RpQueryBatch {
+impl<'a> RpQueryBatch<'a> {
     /// Query slots to reset outside a render pass before starting any of the queries.
     #[must_use]
     pub(crate) fn resets(&self) -> &[ChunkReset] {
         &self.resets[..self.reset_len]
     }
 
-    /// Queries to start inside the render pass.
-    pub(crate) fn queries(&self) -> impl Iterator<Item = &ActiveRpQuery> {
-        self.queries.iter().flatten()
+    /// Take the queries to start inside the render pass.
+    pub(crate) fn take_queries(&mut self) -> impl Iterator<Item = ReservedQuery<'a>> {
+        self.queries.iter_mut().filter_map(Option::take)
     }
 
     /// The counters that have a query in here.
     #[must_use]
     pub(crate) fn mask(&self) -> u8 {
-        self.queries()
-            .fold(0, |mask, active| mask | counter_bit(active.counter_type))
+        self.queries
+            .iter()
+            .flatten()
+            .fold(0, |mask, query| mask | counter_bit(query.counter_type()))
     }
 
     const fn push_reset(&mut self, reset: ChunkReset) {
@@ -1169,6 +1216,9 @@ pub struct VulkanCounters {
     /// Whether some counter is about to need slots that still have to be read. Set where
     /// their results cannot be waited for; [`Self::drain_blocked_chunks`] does that.
     drain_due: AtomicBool,
+    /// Whether the very next slot to allocate belongs to a chunk that still has
+    /// unread slots (mandatory drain even if a render pass is currently open).
+    drain_urgent: AtomicBool,
     /// Immutable occlusion `VkQueryPool` handle for lock-free shadow predicate binding.
     occlusion_pool_handle: vk::QueryPool,
     inner: Mutex<CountersInner>,
@@ -1198,11 +1248,14 @@ struct RegularCounter {
     active: bool,
     precise: bool,
     indexed: bool,
-    /// Next query slot to assign in `0..QUERY_POOL_SLOTS`.
+    /// Next query slot to assign in `0..QUERY_POOL_SLOTS`. Only queries that started move
+    /// this, so every slot before it has a result once its submission retires.
     write_cursor: u32,
+    /// Whether a draw reserved the slot at `write_cursor`, but did not start its query yet.
+    slot_reserved: bool,
     /// Start slot of the current contiguous open span (`<= write_cursor`).
     span_start: u32,
-    /// Submission ID of the most recent query reserved for this counter.
+    /// Submission ID of the most recent query that started for this counter.
     last_draw_sub_id: u64,
     /// Earlier wrapped segments belonging to the current unreported span.
     open_segments: Vec<(u32, u32)>,
@@ -1227,12 +1280,28 @@ struct RegularCounter {
 }
 
 impl RegularCounter {
+    /// The very next slot to allocate, after the one that is reserved already.
+    const fn next_slot(&self) -> u32 {
+        (self.write_cursor + self.slot_reserved as u32) % QUERY_POOL_SLOTS
+    }
+
+    /// Whether the chunk holding the very next slot to allocate is not yet ready
+    /// (so draining unread slots in it cannot be deferred until render-pass end).
+    const fn next_slot_chunk_blocked(&self) -> bool {
+        if !self.active || self.pool.is_none() {
+            return false;
+        }
+        let next_slot = self.next_slot();
+        let chunk = (next_slot / QUERY_CHUNK_SLOTS) as usize;
+        !self.chunk_ready[chunk]
+    }
+
     /// The chunk that has to be reset next, once the slots before it run low.
     fn chunk_to_reset(&self) -> Option<usize> {
         if !self.active || self.pool.is_none() {
             return None;
         }
-        let next_slot = self.write_cursor % QUERY_POOL_SLOTS;
+        let next_slot = self.next_slot();
         let chunk = (next_slot / QUERY_CHUNK_SLOTS) as usize;
         if !self.chunk_ready[chunk] {
             return Some(chunk);
@@ -1479,9 +1548,16 @@ impl RegularCounter {
     }
 
     /// Reserve one query slot, along with the reset of its chunk if that is due. Returns
-    /// `None` if the counter is inactive, or if slots in the chunk have to be read first.
-    fn take_slot(&mut self, sub_id: u64) -> Option<(Option<ChunkReset>, DrawQuery)> {
-        if !self.active {
+    /// `None` if the counter is inactive, if another draw still has the slot, or if slots in
+    /// the chunk have to be read first.
+    ///
+    /// Follow up with [`Self::note_begun`] or [`Self::release_slot`].
+    fn take_slot(
+        &mut self,
+        retired: u64,
+        resolved_any: &mut bool,
+    ) -> Option<(Option<ChunkReset>, DrawQuery)> {
+        if !self.active || self.slot_reserved {
             return None;
         }
         let pool = self.pool.as_ref()?.handle();
@@ -1498,14 +1574,12 @@ impl RegularCounter {
         let reset = if self.chunk_ready[chunk] {
             None
         } else {
+            if self.chunk_has_unread_slots(chunk) && self.try_resolve_pending(retired) {
+                *resolved_any = true;
+            }
             Some(self.reset_chunk(chunk)?)
         };
-        self.write_cursor += 1;
-        if self.write_cursor % QUERY_CHUNK_SLOTS == 0 {
-            // Chunk is now full; next wrap back into this chunk must drain & reset it.
-            self.chunk_ready[chunk] = false;
-        }
-        self.last_draw_sub_id = self.last_draw_sub_id.max(sub_id);
+        self.slot_reserved = true;
         Some((
             reset,
             DrawQuery {
@@ -1515,6 +1589,27 @@ impl RegularCounter {
                 indexed: self.indexed,
             },
         ))
+    }
+
+    /// Note that the query in the reserved `slot` started in submission `submission_id`, which
+    /// is what its result has to be waited for.
+    fn note_begun(&mut self, slot: u32, submission_id: u64) {
+        debug_assert!(self.slot_reserved && slot == self.write_cursor);
+        self.slot_reserved = false;
+        self.write_cursor = slot + 1;
+        if self.write_cursor % QUERY_CHUNK_SLOTS == 0 {
+            // Chunk is now full; next wrap back into this chunk must drain & reset it.
+            self.chunk_ready[(slot / QUERY_CHUNK_SLOTS) as usize] = false;
+        }
+        self.last_draw_sub_id = self.last_draw_sub_id.max(submission_id);
+    }
+
+    /// Give the reserved `slot` back, unless its query started. The reset of its chunk was
+    /// recorded anyway, so the next draw can have it as is.
+    const fn release_slot(&mut self, slot: u32) {
+        if self.write_cursor == slot {
+            self.slot_reserved = false;
+        }
     }
 
     /// Seal the current span into an [`AsyncCounterSpan`] without stalling GPU.
@@ -1599,7 +1694,7 @@ impl RegularCounter {
 }
 
 impl VulkanCounters {
-    /// Creates the counter manager, allocating 65,536-slot ring query pools
+    /// Creates the counter manager, allocating 131,072-slot ring query pools
     /// for each device-supported counter type.
     ///
     /// # Errors
@@ -1627,6 +1722,7 @@ impl VulkanCounters {
                 precise,
                 indexed,
                 write_cursor: 0,
+                slot_reserved: false,
                 span_start: 0,
                 last_draw_sub_id: 0,
                 open_segments: Vec::new(),
@@ -1666,6 +1762,7 @@ impl VulkanCounters {
             device: Arc::clone(device),
             ready,
             drain_due: AtomicBool::new(false),
+            drain_urgent: AtomicBool::new(false),
             occlusion_pool_handle,
             inner: Mutex::new(CountersInner {
                 occlusion: new_counter(occ_pool, device.occlusion_query_precise_supported(), false),
@@ -1759,10 +1856,18 @@ impl VulkanCounters {
     }
 
     /// Whether [`Self::drain_blocked_chunks`] should run before the next draw.
+    ///
+    /// Defers lookahead pre-reset drains while a render pass is open so active
+    /// frames do not break a render pass mid-pass for a future chunk; triggers
+    /// immediately once outside a render pass or when the next slot itself is
+    /// blocked (`drain_urgent`).
     #[inline]
     #[must_use]
     pub(crate) fn drain_due(&self) -> bool {
-        self.drain_due.load(Ordering::Acquire)
+        if !self.drain_due.load(Ordering::Acquire) {
+            return false;
+        }
+        !self.device.in_render_pass_fast() || self.drain_urgent.load(Ordering::Acquire)
     }
 
     /// Read the results that resetting the next chunk of each counter would destroy,
@@ -1776,10 +1881,33 @@ impl VulkanCounters {
     /// Panics if the counter lock is poisoned.
     pub(crate) fn drain_blocked_chunks(&self) {
         self.drain_due.store(false, Ordering::Release);
+        self.drain_urgent.store(false, Ordering::Release);
+        let in_pass = self.device.in_render_pass_fast();
+        let retired = self.device.retired_submission_id_fast();
+        let mut resolved_nonblocking = false;
         for counter_type in COUNTER_TYPES {
             let (blocking_spans, open) = {
                 let mut inner = self.inner.lock().expect("counter lock");
                 let counter = inner.counter_mut(counter_type);
+                if in_pass && !counter.next_slot_chunk_blocked() {
+                    let mut published = false;
+                    if let Some(chunk) = counter.chunk_to_reset() {
+                        if counter.chunk_has_unread_slots(chunk) {
+                            if counter.try_resolve_pending(retired) {
+                                resolved_nonblocking = true;
+                                published = true;
+                            }
+                            if counter.chunk_has_unread_slots(chunk) {
+                                self.drain_due.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    if published {
+                        self.publish_min_pending_sub(&inner);
+                    }
+                    drop(inner);
+                    continue;
+                }
                 let spans = counter.spans_blocking_next_chunk();
                 let open = counter.take_open_segments_blocking_next_chunk();
                 self.publish_min_pending_sub(&inner);
@@ -1827,41 +1955,49 @@ impl VulkanCounters {
             }
             drop(inner);
         }
+        if resolved_nonblocking {
+            self.ready
+                .resolved_counter_gen
+                .fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Reserve a query for each counter in `missing_mask` that is active, to be started in
-    /// a render pass of submission `sub_id`.
+    /// the next render pass, or the open one.
     ///
     /// With `in_pass`, a render pass is open that would have to end for any reset, so there
     /// are only the ones that a query cannot do without. Otherwise, chunks that will be
     /// needed soon are reset as well.
     ///
-    /// The caller has to record all resets and start every query, since reports wait for
-    /// the result of each reserved slot.
+    /// The caller has to record all resets, even if the draw is given up and the queries
+    /// are dropped.
     ///
     /// # Panics
     ///
     /// Panics if the counter lock is poisoned.
     #[must_use]
-    pub(crate) fn begin_rp_queries(
-        &self,
-        missing_mask: u8,
-        sub_id: u64,
-        in_pass: bool,
-    ) -> RpQueryBatch {
+    pub(crate) fn begin_rp_queries(&self, missing_mask: u8, in_pass: bool) -> RpQueryBatch<'_> {
         let mut batch = RpQueryBatch::default();
         let missing = COUNTER_TYPES
             .into_iter()
             .filter(|&counter_type| missing_mask & counter_bit(counter_type) != 0);
+        let retired = self.device.retired_submission_id_fast();
+        let mut resolved_any = false;
         let mut inner = self.inner.lock().expect("counter lock");
         for counter_type in missing.clone() {
-            if let Some((reset, query)) = inner.counter_mut(counter_type).take_slot(sub_id) {
+            if let Some((reset, query)) = inner
+                .counter_mut(counter_type)
+                .take_slot(retired, &mut resolved_any)
+            {
                 if let Some(reset) = reset {
                     batch.push_reset(reset);
                 }
-                batch.queries[counter_index(counter_type)] = Some(ActiveRpQuery {
-                    query,
-                    counter_type,
+                batch.queries[counter_index(counter_type)] = Some(ReservedQuery {
+                    counters: &self.inner,
+                    active: ActiveRpQuery {
+                        query,
+                        counter_type,
+                    },
                 });
             }
         }
@@ -1871,15 +2007,29 @@ impl VulkanCounters {
             let Some(chunk) = counter.chunk_to_reset() else {
                 continue;
             };
+            if counter.chunk_has_unread_slots(chunk) && counter.try_resolve_pending(retired) {
+                resolved_any = true;
+            }
             if counter.chunk_has_unread_slots(chunk) {
                 self.drain_due.store(true, Ordering::Release);
+                if counter.next_slot_chunk_blocked() {
+                    self.drain_urgent.store(true, Ordering::Release);
+                }
             } else if resets_allowed {
                 if let Some(reset) = counter.reset_chunk(chunk) {
                     batch.push_reset(reset);
                 }
             }
         }
+        if resolved_any {
+            self.publish_min_pending_sub(&inner);
+        }
         drop(inner);
+        if resolved_any {
+            self.ready
+                .resolved_counter_gen
+                .fetch_add(1, Ordering::Release);
+        }
         batch
     }
 
@@ -2146,19 +2296,20 @@ mod tests {
             }
             let mut rec = device.recorder();
             let (_, cmd) = rec.ensure_recording(&device).expect("ensure recording");
-            let batch =
-                counters.begin_rp_queries(super::BIT_OCC, rec.current_submission_id(), false);
+            let mut batch = counters.begin_rp_queries(super::BIT_OCC, false);
             assert_eq!(batch.mask(), super::BIT_OCC, "query {query_idx} has a slot");
             for &(pool, first, count) in batch.resets() {
                 // SAFETY: `cmd` is recording outside a render pass.
                 unsafe { dev.cmd_reset_query_pool(cmd, pool, first, count) };
             }
-            for q in batch.queries().map(|active| active.query) {
+            for reserved in batch.take_queries() {
+                let q = reserved.active.query;
                 // SAFETY: `cmd` is recording; slot was reset above.
                 unsafe {
                     dev.cmd_begin_query(cmd, q.pool, q.slot, vk::QueryControlFlags::empty());
                     dev.cmd_end_query(cmd, q.pool, q.slot);
                 }
+                reserved.note_begun(rec.current_submission_id());
             }
             if query_idx % 256 == 255 {
                 rec.flush(&device).expect("flush batch");
@@ -2187,8 +2338,11 @@ mod tests {
         assert_eq!(counters.active_mask(), super::BIT_OCC);
 
         let resets = |in_pass: bool| -> Vec<(u32, u32)> {
-            let batch = counters.begin_rp_queries(0b111, 1, in_pass);
+            let mut batch = counters.begin_rp_queries(0b111, in_pass);
             assert_eq!(batch.mask(), super::BIT_OCC, "only for active counters");
+            for reserved in batch.take_queries() {
+                reserved.note_begun(1);
+            }
             batch
                 .resets()
                 .iter()
@@ -2208,6 +2362,153 @@ mod tests {
         }
         // None of these queries were recorded, so nothing may wait for them.
         counters.reset(CounterType::SamplesPassed);
+    }
+
+    #[test]
+    fn draws_that_bail_out_give_their_query_slot_back() {
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let counters = VulkanCounters::new(renderer.device()).expect("create counters");
+        counters.reset(CounterType::SamplesPassed);
+        let (chunk, all) = (super::QUERY_CHUNK_SLOTS, super::QUERY_POOL_SLOTS);
+        for (cursor, slot) in [
+            (0, 0),
+            (5, 5),
+            (chunk - 1, chunk - 1),
+            (all - 1, all - 1),
+            (all, 0),
+        ] {
+            {
+                let mut inner = counters.inner.lock().expect("counter lock");
+                inner.occlusion.write_cursor = cursor;
+                inner.occlusion.span_start = cursor;
+            }
+            for attempt in 0..3 {
+                let batch = counters.begin_rp_queries(super::BIT_OCC, false);
+                let reserved = batch.queries[0].as_ref().expect("a slot is free");
+                assert_eq!(reserved.active.query.slot, slot, "attempt {attempt}");
+                assert!(
+                    attempt == 0 || batch.resets().is_empty(),
+                    "its chunk stays reset"
+                );
+                // Nobody else gets the slot meanwhile, and reports leave it out.
+                assert_eq!(counters.begin_rp_queries(super::BIT_OCC, false).mask(), 0);
+                let span = counters.report_async(CounterType::SamplesPassed, 1.0);
+                assert!(span.segments.is_empty(), "{:?}", span.segments);
+                assert!(span.is_resolved());
+            }
+            let span = counters.report_async(CounterType::SamplesPassed, 1.0);
+            assert!(span.segments.is_empty(), "{:?}", span.segments);
+            let inner = counters.inner.lock().expect("counter lock");
+            assert!(!inner.occlusion.slot_reserved);
+            assert!(inner.occlusion.pending_spans.is_empty());
+            drop(inner);
+        }
+
+        // A panic between the two gives it back as well.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _batch = counters.begin_rp_queries(super::BIT_OCC, false);
+            panic!("the draw panics, as this test expects");
+        }));
+        assert!(panicked.is_err());
+        let batch = counters.begin_rp_queries(super::BIT_OCC, false);
+        assert_eq!(batch.mask(), super::BIT_OCC);
+    }
+
+    #[test]
+    fn queries_belong_to_the_submission_that_they_start_in() {
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::clone(renderer.device());
+        let counters = VulkanCounters::new(&device).expect("create counters");
+        counters.reset(CounterType::SamplesPassed);
+
+        let mut rec = device.recorder();
+        rec.ensure_recording(&device).expect("ensure recording");
+        let reserved_in = rec.current_submission_id();
+        let mut batch = counters.begin_rp_queries(super::BIT_OCC, false);
+        rec.record_query_resets(&device, batch.resets())
+            .expect("reset queries");
+        // Somebody submits the command buffer while the draw waits for the recorder.
+        rec.flush(&device).expect("flush");
+        let (_, cmd) = rec.ensure_recording(&device).expect("ensure recording");
+        let begun_in = rec.current_submission_id();
+        assert!(begun_in > reserved_in);
+        for reserved in batch.take_queries() {
+            let q = reserved.active.query;
+            // SAFETY: `cmd` is recording, and the slot was reset in the last submission.
+            unsafe {
+                let dev = device.device();
+                dev.cmd_begin_query(cmd, q.pool, q.slot, vk::QueryControlFlags::empty());
+                dev.cmd_end_query(cmd, q.pool, q.slot);
+            }
+            reserved.note_begun(begun_in);
+        }
+        drop(rec);
+
+        let span = counters.report_async(CounterType::SamplesPassed, 1.0);
+        assert_eq!(span.segments.single(), Some((0, 1)));
+        assert_eq!(span.submission_id, begun_in);
+        assert_eq!(span.max_submission_id, begun_in);
+        device
+            .wait_or_flush_submission_tagged(reserved_in, 6)
+            .expect("wait for the reset");
+        assert_eq!(span.try_resolve(), None, "the query is not submitted yet");
+        assert_eq!(span.flush_and_resolve(), 0);
+        assert!(device.retired_submission_id_fast() >= begun_in);
+    }
+
+    #[test]
+    fn retired_queries_without_a_result_do_not_block() {
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::clone(renderer.device());
+        for counter_type in super::COUNTER_TYPES {
+            let counters = Arc::new(VulkanCounters::new(&device).expect("create counters"));
+            counters.reset(counter_type);
+            if counters.active_mask() == 0 {
+                eprintln!("skipping {counter_type:?}: unsupported");
+                continue;
+            }
+            let pool = {
+                let mut inner = counters.inner.lock().expect("counter lock");
+                Arc::clone(inner.counter_mut(counter_type).pool.as_ref().expect("pool"))
+            };
+            let mut rec = device.recorder();
+            let (_, cmd) = rec.ensure_recording(&device).expect("ensure recording");
+            for slot in 0..3 {
+                let mut batch = counters.begin_rp_queries(super::counter_bit(counter_type), false);
+                rec.record_query_resets(&device, batch.resets())
+                    .expect("reset queries");
+                for reserved in batch.take_queries() {
+                    // The one in the middle only claims to have started.
+                    if slot != 1 {
+                        pool.cmd_begin(cmd, slot, false);
+                        pool.cmd_end(cmd, slot);
+                    }
+                    reserved.note_begun(rec.current_submission_id());
+                }
+            }
+            drop(rec);
+            let span = counters.report_async(counter_type, 1.0);
+            assert_eq!(span.segments.single(), Some((0, 3)));
+
+            let (done_tx, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done_tx.send(span.flush_and_resolve()));
+            let total = done
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("waits for a query that never started");
+            assert_eq!(total, 0);
+            let mut values = [7; 3];
+            let unavailable = pool.read_range_into(0, &mut values).expect("read results");
+            assert_eq!((unavailable, values), (1, [0; 3]));
+        }
     }
 
     #[test]
@@ -2339,5 +2640,45 @@ mod tests {
             second_ptr, first_ptr,
             "resolved AsyncCounterSpan must be recycled in-place without malloc/free"
         );
+    }
+
+    #[test]
+    fn query_ring_doubled_and_pre_reset_drain_defers_while_in_render_pass() {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(super::QUERY_NUM_CHUNKS, 16);
+        assert_eq!(super::QUERY_POOL_SLOTS, 131_072);
+        assert_eq!(super::QUERY_PRE_RESET_SLOTS, 256);
+
+        let Ok(renderer) = VulkanRenderer::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::clone(renderer.device());
+        let counters = VulkanCounters::new(&device).expect("create counters");
+
+        counters.drain_due.store(true, Ordering::Release);
+        counters.drain_urgent.store(false, Ordering::Release);
+
+        device.set_in_render_pass_fast(true);
+        assert!(
+            !counters.drain_due(),
+            "non-urgent lookahead query drain must wait until the open render pass ends"
+        );
+
+        device.set_in_render_pass_fast(false);
+        assert!(
+            counters.drain_due(),
+            "lookahead query drain must fire once outside an open render pass"
+        );
+
+        device.set_in_render_pass_fast(true);
+        counters.drain_urgent.store(true, Ordering::Release);
+        assert!(
+            counters.drain_due(),
+            "urgent next-slot query drain must fire even while a render pass is open"
+        );
+
+        device.set_in_render_pass_fast(false);
     }
 }

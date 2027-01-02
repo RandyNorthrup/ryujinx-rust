@@ -28,16 +28,12 @@ bitflags! {
         const LSRA        = 1 << 2;
         /// Emit relocatable code.
         const RELOCATABLE = 1 << 3;
-        /// Emit using the guest JIT calling convention (`CallConv::SystemV` on `x86_64`).
+        /// Emit using the guest JIT calling convention (`CallConv::SystemV` on `x86_64`),
+        /// with a [host entry](crate::codegen::host_entry) in front.
         const GUEST_ABI   = 1 << 4;
         /// The guest code is `AArch64`, which has no Thumb state: `PSTATE.T` is
         /// always clear, so exits need not test it before chaining.
         const A64_GUEST   = 1 << 5;
-        /// The function does FP arithmetic that depends on the guest FPCR, so on
-        /// `x86_64` the code generator enters the guest FP mode (host MXCSR) at
-        /// function entry and after each native guest call, and leaves it before
-        /// every guest call and return. Has no effect on other hosts.
-        const NEEDS_FP_SYNC = 1 << 6;
     }
 }
 

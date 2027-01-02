@@ -24,17 +24,17 @@ use crate::shader::{
 #[derive(Debug, Default)]
 pub struct CachedGraphicsGuestCode {
     /// Vertex A guest code.
-    pub vertex_a: Option<Vec<u8>>,
+    pub vertex_a: Option<Arc<[u8]>>,
     /// Vertex B guest code.
-    pub vertex_b: Option<Vec<u8>>,
+    pub vertex_b: Option<Arc<[u8]>>,
     /// Tessellation control guest code.
-    pub tess_control: Option<Vec<u8>>,
+    pub tess_control: Option<Arc<[u8]>>,
     /// Tessellation evaluation guest code.
-    pub tess_evaluation: Option<Vec<u8>>,
+    pub tess_evaluation: Option<Arc<[u8]>>,
     /// Geometry guest code.
-    pub geometry: Option<Vec<u8>>,
+    pub geometry: Option<Arc<[u8]>>,
     /// Fragment guest code.
-    pub fragment: Option<Vec<u8>>,
+    pub fragment: Option<Arc<[u8]>>,
 }
 
 impl CachedGraphicsGuestCode {
@@ -53,7 +53,7 @@ impl CachedGraphicsGuestCode {
     }
 
     /// Sets cached guest code for a given stage index.
-    fn set_by_index(&mut self, stage_index: usize, data: Vec<u8>) {
+    fn set_by_index(&mut self, stage_index: usize, data: Arc<[u8]>) {
         match stage_index {
             0 => self.vertex_a = Some(data),
             1 => self.vertex_b = Some(data),
@@ -83,10 +83,10 @@ impl IdCache {
     /// Adds code and returns its unique ID.
     ///
     /// If the code already exists, returns the existing ID.
-    fn add(&mut self, code: Vec<u8>) -> i32 {
+    fn add(&mut self, code: Arc<[u8]>) -> i32 {
         self.next_id += 1;
         let candidate_id = self.next_id;
-        let cached_id = self.cache.get_or_add(code, candidate_id);
+        let cached_id = self.cache.get_or_add_arc(code, candidate_id);
         if cached_id != candidate_id {
             // Code already existed, roll back.
             self.next_id -= 1;
@@ -94,8 +94,8 @@ impl IdCache {
         cached_id
     }
 
-    /// Tries to find code and returns its ID and cached data.
-    fn try_find(&self, data_accessor: &ShaderCodeAccessor<'_>) -> Option<(i32, Vec<u8>)> {
+    /// Tries to find code and returns its ID and shared cached data.
+    fn try_find(&self, data_accessor: &ShaderCodeAccessor<'_>) -> Option<(i32, Arc<[u8]>)> {
         self.cache.try_find_item(data_accessor)
     }
 }
@@ -205,7 +205,7 @@ impl ShaderCacheHashTable {
                 continue;
             };
 
-            let code = shader.code.clone().unwrap_or_default();
+            let code = shader.code.clone().unwrap_or_else(|| Arc::from(Vec::new()));
 
             if let Some(info) = &shader.info {
                 let stage_index = stage_to_index(info.stage);
@@ -389,9 +389,9 @@ mod tests {
     #[test]
     fn id_cache_deduplication() {
         let mut cache = IdCache::new();
-        let code = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+        let code: Arc<[u8]> = Arc::from([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
 
-        let id1 = cache.add(code.clone());
+        let id1 = cache.add(Arc::clone(&code));
         let id2 = cache.add(code);
         assert_eq!(id1, id2);
         assert_eq!(cache.next_id, 1);
@@ -400,12 +400,43 @@ mod tests {
     #[test]
     fn id_cache_different_codes() {
         let mut cache = IdCache::new();
-        let code1 = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
-        let code2 = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let code1: Arc<[u8]> = Arc::from([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
+        let code2: Arc<[u8]> = Arc::from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
 
         let id1 = cache.add(code1);
         let id2 = cache.add(code2);
         assert_ne!(id1, id2);
         assert_eq!(cache.next_id, 2);
+    }
+
+    #[test]
+    fn try_find_shares_stage_code_arc_with_program() {
+        let mut table = ShaderCacheHashTable::new();
+        let vb = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let frag = vec![0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11];
+        let prog = make_graphics_program(vb.clone(), frag.clone());
+        table.add(Arc::clone(&prog));
+
+        let vb_acc = ShaderCodeAccessor::from_bytes(vb);
+        let frag_acc = ShaderCodeAccessor::from_bytes(frag);
+        let accessors = [None, Some(&vb_acc), None, None, None, Some(&frag_acc)];
+        let (found, guest_code) = table.try_find(
+            &Capabilities::default(),
+            &GpuChannelPoolState::new(0, 0, 0),
+            &GpuChannelGraphicsState::default(),
+            &accessors,
+            false,
+            &|_, _| 0,
+        );
+        let found = found.expect("program found");
+        assert!(Arc::ptr_eq(&prog, &found));
+        assert!(Arc::ptr_eq(
+            prog.shaders[1].as_ref().unwrap().code.as_ref().unwrap(),
+            guest_code.vertex_b.as_ref().unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            prog.shaders[5].as_ref().unwrap().code.as_ref().unwrap(),
+            guest_code.fragment.as_ref().unwrap(),
+        ));
     }
 }

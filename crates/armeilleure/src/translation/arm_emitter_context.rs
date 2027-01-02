@@ -231,6 +231,17 @@ impl CurrOp {
     }
 }
 
+/// When a conditional comparison (`CCMP` / `CCMN`) is made and what it does otherwise.
+#[derive(Clone, Copy)]
+pub struct CompareGuard {
+    /// Whether the comparison is made (an I32 operand that is 0 or 1).
+    pub made: OperandId,
+    /// The inverse of [`made`](Self::made).
+    pub skipped: OperandId,
+    /// What the flags are set to if it is not.
+    pub nzcv: u32,
+}
+
 /// ARM-specific extension of [``EmitterContext``].
 ///
 /// Adds:
@@ -277,6 +288,8 @@ pub struct ArmEmitterContext {
     opt_cmp_temp_n: OperandId,
     /// Saved M operand from last comparison.
     opt_cmp_temp_m: OperandId,
+    /// Set if the last comparison was conditional.
+    opt_cmp_guard: Option<CompareGuard>,
 
     // -- IT block state (AArch32 Thumb) --
     if_then_block_state: Vec<Condition>,
@@ -284,15 +297,6 @@ pub struct ArmEmitterContext {
 
     // -- QC flag sync --
     pending_qc_flag_sync: bool,
-
-    /// Whether this block brackets its body with the guest FP mode (host MXCSR
-    /// synced from FPCR). Set when the block contains FP arithmetic; gates the
-    /// `EnterArmFpMode`/`ExitArmFpMode` brackets around exceptions, the `MSR FPCR`
-    /// re-sync, and [`CompilerOptions::NEEDS_FP_SYNC`], which has the code generator
-    /// add the brackets at function entry, calls, and returns.
-    ///
-    /// [`CompilerOptions::NEEDS_FP_SYNC`]: crate::translation::CompilerOptions::NEEDS_FP_SYNC
-    needs_fp_sync: bool,
 
     /// Whether the code a call in the current block returns to is the next block
     /// emitted, so the call can be made natively and continue there.
@@ -326,10 +330,10 @@ impl ArmEmitterContext {
             opt_op_last_flag_set: None,
             opt_cmp_temp_n: OperandId::NONE,
             opt_cmp_temp_m: OperandId::NONE,
+            opt_cmp_guard: None,
             if_then_block_state: Vec::new(),
             if_then_block_state_index: 0,
             pending_qc_flag_sync: false,
-            needs_fp_sync: false,
             call_continues: false,
             address_labels: Vec::new(),
         }
@@ -357,18 +361,6 @@ impl ArmEmitterContext {
         std::mem::replace(&mut self.aes_mix_fused, false)
     }
 
-    /// Mark that this block performs FP arithmetic, so its body is bracketed with
-    /// the guest FP mode (host MXCSR sync). Set before emitting the body.
-    pub const fn set_needs_fp_sync(&mut self, needs: bool) {
-        self.needs_fp_sync = needs;
-    }
-
-    /// Whether this block brackets its body with the guest FP mode.
-    #[must_use]
-    pub const fn needs_fp_sync(&self) -> bool {
-        self.needs_fp_sync
-    }
-
     /// Set whether a call ending the current block may continue into the next one:
     /// that block must be emitted right after this one and start at the call's
     /// return address.
@@ -385,26 +377,17 @@ impl ArmEmitterContext {
     /// Emit an exit to the guest address `value`. A64 function returns use
     /// [`emit_guest_return`](Self::emit_guest_return); every other exit (`BR`,
     /// fall-through, a stopped context, A32 returns) funnels through here.
-    ///
-    /// The code generator restores the host default FP mode on the way out if this
-    /// function [synced it](Self::needs_fp_sync).
     pub fn emit_function_return(&mut self, value: OperandId) {
         self.ctx.return_value(value);
     }
 
-    /// Emit a guest function return (`RET`) to the guest address `value`, with the
-    /// same FP-mode handling as [`emit_function_return`](Self::emit_function_return).
+    /// Emit a guest function return (`RET`) to the guest address `value`.
     pub fn emit_guest_return(&mut self, value: OperandId) {
         self.ctx.guest_return(value);
     }
 
     /// Emit a native call to the guest function at `target`; what is emitted next
     /// runs once it returns to the guest address `return_address`.
-    ///
-    /// Every guest function is entered and left in the host default FP mode, so
-    /// the code generator takes the call out of this function's FP bracket.
-    /// Entering the mode again afterwards also picks up an FPCR change made by the
-    /// callee.
     pub fn emit_guest_call(&mut self, target: OperandId, return_address: OperandId) {
         self.ctx.guest_call(target, return_address);
     }
@@ -442,6 +425,28 @@ impl ArmEmitterContext {
         self.opt_op_last_compare = self.curr_op;
         self.opt_cmp_temp_n = self.ctx.copy(n);
         self.opt_cmp_temp_m = self.ctx.copy(m);
+        self.opt_cmp_guard = None;
+    }
+
+    /// Record that the current instruction is a comparison made only under `guard`.
+    pub fn mark_conditional_comparison(&mut self, n: OperandId, m: OperandId, guard: CompareGuard) {
+        self.mark_comparison(n, m);
+        self.opt_cmp_guard = Some(guard);
+    }
+
+    /// The boolean `compared`, which is the result of a comparison under `guard`, or
+    /// what `condition` is for the flags set instead if that was not made.
+    pub fn guarded_comparison_result(
+        &mut self,
+        guard: CompareGuard,
+        condition: Condition,
+        compared: OperandId,
+    ) -> OperandId {
+        if condition.holds(guard.nzcv) {
+            self.ctx.bitwise_or(guard.skipped, compared)
+        } else {
+            self.ctx.bitwise_and(guard.made, compared)
+        }
     }
 
     /// Record that a flag was set, potentially invalidating comparison fusion.
@@ -463,8 +468,15 @@ impl ArmEmitterContext {
     ///
     /// Returns `Some(operand)` with the boolean result if fusion is possible,
     /// or `None` if the flags have been clobbered or conditions don't match.
-    #[allow(clippy::too_many_lines)]
     pub fn try_get_comparison_result(&mut self, condition: Condition) -> Option<OperandId> {
+        let result = self.try_get_unguarded_comparison_result(condition)?;
+        Some(self.opt_cmp_guard.map_or(result, |guard| {
+            self.guarded_comparison_result(guard, condition, result)
+        }))
+    }
+
+    /// The result of the preceding comparison for `condition`, given that it was made.
+    fn try_get_unguarded_comparison_result(&mut self, condition: Condition) -> Option<OperandId> {
         let last_cmp = self.opt_op_last_compare.as_ref()?;
         let last_flag = self.opt_op_last_flag_set.as_ref()?;
 
@@ -478,7 +490,7 @@ impl ArmEmitterContext {
 
         let cmp_name = last_cmp.inst_name();
 
-        if cmp_name == InstName::Subs {
+        if matches!(cmp_name, InstName::Subs | InstName::Ccmp) {
             return match condition {
                 Condition::Eq => Some(self.ctx.i_compare_equal(n, m)),
                 Condition::Ne => Some(self.ctx.i_compare_not_equal(n, m)),
@@ -494,7 +506,7 @@ impl ArmEmitterContext {
             };
         }
 
-        if cmp_name == InstName::Adds {
+        if matches!(cmp_name, InstName::Adds | InstName::Ccmn) {
             // CMN - only signed conditions are valid (carry differs for add vs sub).
             // Also only immediate variants are safe (can't negate INT_MIN).
             if let Some(imm) = last_cmp.immediate_value() {

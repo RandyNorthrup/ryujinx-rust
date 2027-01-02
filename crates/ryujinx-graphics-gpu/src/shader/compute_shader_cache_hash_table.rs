@@ -45,18 +45,19 @@ impl ComputeShaderCacheHashTable {
         let code = program.shaders[0]
             .as_ref()
             .and_then(|s| s.code.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| Arc::from(Vec::new()));
 
         let spec_list = self
             .cache
-            .get_or_add(code, Arc::new(RwLock::new(ShaderSpecializationList::new())));
+            .get_or_add_arc(code, Arc::new(RwLock::new(ShaderSpecializationList::new())));
         spec_list.write().unwrap().add(Arc::clone(&program));
         self.shader_programs.push(program);
     }
 
     /// Tries to find a cached program matching the given state.
     ///
-    /// Returns `Some((program, cached_guest_code))` if found.
+    /// Returns `Some((program, cached_guest_code))` if found, sharing the
+    /// table's `Arc<[u8]>`.
     #[must_use]
     pub fn try_find(
         &self,
@@ -64,7 +65,7 @@ impl ComputeShaderCacheHashTable {
         pool_state: &GpuChannelPoolState,
         compute_state: &GpuChannelComputeState,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
-    ) -> Option<(Arc<CachedShaderProgram>, Vec<u8>)> {
+    ) -> Option<(Arc<CachedShaderProgram>, Arc<[u8]>)> {
         let (spec_list, cached_guest_code) = self.cache.try_find_item(code_accessor)?;
         let list = spec_list.read().unwrap();
         let program = list.try_find_for_compute(pool_state, compute_state, cb_use_mask_provider)?;
@@ -124,7 +125,11 @@ mod tests {
         let cs = GpuChannelComputeState::default();
 
         let result = table.try_find(&accessor, &pool, &cs, &|_, _| 0);
-        assert!(result.is_some());
+        let (found, found_code) = result.expect("compute program found");
+        assert!(Arc::ptr_eq(
+            found.shaders[0].as_ref().unwrap().code.as_ref().unwrap(),
+            &found_code,
+        ));
     }
 
     #[test]

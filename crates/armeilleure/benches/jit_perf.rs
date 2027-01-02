@@ -34,8 +34,8 @@ fn make_return_cfg() -> CompilerContext {
     let operands = Vec::new();
     let operations = vec![OperationData {
         instruction: Instruction::Return,
-        sources: Vec::new(),
-        destinations: vec![armeilleure::intermediate_repr::OperandId::NONE],
+        sources: [].into(),
+        destinations: [armeilleure::intermediate_repr::OperandId::NONE].into(),
         ..OperationData::default()
     }];
 

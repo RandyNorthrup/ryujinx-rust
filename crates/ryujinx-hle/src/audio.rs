@@ -37,6 +37,50 @@ impl AudioMemoryManager for GuestAudioMemory {
     fn write(&self, address: u64, data: &[u8]) {
         self.view.write(address, data);
     }
+
+    fn resolve_direct_write_ptr(&self, va: u64, len: usize) -> Option<(usize, u64)> {
+        if len == 0 {
+            return None;
+        }
+        let gen_before = self.view.cpu_remap_generation();
+        let (backing_base, backing_size) = self.view.backing_host_info();
+        if backing_base == 0 || backing_size < len {
+            return None;
+        }
+        let pa0 = self.view.translate_to_backing_pa(va)?;
+        let len_u64 = u64::try_from(len).ok()?;
+        let end_va = va.checked_add(len_u64)?;
+        let first_page = va & !0xFFF;
+        let last_page = (end_va - 1) & !0xFFF;
+        if last_page != first_page {
+            let mut page_va = first_page.checked_add(0x1000)?;
+            let mut expected_pa = (pa0 & !0xFFF).checked_add(0x1000)?;
+            while page_va <= last_page {
+                if self.view.translate_to_backing_pa(page_va)? != expected_pa {
+                    return None;
+                }
+                page_va = page_va.checked_add(0x1000)?;
+                expected_pa = expected_pa.checked_add(0x1000)?;
+            }
+        }
+        let pa0_usize = usize::try_from(pa0).ok()?;
+        if pa0_usize.checked_add(len)? > backing_size {
+            return None;
+        }
+        let host_ptr = backing_base.checked_add(pa0_usize)?;
+        if self.view.cpu_remap_generation() != gen_before {
+            return None;
+        }
+        Some((host_ptr, gen_before))
+    }
+
+    fn remap_generation(&self) -> u64 {
+        self.view.cpu_remap_generation()
+    }
+
+    fn direct_backing_bounds(&self) -> (usize, usize) {
+        self.view.backing_host_info()
+    }
 }
 
 /// Selects the host audio output driver (`cpal` when compiled in and a default
@@ -107,5 +151,39 @@ mod tests {
         let mut zero = [0xFFu8; 4];
         mem.read(0, &mut zero);
         assert_eq!(zero, [0u8; 4]);
+    }
+
+    #[test]
+    fn guest_audio_memory_resolves_direct_write_ptr_and_tracks_remap_generation() {
+        let mut space = HostMappedAddressSpace::new(4);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 2, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+
+        let mem = GuestAudioMemory::new(space.memory_view());
+        let gen0 = mem.remap_generation();
+        assert!(gen0 > 0);
+        let (ptr, resolved_gen) = mem
+            .resolve_direct_write_ptr(base + 0x40, 192 * 8)
+            .expect("mapped page must resolve direct host backing ptr");
+        assert_eq!(resolved_gen, gen0);
+        assert_eq!(ptr & 7, 0);
+        assert!(mem.write_direct_u64_le(ptr + 5 * 8, 0x1234_5678));
+
+        let mut read_back = [0u8; 8];
+        mem.read(base + 0x40 + 5 * 8, &mut read_back);
+        assert_eq!(u64::from_le_bytes(read_back), 0x1234_5678);
+
+        // Unmapped VA and out-of-bounds/unaligned direct writes are rejected safely.
+        assert!(mem.resolve_direct_write_ptr(0, 8).is_none());
+        assert!(!mem.write_direct_u64_le(ptr + 1, 1));
+        assert!(!mem.write_direct_u64_le(0, 1));
+
+        // Additional mapping mutates remap_generation.
+        space
+            .map_heap(base + 0x2000, 1, KMemoryPermission::READ_AND_WRITE)
+            .expect("map second page");
+        assert!(mem.remap_generation() > gen0);
     }
 }

@@ -346,7 +346,7 @@ impl EmitterContext {
     /// Append an operation with N sources.
     fn emit_n(&mut self, inst: Instruction, dest: OperandId, sources: &[OperandId]) -> OperandId {
         self.new_next_block_if_needed();
-        let op_data = operation_factory::operation_n(inst, dest, sources.to_vec());
+        let op_data = operation_factory::operation_n(inst, dest, sources);
         let op_id = self.alloc_operation(op_data);
         self.append_to_current_block(op_id);
         dest
@@ -360,7 +360,7 @@ impl EmitterContext {
         sources: &[OperandId],
     ) -> OperandId {
         self.new_next_block_if_needed();
-        let op_data = operation_factory::intrinsic_op(intrin, dest, sources.to_vec());
+        let op_data = operation_factory::intrinsic_op(intrin, dest, sources);
         let op_id = self.alloc_operation(op_data);
         self.append_to_current_block(op_id);
         dest
@@ -993,6 +993,33 @@ impl EmitterContext {
         self.branch_if(label, op1, zero, Comparison::NotEqual, false_freq);
     }
 
+    /// Jump to the guest address `target` within the function: if `cases[index]` has
+    /// that address, `goto` its label, and otherwise `goto default`. `index` and
+    /// `target` are `I64`, and only the low 32 bits of `index` count.
+    pub fn branch_table(
+        &mut self,
+        index: OperandId,
+        target: OperandId,
+        default: OperandId,
+        cases: &[(u64, OperandId)],
+    ) {
+        let mut sources = Vec::with_capacity(cases.len() + 2);
+        sources.extend([index, target]);
+        for &(address, _) in cases {
+            sources.push(self.const_i64(i64::from_ne_bytes(address.to_ne_bytes())));
+        }
+        self.emit_n(Instruction::BranchTable, OperandId::NONE, &sources);
+        self.branch_to_label(default, true, BasicBlockFrequency::Default);
+        for &(_, label) in cases {
+            let case_block = self.branch_target_block(label);
+            let curr = self.current_block;
+            self.blocks[curr.index() as usize].add_case_successor(case_block);
+            self.blocks[case_block.index() as usize]
+                .predecessors
+                .push(curr);
+        }
+    }
+
     /// Mark a label at the current point.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn mark_label(&mut self, label: OperandId, next_freq: BasicBlockFrequency) {
@@ -1194,12 +1221,7 @@ impl EmitterContext {
 
     /// Branch to the block associated with a label.
     fn branch_to_label(&mut self, label: OperandId, uncond: bool, next_freq: BasicBlockFrequency) {
-        let branch_block = self.find_label_block(label).unwrap_or_else(|| {
-            let block = BasicBlock::new(-1); // Index assigned later.
-            let block_id = self.alloc_block(block);
-            self.add_label(label, block_id);
-            block_id
-        });
+        let branch_block = self.branch_target_block(label);
 
         if uncond {
             let curr = self.current_block;
@@ -1213,6 +1235,16 @@ impl EmitterContext {
 
         self.needs_new_block = true;
         self.next_block_freq = next_freq;
+    }
+
+    /// The block associated with a label, which may still have to be marked.
+    fn branch_target_block(&mut self, label: OperandId) -> BasicBlockId {
+        self.find_label_block(label).unwrap_or_else(|| {
+            let block = BasicBlock::new(-1); // Index assigned later.
+            let block_id = self.alloc_block(block);
+            self.add_label(label, block_id);
+            block_id
+        })
     }
 
     /// Find the block associated with a label.

@@ -17,9 +17,13 @@
 //! Note: TextureManager.RenderTargetScale is not yet available (`TextureManager`
 //! not ported). `SamplesPassed` uses a default scale of 1.0 until wired.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
-use ryujinx_graphics_gal::{CounterType, Renderer, ReportedCounter};
+use ryujinx_graphics_gal::{
+    CounterEvent, CounterPollState, CounterType, Renderer, ReportedCounter,
+};
 
 use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::engine::types::GpuVa;
@@ -201,14 +205,49 @@ impl ReportPageCacheEntry {
     };
 }
 
+/// Result of [`ReportPageCache::try_reuse_counter`]: either an already
+/// resolved counter value written directly to guest RAM, or a shared handle to
+/// an in-flight counter event registered directly in `CounterCache` with zero
+/// `BatchStream` command or `gal-render` work.
+enum ReusedCounter {
+    Ready(u64),
+    Pending(Arc<dyn CounterEvent>),
+}
+
+/// Cached outcome of the most recent hardware counter report for one kind,
+/// allowing consecutive `REPORT_COUNTER` calls with zero intervening draws
+/// (`REUSE_COUNTER_*`) to write `{val, ticks}` directly once resolved or share
+/// the pending event handle while in flight with zero `BatchStream` traffic.
+enum CachedCounterEvent {
+    Ready(u64),
+    Pending(Arc<dyn CounterEvent>),
+}
+
+struct CachedCounterReport {
+    divisor_bits: u32,
+    event: CachedCounterEvent,
+}
+
+impl Drop for CachedCounterReport {
+    fn drop(&mut self) {
+        if let CachedCounterEvent::Pending(ev) =
+            std::mem::replace(&mut self.event, CachedCounterEvent::Ready(0))
+        {
+            ev.recycle();
+        }
+    }
+}
+
 /// Direct-mapped 256-entry 4 KiB report/semaphore page cache owned by
 /// [`ThreeDClass`](super::threed_class::ThreeDClass), validated per 64 MiB L0
 /// slot (`l0_generation`) with an inline 1-entry MRU hit fast path to avoid
 /// global `remap_generation` invalidations and hash/pointer-chase overhead on
-/// repeated semaphore/payload reports.
+/// repeated semaphore/payload reports. Also caches the most recent hardware
+/// counter report per kind (`0..3`) for zero-draw counter reuse.
 pub(crate) struct ReportPageCache {
     last: ReportPageCacheEntry,
     entries: Box<[ReportPageCacheEntry; REPORT_PAGE_CACHE_LEN]>,
+    last_reported_event: [Option<CachedCounterReport>; 3],
 }
 
 impl ReportPageCache {
@@ -218,6 +257,104 @@ impl ReportPageCache {
         Self {
             last: ReportPageCacheEntry::EMPTY,
             entries: Box::new([ReportPageCacheEntry::EMPTY; REPORT_PAGE_CACHE_LEN]),
+            last_reported_event: [None, None, None],
+        }
+    }
+
+    /// Clears the cached hardware counter report for `kind_idx` (`0..3`),
+    /// recycling any pending event handle.
+    #[inline]
+    pub(crate) fn clear_cached_counter_kind(&mut self, kind_idx: usize) {
+        if let Some(slot) = self.last_reported_event.get_mut(kind_idx) {
+            *slot = None;
+        }
+    }
+
+    /// Clears all cached hardware counter reports across all 3 kinds (e.g. on draw).
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn clear_all_cached_counters(&mut self) {
+        self.last_reported_event = [None, None, None];
+    }
+
+    /// Attempts to reuse a cached hardware counter report for `kind_idx` when
+    /// zero draws occurred since the previous report and `divisor` matches.
+    ///
+    /// Upgrades resolved `Pending` handles to `Ready(val)`, clears invalidated
+    /// handles, and shares unresolved in-flight handles via
+    /// [`CounterEvent::share_pending`] so repeat reports bypass `BatchStream`
+    /// and `gal-render` completely.
+    #[inline]
+    fn try_reuse_counter(&mut self, kind_idx: usize, divisor: f32) -> Option<ReusedCounter> {
+        let slot = self.last_reported_event.get_mut(kind_idx)?;
+        let entry = slot.as_ref()?;
+        if entry.divisor_bits != divisor.to_bits() {
+            return None;
+        }
+        match &entry.event {
+            CachedCounterEvent::Ready(val) => Some(ReusedCounter::Ready(*val)),
+            CachedCounterEvent::Pending(ev) => match ev.poll_if_valid() {
+                CounterPollState::Invalid => {
+                    *slot = None;
+                    None
+                }
+                CounterPollState::Ready(val) => {
+                    *slot = Some(CachedCounterReport {
+                        divisor_bits: divisor.to_bits(),
+                        event: CachedCounterEvent::Ready(val),
+                    });
+                    Some(ReusedCounter::Ready(val))
+                }
+                CounterPollState::Pending => ev.share_pending().map(ReusedCounter::Pending),
+            },
+        }
+    }
+
+    /// Upgrades any resolved `Pending(ev)` entries in `last_reported_event` to
+    /// `Ready(val)` (and clears invalidated entries) so trailing `CounterEvent`
+    /// handles drop their extra `Arc` reference and recycle cleanly on
+    /// syncpoint boundaries.
+    #[inline]
+    pub(crate) fn upgrade_resolved_cached_counters(&mut self) {
+        for slot in &mut self.last_reported_event {
+            let Some(entry) = slot.as_ref() else {
+                continue;
+            };
+            if let CachedCounterEvent::Pending(ev) = &entry.event {
+                match ev.poll_if_valid() {
+                    CounterPollState::Pending => {}
+                    CounterPollState::Invalid => {
+                        *slot = None;
+                    }
+                    CounterPollState::Ready(val) => {
+                        let divisor_bits = entry.divisor_bits;
+                        *slot = Some(CachedCounterReport {
+                            divisor_bits,
+                            event: CachedCounterEvent::Ready(val),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records the most recent hardware counter report for `kind_idx`.
+    #[inline]
+    fn record_reported_counter(
+        &mut self,
+        kind_idx: usize,
+        divisor: f32,
+        reported: &ReportedCounter,
+    ) {
+        if let Some(slot) = self.last_reported_event.get_mut(kind_idx) {
+            let event = match reported {
+                ReportedCounter::Ready(val) => CachedCounterEvent::Ready(*val),
+                ReportedCounter::Pending(ev) => CachedCounterEvent::Pending(Arc::clone(ev)),
+            };
+            *slot = Some(CachedCounterReport {
+                divisor_bits: divisor.to_bits(),
+                event,
+            });
         }
     }
 
@@ -398,13 +535,30 @@ pub fn reset_counter<R: Renderer>(context: &GpuContext<R>, argument: i32) {
     }
 }
 
-/// Whether the GPU was given work with results that the guest polls for.
+/// Minimum wall-clock interval between forced `STRICT_SYNCPOINT | FORCE`
+/// submissions triggered solely by `POLLED_BDA` dispatches when no recent
+/// compute readback stall occurred (`2 ms`).
+const POLLED_BDA_RELAXED_INTERVAL_NS: u64 = 2_000_000;
+/// Tighter pacing interval for `POLLED_BDA` when a compute/BDA readback stall
+/// occurred within the last 4 frames (`250 us`).
+const POLLED_BDA_URGENT_INTERVAL_NS: u64 = 250_000;
+/// Frame window for checking recent compute/BDA readback stalls.
+const POLLED_BDA_STALL_FRAME_WINDOW: u64 = 4;
+
+/// Process-monotonic nanosecond clock (`>= 1`) for `POLLED_BDA` pacing.
+#[inline]
+fn polled_bda_now_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let base = EPOCH.get_or_init(Instant::now);
+    u64::try_from(base.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Whether the GPU was given counter queries whose results the guest polls for.
 ///
-/// Most results are read through tracked memory, and accessing that submits the
-/// work and waits for it if need be. GPU counters are only written to guest memory
-/// once they are available, though, and shaders writing through device addresses
-/// may do so directly. The guest can check either forever without the emulator
-/// noticing, so the work has to be submitted without being asked for.
+/// Real GPU hardware counter reports always escalate the very next syncpoint
+/// increment immediately to `STRICT_SYNCPOINT | FORCE`.
 struct PolledResults(AtomicBool);
 
 impl PolledResults {
@@ -415,10 +569,9 @@ impl PolledResults {
     }
 
     /// Flags to create the host sync of a syncpoint increment with.
+    #[cfg(test)]
     fn take_syncpoint_flags(&self) -> HostSyncFlags {
         if self.0.swap(false, Ordering::AcqRel) {
-            // Forced, as nothing else may need a sync, without which there would not
-            // be a submission either.
             HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE
         } else {
             HostSyncFlags::SYNCPOINT
@@ -426,32 +579,139 @@ impl PolledResults {
     }
 }
 
-/// Shared by all channels, as they also share the command buffer.
-static POLLED_RESULTS: PolledResults = PolledResults(AtomicBool::new(false));
-
-/// Notes that work with results the guest may poll for was recorded, so that it is
-/// submitted at the next syncpoint increment at the latest.
-pub(crate) fn note_polled_results() {
-    POLLED_RESULTS.note();
-}
-
-/// Returns `true` when [`note_polled_results`] is already armed for the next
-/// syncpoint increment (allowing callers to skip redundant atomic writes while
-/// guaranteeing re-arming immediately after a syncpoint consumes the flag).
-#[inline]
-pub(crate) fn has_pending_polled_results() -> bool {
-    POLLED_RESULTS.0.load(Ordering::Relaxed)
-}
-
-/// Flags to create the host sync of a syncpoint increment with.
+/// Paced submission tracker for global-BDA-writing compute dispatches.
 ///
-/// The increment itself does not wait for the GPU, and neither does anyone waiting
-/// for the syncpoint. Submitting at each would only split up the frame: whoever
-/// needs a result submits on demand, results that are known to be read back are
-/// submitted early at a limited rate (see `BufferSyncAction`), and presenting
-/// submits the rest. What is left is work with results that are polled for.
+/// Unlike hardware counter queries (`POLLED_COUNTER`), high-frequency BDA
+/// compute dispatches sharing a frame should not force a `STRICT` `vkQueueSubmit`
+/// on every intra-frame syncpoint shim. Escalation to
+/// `STRICT_SYNCPOINT | FORCE` runs on frame changes, active compute readback
+/// stalls (`250 us`), or once `>= 2 ms` has elapsed since the previous strict
+/// BDA submission; non-escalated syncpoints return `HostSyncFlags::SYNCPOINT`
+/// (preserving tracked-buffer arming while keeping `pending == true` until the
+/// pacing window elapses).
+struct PolledBda {
+    pending: AtomicBool,
+    noted_frame: AtomicU64,
+    last_strict_frame: AtomicU64,
+    last_strict_ns: AtomicU64,
+}
+
+impl PolledBda {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            noted_frame: AtomicU64::new(0),
+            last_strict_frame: AtomicU64::new(u64::MAX),
+            last_strict_ns: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn note(&self, cur_frame: u64) {
+        if self.noted_frame.load(Ordering::Relaxed) != cur_frame {
+            self.noted_frame.store(cur_frame, Ordering::Relaxed);
+        }
+        if !self.pending.load(Ordering::Acquire) {
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Evaluates syncpoint submission flags from separate `POLLED_COUNTER`
+/// (immediate `STRICT_SYNCPOINT | FORCE`) and `POLLED_BDA` (paced `2 ms` /
+/// `250 us` on recent stall / immediate on frame change) trackers.
+#[inline]
+fn take_polled_syncpoint_flags(
+    counter: &PolledResults,
+    bda: &PolledBda,
+    cur_frame: u64,
+    now_ns: u64,
+    recent_compute_stall: bool,
+) -> HostSyncFlags {
+    if counter.0.swap(false, Ordering::AcqRel) {
+        // A forced strict submit flushes all queued GPU work, including any
+        // pending BDA writes recorded earlier on the shared command stream.
+        if bda.pending.load(Ordering::Relaxed) {
+            bda.pending.store(false, Ordering::Release);
+            bda.last_strict_frame.store(cur_frame, Ordering::Release);
+            bda.last_strict_ns.store(now_ns, Ordering::Release);
+        }
+        return HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE;
+    }
+    if !bda.pending.load(Ordering::Acquire) {
+        return HostSyncFlags::SYNCPOINT;
+    }
+    let last_frame = bda.last_strict_frame.load(Ordering::Acquire);
+    let last_ns = bda.last_strict_ns.load(Ordering::Acquire);
+    let min_interval_ns = if recent_compute_stall {
+        POLLED_BDA_URGENT_INTERVAL_NS
+    } else {
+        POLLED_BDA_RELAXED_INTERVAL_NS
+    };
+    let frame_changed = last_frame == u64::MAX || cur_frame != last_frame;
+    let interval_elapsed = last_ns == 0 || now_ns.saturating_sub(last_ns) >= min_interval_ns;
+    if frame_changed || interval_elapsed {
+        bda.pending.store(false, Ordering::Release);
+        bda.last_strict_frame.store(cur_frame, Ordering::Release);
+        bda.last_strict_ns.store(now_ns, Ordering::Release);
+        HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE
+    } else {
+        HostSyncFlags::SYNCPOINT
+    }
+}
+
+/// Shared hardware-counter polled-results flag (immediate `STRICT | FORCE`).
+static POLLED_COUNTER: PolledResults = PolledResults(AtomicBool::new(false));
+/// Shared global-BDA compute polled-results tracker (paced `2 ms` / `250 us` / frame).
+static POLLED_BDA: PolledBda = PolledBda::new();
+
+/// Notes that a real GPU hardware counter query was recorded, so the very next
+/// syncpoint increment immediately escalates to `STRICT_SYNCPOINT | FORCE`.
+pub(crate) fn note_polled_results() {
+    POLLED_COUNTER.note();
+}
+
+/// Notes that a global-BDA-writing compute dispatch was recorded on `cur_frame`,
+/// arming paced `POLLED_BDA` submission escalation.
+#[inline]
+pub(crate) fn note_polled_bda(cur_frame: u64) {
+    POLLED_BDA.note(cur_frame);
+}
+
+/// Returns `true` when `note_polled_results` is already armed for the next
+/// syncpoint increment.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn has_pending_polled_results() -> bool {
+    POLLED_COUNTER.0.load(Ordering::Relaxed)
+}
+
+/// Flags to create the host sync of a syncpoint increment on `cur_frame`.
+///
+/// `POLLED_COUNTER` escalates immediately to `STRICT_SYNCPOINT | FORCE`;
+/// `POLLED_BDA` escalates on frame change, active readback stall (`250 us`),
+/// or `>= 2 ms` since the last strict BDA submit, otherwise returning
+/// `HostSyncFlags::SYNCPOINT` (preserving tracked-buffer arming without
+/// forcing a mid-frame `vkQueueSubmit`).
+#[inline]
+pub(crate) fn syncpoint_sync_flags_for_frame(cur_frame: u64) -> HostSyncFlags {
+    let recent_stall = crate::memory::buffer::had_recent_compute_readback_stall(
+        cur_frame,
+        POLLED_BDA_STALL_FRAME_WINDOW,
+    );
+    take_polled_syncpoint_flags(
+        &POLLED_COUNTER,
+        &POLLED_BDA,
+        cur_frame,
+        polled_bda_now_ns(),
+        recent_stall,
+    )
+}
+
+/// Flags to create the host sync of a syncpoint increment with (using the most
+/// recently noted BDA frame when the caller does not pass `cur_frame`).
 pub(crate) fn syncpoint_sync_flags() -> HostSyncFlags {
-    POLLED_RESULTS.take_syncpoint_flags()
+    syncpoint_sync_flags_for_frame(POLLED_BDA.noted_frame.load(Ordering::Relaxed))
 }
 
 /// Number of address-space slots in the thread-local empty-counter drain cache.
@@ -756,9 +1016,22 @@ pub fn increment_syncpoint<R: Renderer>(
     guest_writes: &GuestWriteJournal,
     syncpoint_id: u32,
 ) {
+    increment_syncpoint_with_cache(context, memory_manager, guest_writes, syncpoint_id, None);
+}
+
+/// Like [`increment_syncpoint`], upgrading any resolved `Pending(ev)` entries
+/// in `page_cache` to `Ready(val)` after draining counters so trailing handles
+/// recycle cleanly.
+pub(crate) fn increment_syncpoint_with_cache<R: Renderer>(
+    context: &GpuContext<R>,
+    memory_manager: &MemoryManager,
+    guest_writes: &GuestWriteJournal,
+    syncpoint_id: u32,
+    page_cache: Option<&mut ReportPageCache>,
+) {
     let diag = sem_diag::enabled();
     let t0 = diag.then(std::time::Instant::now);
-    context.create_host_sync_if_needed(syncpoint_sync_flags());
+    context.create_host_sync_if_needed(syncpoint_sync_flags_for_frame(context.frame_number()));
     let sync_ns = t0.map_or(0, |t| {
         u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
     });
@@ -846,6 +1119,9 @@ pub fn increment_syncpoint<R: Renderer>(
             }
         }
     }
+    if let Some(cache) = page_cache {
+        cache.upgrade_resolved_cached_counters();
+    }
     let t_inc = diag.then(std::time::Instant::now);
     guest_writes.increment_syncpoint(context.synchronization(), syncpoint_id);
     if let (Some(t_start), Some(t_i)) = (t1, t_inc) {
@@ -864,6 +1140,29 @@ pub(crate) const ZERO_DRAW_SAMPLES_PASSED: u8 = 1 << 0;
 pub(crate) const ZERO_DRAW_PRIMITIVES_GENERATED: u8 = 1 << 1;
 /// Zero-draw counter bitmask flag for [`CounterType::TransformFeedbackPrimitivesWritten`].
 pub(crate) const ZERO_DRAW_TRANSFORM_FEEDBACK: u8 = 1 << 2;
+/// Counter-reuse bitmask flag for [`CounterType::SamplesPassed`] when zero
+/// draws occurred since the previous hardware report of this kind.
+pub(crate) const REUSE_COUNTER_SAMPLES_PASSED: u8 = 1 << 3;
+/// Counter-reuse bitmask flag for [`CounterType::PrimitivesGenerated`] when
+/// zero draws occurred since the previous hardware report of this kind.
+pub(crate) const REUSE_COUNTER_PRIMITIVES_GENERATED: u8 = 1 << 4;
+/// Counter-reuse bitmask flag for [`CounterType::TransformFeedbackPrimitivesWritten`]
+/// when zero draws occurred since the previous hardware report of this kind.
+pub(crate) const REUSE_COUNTER_TRANSFORM_FEEDBACK: u8 = 1 << 5;
+
+/// Maps a Maxwell/Ampere `report_type` to its 3-slot hardware counter kind
+/// index (`0 = SamplesPassed`, `1 = PrimitivesGenerated`,
+/// `2 = TransformFeedbackPrimitivesWritten`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) const fn counter_kind_from_report_type(report_type: u32) -> Option<usize> {
+    match report_type {
+        0x15 => Some(0),
+        0x12 => Some(1),
+        0xb => Some(2),
+        _ => None,
+    }
+}
 
 /// Writes a GPU counter or semaphore to guest memory.
 ///
@@ -1061,7 +1360,13 @@ fn release_semaphore<R: Renderer>(
 ) {
     let gpu_va = semaphore_address.pack();
     if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
-        increment_syncpoint(context, memory_manager, guest_writes, syncpt_id);
+        increment_syncpoint_with_cache(
+            context,
+            memory_manager,
+            guest_writes,
+            syncpt_id,
+            page_cache,
+        );
         return;
     }
     let diag = sem_diag::enabled();
@@ -1239,7 +1544,13 @@ fn report_ampere_inner<R: Renderer + 'static>(
         // 0 = RELEASE
         0 => {
             if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
-                increment_syncpoint(context, memory_manager, guest_writes, syncpt_id);
+                increment_syncpoint_with_cache(
+                    context,
+                    memory_manager,
+                    guest_writes,
+                    syncpt_id,
+                    page_cache,
+                );
                 return;
             }
             let payload64 = (u64::from(payload_hi) << 32) | u64::from(payload_lo);
@@ -1361,7 +1672,13 @@ fn report_ampere_inner<R: Renderer + 'static>(
         // 2 = REPORT_ONLY
         2 => {
             if let Some(syncpt_id) = try_decode_syncpt_shim(gpu_va) {
-                increment_syncpoint(context, memory_manager, guest_writes, syncpt_id);
+                increment_syncpoint_with_cache(
+                    context,
+                    memory_manager,
+                    guest_writes,
+                    syncpt_id,
+                    page_cache,
+                );
                 return;
             }
             if sem_diag::enabled() {
@@ -1444,7 +1761,7 @@ fn report_counter<R: Renderer + 'static>(
     context: &GpuContext<R>,
     memory_manager: &MemoryManager,
     guest_writes: &GuestWriteJournal,
-    page_cache: Option<&mut ReportPageCache>,
+    mut page_cache: Option<&mut ReportPageCache>,
     report_type: u32,
     semaphore_address: GpuVa,
     semaphore_payload: i32,
@@ -1454,27 +1771,56 @@ fn report_counter<R: Renderer + 'static>(
     let diag = sem_diag::enabled();
     let t0 = diag.then(std::time::Instant::now);
     let gpu_va = semaphore_address.pack();
-    let zero_draw_hit = match report_type {
-        0x15 => (zero_draw_mask & ZERO_DRAW_SAMPLES_PASSED) != 0,
-        0x12 => (zero_draw_mask & ZERO_DRAW_PRIMITIVES_GENERATED) != 0,
-        0xb => (zero_draw_mask & ZERO_DRAW_TRANSFORM_FEEDBACK) != 0,
+    let hw_kind = counter_kind_from_report_type(report_type);
+    let zero_draw_hit = hw_kind.is_some_and(|k| match k {
+        0 => (zero_draw_mask & ZERO_DRAW_SAMPLES_PASSED) != 0,
+        1 => (zero_draw_mask & ZERO_DRAW_PRIMITIVES_GENERATED) != 0,
+        2 => (zero_draw_mask & ZERO_DRAW_TRANSFORM_FEEDBACK) != 0,
         _ => false,
+    });
+    let reuse_allowed = !zero_draw_hit
+        && hw_kind.is_some_and(|k| match k {
+            0 => (zero_draw_mask & REUSE_COUNTER_SAMPLES_PASSED) != 0,
+            1 => (zero_draw_mask & REUSE_COUNTER_PRIMITIVES_GENERATED) != 0,
+            2 => (zero_draw_mask & REUSE_COUNTER_TRANSFORM_FEEDBACK) != 0,
+            _ => false,
+        });
+    let hw_divisor = if report_type == 0x15 {
+        render_target_scale * render_target_scale
+    } else {
+        1.0
+    };
+    let reused = if let Some(kind_idx) = hw_kind {
+        if let Some(cache) = page_cache.as_deref_mut() {
+            if zero_draw_hit || !reuse_allowed {
+                cache.clear_cached_counter_kind(kind_idx);
+                None
+            } else {
+                cache.try_reuse_counter(kind_idx, hw_divisor)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
     // Sample `remap_generation` BEFORE translating/caching `page_pa` so a
     // concurrent remap cannot pair a pre-remap `page_pa` with a newer `remap_gen`.
-    let remap_gen = if !zero_draw_hit && matches!(report_type, 0x15 | 0x12 | 0xb) {
+    let needs_register =
+        !zero_draw_hit && hw_kind.is_some() && !matches!(reused, Some(ReusedCounter::Ready(_)));
+    let remap_gen = if needs_register {
         memory_manager.remap_generation()
     } else {
         0
     };
-    let page_pa = mark_report_page_cached(memory_manager, gpu_va, page_cache);
+    let page_pa = mark_report_page_cached(memory_manager, gpu_va, page_cache.as_deref_mut());
     let ticks = context.get_timestamp();
 
-    // Zero-draw short-circuit: when `ThreeDClass` saw zero draws since the last
-    // `RESET_COUNTER` for this counter kind, bypass `BatchStream` / backend
-    // query allocation and `CounterCache::register_with_writeback`, cancel any
-    // prior pending event at `gpu_va`, and write `{0, ticks}` directly in the
-    // exact little-endian `CounterData` format.
+    // Zero-draw short-circuit (zero draws since `RESET_COUNTER`) or resolved
+    // repeat-report reuse (`draws_since_last_report(kind_idx) == 0` with an
+    // already-resolved cached event): bypass `BatchStream` / backend query
+    // allocation and `CounterCache::register_with_writeback`, cancel any prior
+    // pending event at `gpu_va`, and write `{val, ticks}` directly.
     if zero_draw_hit {
         memory_manager
             .counter_cache()
@@ -1489,6 +1835,50 @@ fn report_counter<R: Renderer + 'static>(
                 timestamp: ticks,
             },
         );
+        if let Some(t) = t0 {
+            sem_diag::record_counter_other(
+                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+        return;
+    }
+    if let Some(reused_counter) = reused {
+        match reused_counter {
+            ReusedCounter::Ready(direct_val) => {
+                memory_manager
+                    .counter_cache()
+                    .clear_event_if_present(gpu_va);
+                write_counter_data(
+                    memory_manager,
+                    guest_writes,
+                    gpu_va,
+                    page_pa,
+                    CounterData {
+                        counter: direct_val,
+                        timestamp: ticks,
+                    },
+                );
+            }
+            ReusedCounter::Pending(shared_ev) => {
+                let kind_idx = match hw_kind {
+                    Some(0) => COUNTER_KIND_SAMPLES_PASSED,
+                    Some(1) => COUNTER_KIND_PRIMITIVES_GENERATED,
+                    Some(2) => COUNTER_KIND_TRANSFORM_FEEDBACK,
+                    _ => unreachable!(),
+                };
+                register_counter(
+                    memory_manager,
+                    guest_writes,
+                    gpu_va,
+                    page_pa,
+                    remap_gen,
+                    ReportedCounter::Pending(shared_ev),
+                    ticks,
+                    kind_idx,
+                    true,
+                );
+            }
+        }
         if let Some(t) = t0 {
             sem_diag::record_counter_other(
                 u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1526,15 +1916,17 @@ fn report_counter<R: Renderer + 'static>(
         }
         // SamplesPassed
         0x15 => {
-            let divisor = render_target_scale * render_target_scale;
             let notifier = memory_manager.counter_cache().immediate_ready_notifier();
             let reported = context.renderer().report_counter_arc_with_notify(
                 CounterType::SamplesPassed,
-                divisor,
+                hw_divisor,
                 false,
                 gpu_va,
                 Some(notifier),
             );
+            if let Some(cache) = page_cache {
+                cache.record_reported_counter(0, hw_divisor, &reported);
+            }
             register_counter(
                 memory_manager,
                 guest_writes,
@@ -1544,6 +1936,7 @@ fn report_counter<R: Renderer + 'static>(
                 reported,
                 ticks,
                 COUNTER_KIND_SAMPLES_PASSED,
+                false,
             );
             if let Some(t) = t0 {
                 sem_diag::record_counter_hw(
@@ -1561,6 +1954,9 @@ fn report_counter<R: Renderer + 'static>(
                 gpu_va,
                 Some(notifier),
             );
+            if let Some(cache) = page_cache {
+                cache.record_reported_counter(1, 1.0, &reported);
+            }
             register_counter(
                 memory_manager,
                 guest_writes,
@@ -1570,6 +1966,7 @@ fn report_counter<R: Renderer + 'static>(
                 reported,
                 ticks,
                 COUNTER_KIND_PRIMITIVES_GENERATED,
+                false,
             );
             if let Some(t) = t0 {
                 sem_diag::record_counter_hw(
@@ -1587,6 +1984,9 @@ fn report_counter<R: Renderer + 'static>(
                 gpu_va,
                 Some(notifier),
             );
+            if let Some(cache) = page_cache {
+                cache.record_reported_counter(2, 1.0, &reported);
+            }
             register_counter(
                 memory_manager,
                 guest_writes,
@@ -1596,6 +1996,7 @@ fn report_counter<R: Renderer + 'static>(
                 reported,
                 ticks,
                 COUNTER_KIND_TRANSFORM_FEEDBACK,
+                false,
             );
             if let Some(t) = t0 {
                 sem_diag::record_counter_hw(
@@ -1640,6 +2041,7 @@ fn register_counter(
     reported: ReportedCounter,
     ticks: u64,
     kind_idx: u8,
+    check_ready: bool,
 ) {
     let event = match reported {
         ReportedCounter::Ready(counter) => {
@@ -1668,8 +2070,15 @@ fn register_counter(
     } else {
         PTE_UNMAPPED
     };
-    memory_manager
-        .register_counter_with_writeback_kind(gpu_va, pa, remap_gen, event, ticks, false, kind_idx);
+    memory_manager.register_counter_with_writeback_kind(
+        gpu_va,
+        pa,
+        remap_gen,
+        event,
+        ticks,
+        check_ready,
+        kind_idx,
+    );
     note_polled_results();
 }
 
@@ -2326,6 +2735,398 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(raw2[0..8].try_into().expect("8 bytes")),
             0
+        );
+    }
+
+    #[test]
+    fn polled_counter_is_always_immediate_while_polled_bda_paces_and_escalates() {
+        let counter = PolledResults(AtomicBool::new(false));
+        let bda = PolledBda::new();
+
+        // Idle: returns plain SYNCPOINT.
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 10, 1_000_000, false),
+            HostSyncFlags::SYNCPOINT
+        );
+
+        // First BDA note on frame 10 escalates immediately (uninitialized last_strict_frame).
+        bda.note(10);
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 10, 10_000_000, false),
+            HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE
+        );
+
+        // Subsequent BDA writes on the SAME frame within `< 2 ms` (no stall) pace to SYNCPOINT
+        // without FORCE, while keeping `bda.pending == true`.
+        bda.note(10);
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 10, 10_500_000, false),
+            HostSyncFlags::SYNCPOINT
+        );
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 10, 11_999_999, false),
+            HostSyncFlags::SYNCPOINT
+        );
+
+        // Once `>= 2 ms` has elapsed, the latched pending BDA write escalates automatically.
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 10, 12_000_000, false),
+            HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE
+        );
+        // After escalation, no pending BDA remains.
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 10, 15_000_000, false),
+            HostSyncFlags::SYNCPOINT
+        );
+
+        // Frame change escalates immediately even 10 us after the previous strict BDA submit.
+        bda.note(10);
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 10, 12_010_000, false),
+            HostSyncFlags::SYNCPOINT
+        );
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 11, 12_020_000, false),
+            HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE
+        );
+
+        // Active compute readback stall tightens pacing from 2 ms to 250 us.
+        bda.note(11);
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 11, 12_120_000, true),
+            HostSyncFlags::SYNCPOINT
+        );
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 11, 12_270_000, true),
+            HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE
+        );
+
+        // Real hardware counter (`POLLED_COUNTER`) ALWAYS escalates immediately,
+        // even 10 us after a strict submit on the same frame, and retires pending BDA too.
+        bda.note(11);
+        counter.note();
+        assert_eq!(
+            take_polled_syncpoint_flags(&counter, &bda, 11, 12_280_000, false),
+            HostSyncFlags::STRICT_SYNCPOINT | HostSyncFlags::FORCE
+        );
+        assert!(!bda.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn reuse_counter_writes_cached_resolved_value_with_zero_counter_cache_traffic() {
+        use crate::engine::test_utils::MockRenderer;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::memory::PteKind;
+        use crate::memory::memory_manager::PhysicalMemoryOps;
+        use ryujinx_common::configuration::DirtyHacks;
+        use std::sync::Mutex;
+
+        struct TestMem(Mutex<Vec<u8>>);
+        impl PhysicalMemoryOps for TestMem {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                let m = self.0.lock().unwrap();
+                let s = usize::try_from(pa).expect("pa fits usize");
+                data.copy_from_slice(&m[s..s + data.len()]);
+            }
+            fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+                self.read(pa, data);
+            }
+            fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut v = vec![0u8; size];
+                self.read(pa, &mut v);
+                v
+            }
+            fn write(&self, pa: u64, data: &[u8]) {
+                let mut m = self.0.lock().unwrap();
+                let s = usize::try_from(pa).expect("pa fits usize");
+                m[s..s + data.len()].copy_from_slice(data);
+            }
+            fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
+                self.write(pa, data);
+            }
+            fn write_untracked(&self, pa: u64, data: &[u8]) {
+                self.write(pa, data);
+            }
+            fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
+                self.write(pa, data);
+                true
+            }
+            fn is_mapped(&self, _pa: u64) -> bool {
+                true
+            }
+        }
+
+        struct ResolvableEvent(AtomicU64, AtomicBool);
+        impl CounterEvent for ResolvableEvent {
+            fn invalid(&self) -> bool {
+                self.1.load(Ordering::Acquire)
+            }
+            fn set_invalid(&self, value: bool) {
+                self.1.store(value, Ordering::Release);
+            }
+            fn reserve_for_host_access(&self) -> bool {
+                false
+            }
+            fn flush(&self) {}
+            fn poll_result(&self) -> Option<u64> {
+                Some(self.0.load(Ordering::Acquire))
+            }
+        }
+
+        let context = GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        );
+        let mm = MemoryManager::new(Box::new(TestMem(Mutex::new(vec![0u8; 0x1_0000]))));
+        let journal = GuestWriteJournal::default();
+        let mut page_cache = ReportPageCache::new();
+        let va = 0x1000u64;
+        mm.map(0x2000, va, 0x1000, PteKind::Pitch);
+
+        // Seed `last_reported_event[0]` (SamplesPassed, scale 1.0) with a resolved event = 4242.
+        let ev: Arc<dyn CounterEvent> = Arc::new(ResolvableEvent(
+            AtomicU64::new(4242),
+            AtomicBool::new(false),
+        ));
+        page_cache.record_reported_counter(0, 1.0, &ReportedCounter::Pending(ev));
+
+        // Repeat `SamplesPassed` report with `REUSE_COUNTER_SAMPLES_PASSED`:
+        // writes `{4242, ticks}` directly with ZERO `CounterCache` registration!
+        let maxwell_arg = 2i32 | (0x15i32 << 23);
+        let addr = GpuVa {
+            high: 0,
+            low: va as u32,
+        };
+        report_with_cache_and_zero_draw(
+            &context,
+            &mm,
+            &journal,
+            &mut page_cache,
+            maxwell_arg,
+            addr,
+            0,
+            1.0,
+            REUSE_COUNTER_SAMPLES_PASSED,
+        );
+        assert!(!mm.counter_cache().has_live_events());
+        let raw = mm.get_span(va, 16, false);
+        assert_eq!(
+            u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")),
+            4242
+        );
+
+        // Once upgraded to `Ready(4242)`, a second repeat report reuses it too.
+        let va2 = 0x1020u64;
+        let ampere_exec = 2i32 | (0x15i32 << 7);
+        report_ampere_with_cache_and_zero_draw(
+            &context,
+            &mm,
+            &journal,
+            &mut page_cache,
+            ampere_exec,
+            va2,
+            0,
+            0,
+            1.0,
+            false,
+            REUSE_COUNTER_SAMPLES_PASSED,
+        );
+        assert!(!mm.counter_cache().has_live_events());
+        let raw2 = mm.get_span(va2, 16, false);
+        assert_eq!(
+            u64::from_le_bytes(raw2[0..8].try_into().expect("8 bytes")),
+            4242
+        );
+
+        // Calling with `reuse_allowed == false` (after a draw) clears the cached entry.
+        page_cache.clear_all_cached_counters();
+        assert!(page_cache.try_reuse_counter(0, 1.0).is_none());
+    }
+
+    #[test]
+    fn reuse_counter_pending_shares_inflight_event_and_syncpoint_upgrades_cached_report() {
+        use crate::engine::test_utils::MockRenderer;
+        use crate::graphics_config::GraphicsConfig;
+        use crate::memory::PteKind;
+        use crate::memory::memory_manager::PhysicalMemoryOps;
+        use ryujinx_common::configuration::DirtyHacks;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        struct TestMem(Mutex<Vec<u8>>);
+        impl PhysicalMemoryOps for TestMem {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                let m = self.0.lock().unwrap();
+                let s = usize::try_from(pa).expect("pa fits usize");
+                data.copy_from_slice(&m[s..s + data.len()]);
+            }
+            fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+                self.read(pa, data);
+            }
+            fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut v = vec![0u8; size];
+                self.read(pa, &mut v);
+                v
+            }
+            fn write(&self, pa: u64, data: &[u8]) {
+                let mut m = self.0.lock().unwrap();
+                let s = usize::try_from(pa).expect("pa fits usize");
+                m[s..s + data.len()].copy_from_slice(data);
+            }
+            fn write_tracked_resource(&self, pa: u64, data: &[u8]) {
+                self.write(pa, data);
+            }
+            fn write_untracked(&self, pa: u64, data: &[u8]) {
+                self.write(pa, data);
+            }
+            fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
+                self.write(pa, data);
+                true
+            }
+            fn is_mapped(&self, _pa: u64) -> bool {
+                true
+            }
+        }
+
+        struct SharedSlot {
+            ready: AtomicBool,
+            value: AtomicU64,
+            shares: AtomicUsize,
+            recycled: AtomicUsize,
+        }
+
+        struct ShareablePendingEvent {
+            slot: Arc<SharedSlot>,
+            invalid: AtomicBool,
+        }
+
+        impl ShareablePendingEvent {
+            fn new(slot: Arc<SharedSlot>) -> Arc<Self> {
+                Arc::new(Self {
+                    slot,
+                    invalid: AtomicBool::new(false),
+                })
+            }
+        }
+
+        impl CounterEvent for ShareablePendingEvent {
+            fn invalid(&self) -> bool {
+                self.invalid.load(Ordering::Acquire)
+            }
+            fn set_invalid(&self, value: bool) {
+                self.invalid.store(value, Ordering::Release);
+            }
+            fn reserve_for_host_access(&self) -> bool {
+                false
+            }
+            fn flush(&self) {}
+            fn poll_result(&self) -> Option<u64> {
+                self.slot
+                    .ready
+                    .load(Ordering::Acquire)
+                    .then(|| self.slot.value.load(Ordering::Acquire))
+            }
+            fn share_pending(&self) -> Option<Arc<dyn CounterEvent>> {
+                self.slot.shares.fetch_add(1, Ordering::Relaxed);
+                Some(Self::new(Arc::clone(&self.slot)))
+            }
+            fn recycle(self: Arc<Self>) {
+                self.slot.recycled.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let context = GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        );
+        let mm = MemoryManager::new(Box::new(TestMem(Mutex::new(vec![0u8; 0x1_0000]))));
+        let journal = GuestWriteJournal::default();
+        let mut page_cache = ReportPageCache::new();
+        let va_shared = 0x1000u64;
+        let va_after_upgrade = 0x1020u64;
+        mm.map(0x2000, va_shared, 0x1000, PteKind::Pitch);
+
+        let shared_slot = Arc::new(SharedSlot {
+            ready: AtomicBool::new(false),
+            value: AtomicU64::new(0),
+            shares: AtomicUsize::new(0),
+            recycled: AtomicUsize::new(0),
+        });
+        let orig_ev = ShareablePendingEvent::new(Arc::clone(&shared_slot));
+        page_cache.record_reported_counter(
+            0,
+            1.0,
+            &ReportedCounter::Pending(Arc::clone(&orig_ev) as _),
+        );
+
+        // Unresolved repeat report with `REUSE_COUNTER_SAMPLES_PASSED` shares
+        // `orig_ev` via `share_pending()` and registers it in `CounterCache`
+        // without creating a new backend counter report.
+        let maxwell_arg = 2i32 | (0x15i32 << 23);
+        let addr = GpuVa {
+            high: 0,
+            low: va_shared as u32,
+        };
+        report_with_cache_and_zero_draw(
+            &context,
+            &mm,
+            &journal,
+            &mut page_cache,
+            maxwell_arg,
+            addr,
+            0,
+            1.0,
+            REUSE_COUNTER_SAMPLES_PASSED,
+        );
+        assert_eq!(shared_slot.shares.load(Ordering::Relaxed), 1);
+        assert!(mm.counter_cache().has_live_events());
+        assert!(mm.counter_cache().contains(va_shared));
+
+        // Resolving the shared slot and calling `increment_syncpoint_with_cache`
+        // writes `{9876, ticks}` to guest RAM AND upgrades `last_reported_event[0]`
+        // from `Pending(orig_ev)` to `Ready(9876)`, recycling the cached handle.
+        shared_slot.value.store(9876, Ordering::Release);
+        shared_slot.ready.store(true, Ordering::Release);
+        increment_syncpoint_with_cache(&context, &mm, &journal, 1, Some(&mut page_cache));
+        assert!(!mm.counter_cache().has_live_events());
+        let raw = mm.get_span(va_shared, 16, false);
+        assert_eq!(
+            u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")),
+            9876
+        );
+        assert!(matches!(
+            page_cache.try_reuse_counter(0, 1.0),
+            Some(ReusedCounter::Ready(9876))
+        ));
+        // Both the drained shared handle and the upgraded cached handle were recycled.
+        assert_eq!(shared_slot.recycled.load(Ordering::Relaxed), 2);
+        assert_eq!(Arc::strong_count(&orig_ev), 1);
+
+        // Subsequent repeat report hits `ReusedCounter::Ready(9876)` directly
+        // with zero additional `share_pending()` calls and zero `CounterCache` traffic.
+        let addr2 = GpuVa {
+            high: 0,
+            low: va_after_upgrade as u32,
+        };
+        report_with_cache_and_zero_draw(
+            &context,
+            &mm,
+            &journal,
+            &mut page_cache,
+            maxwell_arg,
+            addr2,
+            0,
+            1.0,
+            REUSE_COUNTER_SAMPLES_PASSED,
+        );
+        assert_eq!(shared_slot.shares.load(Ordering::Relaxed), 1);
+        assert!(!mm.counter_cache().has_live_events());
+        let raw2 = mm.get_span(va_after_upgrade, 16, false);
+        assert_eq!(
+            u64::from_le_bytes(raw2[0..8].try_into().expect("8 bytes")),
+            9876
         );
     }
 }

@@ -1078,6 +1078,9 @@ impl RegionHandleState {
         expected_parent: &Arc<ParentPreActionTracking>,
         action: &SharedRegionSignal,
     ) -> (bool, bool) {
+        if self.has_pre_action.load(Ordering::Acquire) {
+            return (false, false);
+        }
         let mut guard = self.pre_action.lock();
         if guard.is_armed() {
             drop(guard);
@@ -1110,6 +1113,9 @@ impl RegionHandleState {
         expected_parent: &Arc<ParentPreActionTracking>,
         action: &SharedRegionSignal,
     ) -> (bool, bool) {
+        if self.has_pre_action.load(Ordering::Acquire) {
+            return (false, false);
+        }
         let mut guard = self.pre_action.lock();
         if guard.is_armed() {
             drop(guard);

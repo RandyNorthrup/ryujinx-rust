@@ -5320,6 +5320,7 @@ dependencies = [
  "bitflags 2.13.2",
  "byteorder",
  "gpu-allocator",
+ "lz4_flex",
  "mockall",
  "num-traits",
  "parking_lot",

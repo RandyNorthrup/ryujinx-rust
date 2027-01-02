@@ -75,7 +75,7 @@ use ryujinx_graphics_device::IDeviceState;
 use ryujinx_graphics_gal::traits::Pipeline;
 use ryujinx_graphics_gal::types::{BufferHandle, BufferRange, Capabilities};
 use ryujinx_graphics_gal::{BufferAccess, Renderer};
-use ryujinx_memory::range::{AddressRange, MultiRange};
+use ryujinx_memory::range::AddressRange;
 
 use crate::engine::compute::{ComputeClass, ComputeClassAction};
 use crate::engine::dma::dma_class::DmaClass;
@@ -97,6 +97,7 @@ use crate::image::texture_cache::TextureCache;
 use crate::image::texture_manager::TextureManager;
 use crate::image::texture_pool_cache::TexturePoolCache;
 use crate::memory::buffer::{BufferContextOps, BufferRendererOps};
+use crate::memory::memory_manager::PendingUnmaps;
 use crate::memory::support_buffer_updater::SupportBufferUpdater;
 use crate::memory::{BufferCache, BufferManager, BufferMigration, MemoryManager, PhysicalMemory};
 use crate::shader::ShaderCache;
@@ -166,6 +167,17 @@ impl<R: Renderer + 'static> BufferRendererOps for RendererBufferOps<R> {
             .renderer()
             .set_buffer_data_ubo_inline(buffer, offset, data);
     }
+    fn set_buffer_data_ubo_inline_with(
+        &self,
+        buffer: BufferHandle,
+        offset: usize,
+        size: usize,
+        write_fn: &mut dyn FnMut(&mut [u8]),
+    ) {
+        self.0
+            .renderer()
+            .set_buffer_data_ubo_inline_with(buffer, offset, size, write_fn);
+    }
     fn host_buffers_are_cached(&self) -> bool {
         self.0.renderer().host_buffers_are_cached()
     }
@@ -179,6 +191,16 @@ impl<R: Renderer + 'static> BufferRendererOps for RendererBufferOps<R> {
         self.0
             .renderer()
             .get_buffer_data_synced(buffer, offset, size)
+    }
+    fn try_get_retired_buffer_data(
+        &self,
+        buffer: BufferHandle,
+        offset: i32,
+        size: i32,
+    ) -> Option<Vec<u8>> {
+        self.0
+            .renderer()
+            .try_get_retired_buffer_data(buffer, offset, size)
     }
     fn copy_buffer(
         &self,
@@ -274,6 +296,9 @@ impl<R: Renderer + 'static> BufferContextOps for ContextBufferOps<R> {
         }
         sync_number < self.0.sync_number()
     }
+    fn is_gpu_thread(&self) -> bool {
+        self.0.is_gpu_thread()
+    }
     fn frame_number(&self) -> u64 {
         self.0.frame_number()
     }
@@ -282,6 +307,9 @@ impl<R: Renderer + 'static> BufferContextOps for ContextBufferOps<R> {
     }
     fn guest_cpu_write_gen(&self) -> u64 {
         self.0.guest_cpu_write_gen()
+    }
+    fn gpu_flush_epoch(&self) -> u64 {
+        self.0.gpu_flush_epoch()
     }
     fn is_low_vram_host(&self) -> bool {
         let max_vram = self.0.capabilities().maximum_gpu_memory;
@@ -384,6 +412,15 @@ const fn clamp_flush_window(
     )
 }
 
+/// Adds `[start, end)` to what was read back in the current epoch. It may be again and
+/// again, if draws keep writing to it.
+fn note_flushed_range(shared: &mut crate::engine::mme::Mme2SharedState, start: u64, end: u64) {
+    let ranges = &mut shared.flushed_pa_ranges;
+    if !ranges.iter().rev().any(|&(s, e)| start >= s && end <= e) {
+        ranges.push((start, end));
+    }
+}
+
 /// Synchronizes GPU-side writes into guest physical memory before an Ampere
 /// `MMEv2` DMA read (`MME_DMA_READ` / `MME_DMA_READ_FIFOED` / `MME_DMA_REDUCTION`),
 /// amortizing host readbacks across back-to-back reads within one GPU-write epoch.
@@ -434,24 +471,23 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
         return;
     }
     let cur_epoch = deps.context.gpu_write_epoch();
-    let epoch_changed = shared.synced_gpu_write_epoch != cur_epoch;
     let cur_bda_epoch = deps.context.bda_write_epoch();
     let bda_epoch_changed = shared.synced_bda_write_epoch != cur_bda_epoch;
-    if epoch_changed || bda_epoch_changed {
+    if shared.synced_gpu_write_epoch != cur_epoch || bda_epoch_changed {
+        shared.synced_gpu_write_epoch = cur_epoch;
         shared.flushed_pa_ranges.clear();
-    }
-    if bda_epoch_changed {
-        shared.flushed_bda_pa_ranges.clear();
     }
 
     let end_pa = pa.saturating_add(byte_len);
-    if !epoch_changed
-        && !bda_epoch_changed
+    // Draws, transform feedback and copies write to buffers without a new epoch, so it
+    // takes a look at those as well.
+    if !bda_epoch_changed
         && shared
             .flushed_pa_ranges
             .iter()
             .rev()
             .any(|&(s, e)| pa >= s && end_pa <= e)
+        && !deps.buffer_cache.may_range_be_modified(pa, byte_len)
     {
         return;
     }
@@ -462,22 +498,15 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
         .find_physical_buffer_overlaps(pa, byte_len);
     let overlaps_len = overlaps.len();
     if !overlaps.is_empty() {
-        let mut did_gpu_flush = false;
-        let mut all_cpu_dirty_clean_gpu = true;
+        // How much of the range is as new in guest memory as it gets.
+        let mut settled_len = 0;
         for buf in overlaps {
             buf.copy_from_dependant_virtual_buffers();
             let (buf_start, buf_end) = (buf.address(), buf.end_address());
-            // The first read after a BDA write settles which buffer to read back.
-            // The rest of that one follows once it is read as well.
-            let flush_bda = || {
-                let flushed = &shared.flushed_bda_pa_ranges;
-                (bda_epoch_changed || flushed.iter().any(|&(s, e)| s >= buf_start && e <= buf_end))
-                    && !flushed
-                        .iter()
-                        .any(|&(s, e)| pa.max(buf_start) >= s && end_pa.min(buf_end) <= e)
-            };
-            if buf.is_modified(pa, byte_len) {
-                all_cpu_dirty_clean_gpu = false;
+            let start = pa.max(buf_start);
+            let len = end_pa.min(buf_end).saturating_sub(start);
+            let mut is_settled = false;
+            if buf.is_modified(start, len) {
                 let t0 = diag.then(std::time::Instant::now);
                 // SSBO-written buffer: these can be tens of MiB large, of which the
                 // macro reads a few words per draw.
@@ -501,57 +530,53 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
                         );
                     }
                 }
-                shared.flushed_pa_ranges.push((win_start, win_end));
-                did_gpu_flush = true;
-            } else if !buf.has_dirty() && cur_bda_epoch > 0 && buf.is_bda_exposed() {
-                if flush_bda() {
-                    all_cpu_dirty_clean_gpu = false;
-                    // Buffer may have been written via BDA (`PhysicalStorageBuffer64`)
-                    // through `BdaPageTable`'s priority BufferCache overlay, which only
-                    // holds exposed buffers. Flush a bounded window around `pa` once per
-                    // BDA epoch so consecutive visibility reads share a GPU readback.
-                    let (win_start, win_end) = mme_bda_flush_window(pa, end_pa, buf_start, buf_end);
-                    if win_start < win_end {
-                        let t0 = diag.then(std::time::Instant::now);
-                        buf.flush(win_start, win_end - win_start, deps.context.sync_number());
-                        if let Some(t0) = t0 {
-                            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            let n = MME_DMA_BUF_FLUSH_CNT
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            MME_DMA_BUF_FLUSH_NS
-                                .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-                            crate::engine::mme::macro_hle::flush_range_diag::record(
-                                crate::engine::mme::macro_hle::flush_range_diag::Site::MmeDmaBda,
-                                ns,
-                            );
-                            if n < 12 {
-                                eprintln!(
-                                    "[diag-mme-dma] bda_buf_flush #{n} va={gpu_va:#x} pa={pa:#x} len={byte_len} win={} bda_ep={cur_bda_epoch} dt={:.2}ms",
-                                    win_end - win_start,
-                                    ns as f64 / 1e6,
-                                );
-                            }
-                        }
-                        shared.flushed_pa_ranges.push((win_start, win_end));
-                        shared.flushed_bda_pa_ranges.push((win_start, win_end));
-                        did_gpu_flush = true;
+                note_flushed_range(shared, win_start, win_end);
+                is_settled = true;
+            }
+            // Buffer may have been written via BDA (`PhysicalStorageBuffer64`) through
+            // `BdaPageTable`'s priority BufferCache overlay, which only holds exposed
+            // buffers. Each of those knows what of it was read back since. Flush a bounded
+            // window around `pa` so consecutive visibility reads share a GPU readback.
+            if buf.may_hold_bda_writes_for(start, len) {
+                let (win_start, win_end) = mme_bda_flush_window(pa, end_pa, buf_start, buf_end);
+                let t0 = diag.then(std::time::Instant::now);
+                let did_flush = buf.flush_bda_writes(start, len, (win_start, win_end));
+                if let Some(t0) = t0.filter(|_| did_flush) {
+                    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let n =
+                        MME_DMA_BUF_FLUSH_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    MME_DMA_BUF_FLUSH_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    crate::engine::mme::macro_hle::flush_range_diag::record(
+                        crate::engine::mme::macro_hle::flush_range_diag::Site::MmeDmaBda,
+                        ns,
+                    );
+                    if n < 12 {
+                        eprintln!(
+                            "[diag-mme-dma] bda_buf_flush #{n} va={gpu_va:#x} pa={pa:#x} len={byte_len} win={} bda_ep={cur_bda_epoch} dt={:.2}ms",
+                            win_end - win_start,
+                            ns as f64 / 1e6,
+                        );
                     }
                 }
-            } else if !buf.has_dirty() {
-                all_cpu_dirty_clean_gpu = false;
+                if did_flush && buf.is_bda_exposed() {
+                    // That waited for all of the raw writes, wherever they went.
+                    shared.synced_bda_write_epoch = cur_bda_epoch;
+                }
+                if buf.may_hold_bda_writes_for(win_start, win_end - win_start) {
+                    note_flushed_range(shared, start, start + len);
+                } else {
+                    note_flushed_range(shared, win_start, win_end);
+                }
+                is_settled = true;
+            }
+            // Just written by the CPU, without any GPU-modified bytes: guest memory is
+            // already authoritative, whatever else of the buffer is dirty.
+            if is_settled || buf.has_inline_dirty_overlapping(start, len) {
+                settled_len += len;
             }
         }
-        if did_gpu_flush {
-            shared.synced_gpu_write_epoch = cur_epoch;
-            if bda_epoch_changed {
-                shared.synced_bda_write_epoch = cur_bda_epoch;
-            }
-            return;
-        }
-        // Every overlapping buffer was just written by the CPU (`has_dirty()`)
-        // and has no GPU-modified bytes in `[pa, pa + byte_len)`: CPU memory is
-        // already authoritative, so do NOT drain the GPU queue with `wait_sync`.
-        if all_cpu_dirty_clean_gpu {
+        // Do NOT drain the GPU queue with `wait_sync` for that.
+        if settled_len >= byte_len {
             return;
         }
     }
@@ -561,11 +586,8 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
     // Non-BDA SSBO shaders cannot write outside registered `BufferCache` ranges,
     // and dedicated 64 KiB NVN report-semaphore pools (`ReportSemaphore` /
     // `CounterCache`) are written on the GPU thread rather than via BDA shaders.
-    if bda_epoch_changed && cur_bda_epoch > 0 {
+    if shared.synced_bda_write_epoch != cur_bda_epoch && cur_bda_epoch > 0 {
         if deps.memory_manager.is_report_page(pa) {
-            if epoch_changed {
-                shared.synced_gpu_write_epoch = cur_epoch;
-            }
             return;
         }
         let before = diag.then(|| {
@@ -619,10 +641,7 @@ fn sync_mme_dma_read<R: Renderer + 'static>(
                 }
             }
         }
-        shared.synced_gpu_write_epoch = cur_epoch;
         shared.synced_bda_write_epoch = cur_bda_epoch;
-    } else if epoch_changed {
-        shared.synced_gpu_write_epoch = cur_epoch;
     }
 }
 
@@ -705,8 +724,9 @@ const MAX_RECORDED_BLIT_SIZE: u64 = 256 * 1024 * 1024;
 const MAX_SEMAPHORE_SIZE: u64 = 16;
 
 /// Returns `true` when the 12-byte compute indirect grid at `gpu_va` stays
-/// within a single 4 KiB page and overlaps a GPU-modified cached buffer,
-/// without creating a tracked buffer on the CPU pushbuffer ring.
+/// within a single 4 KiB page and overlaps a cached buffer that the GPU may
+/// have modified there, without creating a tracked buffer on the CPU
+/// pushbuffer ring.
 #[inline]
 fn is_indirect_grid_modified(
     memory_manager: &MemoryManager,
@@ -719,7 +739,7 @@ fn is_indirect_grid_modified(
         return false;
     }
     let pa = memory_manager.translate(gpu_va);
-    pa != crate::memory::PTE_UNMAPPED && buffer_cache.is_range_modified(pa, GRID_BYTES)
+    pa != crate::memory::PTE_UNMAPPED && buffer_cache.may_range_be_modified(pa, GRID_BYTES)
 }
 
 /// Launches a blit of the 2D engine of `channel`.
@@ -893,6 +913,9 @@ where
         } else {
             self.compute.write(offset, data)
         };
+        if !matches!(action, ComputeClassAction::None) {
+            self.deps.check_excluded_bl_ranges();
+        }
         match action {
             ComputeClassAction::SendSignalingPcasB => {
                 self.compute.dispatch_compute(&mut self.deps);
@@ -996,13 +1019,11 @@ pub struct ChannelProcessorContext<R: Renderer + 'static> {
     shader_cache: Arc<Mutex<ShaderCache<R>>>,
     /// Journal of guest memory writes, shared by all users of `buffer_cache`.
     guest_writes: Arc<GuestWriteJournal>,
-    /// Physical ranges unmapped while the GPU thread held `buffer_cache` or
-    /// `texture_cache`, deferred so guest CPU `MemoryManager::unmap` never
-    /// stalls behind a GPU frame/render-pass lock.
-    pending_unmaps: Arc<Mutex<Vec<MultiRange>>>,
-    /// Lock-free fast-check flag paired with [`Self::pending_unmaps`].
-    has_pending_unmaps: Arc<AtomicBool>,
-    /// Channel texture-pool reload flag shared with the unmap handler.
+    /// Physical ranges that were unmapped, but not dropped from `buffer_cache` and
+    /// `texture_cache` yet, shared by all users of those. Deferred so guest CPU
+    /// `MemoryManager::unmap` never stalls behind a GPU frame/render-pass lock.
+    pending_unmaps: Arc<PendingUnmaps>,
+    /// Channel texture-pool reload flag shared with `memory_manager`.
     reload_pools_flag: Arc<AtomicBool>,
 }
 
@@ -1044,12 +1065,11 @@ impl<R: Renderer + 'static> ChannelProcessorContext<R> {
     }
 
     /// Locks `buffer_cache`, draining any deferred GPU unmap notifications first
-    /// if `has_pending_unmaps` is armed (zero `texture_cache` lock on the common
-    /// empty path).
+    /// if there are any (zero `texture_cache` lock on the common empty path).
     #[inline]
     fn lock_buffer_cache_draining(&self) -> MutexGuard<'_, BufferCache> {
         let bc = self.buffer_cache.lock();
-        if self.has_pending_unmaps.load(Ordering::Acquire) {
+        if !self.pending_unmaps.is_empty() {
             let mut tc = self.texture_cache.lock();
             self.drain_pending_unmaps_locked(&bc, &mut tc);
         }
@@ -1058,17 +1078,13 @@ impl<R: Renderer + 'static> ChannelProcessorContext<R> {
 
     /// Applies any deferred GPU unmap notifications accumulated while the GPU
     /// thread held `buffer_cache`/`texture_cache` (or deferred unconditionally
-    /// from guest CPU `MemoryManager::unmap`/`map`).
+    /// from guest CPU `MemoryManager::unmap`/`map`), whichever channel they are for.
     #[inline]
     fn drain_pending_unmaps_locked(&self, bc: &BufferCache, tc: &mut TextureCache<R>) {
-        if !self.has_pending_unmaps.load(Ordering::Acquire) {
+        if self.pending_unmaps.is_empty() {
             return;
         }
-        let drained = {
-            let mut pending = self.pending_unmaps.lock();
-            self.has_pending_unmaps.store(false, Ordering::Release);
-            std::mem::take(&mut *pending)
-        };
+        let drained = self.pending_unmaps.take();
         if drained.is_empty() {
             return;
         }
@@ -1176,31 +1192,11 @@ where
         // Always defer `buffer_cache`/`texture_cache` invalidation onto
         // `pending_unmaps` so guest CPU `MemoryManager::unmap`/`map` never
         // locks GPU caches (drained immediately before any GPU cache access).
-        let unmap_mm = Arc::downgrade(&memory_manager);
+        // Channels share the queue like they share the caches.
+        let pending_unmaps = Arc::clone(caches.buffer_cache.lock().pending_unmaps());
+        memory_manager.defer_unmaps_to(&pending_unmaps);
         let reload_pools_flag = texture_manager.reload_pools_flag();
-        let pending_unmaps: Arc<Mutex<Vec<MultiRange>>> = Arc::new(Mutex::new(Vec::new()));
-        let has_pending_unmaps = Arc::new(AtomicBool::new(false));
-        let unmap_pending = Arc::clone(&pending_unmaps);
-        let unmap_has_pending = Arc::clone(&has_pending_unmaps);
-        let unmap_reload_flag = Arc::clone(&reload_pools_flag);
-        memory_manager.add_unmap_regions_handler(Box::new(move |e, unmapped_opt| {
-            let Some(mm) = unmap_mm.upgrade() else {
-                return;
-            };
-            mm.counter_cache().memory_unmapped_handler(e);
-            if let Some(unmapped) = unmapped_opt {
-                {
-                    let mut pending = unmap_pending.lock();
-                    pending.push(unmapped);
-                    unmap_has_pending.store(true, Ordering::Release);
-                }
-                unmap_reload_flag.store(true, Ordering::Release);
-            }
-            let flag = Arc::clone(&unmap_reload_flag);
-            e.add_remap_action(Box::new(move || {
-                flag.store(true, Ordering::Release);
-            }));
-        }));
+        memory_manager.add_pool_reload_flag(&reload_pools_flag);
 
         Arc::new(Self {
             context,
@@ -1221,7 +1217,6 @@ where
             shader_cache: Arc::clone(&caches.shader_cache),
             guest_writes,
             pending_unmaps,
-            has_pending_unmaps,
             reload_pools_flag,
         })
     }
@@ -1255,10 +1250,15 @@ where
     /// docs).
     fn lock_deps(&self) -> ChannelDepsGuards<'_, R> {
         let buffer_manager = self.buffer_manager.lock();
-        let buffer_cache = self.buffer_cache.lock();
+        let mut buffer_cache = self.buffer_cache.lock();
         let texture_manager = self.texture_manager.lock();
         let mut texture_cache = self.texture_cache.lock();
         self.drain_pending_unmaps_locked(&buffer_cache, &mut texture_cache);
+        // Ahead of a compute dispatch, which only looks at the generation this changes.
+        buffer_cache
+            .check_excluded_bl_ranges(texture_cache.large_block_linear_generation(), || {
+                texture_cache.collect_large_block_linear_pa_ranges()
+            });
         ChannelDepsGuards {
             channel: self,
             context: &self.context,
@@ -2928,6 +2928,7 @@ where
                 support_buffer_updater: &mut sc.support_buffer_updater,
                 guest_writes: &self.channel.guest_writes,
             };
+            deps.check_excluded_bl_ranges();
             dispatch(&mut compute, &mut deps);
         }
         gfx.threed.notify_compute_dispatch();
@@ -5606,6 +5607,8 @@ mod tests {
             .buffer_cache
             .find_buffer_arc(0x10000, 0x28000)
             .expect("buffer");
+        // Only what the guest did not write is read back along with what is needed.
+        buf.synchronize_memory(0x10000, 0x28000);
         assert!(!buf.has_dirty());
 
         let mut shared = crate::engine::mme::Mme2SharedState::new();
@@ -5618,22 +5621,125 @@ mod tests {
         h.context.bump_bda_write_epoch();
         for (pa, blocks) in [(0x12010, 1), (0x1F000, 1), (0x20004, 2), (0x30004, 3)] {
             sync_mme_dma_read(&mut deps, VA_BASE + pa, 4, &mut shared);
-            assert_eq!(shared.flushed_bda_pa_ranges.len(), blocks, "pa={pa:#x}");
+            assert_eq!(shared.flushed_pa_ranges.len(), blocks, "pa={pa:#x}");
         }
         assert_eq!(
-            shared.flushed_bda_pa_ranges,
+            shared.flushed_pa_ranges,
             [(0x10000, 0x20000), (0x20000, 0x30000), (0x30000, 0x38000)]
         );
+        assert!(!buf.may_hold_bda_writes_for(0x10000, 0x28000));
 
         // Other shaders do not write through BDA.
         h.context.bump_gpu_write_epoch();
         sync_mme_dma_read(&mut deps, VA_BASE + 0x12010, 4, &mut shared);
         assert_eq!(shared.flushed_pa_ranges, [] as [(u64, u64); 0]);
-        assert_eq!(shared.flushed_bda_pa_ranges.len(), 3);
 
         h.context.bump_bda_write_epoch();
         sync_mme_dma_read(&mut deps, VA_BASE + 0x20004, 4, &mut shared);
-        assert_eq!(shared.flushed_bda_pa_ranges, [(0x20000, 0x30000)]);
+        assert_eq!(shared.flushed_pa_ranges, [(0x20000, 0x30000)]);
+        assert!(!buf.may_hold_bda_writes_for(0x20000, 0x10000));
+        assert!(buf.may_hold_bda_writes_for(0x1F000, 4));
+        assert!(buf.may_hold_bda_writes_for(0x30000, 4));
+    }
+
+    /// Creates an up to date compute buffer that shaders get the address of.
+    fn make_exposed_buffer(
+        deps: &mut StateUpdaterDeps<'_, NullRenderer>,
+        pa: u64,
+        size: u64,
+    ) -> Arc<crate::memory::buffer::Buffer> {
+        deps.buffer_cache
+            .create_buffer(pa, size, BufferStage::Compute);
+        let buf = deps.buffer_cache.find_buffer_arc(pa, size).expect("buffer");
+        buf.synchronize_memory(pa, size);
+        deps.buffer_cache.expose_buffer_to_bda(&buf);
+        buf
+    }
+
+    /// What one buffer was read back for does not tell anything about the others.
+    #[test]
+    fn mme_read_flushes_every_exposed_buffer_it_reads_from() {
+        let h = Harness::new();
+        let mut guards = h.proc_ctx.lock_deps();
+        let mut deps = guards.deps();
+        let first = make_exposed_buffer(&mut deps, 0x10000, 0x8000);
+        let second = make_exposed_buffer(&mut deps, 0x20000, 0x8000);
+
+        let mut shared = crate::engine::mme::Mme2SharedState::new();
+        h.context.bump_bda_write_epoch();
+        sync_mme_dma_read(&mut deps, VA_BASE + 0x12010, 4, &mut shared);
+        assert!(!first.may_hold_bda_writes_for(0x12010, 4));
+        assert!(second.may_hold_bda_writes_for(0x22010, 4));
+
+        sync_mme_dma_read(&mut deps, VA_BASE + 0x22010, 4, &mut shared);
+        assert!(!second.may_hold_bda_writes_for(0x22010, 4));
+        assert_eq!(
+            shared.flushed_pa_ranges,
+            [(0x10000, 0x18000), (0x20000, 0x28000)]
+        );
+    }
+
+    /// The CPU may have written to other parts of the buffer.
+    #[test]
+    fn mme_read_flushes_exposed_buffers_that_are_dirty_elsewhere() {
+        let h = Harness::new();
+        let mut guards = h.proc_ctx.lock_deps();
+        let mut deps = guards.deps();
+        let buf = make_exposed_buffer(&mut deps, 0x10000, 0x8000);
+        h.context.bump_bda_write_epoch();
+        deps.buffer_cache
+            .force_dirty_gpu_va(deps.memory_manager, VA_BASE + 0x16000, 16);
+        assert!(buf.has_dirty());
+        assert!(buf.may_hold_bda_writes_for(0x12010, 4));
+
+        let mut shared = crate::engine::mme::Mme2SharedState::new();
+        sync_mme_dma_read(&mut deps, VA_BASE + 0x12010, 4, &mut shared);
+        assert!(!buf.may_hold_bda_writes_for(0x12010, 4));
+        // What the CPU wrote is still to be uploaded.
+        assert!(buf.has_dirty());
+    }
+
+    /// Draws, transform feedback and copies do not start a new epoch.
+    #[test]
+    fn mme_read_flushes_writes_that_came_without_an_epoch() {
+        let h = Harness::new();
+        let mut guards = h.proc_ctx.lock_deps();
+        let mut deps = guards.deps();
+        deps.buffer_cache
+            .create_buffer(0x10000, 0x8000, BufferStage::Compute);
+        let buf = deps
+            .buffer_cache
+            .find_buffer_arc(0x10000, 0x8000)
+            .expect("buffer");
+
+        let mut shared = crate::engine::mme::Mme2SharedState::new();
+        for _ in 0..3 {
+            buf.signal_modified(0x12000, 0x1000, BufferStage::Compute);
+            sync_mme_dma_read(&mut deps, VA_BASE + 0x12010, 4, &mut shared);
+            assert!(!buf.is_modified(0x12010, 4));
+            assert_eq!(shared.flushed_pa_ranges, [(0x12000, 0x13000)]);
+        }
+    }
+
+    /// Guest memory does not have the grid if a shader wrote it through its address.
+    #[test]
+    fn indirect_grids_in_exposed_buffers_are_modified_after_raw_writes() {
+        let h = Harness::new();
+        let mut guards = h.proc_ctx.lock_deps();
+        let mut deps = guards.deps();
+        let _ = make_exposed_buffer(&mut deps, 0x10000, 0x8000);
+        let is_modified = |deps: &StateUpdaterDeps<'_, NullRenderer>, pa| {
+            is_indirect_grid_modified(&h.mm, deps.buffer_cache, VA_BASE + pa)
+        };
+        assert!(!is_modified(&deps, 0x12010));
+
+        h.context.bump_bda_write_epoch();
+        assert!(is_modified(&deps, 0x12010));
+        assert!(!is_modified(&deps, 0x22010), "there is no buffer");
+
+        let mut shared = crate::engine::mme::Mme2SharedState::new();
+        sync_mme_dma_read(&mut deps, VA_BASE + 0x12010, 12, &mut shared);
+        assert!(!is_modified(&deps, 0x12010));
     }
 
     /// Waiting for raw writes to memory without a buffer takes a new sync only if there
@@ -7606,41 +7712,80 @@ mod tests {
 
         // 1. Hold `buffer_cache` (simulating GPU thread inside `lock_deps()`):
         //    unmapping a live range must NOT block or deadlock, instead queueing
-        //    into `pending_unmaps` and arming `has_pending_unmaps` + `reload_pools_flag`.
+        //    into `pending_unmaps` and arming `reload_pools_flag`.
         h.proc_ctx.reload_pools_flag.store(false, Ordering::Release);
         {
             let _bc_guard = h.proc_ctx.buffer_cache.lock();
             h.mm.unmap(VA_BASE, 0x2000);
-            assert!(h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
-            assert_eq!(h.proc_ctx.pending_unmaps.lock().len(), 1);
+            assert!(!h.proc_ctx.pending_unmaps.is_empty());
             assert!(h.proc_ctx.reload_pools_flag.load(Ordering::Acquire));
         }
 
         // 2. Entering `lock_deps()` drains the deferred unmap immediately.
         let guards = h.proc_ctx.lock_deps();
-        assert!(!h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
-        assert!(h.proc_ctx.pending_unmaps.lock().is_empty());
+        assert!(h.proc_ctx.pending_unmaps.is_empty());
 
         // 3. While `guards` are held, another unmap defers again without
         //    deadlocking, and `ChannelDepsGuards::drop()` drains it before
         //    releasing `buffer_cache`/`texture_cache`.
         h.mm.map(0, VA_BASE, 0x2000, PteKind::Pitch);
         h.mm.unmap(VA_BASE, 0x2000);
-        assert!(h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
-        assert!(!h.proc_ctx.pending_unmaps.lock().is_empty());
+        assert!(!h.proc_ctx.pending_unmaps.is_empty());
         drop(guards);
-        assert!(!h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
-        assert!(h.proc_ctx.pending_unmaps.lock().is_empty());
+        assert!(h.proc_ctx.pending_unmaps.is_empty());
 
         // 4. Even when `buffer_cache` and `texture_cache` are completely
         //    uncontended, `unmap` always defers onto `pending_unmaps` and
         //    drains immediately on the next cache lock (`lock_bc_tc`).
         h.mm.map(0, VA_BASE, 0x2000, PteKind::Pitch);
         h.mm.unmap(VA_BASE, 0x2000);
-        assert!(h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
-        assert_eq!(h.proc_ctx.pending_unmaps.lock().len(), 1);
+        assert!(!h.proc_ctx.pending_unmaps.is_empty());
         let _bc_tc = h.proc_ctx.lock_bc_tc();
-        assert!(!h.proc_ctx.has_pending_unmaps.load(Ordering::Acquire));
-        assert!(h.proc_ctx.pending_unmaps.lock().is_empty());
+        assert!(h.proc_ctx.pending_unmaps.is_empty());
+    }
+
+    /// A channel that is late must not apply unmaps to what came after them.
+    #[test]
+    fn unmaps_are_applied_once_whichever_channel_comes_first() {
+        let h = Harness::new();
+        let other = ChannelProcessorContext::new(
+            Arc::clone(&h.context),
+            Arc::new(GpuChannel::new(Arc::clone(&h.device))),
+            Arc::clone(&h.mm),
+            Arc::clone(&h.proc_ctx.physical_memory),
+        );
+        let buf = {
+            let (mut buffer_cache, _) = h.proc_ctx.lock_bc_tc();
+            buffer_cache.create_buffer(0x10000, 0x1000, BufferStage::Compute);
+            buffer_cache
+                .find_buffer_arc(0x10000, 0x1000)
+                .expect("buffer")
+        };
+        let va = VA_BASE + 0x10000;
+        buf.signal_modified(0x10000, 0x1000, BufferStage::Compute);
+
+        for (first, second) in [(&h.proc_ctx, &other), (&other, &h.proc_ctx)] {
+            for channel in [first, second] {
+                channel.reload_pools_flag.store(false, Ordering::Release);
+            }
+            h.mm.unmap(va, 0x1000);
+            h.mm.map(0x10000, va, 0x1000, PteKind::Pitch);
+            let unmaps = buf.unmapped_sequence();
+            for channel in [first, second] {
+                assert!(channel.reload_pools_flag.load(Ordering::Acquire));
+                assert!(!channel.pending_unmaps.is_empty());
+            }
+
+            drop(first.lock_deps());
+            assert_eq!(buf.unmapped_sequence(), unmaps + 1);
+            assert!(!buf.is_modified(0x10000, 0x1000));
+            assert!(second.pending_unmaps.is_empty());
+
+            // Written again through the new mapping.
+            buf.signal_modified(0x10000, 0x1000, BufferStage::Compute);
+            drop(second.lock_deps());
+            assert_eq!(buf.unmapped_sequence(), unmaps + 1);
+            assert!(buf.is_modified(0x10000, 0x1000));
+        }
     }
 }

@@ -5,16 +5,16 @@
 //!
 //! This mirrors the C# `ARMeilleure.Instructions.InstEmit` (Ccmp portion).
 
-use crate::intermediate_repr::BasicBlockFrequency;
+use crate::decoders::Condition;
 use crate::state::PState;
-use crate::translation::ArmEmitterContext;
+use crate::translation::{ArmEmitterContext, CompareGuard};
 
 use super::inst_emit_alu_helper::{
     emit_adds_c_check, emit_adds_v_check, emit_nz_flags_check, emit_subs_c_check,
     emit_subs_v_check, get_alu_m, get_alu_n,
 };
-use super::inst_emit_flow_helper::emit_cond_branch;
-use super::inst_emit_helper::set_flag;
+use super::inst_emit_flow_helper::get_cond_true;
+use super::inst_emit_helper::{get_flag, set_flag};
 
 // ---------------------------------------------------------------------------
 // CCMN / CCMP
@@ -30,6 +30,10 @@ pub fn emit_ccmp(ctx: &mut ArmEmitterContext) {
     emit_ccmp_inner(ctx, false);
 }
 
+/// Emitted without branches: the comparison is free of side effects, so it is always
+/// made, and each flag picks its result or the immediate. What only the flags need can
+/// then be left out on the paths that do not read them, which are most, because a
+/// condition following in the same block is evaluated from the comparison itself.
 fn emit_ccmp_inner(ctx: &mut ArmEmitterContext, is_negated: bool) {
     let (nzcv, cond) = {
         let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
@@ -41,32 +45,30 @@ fn emit_ccmp_inner(ctx: &mut ArmEmitterContext, is_negated: bool) {
         }
     };
 
-    let lbl_true = ctx.ctx.label();
-    let lbl_end = ctx.ctx.label();
-
-    emit_cond_branch(ctx, lbl_true, cond);
-
-    // False path: set NZCV flags from immediate.
-    #[allow(clippy::cast_possible_wrap)]
-    let v_flag = ctx.ctx.const_i32((nzcv & 1) as i32);
-    #[allow(clippy::cast_possible_wrap)]
-    let c_flag = ctx.ctx.const_i32(((nzcv >> 1) & 1) as i32);
-    #[allow(clippy::cast_possible_wrap)]
-    let z_flag = ctx.ctx.const_i32(((nzcv >> 2) & 1) as i32);
-    #[allow(clippy::cast_possible_wrap)]
-    let n_flag = ctx.ctx.const_i32(((nzcv >> 3) & 1) as i32);
-    set_flag(ctx, PState::VFlag, v_flag);
-    set_flag(ctx, PState::CFlag, c_flag);
-    set_flag(ctx, PState::ZFlag, z_flag);
-    set_flag(ctx, PState::NFlag, n_flag);
-
-    ctx.ctx.branch(lbl_end);
-
-    // True path: compute comparison flags.
-    ctx.ctx.mark_label(lbl_true, BasicBlockFrequency::Default);
+    let guard = match cond {
+        Condition::Al | Condition::Nv => None,
+        _ => {
+            // Copied, as they may be the very flag registers written below.
+            let made = get_cond_true(ctx, cond);
+            let made = ctx.ctx.copy(made);
+            let skipped = get_cond_true(ctx, cond.inverse());
+            let skipped = ctx.ctx.copy(skipped);
+            Some(CompareGuard {
+                made,
+                skipped,
+                nzcv,
+            })
+        }
+    };
 
     let n = get_alu_n(ctx);
     let m = get_alu_m(ctx, false);
+
+    if let Some(guard) = guard {
+        ctx.mark_conditional_comparison(n, m, guard);
+    } else {
+        ctx.mark_comparison(n, m);
+    }
 
     if is_negated {
         let d = ctx.ctx.add(n, m);
@@ -80,5 +82,16 @@ fn emit_ccmp_inner(ctx: &mut ArmEmitterContext, is_negated: bool) {
         emit_subs_v_check(ctx, n, m, d);
     }
 
-    ctx.ctx.mark_label(lbl_end, BasicBlockFrequency::Default);
+    if let Some(guard) = guard {
+        for (state_flag, is_set) in [
+            (PState::VFlag, Condition::Vs),
+            (PState::CFlag, Condition::GeUn),
+            (PState::ZFlag, Condition::Eq),
+            (PState::NFlag, Condition::Mi),
+        ] {
+            let compared = get_flag(ctx, state_flag);
+            let flag = ctx.guarded_comparison_result(guard, is_set, compared);
+            set_flag(ctx, state_flag, flag);
+        }
+    }
 }

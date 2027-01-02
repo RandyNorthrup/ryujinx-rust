@@ -31,6 +31,9 @@ use crate::translation::feature_flags::FeatureFlags;
 use crate::translation::helper_function_manager::HelperFunctionManager;
 use crate::translation::host_capabilities::HostCapabilities;
 use crate::translation::io_usage::IoUsage;
+use crate::translation::mesh_emulation::{
+    AmpereMeshStageKind, AmpereStageMemoryLayout, MeshRecordLayout, MeshWorkgroupOutput,
+};
 use crate::translation::optimizations::global_to_storage::has_global_memory_writes;
 use crate::translation::optimizations::optimizer;
 use crate::translation::register_usage;
@@ -310,13 +313,15 @@ impl TranslatorContext {
         resource_manager.set_current_local_memory(self.local_memory_size, uses_local);
 
         let attr_usage = self.program.attribute_usage.clone();
+        let merged_clip =
+            self.program.clip_distances_written | other.program.clip_distances_written;
         let params = translator::EmitShaderParams {
             definitions: &self.definitions,
             attribute_usage: &attr_usage,
             gpu_accessor: Arc::clone(&self.gpu_accessor),
             stage: self.definitions.stage,
             options: &self.options,
-            clip_distances_written: 0,
+            clip_distances_written: merged_clip,
         };
         let (code, _, mut resource_manager) = translator::emit_shader(
             &params,
@@ -333,8 +338,6 @@ impl TranslatorContext {
         resource_manager.set_current_local_memory(other.local_memory_size, other_uses_local);
 
         let other_attr_usage = other.program.attribute_usage.clone();
-        let merged_clip =
-            self.program.clip_distances_written | other.program.clip_distances_written;
         let other_params = translator::EmitShaderParams {
             definitions: &other.definitions,
             attribute_usage: &other_attr_usage,
@@ -364,18 +367,20 @@ impl TranslatorContext {
         )
     }
 
-    /// Translates an Ampere Task or Mesh shader into a compute [`ShaderProgram`].
-    ///
-    /// Preserves the original graphics stage in `ShaderProgramInfo::stage`
-    /// (`Vertex` for Task / Mesh-only, `TessellationEvaluation` for Mesh-with-Task)
-    /// so bindings map to the matching graphics descriptor slots, while emitting
-    /// a Compute SPIR-V module using the `VtgAsCompute` reserved buffer layout.
-    pub fn translate_ampere_mesh(
+    /// Emits the functions of an Ampere Task or Mesh shader as compute. Returns their
+    /// control flow graphs, the register usage of all but the main function, and the
+    /// resources that they have so far.
+    fn emit_ampere_mesh(
         &mut self,
-        cfg: &crate::translation::mesh_emulation::AmpereMeshStageKind,
-        layout: &crate::translation::mesh_emulation::AmpereStageMemoryLayout,
-        record: Option<&crate::translation::mesh_emulation::MeshRecordLayout>,
-    ) -> ShaderProgram {
+        cfg: &AmpereMeshStageKind,
+        layout: &AmpereStageMemoryLayout,
+        record: Option<&MeshRecordLayout>,
+        compute_defs: &ShaderDefinitions,
+    ) -> (
+        Vec<ControlFlowGraph>,
+        Vec<Option<register_usage::FunctionRegisterUsage>>,
+        ResourceManager,
+    ) {
         let reservations = ResourceReservations::new(false, true);
         let mut resource_manager = ResourceManager::new(
             self.definitions.stage,
@@ -390,20 +395,14 @@ impl TranslatorContext {
             .contains(FeatureFlags::LOCAL_MEMORY);
         resource_manager.set_current_local_memory(self.local_memory_size, uses_local);
         resource_manager.set_current_shared_memory(layout.total_smem_bytes, true);
+        self.check_shared_memory_size(layout.total_smem_bytes);
         // This runs as a compute shader, but with the constant buffers of a graphics stage.
         resource_manager.disallow_computed_handles();
         let loop_var_id = resource_manager.add_private_u32("mesh_loop_idx");
 
-        let compute_defs = ShaderDefinitions::compute(
-            ShaderStage::Compute,
-            cfg.thread_count().max(1) as i32,
-            1,
-            1,
-        );
-
         let attr_usage = self.program.attribute_usage.clone();
         let params = translator::EmitShaderParams {
-            definitions: &compute_defs,
+            definitions: compute_defs,
             attribute_usage: &attr_usage,
             gpu_accessor: Arc::clone(&self.gpu_accessor),
             stage: ShaderStage::Compute,
@@ -420,9 +419,6 @@ impl TranslatorContext {
             loop_var_id,
         );
 
-        // Run SSA, optimizer, and compute transform passes (including
-        // SharedStoreSmallIntCas for ISBEWR.MAP.U8 byte writes).
-        let mut used_features = self.program.used_features | FeatureFlags::SHARED_MEMORY;
         let func_count = functions.len();
         let mut cfgs: Vec<ControlFlowGraph> = Vec::with_capacity(func_count);
         let mut frus: Vec<Option<register_usage::FunctionRegisterUsage>> =
@@ -438,6 +434,41 @@ impl TranslatorContext {
             cfgs.push(cfg_graph);
             frus.push(fru);
         }
+
+        detect_unknown_storage_writes(&cfgs, &mut resource_manager);
+
+        (cfgs, frus, resource_manager)
+    }
+
+    /// Translates an Ampere Task or Mesh shader into a compute [`ShaderProgram`].
+    ///
+    /// Preserves the original graphics stage in `ShaderProgramInfo::stage`
+    /// (`Vertex` for Task / Mesh-only, `TessellationEvaluation` for Mesh-with-Task)
+    /// so bindings map to the matching graphics descriptor slots, while emitting
+    /// a Compute SPIR-V module using the `VtgAsCompute` reserved buffer layout.
+    ///
+    /// `ShaderProgramInfo::geometry_max_output_vertices` of a Mesh shader is the number of
+    /// vertex records that each workgroup has room for
+    /// ([`MeshWorkgroupOutput::vertices`]).
+    pub fn translate_ampere_mesh(
+        &mut self,
+        cfg: &AmpereMeshStageKind,
+        layout: &AmpereStageMemoryLayout,
+        record: Option<&MeshRecordLayout>,
+    ) -> ShaderProgram {
+        let compute_defs = ShaderDefinitions::compute(
+            ShaderStage::Compute,
+            cfg.thread_count().max(1) as i32,
+            1,
+            1,
+        );
+        let (mut cfgs, frus, mut resource_manager) =
+            self.emit_ampere_mesh(cfg, layout, record, &compute_defs);
+
+        // Run SSA, optimizer, and compute transform passes (including
+        // SharedStoreSmallIntCas for ISBEWR.MAP.U8 byte writes).
+        let mut used_features = self.program.used_features | FeatureFlags::SHARED_MEMORY;
+        let func_count = cfgs.len();
 
         let fru_vec: Vec<register_usage::FunctionRegisterUsage> = frus
             .iter()
@@ -500,7 +531,7 @@ impl TranslatorContext {
 
         let mut funcs = hfm.into_function_list();
 
-        self.generate(
+        let mut program = self.generate(
             &mut funcs,
             &self.program.attribute_usage,
             &compute_defs,
@@ -508,7 +539,28 @@ impl TranslatorContext {
             &mut resource_manager,
             used_features,
             0,
-        )
+        );
+
+        if let (
+            AmpereMeshStageKind::Mesh {
+                max_vertices,
+                max_primitives,
+                indices_per_prim,
+                ..
+            },
+            Some(record),
+        ) = (cfg, record)
+        {
+            let output = MeshWorkgroupOutput::new(
+                *max_vertices,
+                *max_primitives,
+                *indices_per_prim,
+                record.uses_indexed_emission(*indices_per_prim),
+            );
+            program.info.geometry_max_output_vertices = output.vertices as i32;
+        }
+
+        program
     }
 
     /// Generates the passthrough Vertex Shader paired with an emulated Ampere
@@ -652,15 +704,7 @@ impl TranslatorContext {
             frus.push(fru);
         }
 
-        // Which storage buffers a function writes to is only known once that function was
-        // optimized, but the ones before it have to know if there might be any.
-        if cfgs
-            .iter()
-            .skip(1)
-            .any(|cfg| has_global_memory_writes(&cfg.blocks))
-        {
-            resource_manager.set_has_unknown_storage_writes();
-        }
+        detect_unknown_storage_writes(&cfgs, resource_manager);
 
         // Build the FRU slice for fixup (needs non-Option version).
         let fru_vec: Vec<register_usage::FunctionRegisterUsage> = frus
@@ -783,18 +827,40 @@ impl TranslatorContext {
 
     // -- Code generation --------------------------------------------------
 
-    /// Logs that the shader has control barriers that had to be omitted, as the
-    /// host does not support them in divergent control flow.
-    fn log_omitted_barriers(&self, stage: ShaderStage) {
+    /// Computes the hash that identifies the code of the shader in the log.
+    fn code_hash(&self) -> Hash128 {
         let code = self.gpu_accessor.get_code(self.address, self.size);
         let code = &code[..code.len().min(self.size as usize / size_of::<u64>())];
         let code: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+        Hash128::compute(&code)
+    }
+
+    /// Logs that the shader has control barriers that had to be omitted, as the
+    /// host does not support them in divergent control flow.
+    fn log_omitted_barriers(&self, stage: ShaderStage) {
         self.gpu_accessor.log(&format!(
             "{stage:?} shader {} at 0x{:x} has divergent barriers that can not be made uniform, \
              using memory barriers instead.",
-            Hash128::compute(&code),
+            self.code_hash(),
             self.address,
         ));
+    }
+
+    /// Logs if an Ampere Task or Mesh shader needs more shared memory than the host
+    /// supports.
+    fn check_shared_memory_size(&self, size: i32) {
+        let max_size = self
+            .gpu_accessor
+            .query_host_maximum_compute_shared_memory_size();
+        if max_size > 0 && size > max_size {
+            self.gpu_accessor.log(&format!(
+                "{:?} shader {} at 0x{:x} needs {size} bytes of shared memory for mesh shader \
+                 emulation, but the host only supports {max_size} bytes.",
+                self.definitions.stage,
+                self.code_hash(),
+                self.address,
+            ));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1600,6 +1666,24 @@ impl TranslatorContext {
     }
 }
 
+/// Tells the resource manager if there might be writes to storage buffers in any function
+/// but the main one.
+///
+/// Which storage buffers a function writes to is only known once that function was
+/// optimized, but the ones before it have to know if there might be any.
+fn detect_unknown_storage_writes(
+    cfgs: &[ControlFlowGraph],
+    resource_manager: &mut ResourceManager,
+) {
+    if cfgs
+        .iter()
+        .skip(1)
+        .any(|cfg| has_global_memory_writes(&cfg.blocks))
+    {
+        resource_manager.set_has_unknown_storage_writes();
+    }
+}
+
 /// Computes the fragment shader GPR index holding `oDepth` (`gl_FragDepth`).
 ///
 /// On NVIDIA Maxwell through Ampere, each render target with at least one
@@ -1710,7 +1794,10 @@ mod tests {
 
     use ryujinx_common::hash::Hash128;
 
-    use super::{TranslatorContext, depth_output_register, emit_compute_output_passthrough};
+    use super::{
+        AmpereMeshStageKind, TranslatorContext, depth_output_register,
+        emit_compute_output_passthrough,
+    };
     use crate::decoders::decoded_program::{DecodedFunction, DecodedProgram};
     use crate::descriptors::SetBindingPair;
     use crate::enums::{OutputTopology, ShaderStage};
@@ -1723,9 +1810,12 @@ mod tests {
     use crate::translation::emitter_context::{EmitterContext, const_f, const_val};
     use crate::translation::feature_flags::FeatureFlags;
     use crate::translation::io_usage::IoUsage;
+    use crate::translation::mesh_emulation::compute_stage_memory_layout;
     use crate::translation::resource_reservations::ResourceReservations;
     use crate::translation::shader_definitions::ShaderDefinitions;
+    use crate::translation::target::TranslationFlags;
     use crate::translation::translation_options::TranslationOptions;
+    use crate::translation::translator;
 
     struct TestGpuAccessor;
 
@@ -2016,7 +2106,10 @@ mod tests {
 
     /// Accessor for a shader that only has the given code, which keeps all logged messages.
     struct LogGpuAccessor {
+        /// Address of the code.
+        address: u64,
         code: Vec<u64>,
+        max_shared_memory_size: i32,
         messages: Arc<Mutex<Vec<String>>>,
     }
 
@@ -2025,8 +2118,9 @@ mod tests {
             self.messages.lock().unwrap().push(message.to_string());
         }
 
-        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
-            &self.code
+        fn get_code(&self, address: u64, _minimum_size: i32) -> &[u64] {
+            let first = (address - self.address) as usize / size_of::<u64>();
+            self.code.get(first..).unwrap_or_default()
         }
 
         fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
@@ -2043,6 +2137,10 @@ mod tests {
 
         fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
             SetBindingPair::new(2, 0)
+        }
+
+        fn query_host_maximum_compute_shared_memory_size(&self) -> i32 {
+            self.max_shared_memory_size
         }
 
         fn query_host_supports_shader_barrier_divergence(&self) -> bool {
@@ -2069,7 +2167,9 @@ mod tests {
             let messages = Arc::new(Mutex::new(Vec::new()));
             // Accessors may return more code than what was asked for.
             let accessor = LogGpuAccessor {
+                address: 0x1000,
                 code: vec![1, 2, 3],
+                max_shared_memory_size: i32::MAX,
                 messages: messages.clone(),
             };
             let definitions = ShaderDefinitions::compute(ShaderStage::Compute, 8, 1, 1);
@@ -2112,6 +2212,98 @@ mod tests {
                 let code = [1_u64.to_le_bytes(), 2_u64.to_le_bytes()].concat();
                 let hash = Hash128::compute(&code).to_string();
                 assert!(message.starts_with(&format!("Compute shader {hash} at 0x1000")));
+            }
+        }
+    }
+
+    /// `EXIT`
+    const EXIT: [u64; 2] = [0x94d | 7 << 12, 7 << 23];
+
+    /// Decodes an Ampere shader without a header.
+    fn decode_ampere(code: &[[u64; 2]], accessor: LogGpuAccessor) -> TranslatorContext {
+        let accessor = LogGpuAccessor {
+            code: code.concat(),
+            ..accessor
+        };
+        let options = TranslationOptions {
+            flags: TranslationFlags::COMPUTE | TranslationFlags::AMPERE,
+            ..TranslationOptions::default()
+        };
+        translator::create_context(0, Box::new(accessor), options)
+    }
+
+    const TASK: AmpereMeshStageKind = AmpereMeshStageKind::Task {
+        thread_count: 32,
+        payload_bytes: 128,
+        local_buffer_bytes: 128,
+    };
+
+    #[test]
+    fn ampere_mesh_translation_detects_unknown_storage_writes() {
+        // CALL to the function after EXIT, which is 16 bytes past the next instruction.
+        let call = [0x944 | 7 << 12 | (16 / 4) << 34, 0];
+        // STG.32 [R2], R4
+        let store = [
+            0x386 | 7 << 12 | 4 << 16 | 2 << 24 | 4 << 32,
+            4 << 9 | 1 << 8,
+        ];
+        let nop = [0x918 | 7 << 12, 0];
+        let ret = [0x950 | 7 << 12, 7 << 23];
+
+        for (body, has_writes) in [(nop, false), (store, true)] {
+            let accessor = LogGpuAccessor {
+                address: 0,
+                code: Vec::new(),
+                max_shared_memory_size: i32::MAX,
+                messages: Arc::default(),
+            };
+            let mut ctx = decode_ampere(&[call, EXIT, body, ret], accessor);
+            let layout = compute_stage_memory_layout(&TASK, false);
+            let defs = ShaderDefinitions::compute(ShaderStage::Compute, 32, 1, 1);
+            let (cfgs, _, mut resource_manager) = ctx.emit_ampere_mesh(&TASK, &layout, None, &defs);
+            assert_eq!(cfgs.len(), 2);
+
+            // No storage buffer counts as read only if there are any unknown writes.
+            let binding = resource_manager
+                .try_get_storage_buffer_binding(0, 0x40, false)
+                .unwrap();
+            let source = resource_manager.try_get_read_only_storage_buffer_source(binding);
+            assert_eq!(source.is_none(), has_writes);
+
+            let program = ctx.translate_ampere_mesh(&TASK, &layout, None);
+            let words = decode_spirv_words(&program.binary_code.unwrap());
+            // `OpFunction`
+            assert!(words.iter().any(|(opcode, _)| *opcode == 54));
+        }
+    }
+
+    #[test]
+    fn excessive_shared_memory_of_mesh_shaders_is_logged() {
+        let layout = compute_stage_memory_layout(&TASK, false);
+        let size = layout.total_smem_bytes;
+        // Hosts that don't tell their limit report 0.
+        for (max_size, is_logged) in [(size - 1, true), (size, false), (0, false)] {
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let accessor = LogGpuAccessor {
+                address: 0,
+                code: Vec::new(),
+                max_shared_memory_size: max_size,
+                messages: messages.clone(),
+            };
+            let mut ctx = decode_ampere(&[EXIT], accessor);
+            ctx.translate_ampere_mesh(&TASK, &layout, None);
+
+            let messages: Vec<String> = std::mem::take(&mut *messages.lock().unwrap())
+                .into_iter()
+                .filter(|message| message.contains("shared memory"))
+                .collect();
+            assert_eq!(messages.len(), usize::from(is_logged));
+            if let Some(message) = messages.first() {
+                let code = EXIT.map(u64::to_le_bytes).concat();
+                let hash = Hash128::compute(&code).to_string();
+                assert!(message.contains(&hash));
+                assert!(message.contains(&format!("needs {size} bytes")));
+                assert!(message.contains(&format!("only supports {max_size} bytes")));
             }
         }
     }

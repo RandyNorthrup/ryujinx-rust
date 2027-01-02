@@ -37,6 +37,7 @@ use super::{
     fp32_rsqrt_estimate, fp32_to_fp16, fp64_mul_x, fp64_recip_estimate, fp64_recpx,
     fp64_rsqrt_estimate, fp64_to_fp16,
 };
+use crate::instructions::arm_fp_mode::HostFpMode;
 use crate::state::{ExecutionContext, Fpcr, Fpsr, NativeContext, V128};
 
 /// The A32 NEON "standard" FPSCR value: Default-NaN (`DN`, bit 25) +
@@ -301,29 +302,16 @@ pub extern "C" fn fcvtn_f32x4_to_f16x4(value: V128, fpcr_bits: u32) -> V128 {
             raised |= lane_raised;
         }
     } else {
-        // Non-default guest FPCR modes run inside an FP-bracketed function whose
-        // host MXCSR carries the guest rounding/FTZ mode. `fp32_to_fp16` relies
+        // The host MXCSR carries the guest rounding/FTZ mode. `fp32_to_fp16` relies
         // on IEEE-754 default host rounding (e.g. `2.0f64.powi` on MSVC UCRT
-        // rounds +1 ULP under MXCSR RC=+inf), so temporarily reset MXCSR on
-        // this cold fallback path and restore it before returning.
-        #[cfg(target_arch = "x86_64")]
-        let saved_mxcsr = {
-            let cur = crate::instructions::arm_fp_mode::host_get_mxcsr();
-            if cur & 0xE040 != 0 {
-                crate::instructions::arm_fp_mode::host_set_mxcsr(cur & !0xE040);
-            }
-            cur
-        };
+        // rounds +1 ULP under MXCSR RC=+inf), so leave it on this cold fallback path.
+        let _host_mode = HostFpMode::enter();
         let (mut ctx, _) = context_with(fpcr_bits);
         for lane in 0..4 {
             let half = fp32_to_fp16(f32::from_bits(value.extract_u32(lane)), &mut ctx);
             halves |= u64::from(half) << (16 * lane);
         }
         raised = ctx.fpsr.bits();
-        #[cfg(target_arch = "x86_64")]
-        if saved_mxcsr & 0xE040 != 0 {
-            crate::instructions::arm_fp_mode::host_set_mxcsr(saved_mxcsr);
-        }
     }
     V128::from_u64(halves, u64::from(raised))
 }

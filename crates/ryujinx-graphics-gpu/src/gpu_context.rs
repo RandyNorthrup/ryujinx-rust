@@ -736,6 +736,10 @@ pub struct GpuContext<R: Renderer> {
     /// advances (`Compute`, `EngineSwitch`, `WaitForIdle`, `CacheInvalidate`,
     /// GPU-only semaphores).
     guest_cpu_write_gen: AtomicU64,
+    /// Monotonic command-buffer flush / frame epoch bumped on frame boundaries
+    /// and strict host-sync submissions so streaming volatile UBOs distinguish
+    /// idle first-touch pages in a new epoch from intra-epoch re-touches.
+    gpu_flush_epoch: AtomicU64,
     /// Monotonic counter incremented ONLY when a shader using raw 64-bit BDA
     /// (`PhysicalStorageBuffer64`) runs, so `MMEv2` DMA reads outside
     /// `BufferCache` (e.g. NVN conditional-render report semaphores) never stall
@@ -751,7 +755,20 @@ pub struct GpuContext<R: Renderer> {
     auto_perf: Mutex<AutoPerfController>,
 }
 
+/// Configures the active guest DRAM size in GiB so host-side GPU caches
+/// (such as the ASTC CPU decode cache) scale their RAM budgets to leave
+/// headroom for Switch / Switch 2 guest memory.
+pub fn set_guest_dram_gib(dram_gib: u64) {
+    crate::image::host_data_cache::configure_guest_dram_gib(dram_gib);
+}
+
 impl<R: Renderer> GpuContext<R> {
+    /// Configures the active guest DRAM size in GiB for host-side GPU cache
+    /// budgeting (delegates to `set_guest_dram_gib`).
+    pub fn set_guest_dram_gib(dram_gib: u64) {
+        set_guest_dram_gib(dram_gib);
+    }
+
     /// Creates a new GPU emulation context taking ownership of `renderer`.
     pub fn new(renderer: R, config: GraphicsConfig, dirty_hacks: DirtyHacks) -> Self {
         Self::from_shared_renderer(Arc::new(renderer), config, dirty_hacks)
@@ -766,6 +783,17 @@ impl<R: Renderer> GpuContext<R> {
         config: GraphicsConfig,
         dirty_hacks: DirtyHacks,
     ) -> Self {
+        if config
+            .title_id
+            .as_deref()
+            .and_then(|tid| {
+                let hex = tid.trim().trim_start_matches("0x").trim_start_matches("0X");
+                u64::from_str_radix(hex, 16).ok()
+            })
+            .is_some_and(|tid| tid >= 0x0400_0000_0000_0000)
+        {
+            crate::image::host_data_cache::configure_guest_dram_gib(12);
+        }
         let first_timestamp =
             convert_nanoseconds_to_ticks(PerformanceCounter::elapsed_nanoseconds());
         let fast_gpu_time = std::env::var("RYUJINX_FAST_GPU_TIME")
@@ -823,6 +851,7 @@ impl<R: Renderer> GpuContext<R> {
             guest_pool_barrier_gen: AtomicU64::new(1),
             guest_tex_pool_barrier_gen: AtomicU64::new(1),
             guest_cpu_write_gen: AtomicU64::new(1),
+            gpu_flush_epoch: AtomicU64::new(1),
             bda_write_epoch: AtomicU64::new(0),
             last_bda_write_sync: AtomicU64::new(0),
             sealed_bda_epochs: Mutex::new([(u64::MAX, 0); BDA_EPOCH_RING_LEN]),
@@ -856,6 +885,9 @@ impl<R: Renderer> GpuContext<R> {
     /// Marks whether this GPU context is running Switch 2 Ampere (`GA10B`/`T239`) classes.
     pub fn set_ampere_mode(&self, enabled: bool) {
         self.is_ampere.store(enabled, Ordering::Release);
+        if enabled {
+            crate::image::host_data_cache::configure_guest_dram_gib(12);
+        }
     }
 
     /// Returns whether this GPU context is running Switch 2 Ampere (`GA10B`/`T239`) classes.
@@ -947,6 +979,20 @@ impl<R: Renderer> GpuContext<R> {
     #[inline]
     pub fn bump_guest_cpu_write_gen(&self) {
         self.guest_cpu_write_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Current GPU command-buffer flush / frame epoch.
+    #[inline]
+    #[must_use]
+    pub fn gpu_flush_epoch(&self) -> u64 {
+        self.gpu_flush_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances [`Self::gpu_flush_epoch`] on frame boundaries and explicit
+    /// command-buffer flushes / submissions.
+    #[inline]
+    pub fn advance_gpu_flush_epoch(&self) {
+        self.gpu_flush_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Current guest-CPU combined/sampler pool visibility generation.
@@ -1132,6 +1178,7 @@ impl<R: Renderer> GpuContext<R> {
         self.guest_tex_pool_barrier_gen
             .fetch_add(1, Ordering::AcqRel);
         self.guest_cpu_write_gen.fetch_add(1, Ordering::AcqRel);
+        self.advance_gpu_flush_epoch();
         self.frame_number.fetch_add(1, Ordering::Relaxed) + 1
     }
 
@@ -1561,6 +1608,7 @@ impl<R: Renderer> GpuContext<R> {
         self.guest_tex_pool_barrier_gen
             .fetch_add(1, Ordering::AcqRel);
         self.guest_cpu_write_gen.fetch_add(1, Ordering::AcqRel);
+        self.advance_gpu_flush_epoch();
         self.sequence.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1778,6 +1826,9 @@ impl<R: Renderer> GpuContext<R> {
                 crate::image::texture::note_linear_readback_submitted();
             }
             self.renderer.create_sync(current_sync, effective_strict);
+            if effective_strict {
+                self.advance_gpu_flush_epoch();
+            }
             // Ahead of the post-actions: `Buffer::armed_sync` relies on them seeing a
             // number past the one that was just created.
             self.sync_number.fetch_add(1, Ordering::AcqRel);
@@ -1963,6 +2014,16 @@ pub(crate) mod tests {
         storage_format: ryujinx_graphics_gal::Format,
         caps: TextureHostCaps,
         data: Arc<Mutex<Vec<u8>>>,
+        sparse: Arc<Mutex<MockSparseCalls>>,
+    }
+
+    /// Layers, levels and rectangles that the sparse methods of a [`MockTexture`] got.
+    #[derive(Default)]
+    pub struct MockSparseCalls {
+        pub uploaded: Vec<(i32, i32, Rectangle<i32>)>,
+        pub unbound: Vec<(i32, i32, Rectangle<i32>)>,
+        /// What the next `take_failed_sparse_regions` returns.
+        pub failed: Vec<(i32, i32, Rectangle<i32>)>,
     }
 
     const ALL_CAPS: TextureHostCaps = TextureHostCaps {
@@ -1981,6 +2042,7 @@ pub(crate) mod tests {
                 storage_format: ryujinx_graphics_gal::Format::R8G8B8A8Unorm,
                 caps: ALL_CAPS,
                 data: Arc::new(Mutex::new(Vec::new())),
+                sparse: Arc::default(),
             }
         }
     }
@@ -1995,11 +2057,16 @@ pub(crate) mod tests {
                 storage_format: info.format,
                 caps,
                 data: Arc::new(Mutex::new(Vec::new())),
+                sparse: Arc::default(),
             }
         }
 
         pub(crate) const fn format(&self) -> ryujinx_graphics_gal::Format {
             self.format
+        }
+
+        pub(crate) fn sparse_calls(&self) -> parking_lot::MutexGuard<'_, MockSparseCalls> {
+            self.sparse.lock()
         }
     }
     pub struct MockProgram;
@@ -2287,6 +2354,7 @@ pub(crate) mod tests {
                 storage_format: self.storage_format,
                 caps: self.caps,
                 data: Arc::clone(&self.data),
+                sparse: Arc::clone(&self.sparse),
             }
         }
         fn get_data(&self) -> Vec<u8> {
@@ -2306,6 +2374,17 @@ pub(crate) mod tests {
             _level: i32,
             _region: Rectangle<i32>,
         ) {
+        }
+        fn upload_sparse_regions(&self, regions: Vec<(i32, i32, Rectangle<i32>, Vec<u8>)>) {
+            let regions = regions.into_iter();
+            let uploaded = regions.map(|(layer, level, region, _)| (layer, level, region));
+            self.sparse.lock().uploaded.extend(uploaded);
+        }
+        fn unbind_sparse_regions(&self, regions: Vec<(i32, i32, Rectangle<i32>)>) {
+            self.sparse.lock().unbound.extend(regions);
+        }
+        fn take_failed_sparse_regions(&self) -> Vec<(i32, i32, Rectangle<i32>)> {
+            std::mem::take(&mut self.sparse.lock().failed)
         }
         fn set_storage(&self, _buffer: BufferRange) {}
         fn release(&self) {}
@@ -3299,5 +3378,29 @@ pub(crate) mod tests {
         ctx.create_host_sync_if_needed(HostSyncFlags::FORCE);
         assert!(!ctx.has_pending_readback_sync());
         assert_eq!(ctx.sync_number(), 1);
+    }
+
+    #[test]
+    fn gpu_flush_epoch_advances_on_frame_boundaries_and_strict_sync() {
+        let ctx = make_ctx();
+        let e0 = ctx.gpu_flush_epoch();
+        assert_eq!(e0, 1);
+
+        // Non-strict sync does not advance the flush epoch.
+        ctx.create_host_sync_if_needed(HostSyncFlags::FORCE);
+        assert_eq!(ctx.gpu_flush_epoch(), e0);
+
+        // Strict sync submits/flushes the command buffer and advances the epoch.
+        ctx.create_host_sync_if_needed(HostSyncFlags::FORCE | HostSyncFlags::STRICT);
+        let e1 = ctx.gpu_flush_epoch();
+        assert_eq!(e1, e0 + 1);
+
+        // Frame boundary helpers and explicit advance each bump the epoch.
+        ctx.advance_sequence_for_frame();
+        assert_eq!(ctx.gpu_flush_epoch(), e1 + 1);
+        let _ = ctx.advance_frame();
+        assert_eq!(ctx.gpu_flush_epoch(), e1 + 2);
+        ctx.advance_gpu_flush_epoch();
+        assert_eq!(ctx.gpu_flush_epoch(), e1 + 3);
     }
 }

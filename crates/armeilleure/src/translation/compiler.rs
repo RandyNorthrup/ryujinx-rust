@@ -87,8 +87,8 @@ mod tests {
         let operands = Vec::new();
         let operations = vec![OperationData {
             instruction: Instruction::Return,
-            sources: Vec::new(),
-            destinations: vec![OperandId::NONE],
+            sources: [].into(),
+            destinations: [OperandId::NONE].into(),
             ..OperationData::default()
         }];
 

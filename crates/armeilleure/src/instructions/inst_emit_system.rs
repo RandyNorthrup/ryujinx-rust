@@ -3,7 +3,8 @@
 
 //! System instruction emitters (A64).
 //!
-//! Mirrors the C# `InstEmit` partial class for ISB, MRS, MSR, NOP, SYS.
+//! Mirrors the C# `InstEmit` partial class for ISB, MRS, MSR, NOP, SYS, and adds
+//! the YIELD/WFE spin-wait hint.
 
 #![allow(dead_code)]
 
@@ -18,7 +19,7 @@ use super::inst_emit_helper::{
 };
 use super::inst_emit_memory_helper::emit_store;
 use super::native_interface;
-use super::native_interface::invalidate_cache_line;
+use super::native_interface::{invalidate_cache_line, spin_loop_hint};
 
 const DCZ_SIZE_LOG2: i32 = 4; // Log2 size in words
 pub const DCZ_SIZE_IN_BYTES: i64 = 4 << DCZ_SIZE_LOG2;
@@ -106,6 +107,20 @@ pub fn emit_msr(ctx: &mut ArmEmitterContext) {
 /// `NOP` -- no operation.
 pub const fn emit_nop(_ctx: &mut ArmEmitterContext) {
     // Do nothing.
+}
+
+/// `YIELD` / `WFE` -- spin-wait hints.
+///
+/// Guest spin locks poll behind one of these. Pausing the host core there saves
+/// power, frees its resources for the sibling hardware thread, which may be the
+/// one being waited for, and spares the memory-order misspeculation of leaving a
+/// tight load loop.
+pub fn emit_yield(ctx: &mut ArmEmitterContext) {
+    #[allow(clippy::cast_possible_wrap)]
+    let fn_addr = ctx
+        .ctx
+        .const_i64(spin_loop_hint as *const () as usize as i64);
+    ctx.ctx.call(fn_addr, OperandType::None, &[]);
 }
 
 /// `SYS` -- system instruction.
@@ -275,13 +290,10 @@ fn emit_set_fpcr(ctx: &mut ArmEmitterContext) {
         }
     }
 
-    // The guest just changed FPCR (rounding mode / flush-to-zero). If this block
-    // also does FP arithmetic, re-sync the host MXCSR so the later intrinsic
-    // paths see the new mode (`UpdateArmFpMode`). Blocks with no FP arithmetic
-    // are not bracketed; the next FP block picks up the change at its prologue.
-    if ctx.needs_fp_sync() {
-        super::arm_fp_mode::emit_update_arm_fp_mode(ctx);
-    }
+    // The guest just changed FPCR (rounding mode / flush-to-zero). Re-sync the host
+    // MXCSR so the later intrinsic paths see the new mode (`UpdateArmFpMode`), in
+    // this function or in any other that runs next.
+    super::arm_fp_mode::emit_update_arm_fp_mode(ctx);
 }
 
 // ---- FPSR ----
@@ -328,13 +340,8 @@ fn emit_set_fpsr(ctx: &mut ArmEmitterContext) {
         }
     }
 
-    // Re-sync the host FP mode after the guest writes FPSR, matching C#
-    // `EmitSetFpsr` (which also calls `UpdateArmFpMode`). FPSR carries no
-    // rounding / flush-to-zero, so this just re-applies the FPCR-derived mode;
-    // only emitted for blocks that bracket their FP arithmetic.
-    if ctx.needs_fp_sync() {
-        super::arm_fp_mode::emit_update_arm_fp_mode(ctx);
-    }
+    // C# `EmitSetFpsr` calls `UpdateArmFpMode` here too, but FPSR carries no rounding
+    // / flush-to-zero, so the host FP mode still matches.
 }
 
 // ---- TPIDR ----

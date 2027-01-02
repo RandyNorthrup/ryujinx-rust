@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ryujinx_common::hash::Hash128;
 
@@ -104,7 +105,7 @@ pub struct DiskCacheGuestStorage {
     base_path: PathBuf,
     toc: Option<HashMap<u32, Vec<TocMemoryEntry>>>,
     toc_modifications_count: u32,
-    cache: Option<Vec<Option<(Vec<u8>, Vec<u8>)>>>,
+    cache: Option<Vec<Option<(Arc<[u8]>, Vec<u8>)>>>,
 }
 
 impl DiskCacheGuestStorage {
@@ -177,7 +178,7 @@ impl DiskCacheGuestStorage {
         }
 
         if let Some((code, cb1)) = &cache[index] {
-            return Ok(GuestCodeAndCbData::new(code.clone(), cb1.clone()));
+            return Ok(GuestCodeAndCbData::new(Arc::clone(code), cb1.clone()));
         }
 
         let header_size = std::mem::size_of::<TocHeader>();
@@ -211,8 +212,9 @@ impl DiskCacheGuestStorage {
         BinarySerializer::<File>::read_compressed(data_file, &mut guest_code)
             .map_err(|_| io_err())?;
 
+        let guest_code: Arc<[u8]> = Arc::from(guest_code);
         let cache = self.cache.as_mut().unwrap();
-        cache[index] = Some((guest_code.clone(), cb1_data.clone()));
+        cache[index] = Some((Arc::clone(&guest_code), cb1_data.clone()));
 
         Ok(GuestCodeAndCbData::new(guest_code, cb1_data))
     }
@@ -458,8 +460,12 @@ mod tests {
         let mut data = storage.open_data_file_stream().unwrap();
         let loaded = storage.load_shader(&mut toc, &mut data, 0).unwrap();
 
-        assert_eq!(loaded.code.as_slice(), code);
+        assert_eq!(loaded.code.as_ref(), code);
         assert_eq!(loaded.cb1_data.as_slice(), cb1);
+
+        // Reloading the same shader index hits the memory cache and shares the Arc.
+        let loaded_again = storage.load_shader(&mut toc, &mut data, 0).unwrap();
+        assert!(Arc::ptr_eq(&loaded.code, &loaded_again.code));
 
         cleanup(&dir);
     }
@@ -493,11 +499,11 @@ mod tests {
         let mut data = storage.open_data_file_stream().unwrap();
 
         let loaded0 = storage.load_shader(&mut toc, &mut data, 0).unwrap();
-        assert_eq!(loaded0.code.as_slice(), b"code_a");
+        assert_eq!(loaded0.code.as_ref(), b"code_a");
         assert_eq!(loaded0.cb1_data.as_slice(), b"cb1_a");
 
         let loaded1 = storage.load_shader(&mut toc, &mut data, 1).unwrap();
-        assert_eq!(loaded1.code.as_slice(), b"code_b");
+        assert_eq!(loaded1.code.as_ref(), b"code_b");
         assert_eq!(loaded1.cb1_data.as_slice(), b"cb1_b");
 
         cleanup(&dir);
@@ -520,7 +526,7 @@ mod tests {
         let mut toc = storage.open_toc_file_stream().unwrap();
         let mut data = storage.open_data_file_stream().unwrap();
         let loaded = storage.load_shader(&mut toc, &mut data, 0).unwrap();
-        assert_eq!(loaded.code.as_slice(), b"code");
+        assert_eq!(loaded.code.as_ref(), b"code");
 
         cleanup(&dir);
     }

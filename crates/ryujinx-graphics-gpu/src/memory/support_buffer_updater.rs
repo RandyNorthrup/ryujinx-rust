@@ -512,6 +512,23 @@ impl SupportBufferUpdater {
         }
     }
 
+    /// Sets the mask of the clip distances that the guest has enabled, packed into
+    /// `bda_page_table_addr.w`. Shaders write `0.0` to the other ones.
+    pub const fn set_user_clip_mask(&mut self, mask: u32) {
+        if self.data.bda_page_table_addr.w != mask {
+            self.data.bda_page_table_addr.w = mask;
+            self.updater.mark_dirty(
+                SupportBuffer::BDA_PAGE_TABLE_ADDR_OFFSET as i32,
+                FIELD_SIZE as i32,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn user_clip_mask(&self) -> u32 {
+        self.data.bda_page_table_addr.w
+    }
+
     /// Sets the default outer and inner tessellation levels used by synthesized
     /// passthrough tessellation control shaders.
     pub fn set_tessellation_levels(&mut self, outer: [f32; 4], inner: [f32; 2]) {
@@ -1036,6 +1053,20 @@ mod tests {
         let mut u = SupportBufferUpdater::new();
         u.set_blend_zero_mask(0x0000_0005);
         assert_eq!(u.data.bda_page_table_addr.z, 0x0000_0005);
+    }
+
+    #[test]
+    fn set_user_clip_mask_keeps_the_rest_of_the_field() {
+        let mut u = SupportBufferUpdater::new();
+        u.set_bda_page_table_address(0x1_0000_0002);
+        u.set_blend_zero_mask(3);
+        u.set_user_clip_mask(0xa5);
+        u.set_blend_zero_mask(4);
+        u.set_bda_page_table_address(0x5_0000_0006);
+        let field = u.data.bda_page_table_addr;
+        assert_eq!([field.x, field.y, field.z, field.w], [6, 5, 4, 0xa5]);
+        u.set_user_clip_mask(0);
+        assert_eq!(u.data.bda_page_table_addr.w, 0);
     }
 
     #[test]

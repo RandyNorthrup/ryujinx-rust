@@ -11,7 +11,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, fence};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,13 @@ enum CommandBufferType {
     Prefetch,
     /// Words are fetched lazily from GPU memory on dispatch.
     NoPrefetch,
+    /// There are none, but all entries of the channel with this processor id were
+    /// queued before, see [`GPFifoDevice::retire_processor`].
+    Retire(u16),
 }
+
+/// [`CommandBuffer::processor_id`] of an entry that is not for any channel to run.
+const NO_PROCESSOR: u16 = u16::MAX;
 
 /// Most words that a queued entry holds without a buffer of its own, which is
 /// enough for fences, semaphores and small kicks.
@@ -304,9 +311,10 @@ pub enum Sub0AdvanceStep {
     },
 }
 
-/// Number of caller-validated MRU clean pushbuffer pages accepted by
-/// [`FifoEntryFeed::try_advance_sub0_step_same_page`].
-pub(crate) const BURST_PB_CLEAN_PAGES: usize = 8;
+/// Number of caller-validated 8×2-way set-associative clean pushbuffer pages
+/// accepted by [`FifoEntryFeed::try_advance_sub0_step_same_page`]
+/// (indexed by `(((va_page >> 12) as usize) & 7) << 1`).
+pub(crate) const BURST_PB_CLEAN_PAGES: usize = 16;
 
 /// Stateful cursor over consecutive same-channel command buffers inside
 /// `GPFifoDevice::run_batch`.
@@ -360,32 +368,69 @@ pub trait FifoEntryFeed {
     }
 
     /// Combined fast-path subchannel-0 advance using a caller-validated
-    /// 8-entry MRU set of clean pushbuffer pages
-    /// `[(va_page, host_page_ptr); BURST_PB_CLEAN_PAGES]`.
+    /// 16-entry (8×2-way direct-mapped by `(va_page >> 12) & 7`) set of clean
+    /// pushbuffer pages `[(va_page, host_page_ptr); BURST_PB_CLEAN_PAGES]`.
     ///
     /// If the next queued lazy entry fits completely within any validated
     /// 4 KiB page (`host_page_ptr != 0`), is 4-byte aligned, and all
     /// queue/interrupt/urgent/batch guards pass, copies its words directly from
     /// that page's `host_page_ptr` (coalescing consecutive contiguous same-page
-    /// micro-entries up to 128 words) and returns [`Sub0AdvanceStep::AdvancedSamePage`]
-    /// with the matched index (`0..8`) in one call; otherwise behaves like
+    /// micro-entries up to 1024 words) and returns [`Sub0AdvanceStep::AdvancedSamePage`]
+    /// with the matched index (`0..16`) in one call; otherwise behaves like
     /// [`Self::try_advance_sub0_step`].
     fn try_advance_sub0_step_same_page(
         &mut self,
         skip_flush: bool,
         min_words: usize,
-        cached_pages: [(u64, usize); BURST_PB_CLEAN_PAGES],
+        cached_pages: &[(u64, usize); BURST_PB_CLEAN_PAGES],
     ) -> Sub0AdvanceStep {
         let _ = cached_pages;
         self.try_advance_sub0_step(skip_flush, min_words)
     }
 
+    /// Fused small (`1..=5` words) split indirect-draw stitch
+    /// (`DrawElementsIndirect` = 5, `DrawArraysIndirect`/`AmpereDrawArraysIndirect` = 4,
+    /// `AmpereDrawMeshTasksIndirect` = 2): when the next queued entry is a
+    /// same-processor entry of exactly `exact_count` words without
+    /// `starts_submission`, pops it in place, writes its `exact_count` words
+    /// into `out[..exact_count]`, and returns its `entry_address` so the caller
+    /// executes the indirect draw inline and performs a single `AdvanceEnd`
+    /// straight into the following entry.
+    ///
+    /// `CommandBufferType::NoPrefetch` entries are accepted because the caller
+    /// already finished Entry N and flushed staged UBOs, and this never
+    /// coalesces past Entry N+1. Returns `None` without mutating the queue if
+    /// any guard fails.
+    fn peek_and_pop_split_words_small(
+        &mut self,
+        exact_count: usize,
+        out: &mut [i32; 5],
+    ) -> Option<u64> {
+        let _ = (exact_count, out);
+        None
+    }
+
+    /// Convenience 5-word wrapper around [`Self::peek_and_pop_split_words_small`].
+    fn peek_and_pop_split_words_5(&mut self) -> Option<(u64, [i32; 5])> {
+        let mut out = [0i32; 5];
+        self.peek_and_pop_split_words_small(5, &mut out)
+            .map(|addr| (addr, out))
+    }
+
     /// Commits a lazy entry returned as [`Sub0AdvanceStep::NeedsCleanCheck`].
     ///
     /// Reads its words using pre-validated `(known_pa_page, known_host_page_ptr)`
-    /// (`PTE_UNMAPPED` / `0` when unavailable).
-    fn commit_advance_sub0_lazy(&mut self, known_pa_page: u64, known_host_page_ptr: usize) {
-        let _ = (known_pa_page, known_host_page_ptr);
+    /// (`PTE_UNMAPPED` / `0` when unavailable). When `whole_page_clean` is
+    /// `true` and `known_host_page_ptr != 0`, consecutive contiguous same-page
+    /// `Prefetch` micro-entries are coalesced into one read (recording
+    /// `coalesced_tails` for semaphore-yield restoration).
+    fn commit_advance_sub0_lazy(
+        &mut self,
+        known_pa_page: u64,
+        known_host_page_ptr: usize,
+        whole_page_clean: bool,
+    ) {
+        let _ = (known_pa_page, known_host_page_ptr, whole_page_clean);
     }
 
     /// Commits a 2-page lazy entry returned as [`Sub0AdvanceStep::NeedsCleanCheck`].
@@ -401,7 +446,7 @@ pub trait FifoEntryFeed {
         known_host1: usize,
     ) {
         let _ = (known_pa1, known_host1);
-        self.commit_advance_sub0_lazy(known_pa0, known_host0);
+        self.commit_advance_sub0_lazy(known_pa0, known_host0, false);
     }
 
     /// Commits a multi-page (`3..=16` pages) lazy entry returned as
@@ -413,7 +458,17 @@ pub trait FifoEntryFeed {
     /// otherwise) without re-walking GPU page tables.
     fn commit_advance_sub0_lazy_multi_page(&mut self, host_pages: &[usize], contiguous: bool) {
         let _ = (host_pages, contiguous);
-        self.commit_advance_sub0_lazy(crate::memory::PTE_UNMAPPED, 0);
+        self.commit_advance_sub0_lazy(crate::memory::PTE_UNMAPPED, 0, false);
+    }
+
+    /// Commits a large (`> 16` pages) lazy entry returned as
+    /// [`Sub0AdvanceStep::NeedsCleanCheck`] whose entire span maps to one
+    /// contiguous linear-DRAM backing region starting at `host_base`
+    /// (already offset-adjusted to `entry_address`), copying in a single linear
+    /// pass without a second GPU page-table translation.
+    fn commit_advance_sub0_lazy_contiguous_span(&mut self, host_base: usize) {
+        let _ = host_base;
+        self.commit_advance_sub0_lazy(crate::memory::PTE_UNMAPPED, 0, false);
     }
 
     /// Finishes the current entry (`yield_at == None` for completed;
@@ -528,6 +583,35 @@ pub trait FifoProcessor: Send + Sync {
     /// that there is no point in trying to resume it.
     fn is_waiting_on_syncpoint(&self) -> bool {
         false
+    }
+
+    /// Called after a command buffer panicked, which may have left a method without
+    /// the rest of its arguments. The next one would be taken for those.
+    fn recover(&self) {}
+}
+
+/// Calls `run`, and returns `None` if it panicked.
+///
+/// The GPU thread executes what the guest wrote. A panic may cost some of that, but
+/// without the thread, no syncpoint would ever advance again. Can not do anything if
+/// the build aborts on panics.
+pub fn contain_panic<T>(what: &str, run: impl FnOnce() -> T) -> Option<T> {
+    static PANICS: AtomicU64 = AtomicU64::new(0);
+
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let panics = PANICS.fetch_add(1, Ordering::Relaxed) + 1;
+            if panics.is_power_of_two() {
+                let reason = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown");
+                tracing::error!(panics, reason, "GPU: {what} panicked");
+            }
+            None
+        }
     }
 }
 
@@ -895,10 +979,11 @@ struct BatchEntryFeed<'a> {
     released_urgent: bool,
     scratch_words: &'a mut Vec<i32>,
     page_cache: &'a mut LazyPageCache,
-    /// Compact 4-entry MRU `(va_page, remap_gen, host_page_ptr)` cache for
-    /// `skip_flush == true` (`AdvanceSplit`) indirect-args entries, eliminating
-    /// repeated `LazyPageCache` probes and `mm.translate()` page-table walks.
-    split_pages: [(u64, u64, usize); 4],
+    /// 64-entry direct-mapped `(va_page, remap_gen, host_page_ptr)` cache
+    /// indexed by `((gpu_va >> 12) as usize) & 63` for `skip_flush == true`
+    /// (`AdvanceSplit` / `peek_and_pop_split_words_5`) indirect-args entries,
+    /// eliminating repeated `LazyPageCache` probes and page-table walks.
+    split_pages: [(u64, u64, usize); 64],
     pending_first: Option<(CommandBuffer, bool)>,
     current: Option<CommandBuffer>,
     current_lazy_len: usize,
@@ -914,6 +999,15 @@ struct BatchEntryFeed<'a> {
     outcome: RunCbOutcome,
     pb_trace: bool,
     vdec_trace: bool,
+    #[allow(dead_code)]
+    avx2: bool,
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[inline]
+fn has_avx2() -> bool {
+    static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
 impl<'a> BatchEntryFeed<'a> {
@@ -956,7 +1050,7 @@ impl<'a> BatchEntryFeed<'a> {
             released_urgent: false,
             scratch_words,
             page_cache,
-            split_pages: [(u64::MAX, u64::MAX, 0); 4],
+            split_pages: [(u64::MAX, u64::MAX, 0); 64],
             pending_first: Some((first, force_first_sem)),
             current: None,
             current_lazy_len: 0,
@@ -967,6 +1061,10 @@ impl<'a> BatchEntryFeed<'a> {
             outcome: RunCbOutcome::Completed,
             pb_trace,
             vdec_trace,
+            #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+            avx2: has_avx2(),
+            #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+            avx2: false,
         }
     }
 
@@ -978,19 +1076,15 @@ impl<'a> BatchEntryFeed<'a> {
     }
 
     /// Resolves `va_page` to a validated 4 KiB linear-DRAM backing page pointer
-    /// using the 4-entry inline `split_pages` MRU cache before falling back to
+    /// using the 64-entry direct-mapped `split_pages` cache
+    /// (`((va_page >> 12) as usize) & 63`) before falling back to
     /// `LazyPageCache` / `mm.translate()`, returning `0` if unmapped or non-linear.
     #[inline]
     fn resolve_split_host_page(&mut self, va_page: u64, remap_gen: u64) -> usize {
-        if self.split_pages[0].0 == va_page && self.split_pages[0].1 == remap_gen {
-            return self.split_pages[0].2;
-        }
-        for i in 1..self.split_pages.len() {
-            if self.split_pages[i].0 == va_page && self.split_pages[i].1 == remap_gen {
-                let hit = self.split_pages[i];
-                self.split_pages[..=i].rotate_right(1);
-                return hit.2;
-            }
+        let slot = ((va_page >> 12) as usize) & 63;
+        let entry = self.split_pages[slot];
+        if entry.0 == va_page && entry.1 == remap_gen {
+            return entry.2;
         }
         let pa_page = self.page_cache.translate_page(self.mm, va_page, remap_gen);
         if pa_page == crate::memory::PTE_UNMAPPED {
@@ -1000,24 +1094,85 @@ impl<'a> BatchEntryFeed<'a> {
             self.page_cache
                 .backing_page_ptr(self.backing_host, self.mm, pa_page, remap_gen);
         if host_page != 0 {
-            self.split_pages.rotate_right(1);
-            self.split_pages[0] = (va_page, remap_gen, host_page);
+            self.split_pages[slot] = (va_page, remap_gen, host_page);
         }
         host_page
     }
 
+    /// AVX2 implementation of [`Self::copy_words_from_backing_ptr`] for
+    /// `dst.len() >= 16` words on little-endian x86-64 using unaligned 256-bit
+    /// vector loads/stores (64 B/iter 2x unrolled, never creating `&[i32]`
+    /// aliasing guest RAM).
+    ///
+    /// # Safety
+    /// CPU must support AVX2, `ptr_addr` must be 4-byte aligned, and
+    /// `[ptr_addr, ptr_addr + dst.len() * 4)` must lie inside a live
+    /// contiguous slice of the linear DRAM backing view.
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe fn copy_words_from_backing_ptr_avx2(ptr_addr: usize, dst: &mut [i32]) {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+
+        let len = dst.len();
+        let mut idx = 0usize;
+        let src_base = ptr_addr as *const i32;
+        let dst_base = dst.as_mut_ptr();
+        while idx + 16 <= len {
+            // SAFETY: `idx + 16 <= len` keeps both 32-byte unaligned loads and
+            // stores strictly within the caller-validated backing slice and `dst`.
+            unsafe {
+                let v0 = _mm256_loadu_si256(src_base.add(idx).cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(src_base.add(idx + 8).cast::<__m256i>());
+                _mm256_storeu_si256(dst_base.add(idx).cast::<__m256i>(), v0);
+                _mm256_storeu_si256(dst_base.add(idx + 8).cast::<__m256i>(), v1);
+            }
+            idx += 16;
+        }
+        if idx + 8 <= len {
+            // SAFETY: `idx + 8 <= len` keeps the 32-byte unaligned load/store in bounds.
+            unsafe {
+                let v0 = _mm256_loadu_si256(src_base.add(idx).cast::<__m256i>());
+                _mm256_storeu_si256(dst_base.add(idx).cast::<__m256i>(), v0);
+            }
+            idx += 8;
+        }
+        if idx < len {
+            // SAFETY: `ptr_addr + idx * 4` is 4-byte aligned and in bounds.
+            let src_rem = unsafe {
+                std::slice::from_raw_parts((ptr_addr + idx * 4) as *const AtomicU32, len - idx)
+            };
+            for (out, atom) in dst[idx..].iter_mut().zip(src_rem) {
+                *out = atom.load(Ordering::Relaxed) as i32;
+            }
+        }
+    }
+
     /// Copies `dst.len()` 32-bit little-endian pushbuffer words from a
     /// validated 4-byte-aligned linear DRAM backing address `ptr_addr` using
-    /// relaxed atomics (4x-unrolled 64-bit aligned loads at 32 B/iter on
-    /// little-endian for `>= 4` words, with exact pair and single-word tails).
+    /// AVX2 `_mm256_loadu_si256`/`_mm256_storeu_si256` for `>= 16` words on
+    /// x86-64 or relaxed atomics (4x-unrolled 64-bit aligned loads at 32 B/iter
+    /// on little-endian for `>= 4` words, with exact pair and single-word
+    /// tails), never creating `&[i32]` aliasing guest RAM.
     ///
     /// # Safety
     /// Caller must ensure `ptr_addr` is 4-byte aligned and
     /// `[ptr_addr, ptr_addr + dst.len() * 4)` lies inside a live contiguous
     /// slice of the linear DRAM backing view.
     #[inline]
-    unsafe fn copy_words_from_backing_ptr(ptr_addr: usize, dst: &mut [i32]) {
+    unsafe fn copy_words_from_backing_ptr(ptr_addr: usize, dst: &mut [i32], avx2: bool) {
         let len = dst.len();
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        if len >= 16 && avx2 {
+            // SAFETY: `avx2` was verified via `is_x86_feature_detected!("avx2")`
+            // and caller validated `ptr_addr` alignment and bounds.
+            unsafe {
+                Self::copy_words_from_backing_ptr_avx2(ptr_addr, dst);
+            }
+            return;
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+        let _ = avx2;
         #[cfg(target_endian = "little")]
         if len >= 4 {
             let mut cur_ptr = ptr_addr;
@@ -1113,7 +1268,11 @@ impl<'a> BatchEntryFeed<'a> {
                     // 4 KiB linear-DRAM backing page, `off` is 4-byte aligned, and
                     // `off + word_count * 4 <= 0x1000`.
                     unsafe {
-                        Self::copy_words_from_backing_ptr(known_host0 + (off as usize), words);
+                        Self::copy_words_from_backing_ptr(
+                            known_host0 + (off as usize),
+                            words,
+                            self.avx2,
+                        );
                     }
                     self.current_lazy_len = word_count;
                     return;
@@ -1141,6 +1300,7 @@ impl<'a> BatchEntryFeed<'a> {
                                 Self::copy_words_from_backing_ptr(
                                     host_page + (off as usize),
                                     words,
+                                    self.avx2,
                                 );
                             }
                             self.current_lazy_len = word_count;
@@ -1169,7 +1329,11 @@ impl<'a> BatchEntryFeed<'a> {
                         // validated 4 KiB linear-DRAM backing pages, `(off & 3) == 0`,
                         // and `end_in_page <= 0x2000`.
                         unsafe {
-                            Self::copy_words_from_backing_ptr(known_host0 + (off as usize), words);
+                            Self::copy_words_from_backing_ptr(
+                                known_host0 + (off as usize),
+                                words,
+                                self.avx2,
+                            );
                         }
                     } else {
                         let first_words = first_len / 4;
@@ -1178,8 +1342,12 @@ impl<'a> BatchEntryFeed<'a> {
                         // linear-DRAM backing pages, `(off & 3) == 0` since `first_len`
                         // is a multiple of 4, and `end_in_page <= 0x2000`.
                         unsafe {
-                            Self::copy_words_from_backing_ptr(known_host0 + (off as usize), w0);
-                            Self::copy_words_from_backing_ptr(known_host1, w1);
+                            Self::copy_words_from_backing_ptr(
+                                known_host0 + (off as usize),
+                                w0,
+                                self.avx2,
+                            );
+                            Self::copy_words_from_backing_ptr(known_host1, w1, self.avx2);
                         }
                     }
                     self.current_lazy_len = word_count;
@@ -1232,6 +1400,7 @@ impl<'a> BatchEntryFeed<'a> {
                                     Self::copy_words_from_backing_ptr(
                                         host0 + (off as usize),
                                         words,
+                                        self.avx2,
                                     );
                                 }
                             } else {
@@ -1241,8 +1410,12 @@ impl<'a> BatchEntryFeed<'a> {
                                 // backing pages and `(off & 3) == 0` since `first_len`
                                 // is a multiple of 4.
                                 unsafe {
-                                    Self::copy_words_from_backing_ptr(host0 + (off as usize), w0);
-                                    Self::copy_words_from_backing_ptr(host1, w1);
+                                    Self::copy_words_from_backing_ptr(
+                                        host0 + (off as usize),
+                                        w0,
+                                        self.avx2,
+                                    );
+                                    Self::copy_words_from_backing_ptr(host1, w1, self.avx2);
                                 }
                             }
                             self.current_lazy_len = word_count;
@@ -1300,7 +1473,11 @@ impl<'a> BatchEntryFeed<'a> {
                     // backing pages are contiguous starting at `host_pages[0]`,
                     // `(off & 3) == 0`, and `off + byte_len <= expected_pages * 0x1000`.
                     unsafe {
-                        Self::copy_words_from_backing_ptr(host_pages[0] + (off as usize), words);
+                        Self::copy_words_from_backing_ptr(
+                            host_pages[0] + (off as usize),
+                            words,
+                            self.avx2,
+                        );
                     }
                     self.current_lazy_len = word_count;
                     return;
@@ -1314,6 +1491,7 @@ impl<'a> BatchEntryFeed<'a> {
                         Self::copy_words_from_backing_ptr(
                             host_pages[0] + (off as usize),
                             &mut words[..first_words],
+                            self.avx2,
                         );
                         let mut cursor = first_words;
                         for &host_page in &host_pages[1..] {
@@ -1321,6 +1499,7 @@ impl<'a> BatchEntryFeed<'a> {
                             Self::copy_words_from_backing_ptr(
                                 host_page,
                                 &mut words[cursor..cursor + chunk],
+                                self.avx2,
                             );
                             cursor += chunk;
                         }
@@ -1383,7 +1562,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                 entry_count,
             } => {
                 if let Some(pa_page) = check_clean(entry_address, (entry_count as usize) * 4) {
-                    self.commit_advance_sub0_lazy(pa_page, 0);
+                    self.commit_advance_sub0_lazy(pa_page, 0, false);
                     true
                 } else {
                     false
@@ -1394,11 +1573,8 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
 
     #[inline]
     fn try_advance_sub0_step(&mut self, skip_flush: bool, min_words: usize) -> Sub0AdvanceStep {
-        self.try_advance_sub0_step_same_page(
-            skip_flush,
-            min_words,
-            [(u64::MAX, 0); BURST_PB_CLEAN_PAGES],
-        )
+        const EMPTY: [(u64, usize); BURST_PB_CLEAN_PAGES] = [(u64::MAX, 0); BURST_PB_CLEAN_PAGES];
+        self.try_advance_sub0_step_same_page(skip_flush, min_words, &EMPTY)
     }
 
     #[inline]
@@ -1406,7 +1582,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         &mut self,
         skip_flush: bool,
         min_words: usize,
-        cached_pages: [(u64, usize); BURST_PB_CLEAN_PAGES],
+        cached_pages: &[(u64, usize); BURST_PB_CLEAN_PAGES],
     ) -> Sub0AdvanceStep {
         const MAX_COALESCE_WORDS: usize = 1024;
 
@@ -1415,10 +1591,15 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
             cached_pages: &[(u64, usize); BURST_PB_CLEAN_PAGES],
             target_page: u64,
         ) -> Option<(u8, usize)> {
-            for (i, &(va, host)) in cached_pages.iter().enumerate() {
-                if host != 0 && va == target_page {
-                    return Some((i as u8, host));
-                }
+            const { assert!(BURST_PB_CLEAN_PAGES == 16) };
+            let base = (((target_page >> 12) as usize) & 7) << 1;
+            let (va0, host0) = cached_pages[base];
+            if host0 != 0 && va0 == target_page {
+                return Some((base as u8, host0));
+            }
+            let (va1, host1) = cached_pages[base + 1];
+            if host1 != 0 && va1 == target_page {
+                return Some(((base + 1) as u8, host1));
             }
             None
         }
@@ -1426,13 +1607,23 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         if self.pb_trace || self.vdec_trace {
             return Sub0AdvanceStep::Stop;
         }
-        if !self.device.ib_enable || self.device.interrupt.load(Ordering::Acquire) {
+        if !self.device.ib_enable
+            || (self.device.interrupt.load(Ordering::Relaxed)
+                && self.device.interrupt.load(Ordering::Acquire))
+        {
             return Sub0AdvanceStep::Stop;
         }
         let skips = if skip_flush {
             0
         } else {
-            let s = self.device.flush_skips.load(Ordering::Acquire);
+            let s = {
+                let r = self.device.flush_skips.load(Ordering::Relaxed);
+                if r == 0 {
+                    0
+                } else {
+                    self.device.flush_skips.load(Ordering::Acquire)
+                }
+            };
             if self.has_urgent_blocked_now() && s == 0 {
                 return Sub0AdvanceStep::Stop;
             }
@@ -1462,14 +1653,14 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
         let aligned_single_page = aligned && end_in_page <= 0x1000;
         let aligned_two_page = aligned && end_in_page > 0x1000 && end_in_page <= 0x2000;
         let matched_page = if aligned_single_page {
-            find_cached_page(&cached_pages, entry_page)
+            find_cached_page(cached_pages, entry_page)
         } else {
             None
         };
         let matched_two_page = if aligned_two_page {
             match (
-                find_cached_page(&cached_pages, entry_page),
-                find_cached_page(&cached_pages, entry_page.wrapping_add(0x1000)),
+                find_cached_page(cached_pages, entry_page),
+                find_cached_page(cached_pages, entry_page.wrapping_add(0x1000)),
             ) {
                 (Some((_, host0)), Some((idx1, host1))) => Some((idx1, host0, host1)),
                 _ => None,
@@ -1567,6 +1758,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                         Self::copy_words_from_backing_ptr(
                             cached_host_page_ptr + (off as usize),
                             words,
+                            self.avx2,
                         );
                     }
                 }
@@ -1582,7 +1774,11 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                         // live 4-byte-aligned 4 KiB linear-DRAM backing pages,
                         // `(off & 3) == 0`, and `off + word_count * 4 <= 0x2000`.
                         unsafe {
-                            Self::copy_words_from_backing_ptr(host0 + (off as usize), words);
+                            Self::copy_words_from_backing_ptr(
+                                host0 + (off as usize),
+                                words,
+                                self.avx2,
+                            );
                         }
                     } else {
                         let first_words = ((0x1000 - off) as usize) / 4;
@@ -1591,8 +1787,12 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                         // 4-byte-aligned 4 KiB linear-DRAM backing pages, `(off & 3) == 0`,
                         // `off + first_words * 4 == 0x1000`, and `w1.len() * 4 <= 0x1000`.
                         unsafe {
-                            Self::copy_words_from_backing_ptr(host0 + (off as usize), w0);
-                            Self::copy_words_from_backing_ptr(host1, w1);
+                            Self::copy_words_from_backing_ptr(
+                                host0 + (off as usize),
+                                w0,
+                                self.avx2,
+                            );
+                            Self::copy_words_from_backing_ptr(host1, w1, self.avx2);
                         }
                     }
                 }
@@ -1611,7 +1811,11 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                             // linear-DRAM backing page, `(off & 3) == 0`, and
                             // `off + word_count * 4 <= 0x1000`.
                             unsafe {
-                                Self::copy_words_from_backing_ptr(host0 + (off as usize), words);
+                                Self::copy_words_from_backing_ptr(
+                                    host0 + (off as usize),
+                                    words,
+                                    self.avx2,
+                                );
                             }
                         }
                         self.current_lazy_len = word_count;
@@ -1639,6 +1843,7 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                                     Self::copy_words_from_backing_ptr(
                                         host0 + (off as usize),
                                         words,
+                                        self.avx2,
                                     );
                                 }
                             } else {
@@ -1648,8 +1853,12 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
                                 // backing pages, `(off & 3) == 0`, `off + first_words * 4 == 0x1000`,
                                 // and `w1.len() * 4 <= 0x1000`.
                                 unsafe {
-                                    Self::copy_words_from_backing_ptr(host0 + (off as usize), w0);
-                                    Self::copy_words_from_backing_ptr(host1, w1);
+                                    Self::copy_words_from_backing_ptr(
+                                        host0 + (off as usize),
+                                        w0,
+                                        self.avx2,
+                                    );
+                                    Self::copy_words_from_backing_ptr(host1, w1, self.avx2);
                                 }
                             }
                         }
@@ -1667,7 +1876,218 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
     }
 
     #[inline]
-    fn commit_advance_sub0_lazy(&mut self, known_pa_page: u64, known_host_page_ptr: usize) {
+    fn peek_and_pop_split_words_small(
+        &mut self,
+        exact_count: usize,
+        out: &mut [i32; 5],
+    ) -> Option<u64> {
+        if exact_count == 0 || exact_count > 5 || self.pb_trace || self.vdec_trace {
+            return None;
+        }
+        if !self.device.ib_enable
+            || (self.device.interrupt.load(Ordering::Relaxed)
+                && self.device.interrupt.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        let front = self.queue.front()?;
+        // Never stitch across processor or submission boundaries, and require
+        // an exact word-count match (`CommandBufferType::NoPrefetch` is safe
+        // because Entry N finished, staged UBOs were flushed, and we never
+        // coalesce past Entry N+1).
+        if front.processor_id != self.processor_id
+            || front.starts_submission.is_some()
+            || front.entry_count as usize != exact_count
+        {
+            return None;
+        }
+        if let Some(old) = self.current.take() {
+            if let Some(words) = old.words {
+                words.recycle(&self.device.prefetch_pool);
+            }
+            self.any_completed = true;
+        }
+        self.coalesced_tails.clear();
+        let next = self.queue.pop_front().expect("checked front");
+        let entry_address = next.entry_address;
+        self.entries_in_window += 1;
+        self.words_in_window += exact_count;
+        let dst = &mut out[..exact_count];
+        if let Some(prefetched) = next.words {
+            let slice = prefetched.as_slice();
+            debug_assert_eq!(slice.len(), exact_count);
+            dst.copy_from_slice(&slice[..exact_count]);
+            prefetched.recycle(&self.device.prefetch_pool);
+        } else {
+            let off = entry_address & 0xFFF;
+            let entry_page = entry_address & !0xFFF;
+            let end_in_page = off + (exact_count as u64) * 4;
+            if off.trailing_zeros() >= 2 && end_in_page <= 0x1000 {
+                let remap_gen = self.mm.remap_generation();
+                let host0 = self.resolve_split_host_page(entry_page, remap_gen);
+                if host0 != 0 {
+                    // SAFETY: `host0` is a validated 4-byte-aligned 4 KiB
+                    // linear-DRAM backing page, `(off & 3) == 0`, and
+                    // `off + exact_count * 4 <= 0x1000`.
+                    unsafe {
+                        Self::copy_words_from_backing_ptr(host0 + (off as usize), dst, self.avx2);
+                    }
+                } else {
+                    CommandBuffer::read_words(self.mm, entry_address, false, dst);
+                }
+            } else if off.trailing_zeros() >= 2 && end_in_page <= 0x2000 {
+                let remap_gen = self.mm.remap_generation();
+                let host0 = self.resolve_split_host_page(entry_page, remap_gen);
+                let host1 = if host0 != 0 {
+                    self.resolve_split_host_page(entry_page.wrapping_add(0x1000), remap_gen)
+                } else {
+                    0
+                };
+                if host0 != 0 && host1 != 0 {
+                    if host0.checked_add(0x1000) == Some(host1) {
+                        // SAFETY: `host0` and `host1` are contiguous validated
+                        // 4 KiB backing pages, `(off & 3) == 0`, and
+                        // `off + exact_count * 4 <= 0x2000`.
+                        unsafe {
+                            Self::copy_words_from_backing_ptr(
+                                host0 + (off as usize),
+                                dst,
+                                self.avx2,
+                            );
+                        }
+                    } else {
+                        let first_words = ((0x1000 - off) as usize) / 4;
+                        let (w0, w1) = dst.split_at_mut(first_words);
+                        // SAFETY: `host0` and `host1` are validated 4 KiB
+                        // backing pages, `(off & 3) == 0`, and
+                        // `off + first_words * 4 == 0x1000`.
+                        unsafe {
+                            Self::copy_words_from_backing_ptr(
+                                host0 + (off as usize),
+                                w0,
+                                self.avx2,
+                            );
+                            Self::copy_words_from_backing_ptr(host1, w1, self.avx2);
+                        }
+                    }
+                } else {
+                    CommandBuffer::read_words(self.mm, entry_address, false, dst);
+                }
+            } else {
+                CommandBuffer::read_words(self.mm, entry_address, false, dst);
+            }
+        }
+        // Keep a valid zero-length active entry so `current_words()` remains safe
+        // if a subsequent `AdvanceEnd` returns `Stop` and hands back to `GPFifoProcessor`.
+        self.current_lazy_len = 0;
+        self.current = Some(CommandBuffer {
+            processor_id: self.processor_id,
+            cb_type: next.cb_type,
+            words: None,
+            entry_address,
+            entry_count: 0,
+            starts_submission: None,
+        });
+        Some(entry_address)
+    }
+
+    #[inline]
+    fn commit_advance_sub0_lazy(
+        &mut self,
+        known_pa_page: u64,
+        known_host_page_ptr: usize,
+        whole_page_clean: bool,
+    ) {
+        const MAX_COALESCE_WORDS: usize = 1024;
+        if whole_page_clean && known_host_page_ptr != 0 {
+            if let Some(old) = self.current.take() {
+                if let Some(words) = old.words {
+                    words.recycle(&self.device.prefetch_pool);
+                }
+                self.any_completed = true;
+            }
+            self.coalesced_tails.clear();
+            let mut next = self.queue.pop_front().expect("checked front");
+            let entry_address = next.entry_address;
+            let mut word_count = next.entry_count as usize;
+            self.entries_in_window += 1;
+            self.words_in_window += word_count;
+            let off = entry_address & 0xFFF;
+            let entry_page = entry_address & !0xFFF;
+            let end_in_page = off + (word_count as u64) * 4;
+            if off.trailing_zeros() >= 2 && end_in_page <= 0x1000 {
+                // Coalesce consecutive contiguous same-page `Prefetch` lazy
+                // micro-entries on a verified whole-page-clean pushbuffer page,
+                // recording each merged tail for semaphore-yield restoration.
+                if next.cb_type == CommandBufferType::Prefetch {
+                    let page_end = entry_page + 0x1000;
+                    let mut cur_end = entry_address + (word_count as u64) * 4;
+                    while word_count < MAX_COALESCE_WORDS
+                        && cur_end < page_end
+                        && self.entries_in_window < MAX_BATCH_ENTRIES
+                        && self.words_in_window < MAX_BATCH_WORDS
+                    {
+                        let Some(peek) = self.queue.front() else {
+                            break;
+                        };
+                        let peek_words = peek.entry_count as usize;
+                        let peek_bytes = u64::from(peek.entry_count) * 4;
+                        if peek.entry_address != cur_end
+                            || peek.processor_id != self.processor_id
+                            || peek.cb_type != CommandBufferType::Prefetch
+                            || peek.starts_submission.is_some()
+                            || peek.words.is_some()
+                            || cur_end.saturating_add(peek_bytes) > page_end
+                            || word_count + peek_words > MAX_COALESCE_WORDS
+                            || self.words_in_window + peek_words > MAX_BATCH_WORDS
+                        {
+                            break;
+                        }
+                        let popped = self.queue.pop_front().expect("checked front");
+                        self.coalesced_tails.push((
+                            word_count,
+                            popped.entry_address,
+                            popped.entry_count,
+                        ));
+                        word_count += peek_words;
+                        cur_end += peek_bytes;
+                        self.entries_in_window += 1;
+                        self.words_in_window += peek_words;
+                    }
+                    next.entry_count = word_count as u32;
+                }
+                if self.scratch_words.len() < word_count {
+                    self.scratch_words.resize(word_count, 0);
+                }
+                if word_count != 0 {
+                    let words = &mut self.scratch_words[..word_count];
+                    // SAFETY: Caller verified `known_host_page_ptr` is a live
+                    // 4-byte-aligned 4 KiB linear-DRAM backing page for
+                    // `entry_page`, `(off & 3) == 0`, and
+                    // `off + word_count * 4 <= 0x1000`.
+                    unsafe {
+                        Self::copy_words_from_backing_ptr(
+                            known_host_page_ptr + (off as usize),
+                            words,
+                            self.avx2,
+                        );
+                    }
+                }
+                self.current_lazy_len = word_count;
+                self.current = Some(next);
+                return;
+            }
+            self.read_lazy_untracked_with_pages(
+                entry_address,
+                next.entry_count,
+                known_pa_page,
+                known_host_page_ptr,
+                crate::memory::PTE_UNMAPPED,
+                0,
+            );
+            self.current = Some(next);
+            return;
+        }
         self.commit_advance_sub0_lazy_two_page(
             known_pa_page,
             known_host_page_ptr,
@@ -1727,6 +2147,40 @@ impl FifoEntryFeed for BatchEntryFeed<'_> {
             host_pages,
             contiguous,
         );
+        self.current = Some(next);
+    }
+
+    #[inline]
+    fn commit_advance_sub0_lazy_contiguous_span(&mut self, host_base: usize) {
+        if let Some(old) = self.current.take() {
+            if let Some(words) = old.words {
+                words.recycle(&self.device.prefetch_pool);
+            }
+            self.any_completed = true;
+        }
+        self.coalesced_tails.clear();
+        let next = self.queue.pop_front().expect("checked front");
+        let entry_address = next.entry_address;
+        let word_count = next.entry_count as usize;
+        self.entries_in_window += 1;
+        self.words_in_window += word_count;
+        if self.scratch_words.len() < word_count {
+            self.scratch_words.resize(word_count, 0);
+        }
+        if word_count != 0 {
+            let words = &mut self.scratch_words[..word_count];
+            if host_base != 0 && (host_base & 3) == 0 {
+                // SAFETY: Caller verified `[host_base, host_base + word_count * 4)`
+                // lies contiguously inside the live unprotected linear-DRAM
+                // backing view and is 4-byte aligned.
+                unsafe {
+                    Self::copy_words_from_backing_ptr(host_base, words, self.avx2);
+                }
+            } else {
+                CommandBuffer::read_words(self.mm, entry_address, false, words);
+            }
+        }
+        self.current_lazy_len = word_count;
         self.current = Some(next);
     }
 
@@ -1981,7 +2435,8 @@ pub struct GPFifoDevice {
     command_buffer_queue: SegQueue<CommandBuffer>,
     /// Deduplicated table of active channel processors indexed by
     /// `CommandBuffer::processor_id` (eliminates per-entry `Arc` clone/drop RMWs).
-    processors: RwLock<Vec<Arc<dyn FifoProcessor>>>,
+    /// Slots of closed channels are empty until they are used again.
+    processors: RwLock<Vec<Option<Arc<dyn FifoProcessor>>>>,
     /// Previous channel processor (for dirty-state detection on switch).
     prev_channel_processor: Mutex<Option<*const dyn FifoProcessor>>,
     /// Whether the IB (indirect buffer) engine is enabled.
@@ -2096,31 +2551,88 @@ impl GPFifoDevice {
     /// Callers can pre-intern a channel's processor once at bind time and pass
     /// the returned id to [`Self::submit_gpfifo_batch_by_id`] to avoid per-call
     /// `processors.read()` scans and `Arc<dyn FifoProcessor>` refcount churn.
+    ///
+    /// The id is valid until [`Self::retire_processor`] is called with it.
     #[inline]
     pub fn intern_processor(&self, processor: &Arc<dyn FifoProcessor>) -> u16 {
-        {
-            let list = self.processors.read();
-            for (idx, existing) in list.iter().enumerate() {
-                if Arc::ptr_eq(existing, processor) {
-                    return idx as u16;
-                }
-            }
+        let find = |list: &[Option<Arc<dyn FifoProcessor>>]| {
+            list.iter().position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|existing| Arc::ptr_eq(existing, processor))
+            })
+        };
+        if let Some(idx) = find(&self.processors.read()) {
+            return idx as u16;
         }
         let mut list = self.processors.write();
-        for (idx, existing) in list.iter().enumerate() {
-            if Arc::ptr_eq(existing, processor) {
-                return idx as u16;
-            }
+        if let Some(idx) = find(&list) {
+            return idx as u16;
         }
-        let idx = list.len();
-        assert!(u16::try_from(idx).is_ok(), "too many GPFIFO processors");
-        list.push(Arc::clone(processor));
+        let free = list.iter().position(Option::is_none);
+        let idx = free.unwrap_or_else(|| {
+            list.push(None);
+            list.len() - 1
+        });
+        assert!(
+            idx < usize::from(NO_PROCESSOR),
+            "too many GPFIFO processors"
+        );
+        list[idx] = Some(Arc::clone(processor));
         idx as u16
     }
 
+    /// Lets go of the processor that [`Self::intern_processor`] returned `processor_id`
+    /// for, once everything that was pushed for it up to now is executed.
+    ///
+    /// Nothing may be pushed for it anymore, as the id may be given to another one then.
+    pub fn retire_processor(&self, processor_id: u16) {
+        // Not worth a signal, which would end the submission that this thread is in the
+        // middle of. The GPU thread looks for entries often enough by itself.
+        self.command_buffer_queue.push(CommandBuffer {
+            processor_id: NO_PROCESSOR,
+            cb_type: CommandBufferType::Retire(processor_id),
+            words: None,
+            entry_address: u64::MAX,
+            entry_count: 0,
+            starts_submission: None,
+        });
+    }
+
+    /// Number of channel processors that are neither retired nor free to be dropped yet.
+    #[must_use]
+    pub fn processor_count(&self) -> usize {
+        self.processors.read().iter().flatten().count()
+    }
+
+    /// Frees the slot of a retired processor that has no entries left.
+    fn free_processor(&self, id: u16) {
+        let slot = self
+            .processors
+            .write()
+            .get_mut(usize::from(id))
+            .and_then(Option::take);
+        // Likely the last reference, and dropping a channel may take any kind of lock.
+        if let Some(processor) = slot {
+            self.forget_prev_processor(&processor);
+        }
+    }
+
+    /// Has `processor` count as switched to the next time it runs. Also makes sure that
+    /// another one that gets its address later does not pass for it.
+    fn forget_prev_processor(&self, processor: &Arc<dyn FifoProcessor>) {
+        let mut prev = self.prev_channel_processor.lock();
+        if prev.is_some_and(|prev| std::ptr::addr_eq(prev, Arc::as_ptr(processor))) {
+            *prev = None;
+        }
+    }
+
+    /// Returns `None` if nothing should have been pushed for `id` anymore.
     #[inline]
-    fn processor_by_id(&self, id: u16) -> Arc<dyn FifoProcessor> {
-        Arc::clone(&self.processors.read()[usize::from(id)])
+    fn processor_by_id(&self, id: u16) -> Option<Arc<dyn FifoProcessor>> {
+        self.processors
+            .read()
+            .get(usize::from(id))
+            .and_then(Option::clone)
     }
 
     /// Pushes a host-originated command buffer (already in host memory).
@@ -2397,6 +2909,8 @@ impl GPFifoDevice {
     /// Tiny entries are common, so the channel state is locked once for all of
     /// them. Returns the outcome of the last one that was run, `advanced` meaning
     /// that anything was executed at all.
+    ///
+    /// A panic costs the rest of the one that caused it, but not those behind it.
     fn run_batch(
         &self,
         first: CommandBuffer,
@@ -2407,38 +2921,48 @@ impl GPFifoDevice {
         page_cache: &mut LazyPageCache,
     ) -> RunCbOutcome {
         let processor_id = first.processor_id;
-        let processor = self.processor_by_id(processor_id);
+        let Some(processor) = self.processor_by_id(processor_id) else {
+            return RunCbOutcome::Completed;
+        };
         let _waiters = (!blocked.is_empty()).then(|| PublishedWaiters::new(blocked));
 
-        // Detect channel switch and force all state dirty.
-        {
-            let processor_ptr: *const dyn FifoProcessor = &*processor;
-            let mut prev = self.prev_channel_processor.lock();
-            let switched = prev.is_none_or(|p| !std::ptr::eq(p, processor_ptr));
-            if switched {
-                *prev = Some(processor_ptr);
-                processor.force_all_dirty();
+        let outcome = contain_panic("command buffer", || {
+            // Detect channel switch and force all state dirty.
+            {
+                let processor_ptr: *const dyn FifoProcessor = &*processor;
+                let mut prev = self.prev_channel_processor.lock();
+                let switched = prev.is_none_or(|p| !std::ptr::eq(p, processor_ptr));
+                if switched {
+                    *prev = Some(processor_ptr);
+                    processor.force_all_dirty();
+                }
             }
-        }
 
-        let mut first_opt = Some(first);
-        let mut outcome = RunCbOutcome::Completed;
-        processor.with_session(&mut |session| {
-            let mut feed = BatchEntryFeed::new(
-                self,
-                processor_id,
-                &processor,
-                first_opt.take().expect("first entry"),
-                force_first_sem,
-                queue,
-                blocked,
-                scratch_words,
-                page_cache,
-            );
-            session.process_batch(&mut feed);
-            outcome = feed.into_outcome();
+            let mut first_opt = Some(first);
+            let mut outcome = RunCbOutcome::Completed;
+            processor.with_session(&mut |session| {
+                let mut feed = BatchEntryFeed::new(
+                    self,
+                    processor_id,
+                    &processor,
+                    first_opt.take().expect("first entry"),
+                    force_first_sem,
+                    queue,
+                    blocked,
+                    scratch_words,
+                    page_cache,
+                );
+                session.process_batch(&mut feed);
+                outcome = feed.into_outcome();
+            });
+            outcome
         });
-        outcome
+        outcome.unwrap_or_else(|| {
+            YIELD_REASON.take();
+            self.forget_prev_processor(&processor);
+            contain_panic("channel recovery", || processor.recover());
+            RunCbOutcome::Completed
+        })
     }
 
     /// Whether the dispatch loop should go on.
@@ -2527,11 +3051,11 @@ impl GPFifoDevice {
         if polls != 0 && blocked_backoff(polls - 1).is_zero() {
             return;
         }
-        on_blocked();
+        contain_panic("flush for blocked channels", on_blocked);
         for channel in blocked.iter().filter(|b| b.semaphore.is_some()) {
             let mm = channel.processor.memory_manager();
             if mm.counter_cache().has_pending_writebacks() {
-                mm.flush_counter_writebacks();
+                contain_panic("counter write-back", || mm.flush_counter_writebacks());
             }
         }
     }
@@ -2559,7 +3083,7 @@ impl GPFifoDevice {
         run_deferred: &dyn Fn() -> bool,
         on_blocked: &dyn Fn(),
     ) -> bool {
-        let mut progressed = run_deferred();
+        let mut progressed = contain_panic("deferred action", run_deferred).unwrap_or(true);
         if progressed {
             self.blocked_polls.store(0, Ordering::Relaxed);
         }
@@ -2601,12 +3125,18 @@ impl GPFifoDevice {
                 let Some(cb) = ready.pop_front() else {
                     break;
                 };
+                let retired = match cb.cb_type {
+                    CommandBufferType::Retire(id) => Some(id),
+                    CommandBufferType::Prefetch | CommandBufferType::NoPrefetch => None,
+                };
+                let processor_id = retired.unwrap_or(cb.processor_id);
                 // Entries only move over from the front, so that they stay in order.
-                if let Some(channel) = blocked
-                    .iter_mut()
-                    .find(|b| b.processor_id == cb.processor_id)
-                {
+                if let Some(channel) = blocked.iter_mut().find(|b| b.processor_id == processor_id) {
                     channel.pending.push_back(cb);
+                    continue;
+                }
+                if let Some(id) = retired {
+                    self.free_processor(id);
                     continue;
                 }
                 match self.run_batch(
@@ -2627,8 +3157,9 @@ impl GPFifoDevice {
                     } => {
                         DIAG_SEM_YIELDS.fetch_add(1, Ordering::Relaxed);
                         made_progress |= advanced;
-                        let proc_arc = self.processor_by_id(tail.processor_id);
-                        blocked.push(BlockedChannel::new(tail, proc_arc, semaphore));
+                        if let Some(proc_arc) = self.processor_by_id(tail.processor_id) {
+                            blocked.push(BlockedChannel::new(tail, proc_arc, semaphore));
+                        }
                     }
                 }
             }
@@ -2649,6 +3180,16 @@ impl GPFifoDevice {
             }
 
             if made_progress {
+                // Reset blocked channels' stall timers whenever ANY channel made
+                // progress so `SEMAPHORE_FORCE_TIMEOUT` truly measures 50 ms of
+                // device-wide stall rather than penalizing channels waiting during
+                // normal multi-channel or shader-compile progress.
+                if !blocked.is_empty() {
+                    let now = Instant::now();
+                    for ch in &mut blocked {
+                        ch.blocked_since = now;
+                    }
+                }
                 self.blocked_polls.store(0, Ordering::Relaxed);
                 progressed = true;
             }
@@ -2839,6 +3380,136 @@ mod tests {
         // Only first entry triggers dirty.
         assert_eq!(proc.force_dirty_count.load(Ordering::SeqCst), 1);
         assert_eq!(proc.process_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn slots_of_retired_processors_are_reused() {
+        let dev = GPFifoDevice::new();
+        let kept = MockProcessor::new();
+        dev.push_host_command_buffer(kept.clone(), vec![1]);
+
+        // Far more often than there are ids.
+        let proc: Arc<dyn FifoProcessor> = MockProcessor::new();
+        for _ in 0..70_000 {
+            let id = dev.intern_processor(&proc);
+            assert_eq!(id, 1);
+            dev.retire_processor(id);
+            assert_eq!(dev.processor_count(), 2);
+            dev.dispatch_calls(&|| false);
+            assert_eq!(dev.processor_count(), 1);
+            assert_eq!(Arc::strong_count(&proc), 1);
+        }
+        assert_eq!(dev.intern_processor(&(kept as Arc<dyn FifoProcessor>)), 0);
+    }
+
+    #[test]
+    fn retired_processors_execute_what_was_queued_before() {
+        let dev = GPFifoDevice::new();
+        let proc = MockProcessor::new();
+        let other = MockProcessor::new();
+        let id = dev.intern_processor(&(proc.clone() as Arc<dyn FifoProcessor>));
+        for _ in 0..3 {
+            dev.push_host_command_buffer(proc.clone(), vec![1]);
+            dev.push_host_command_buffer(other.clone(), vec![1]);
+        }
+        dev.push_host_command_buffer(proc.clone(), vec![1]);
+        dev.retire_processor(id);
+        // Neither an unknown id nor one that is free already makes a difference.
+        dev.retire_processor(id);
+        dev.retire_processor(1234);
+        assert!(dev.wait_for_commands());
+        assert!(dev.dispatch_calls(&|| false));
+
+        assert_eq!(proc.process_count.load(Ordering::SeqCst), 4);
+        assert_eq!(other.process_count.load(Ordering::SeqCst), 3);
+        assert_eq!(dev.processor_count(), 1);
+        assert_eq!(Arc::strong_count(&proc), 1);
+        // The next one could have the same address, and is a different channel anyway.
+        assert!(dev.prev_channel_processor.lock().is_none());
+
+        dev.retire_processor(1);
+        assert!(!dev.dispatch_calls(&|| false), "there is nothing to flush");
+        assert_eq!(dev.processor_count(), 0);
+    }
+
+    #[test]
+    fn a_blocked_processor_is_freed_once_it_is_done() {
+        let dev = Arc::new(GPFifoDevice::new());
+        let proc = SessionProcessor::new(&dev);
+        let other = MockProcessor::new();
+        let id = dev.intern_processor(&(proc.clone() as Arc<dyn FifoProcessor>));
+        dev.push_host_command_buffer(proc.clone(), vec![1, -1, 2]);
+        dev.push_host_command_buffer(proc.clone(), vec![3]);
+        dev.retire_processor(id);
+        dev.push_host_command_buffer(other.clone(), vec![1]);
+        dev.dispatch_calls(&|| false);
+        assert_eq!(other.process_count.load(Ordering::SeqCst), 1);
+        assert_eq!(dev.processor_count(), 2);
+
+        proc.released.store(true, Ordering::SeqCst);
+        dev.dispatch_calls(&|| false);
+        assert!(proc.log.lock().ends_with(&["3".into(), "close".into()]));
+        assert_eq!(dev.processor_count(), 1);
+        assert_eq!(Arc::strong_count(&proc), 1);
+    }
+
+    /// Processor that panics on negative words, and logs the others.
+    struct FaultyProcessor {
+        log: Mutex<Vec<i32>>,
+        recoveries: AtomicU32,
+        mm: MemoryManager,
+    }
+
+    impl FifoProcessor for FaultyProcessor {
+        fn memory_manager(&self) -> &MemoryManager {
+            &self.mm
+        }
+        fn force_all_dirty(&self) {}
+        fn process(&self, _base_gpu_va: u64, command_buffer: &[i32]) {
+            for &word in command_buffer {
+                assert!(word >= 0, "malformed command {word}");
+                self.log.lock().push(word);
+            }
+        }
+        fn recover(&self) {
+            self.recoveries.fetch_add(1, Ordering::SeqCst);
+            panic!("not even that works");
+        }
+    }
+
+    #[test]
+    fn a_panic_only_costs_the_command_buffer_that_caused_it() {
+        let dev = GPFifoDevice::new();
+        let proc = Arc::new(FaultyProcessor {
+            log: Mutex::new(Vec::new()),
+            recoveries: AtomicU32::new(0),
+            mm: MemoryManager::new(Box::new(DummyPhysicalMem)),
+        });
+        let other = MockProcessor::new();
+        dev.push_host_command_buffer(proc.clone(), vec![1]);
+        dev.push_host_command_buffer(proc.clone(), vec![2, -1, 3]);
+        dev.push_host_command_buffer(proc.clone(), vec![4]);
+        dev.push_host_command_buffer(other.clone(), vec![1]);
+        dev.push_host_command_buffer(proc.clone(), vec![-1]);
+        dev.push_host_command_buffer(proc.clone(), vec![5]);
+
+        assert!(dev.dispatch_calls(&|| panic!("deferred")));
+        assert_eq!(*proc.log.lock(), [1, 2, 4, 5]);
+        assert_eq!(proc.recoveries.load(Ordering::SeqCst), 2);
+        assert_eq!(other.process_count.load(Ordering::SeqCst), 1);
+        assert!(!dev.dispatch_calls(&|| false));
+    }
+
+    #[test]
+    fn a_panic_while_kicking_blocked_channels_loses_none_of_them() {
+        let dev = Arc::new(GPFifoDevice::new());
+        let proc = SessionProcessor::new(&dev);
+        dev.push_host_command_buffer(proc.clone(), vec![-1, 1]);
+        dev.dispatch_calls_with_blocked_hook(&|| false, &|| panic!("lost device"));
+        proc.released.store(true, Ordering::SeqCst);
+        dev.dispatch_calls(&|| false);
+        assert!(proc.log.lock().contains(&"1".into()));
+        assert!(dev.blocked_channels.lock().is_empty());
     }
 
     /// Processor that opens sessions of its own, blocks on `-1` words until
@@ -4267,7 +4938,7 @@ mod tests {
                 // SAFETY: `backing.0` holds 48 4-byte-aligned words, so
                 // `start_word + len <= 41 <= 48` stays strictly in bounds.
                 unsafe {
-                    BatchEntryFeed::copy_words_from_backing_ptr(ptr_addr, &mut dst);
+                    BatchEntryFeed::copy_words_from_backing_ptr(ptr_addr, &mut dst, false);
                 }
                 let expected: Vec<i32> = backing.0[start_word..start_word + len]
                     .iter()
@@ -4389,23 +5060,16 @@ mod tests {
         );
         feed.pending_first = None;
 
-        // Place VA_PAGE in slot 7 (verifies 8-page lookup too!).
-        let cached_pages = [
-            (u64::MAX, 0),
-            (u64::MAX, 0),
-            (u64::MAX, 0),
-            (u64::MAX, 0),
-            (u64::MAX, 0),
-            (u64::MAX, 0),
-            (u64::MAX, 0),
-            (VA_PAGE, host_page_ptr),
-        ];
+        // Place VA_PAGE in way 1 of its 8×2-way set (`((VA_PAGE >> 12) & 7) * 2 + 1 = 1`).
+        let mut cached_pages = [(u64::MAX, 0usize); BURST_PB_CLEAN_PAGES];
+        let way1 = ((((VA_PAGE >> 12) as usize) & 7) << 1) + 1;
+        cached_pages[way1] = (VA_PAGE, host_page_ptr);
 
         // First advance coalesces all 4 contiguous 8-word micro-entries into one 32-word fill.
-        assert!(matches!(
-            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
-            Sub0AdvanceStep::AdvancedSamePage(7)
-        ));
+        assert_eq!(
+            feed.try_advance_sub0_step_same_page(false, 0, &cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(way1 as u8)
+        );
         let (addr0, words0) = feed.current_words();
         assert_eq!(addr0, VA_PAGE);
         assert_eq!(words0.len(), 32);
@@ -4416,10 +5080,10 @@ mod tests {
 
         // Next advance picks up the non-contiguous 4-word entry at +0x100 and
         // stops before the `starts_submission.is_some()` entry at +0x110.
-        assert!(matches!(
-            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
-            Sub0AdvanceStep::AdvancedSamePage(7)
-        ));
+        assert_eq!(
+            feed.try_advance_sub0_step_same_page(false, 0, &cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(way1 as u8)
+        );
         let (addr1, words1) = feed.current_words();
         assert_eq!(addr1, VA_PAGE + 0x100);
         assert_eq!(words1.len(), 4);
@@ -4428,17 +5092,17 @@ mod tests {
 
         // `starts_submission.is_some()` entry refuses sub0 fast advance.
         assert!(matches!(
-            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
+            feed.try_advance_sub0_step_same_page(false, 0, &cached_pages),
             Sub0AdvanceStep::Stop
         ));
         let _ = feed.queue.pop_front();
 
         // 100-word + 40-word entries coalesce within the 1024-word cap (`140 <= 1024`),
         // while adding the trailing 900-word entry (`1040 > 1024`) stays queued.
-        assert!(matches!(
-            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
-            Sub0AdvanceStep::AdvancedSamePage(7)
-        ));
+        assert_eq!(
+            feed.try_advance_sub0_step_same_page(false, 0, &cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(way1 as u8)
+        );
         let (addr2, words2) = feed.current_words();
         assert_eq!(addr2, VA_PAGE + 0x200);
         assert_eq!(words2.len(), 140);
@@ -4463,18 +5127,18 @@ mod tests {
         feed.queue.push_back(make_noprefetch(VA_PAGE + 64, 8));
 
         // NoPrefetch head does NOT absorb the following contiguous Prefetch entry.
-        assert!(matches!(
-            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
-            Sub0AdvanceStep::AdvancedSamePage(7)
-        ));
+        assert_eq!(
+            feed.try_advance_sub0_step_same_page(false, 0, &cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(way1 as u8)
+        );
         assert_eq!(feed.current_words().1.len(), 8);
         assert_eq!(feed.queue.len(), 2);
 
         // Prefetch head does NOT absorb the following contiguous NoPrefetch entry.
-        assert!(matches!(
-            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
-            Sub0AdvanceStep::AdvancedSamePage(7)
-        ));
+        assert_eq!(
+            feed.try_advance_sub0_step_same_page(false, 0, &cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(way1 as u8)
+        );
         assert_eq!(feed.current_words().1.len(), 8);
         assert_eq!(feed.queue.len(), 1);
         let _ = feed.queue.pop_front();
@@ -4485,10 +5149,10 @@ mod tests {
         feed.queue.push_back(make_lazy(VA_PAGE, 8, None));
         feed.queue.push_back(make_lazy(VA_PAGE + 32, 8, None));
         feed.queue.push_back(make_lazy(VA_PAGE + 64, 8, None));
-        assert!(matches!(
-            feed.try_advance_sub0_step_same_page(false, 0, cached_pages),
-            Sub0AdvanceStep::AdvancedSamePage(7)
-        ));
+        assert_eq!(
+            feed.try_advance_sub0_step_same_page(false, 0, &cached_pages),
+            Sub0AdvanceStep::AdvancedSamePage(way1 as u8)
+        );
         assert_eq!(feed.current_words().1.len(), 24);
         assert!(feed.queue.is_empty());
 
@@ -4513,6 +5177,280 @@ mod tests {
                 assert_eq!(tail.words.as_ref().unwrap().as_slice().len(), 5);
             }
             RunCbOutcome::Completed => panic!("expected Yielded outcome"),
+        }
+    }
+
+    #[test]
+    fn wave_21_81_peek_and_pop_split_words_5_respects_noprefetch_and_submission_boundaries() {
+        use crate::memory::PteKind;
+        use crate::memory::memory_manager::PhysicalMemoryOps;
+
+        const PA_BASE: u64 = 0x2000;
+        const VA_BASE: u64 = 0x8000_0000;
+        const TOTAL_BYTES: usize = 0xA000;
+        const TOTAL_WORDS: usize = TOTAL_BYTES / 4;
+
+        #[repr(align(4096))]
+        struct AlignedBacking([u32; TOTAL_WORDS]);
+
+        struct TestSplitBackingMem(Arc<AlignedBacking>);
+
+        impl PhysicalMemoryOps for TestSplitBackingMem {
+            fn read(&self, pa: u64, data: &mut [u8]) {
+                let start = usize::try_from(pa).expect("pa fits");
+                // SAFETY: `AlignedBacking` holds `TOTAL_BYTES` initialized `u32` bytes.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(self.0.0.as_ptr().cast::<u8>(), TOTAL_BYTES)
+                };
+                data.copy_from_slice(&bytes[start..start + data.len()]);
+            }
+            fn read_tracked(&self, pa: u64, data: &mut [u8]) {
+                self.read(pa, data);
+            }
+            fn get_span(&self, pa: u64, size: usize, _tracked: bool) -> Vec<u8> {
+                let mut v = vec![0u8; size];
+                self.read(pa, &mut v);
+                v
+            }
+            fn write(&self, _pa: u64, _data: &[u8]) {}
+            fn write_tracked_resource(&self, _pa: u64, _data: &[u8]) {}
+            fn write_untracked(&self, _pa: u64, _data: &[u8]) {}
+            fn write_with_redundancy_check(&self, _pa: u64, _data: &[u8]) -> bool {
+                true
+            }
+            fn is_mapped(&self, _pa: u64) -> bool {
+                true
+            }
+            fn backing_host_info(&self) -> Option<(usize, usize)> {
+                Some((self.0.0.as_ptr() as usize, TOTAL_BYTES))
+            }
+            fn translate_to_backing_pa(&self, pa: u64) -> Option<u64> {
+                ((pa as usize) < TOTAL_BYTES).then_some(pa)
+            }
+        }
+
+        struct DummyProc {
+            mm: Arc<MemoryManager>,
+        }
+        impl FifoProcessor for DummyProc {
+            fn memory_manager(&self) -> &MemoryManager {
+                &self.mm
+            }
+            fn process(&self, _base_gpu_va: u64, _words: &[i32]) {}
+            fn force_all_dirty(&self) {}
+        }
+
+        #[allow(clippy::large_stack_arrays)]
+        let mut backing = Box::new(AlignedBacking([0u32; TOTAL_WORDS]));
+        for (i, slot) in backing.0.iter_mut().enumerate() {
+            *slot = (0x5000_0000_u32 + (i as u32)).to_le();
+        }
+        let backing_arc: Arc<AlignedBacking> = Arc::from(backing);
+        let mm = Arc::new(MemoryManager::new(Box::new(TestSplitBackingMem(
+            backing_arc,
+        ))));
+        mm.map(PA_BASE, VA_BASE, 0x8000, PteKind::Pitch);
+
+        let proc: Arc<dyn FifoProcessor> = Arc::new(DummyProc { mm });
+        let mut device = GPFifoDevice::new();
+        device.ib_enable = true;
+
+        let make_entry =
+            |proc_id: u16,
+             cb_type: CommandBufferType,
+             addr: u64,
+             count: u32,
+             starts: Option<SubmissionSerial>| CommandBuffer {
+                processor_id: proc_id,
+                cb_type,
+                words: None,
+                entry_address: addr,
+                entry_count: count,
+                starts_submission: starts,
+            };
+
+        let mut queue = VecDeque::from([
+            // 1. Valid 5-word lazy Prefetch entry inside page 0
+            make_entry(0, CommandBufferType::Prefetch, VA_BASE + 0x10, 5, None),
+            // 2. Valid 5-word lazy Prefetch entry crossing page 0 -> page 1 boundary (+0xFF8..+0x100C)
+            make_entry(0, CommandBufferType::Prefetch, VA_BASE + 0xFF8, 5, None),
+            // 3. NoPrefetch (Entry1Sync::Wait) 5-word entry IS accepted (single entry, no coalescing past it)
+            make_entry(0, CommandBufferType::NoPrefetch, VA_BASE + 0x1020, 5, None),
+            // 4. Valid 4-word DrawArraysIndirect entry
+            make_entry(0, CommandBufferType::NoPrefetch, VA_BASE + 0x1038, 4, None),
+            // 5. Valid 2-word AmpereDrawMeshTasksIndirect entry
+            make_entry(0, CommandBufferType::Prefetch, VA_BASE + 0x1048, 2, None),
+            // 6. `starts_submission.is_some()` 5-word entry MUST be rejected without popping!
+            make_entry(
+                0,
+                CommandBufferType::Prefetch,
+                VA_BASE + 0x1050,
+                5,
+                Some(SubmissionSerial::next()),
+            ),
+            // 7. Wrong processor_id MUST be rejected without popping!
+            make_entry(1, CommandBufferType::Prefetch, VA_BASE + 0x1068, 5, None),
+            // 8. entry_count != 5 MUST be rejected without popping!
+            make_entry(0, CommandBufferType::Prefetch, VA_BASE + 0x1080, 6, None),
+        ]);
+
+        let mut scratch = Vec::new();
+        let mut page_cache = LazyPageCache::new_boxed();
+        let dummy_first = make_entry(0, CommandBufferType::Prefetch, VA_BASE, 0, None);
+        let mut feed = BatchEntryFeed::new(
+            &device,
+            0,
+            &proc,
+            dummy_first,
+            false,
+            &mut queue,
+            &[],
+            &mut scratch,
+            &mut page_cache,
+        );
+        feed.pending_first = None;
+        feed.current = Some(make_entry(0, CommandBufferType::Prefetch, VA_BASE, 2, None));
+
+        // 1. Same-page 5-word Prefetch entry pops cleanly with exact values.
+        let (addr0, w0) = feed
+            .peek_and_pop_split_words_5()
+            .expect("valid same-page 5-word Prefetch entry must fuse");
+        assert_eq!(addr0, VA_BASE + 0x10);
+        let base_idx0 = ((PA_BASE + 0x10) / 4) as u32;
+        assert_eq!(
+            w0,
+            [
+                (0x5000_0000 + base_idx0) as i32,
+                (0x5000_0000 + base_idx0 + 1) as i32,
+                (0x5000_0000 + base_idx0 + 2) as i32,
+                (0x5000_0000 + base_idx0 + 3) as i32,
+                (0x5000_0000 + base_idx0 + 4) as i32,
+            ]
+        );
+        assert_eq!(feed.current_words().1.len(), 0);
+        assert_eq!(feed.entries_in_window, 1);
+        assert_eq!(feed.words_in_window, 5);
+        // Verify direct-mapped 64-entry `split_pages` slot was populated.
+        let slot0 = ((VA_BASE >> 12) as usize) & 63;
+        assert_eq!(feed.split_pages[slot0].0, VA_BASE);
+        assert_ne!(feed.split_pages[slot0].2, 0);
+
+        // 2. Cross-page 5-word Prefetch entry pops cleanly with exact values across page boundary.
+        let (addr1, w1) = feed
+            .peek_and_pop_split_words_5()
+            .expect("valid cross-page 5-word Prefetch entry must fuse");
+        assert_eq!(addr1, VA_BASE + 0xFF8);
+        let base_idx1 = ((PA_BASE + 0xFF8) / 4) as u32;
+        assert_eq!(
+            w1,
+            [
+                (0x5000_0000 + base_idx1) as i32,
+                (0x5000_0000 + base_idx1 + 1) as i32,
+                (0x5000_0000 + base_idx1 + 2) as i32,
+                (0x5000_0000 + base_idx1 + 3) as i32,
+                (0x5000_0000 + base_idx1 + 4) as i32,
+            ]
+        );
+        let slot1 = (((VA_BASE + 0x1000) >> 12) as usize) & 63;
+        assert_eq!(feed.split_pages[slot1].0, VA_BASE + 0x1000);
+
+        // 3. `NoPrefetch` 5-word entry IS fused cleanly and preserves `cb_type`.
+        let (addr2, w2) = feed
+            .peek_and_pop_split_words_5()
+            .expect("valid 5-word NoPrefetch entry must fuse");
+        assert_eq!(addr2, VA_BASE + 0x1020);
+        let base_idx2 = ((PA_BASE + 0x1020) / 4) as u32;
+        assert_eq!(w2[0], (0x5000_0000 + base_idx2) as i32);
+        assert_eq!(
+            feed.current.as_ref().expect("active current").cb_type,
+            CommandBufferType::NoPrefetch
+        );
+
+        // 4. 4-word (`DrawArraysIndirect`) entry fuses via `peek_and_pop_split_words_small(4, ...)`.
+        let mut small_out = [0i32; 5];
+        let addr3 = feed
+            .peek_and_pop_split_words_small(4, &mut small_out)
+            .expect("valid 4-word entry must fuse");
+        assert_eq!(addr3, VA_BASE + 0x1038);
+        let base_idx3 = ((PA_BASE + 0x1038) / 4) as u32;
+        assert_eq!(
+            small_out[..4],
+            [
+                (0x5000_0000 + base_idx3) as i32,
+                (0x5000_0000 + base_idx3 + 1) as i32,
+                (0x5000_0000 + base_idx3 + 2) as i32,
+                (0x5000_0000 + base_idx3 + 3) as i32,
+            ]
+        );
+
+        // 5. 2-word (`AmpereDrawMeshTasksIndirect`) entry fuses via `peek_and_pop_split_words_small(2, ...)`.
+        let mut mesh_out = [0i32; 5];
+        let addr4 = feed
+            .peek_and_pop_split_words_small(2, &mut mesh_out)
+            .expect("valid 2-word entry must fuse");
+        assert_eq!(addr4, VA_BASE + 0x1048);
+        let base_idx4 = ((PA_BASE + 0x1048) / 4) as u32;
+        assert_eq!(
+            mesh_out[..2],
+            [
+                (0x5000_0000 + base_idx4) as i32,
+                (0x5000_0000 + base_idx4 + 1) as i32,
+            ]
+        );
+
+        // 6. `starts_submission` boundary MUST NOT be popped or fused.
+        let len_before = feed.queue.len();
+        assert!(feed.peek_and_pop_split_words_5().is_none());
+        assert_eq!(feed.queue.len(), len_before);
+        let _ = feed.queue.pop_front();
+
+        // 7. Wrong processor_id MUST NOT be popped or fused.
+        let len_before = feed.queue.len();
+        assert!(feed.peek_and_pop_split_words_5().is_none());
+        assert_eq!(feed.queue.len(), len_before);
+        let _ = feed.queue.pop_front();
+
+        // 8. `entry_count != 5` MUST NOT be popped or fused.
+        let len_before = feed.queue.len();
+        assert!(feed.peek_and_pop_split_words_5().is_none());
+        assert_eq!(feed.queue.len(), len_before);
+    }
+
+    #[test]
+    fn copy_words_from_backing_ptr_avx2_and_scalar_match_all_lengths_and_alignments() {
+        let mut src = vec![0u32; 96];
+        for (i, slot) in src.iter_mut().enumerate() {
+            *slot = (0xA1B2_0000_u32 + (i as u32)).to_le();
+        }
+        let base_addr = src.as_ptr() as usize;
+        for align_off in [0usize, 1] {
+            for len in [
+                0usize, 1, 2, 3, 4, 7, 8, 15, 16, 17, 23, 24, 31, 32, 33, 47, 64,
+            ] {
+                let mut out_scalar = vec![0i32; len];
+                let mut out_avx2 = vec![0i32; len];
+                // SAFETY: `align_off + len <= 96` and `src` is 4-byte aligned.
+                unsafe {
+                    BatchEntryFeed::copy_words_from_backing_ptr(
+                        base_addr + align_off * 4,
+                        &mut out_scalar,
+                        false,
+                    );
+                    BatchEntryFeed::copy_words_from_backing_ptr(
+                        base_addr + align_off * 4,
+                        &mut out_avx2,
+                        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+                        has_avx2(),
+                        #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+                        false,
+                    );
+                }
+                let expected: Vec<i32> = (0..len)
+                    .map(|i| (0xA1B2_0000_u32 + ((align_off + i) as u32)) as i32)
+                    .collect();
+                assert_eq!(out_scalar, expected, "scalar align={align_off} len={len}");
+                assert_eq!(out_avx2, expected, "avx2 align={align_off} len={len}");
+            }
         }
     }
 }

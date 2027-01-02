@@ -14,10 +14,12 @@
     clippy::cast_sign_loss
 )]
 
-use crate::decoders::OpCode;
+use crate::decoders::{Block, InstName, OpCode};
 use crate::intermediate_repr::{AtomicRmwOp, BasicBlockFrequency, OperandId, OperandType};
 use crate::translation::ArmEmitterContext;
 
+use super::inst_emit_alu::{emit_add, emit_and, emit_eor, emit_orr, emit_sub};
+use super::inst_emit_alu_helper::get_alu_m;
 use super::inst_emit_helper::{get_int_or_sp, get_int_or_zr, set_int_or_zr};
 use super::inst_emit_memory_ex_helper::{
     emit_clear_exclusive, emit_compiler_barrier, emit_load_exclusive, emit_store_exclusive,
@@ -183,12 +185,8 @@ fn emit_ldr_ex(ctx: &mut ArmEmitterContext, acc_type: AccessType, pair: bool) {
     // being reordered before the load. Every x86-64 load already has Acquire
     // semantics in hardware, and a preceding `STLR` is an `XCHG`, which keeps the
     // RCsc Store-Load order. So only Cranelift has to be stopped from moving
-    // plain loads across this one. 128-bit `LDAXP` on x86-64 needs nothing:
-    // `emit_load_exclusive` emits `CompareAndSwap` (Cranelift `atomic_cas`), a
-    // full fence for both the compiler and the hardware.
-    let already_fenced_cas =
-        cfg!(target_arch = "x86_64") && pair && acc_type.is_exclusive() && op.mem.size == 3;
-    if acc_type.is_ordered() && !already_fenced_cas {
+    // plain loads across this one.
+    if acc_type.is_ordered() {
         if cfg!(target_arch = "x86_64") {
             emit_compiler_barrier(ctx);
         } else {
@@ -544,6 +542,86 @@ fn emit_lse_rmw(ctx: &mut ArmEmitterContext, kind: LseRmwOp) {
     }
 }
 
+/// Emit `block` as one atomic operation if it is nothing but an exclusive
+/// read-modify-write loop, and return whether it is:
+///
+/// ```text
+/// retry:
+///     LDXR  Rt, [Rn]          ; or LDAXR
+///     ADD   Rd, Rt, operand   ; or SUB, AND, ORR, EOR
+///     STXR  Rs, Rd, [Rn]      ; or STLXR
+///     CBNZ  Rs, retry
+/// ```
+///
+/// Such a loop can only be left after a successful attempt, and all registers, as
+/// well as the exclusive monitor, are left as that attempt leaves them.
+pub fn try_emit_exclusive_rmw(ctx: &mut ArmEmitterContext, block: &Block) -> bool {
+    let [
+        OpCode::MemEx(load),
+        alu @ (OpCode::AluImm(_) | OpCode::AluRs(_) | OpCode::AluRx(_)),
+        OpCode::MemEx(store),
+        OpCode::BImmCmp(branch),
+    ] = block.op_codes.as_slice()
+    else {
+        return false;
+    };
+    let (rmw_op, emit_alu): (_, fn(&mut ArmEmitterContext)) = match alu.inst_name() {
+        // Subtracting is adding the negated operand.
+        InstName::Add => (AtomicRmwOp::Add, emit_add),
+        InstName::Sub => (AtomicRmwOp::Add, emit_sub),
+        InstName::And => (AtomicRmwOp::And, emit_and),
+        InstName::Orr => (AtomicRmwOp::Or, emit_orr),
+        InstName::Eor => (AtomicRmwOp::Xor, emit_eor),
+        _ => return false,
+    };
+
+    let (rt, rn, size) = (load.mem.rt, load.mem.rn, load.mem.size);
+    let (rd, rs) = (store.mem.rt, store.rs);
+    let is_loop = matches!(load.mem.base.inst_name, InstName::Ldxr | InstName::Ldaxr)
+        && matches!(store.mem.base.inst_name, InstName::Stxr | InstName::Stlxr)
+        && branch.bimm.base.inst_name == InstName::Cbnz
+        && branch.bimm.immediate as u64 == block.address
+        && (store.mem.rn, store.mem.size) == (rn, size)
+        && (alu.alu_rn(), alu.alu_rd()) == (rt, rd)
+        && branch.rt == rs
+        && alu.is_32bit() == (size < 3);
+    // All attempts must use the same address and operand, and the results must not
+    // depend on which registers are written first.
+    let written = [rt, rd, rs];
+    let is_fusible = !written.contains(&31)
+        && !written.contains(&rn)
+        && rs != rd
+        && (matches!(alu, OpCode::AluImm(_)) || !written.contains(&alu.alu_rm()));
+    if !cfg!(target_arch = "x86_64") || !is_loop || !is_fusible {
+        return false;
+    }
+
+    // First, so that it does not separate the operation, which is a full barrier, from
+    // a `DMB` behind the loop.
+    emit_clear_exclusive(ctx);
+
+    ctx.set_curr_op_in_block(&block.op_codes, 0);
+    let address = get_int_or_sp(ctx, rn as i32);
+    let phys_addr = emit_pt_pointer_load(ctx, address, size as i32);
+
+    ctx.set_curr_op_in_block(&block.op_codes, 1);
+    let mut operand = get_alu_m(ctx, false);
+    if alu.inst_name() == InstName::Sub {
+        operand = ctx.ctx.negate(operand);
+    }
+    let old = match size {
+        0 => ctx.ctx.atomic_rmw8(rmw_op, phys_addr, operand),
+        1 => ctx.ctx.atomic_rmw16(rmw_op, phys_addr, operand),
+        _ => ctx.ctx.atomic_rmw(rmw_op, phys_addr, operand),
+    };
+    set_int_or_zr(ctx, rt as i32, old);
+    emit_alu(ctx);
+
+    let stored = ctx.ctx.const_i32(0);
+    set_int_or_zr(ctx, rs as i32, stored);
+    true
+}
+
 /// `SWP` / `SWPA` / `SWPL` / `SWPAL` -- atomic swap.
 pub fn emit_swp(ctx: &mut ArmEmitterContext) {
     emit_lse_rmw(ctx, LseRmwOp::Swp);
@@ -591,9 +669,12 @@ pub fn emit_ldumin(ctx: &mut ArmEmitterContext) {
 
 #[cfg(test)]
 mod tests {
-    use crate::decoders::OpCodeTable;
+    #[cfg(target_arch = "x86_64")]
+    use super::super::inst_emit_memory_ex_helper::full_fence_count;
+    use super::try_emit_exclusive_rmw;
+    use crate::decoders::{OpCodeTable, decode_single_block};
     use crate::intermediate_repr::Instruction;
-    use crate::state::{Aarch32Mode, NativeContext};
+    use crate::state::{Aarch32Mode, NativeContext, V128};
     use crate::translation::{ArmEmitterContext, CurrOp, Translator, emit_instruction};
 
     const RET: u32 = 0xD65F_03C0;
@@ -605,6 +686,19 @@ mod tests {
     const MUL_X2_X2_X4: u32 = 0x9B04_7C42; // MUL X2, X2, X4
     const MOVZ_X4_0: u32 = 0xD280_0004; // MOVZ X4, #0
     const MOVZ_X5_0: u32 = 0xD280_0005; // MOVZ X5, #0
+    const LDR_X2_X3: u32 = 0xF940_0062; // LDR X2, [X3]
+    const LDXP_X1_X2_X0: u32 = 0xC87F_0801; // LDXP X1, X2, [X0]
+    const LDR_X3_X0: u32 = 0xF940_0003; // LDR X3, [X0]
+    const STR_X1_X0: u32 = 0xF900_0001; // STR X1, [X0]
+    const STR_X1_X3: u32 = 0xF900_0061; // STR X1, [X3]
+    const STR_X2_X4_POST_8: u32 = 0xF800_8482; // STR X2, [X4], #8
+    const SWPAL_X1_X6_X0: u32 = 0xF8E1_8006; // SWPAL X1, X6, [X0]
+    const SWPAL_X1_X6_X7: u32 = 0xF8E1_80E6; // SWPAL X1, X6, [X7]
+    const ADD_X1_X1_1: u32 = 0x9100_0421; // ADD X1, X1, #1
+    const SUBS_X5_X5_1: u32 = 0xF100_04A5; // SUBS X5, X5, #1
+    const CBZ_X2_8: u32 = 0xB400_0042; // CBZ X2, .+8
+    const CBZ_X2_12: u32 = 0xB400_0062; // CBZ X2, .+12
+    const CBZ_X3_BACK_8: u32 = 0xB4FF_FFC3; // CBZ X3, .-8
 
     /// What a barrier that never orders Store-Load is emitted as: x86-64 hardware
     /// already keeps the order, so there only the compiler is told about it.
@@ -683,11 +777,10 @@ mod tests {
             .expect("Tier-1 translate_function")
     }
 
-    /// Every `DMB` variant as well as `LDAR`, `LDAXR`, and 64-bit `LDAXP` must emit
-    /// an explicit barrier so Cranelift's optimizer sees a memory fence. On x86-64
-    /// it is a `CompilerBarrier` for all but the `DMB` variants that order
-    /// Store-Load. 128-bit `LDAXP` and x86-64 `STLR` rely on `CompareAndSwap` and
-    /// `AtomicRmw` respectively, which already carry fence semantics.
+    /// Every `DMB` variant as well as `LDAR`, `LDAXR`, and `LDAXP` must emit an
+    /// explicit barrier so Cranelift's optimizer sees a memory fence. On x86-64 it is
+    /// a `CompilerBarrier` for all but the `DMB` variants that order Store-Load, and
+    /// `STLR` relies on `AtomicRmw`, which already carries fence semantics.
     #[test]
     fn ordered_loads_and_dmb_variants_emit_compiler_barrier_ir() {
         for crm in [1u32, 2, 5, 6, 9, 10, 13, 14] {
@@ -722,19 +815,13 @@ mod tests {
             );
         }
 
-        // 32-bit pair LDAXP (64-bit total) uses a plain Load and needs a barrier.
-        assert_eq!(
-            ir_barriers_for(ldaxp(2, 0, 3, 6)),
-            [LIGHT_BARRIER],
-            "32-bit pair LDAXP"
-        );
-
-        // 64-bit pair LDAXP (128-bit total) uses CompareAndSwap (atomic_cas).
-        let ldaxp_x_ops = ir_opcodes_for(&[ldaxp(3, 0, 3, 6)]);
-        assert!(
-            ldaxp_x_ops.contains(&Instruction::CompareAndSwap),
-            "64-bit pair LDAXP must emit CompareAndSwap, got {ldaxp_x_ops:?}"
-        );
+        for size in [2, 3] {
+            assert_eq!(
+                ir_barriers_for(ldaxp(size, 0, 3, 6)),
+                [LIGHT_BARRIER],
+                "LDAXP size={size}"
+            );
+        }
 
         // Non-exclusive STLR on x86-64 stays on AtomicRmw(Xchg) with no barrier. It is
         // what orders a later LDAR behind it, now that LDAR itself has no MFENCE.
@@ -746,12 +833,10 @@ mod tests {
         }
     }
 
-    /// Only the barriers that order Store-Load may cost an `MFENCE`.
+    /// Only the barriers that order Store-Load may cost a full fence.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn only_store_load_barriers_emit_mfence() {
-        const MFENCE: [u8; 3] = [0x0F, 0xAE, 0xF0];
-
+    fn only_store_load_barriers_emit_a_full_fence() {
         let translator = Translator::new();
         for (name, inst, expected) in [
             ("LDARB", ldar(0, 0, 3), 0),
@@ -763,6 +848,7 @@ mod tests {
             ("LDAXR W", ldaxr(2, 0, 3), 0),
             ("LDAXR X", ldaxr(3, 0, 3), 0),
             ("LDAXP W", ldaxp(2, 0, 3, 6), 0),
+            ("LDAXP X", ldaxp(3, 0, 3, 6), 0),
             ("DMB ISHLD", dmb(9), 0),
             ("DMB ISHST", dmb(10), 0),
             ("DMB ISH", dmb(11), 1),
@@ -776,12 +862,362 @@ mod tests {
                         code.get(usize::try_from(addr / 4).ok()?).copied()
                     })
                     .expect("translation succeeds");
-                let count = func
-                    .code_bytes()
-                    .windows(MFENCE.len())
-                    .filter(|bytes| *bytes == MFENCE)
-                    .count();
+                let count = full_fence_count(func.code_bytes());
                 assert_eq!(count, expected, "{name} high_cq={high_cq}");
+            }
+        }
+    }
+
+    /// A full barrier is dropped exactly where a locked instruction or another full
+    /// barrier already separates all earlier accesses from all later ones.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_full_barrier_is_elided_only_right_behind_another() {
+        let translator = Translator::new();
+        let cases: &[(&str, &[u32], usize)] = &[
+            ("atomic, DMB", &[SWPAL_X1_X6_X0, dmb(11)], 0),
+            ("STLR, DMB", &[stlr(3, 0, 1), dmb(11)], 0),
+            (
+                "atomic, register operation, DMB",
+                &[SWPAL_X1_X6_X0, ADD_X1_X1_1, dmb(11)],
+                0,
+            ),
+            ("atomic, DMB, DSB", &[SWPAL_X1_X6_X0, dmb(11), dsb(15)], 0),
+            ("DMB, DMB", &[dmb(11), dmb(15)], 1),
+            ("DMB, load barrier, DMB", &[dmb(11), dmb(9), dmb(11)], 1),
+            // An access behind the atomic still has to be ordered.
+            (
+                "atomic, store, DMB",
+                &[SWPAL_X1_X6_X0, STR_X1_X3, dmb(11)],
+                1,
+            ),
+            (
+                "atomic, load, DMB",
+                &[SWPAL_X1_X6_X0, LDR_X2_X3, dmb(11)],
+                1,
+            ),
+            ("DMB, load, DMB", &[dmb(11), LDR_X2_X3, dmb(11)], 2),
+            // Into the next block only if there is no other way to get there.
+            (
+                "DMB, CBZ, DMB",
+                &[dmb(11), CBZ_X2_12, dmb(11), LDR_X2_X3],
+                1,
+            ),
+            ("CBZ over DMB, DMB", &[CBZ_X2_8, dmb(11), dmb(11)], 2),
+        ];
+        for &(name, code, expected) in cases {
+            for high_cq in [false, true] {
+                let code = [code, &[RET]].concat();
+                let func = translator
+                    .translate_function(0, high_cq, |addr| {
+                        code.get(usize::try_from(addr / 4).ok()?).copied()
+                    })
+                    .expect("translation succeeds");
+                let count = full_fence_count(func.code_bytes());
+                assert_eq!(count, expected, "{name} high_cq={high_cq}");
+            }
+        }
+    }
+
+    /// A 128-bit exclusive load must not write to memory: here that would fault.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_128_bit_exclusive_load_works_on_a_read_only_page() {
+        if !std::arch::is_x86_feature_detected!("avx") {
+            return;
+        }
+        let page_size = region::page::size();
+        let mut page = region::alloc(page_size, region::Protection::READ_WRITE).unwrap();
+        // SAFETY: the page is ours, writable, and larger than what is written.
+        unsafe {
+            let words = page.as_mut_ptr::<u64>();
+            words.add(2).write(0x0123_4567_89AB_CDEF);
+            words.add(3).write(0xFEDC_BA98_7654_3210);
+            region::protect(words, page_size, region::Protection::READ).unwrap();
+        }
+
+        let translator = Translator::new();
+        for load in [LDXP_X1_X2_X0, ldaxp(3, 0, 1, 2)] {
+            for high_cq in [false, true] {
+                let code = [load, RET];
+                let func = translator
+                    .translate_function(0, high_cq, |addr| {
+                        code.get(usize::try_from(addr / 4).ok()?).copied()
+                    })
+                    .expect("translation succeeds");
+                let ctx = NativeContext::new();
+                ctx.set_memory_base(page.as_ptr::<u8>() as u64);
+                ctx.set_x(0, 16);
+                // SAFETY: matching guest ABI; `ctx` and `page` outlive the call.
+                unsafe { func.execute(ctx.base_ptr()) };
+                assert_eq!(
+                    (ctx.get_x(1), ctx.get_x(2)),
+                    (0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
+                    "{load:#010x} high_cq={high_cq}"
+                );
+            }
+        }
+    }
+
+    /// Exactly the loops that a single operation can replace are replaced.
+    #[test]
+    fn exclusive_read_modify_write_loops_are_recognized() {
+        const LDXR: u32 = 0x885F_7C08; // LDXR W8, [X0]
+        const ADD: u32 = 0x0B01_0109; // ADD W9, W8, W1
+        const STXR: u32 = 0x880A_7C09; // STXR W10, W9, [X0]
+        const CBNZ: u32 = 0x35FF_FFAA; // CBNZ W10, .-12
+
+        let fused = cfg!(target_arch = "x86_64");
+        let cases = [
+            ("loop", [LDXR, ADD, STXR, CBNZ], fused),
+            (
+                "LDAXR, STLXR",
+                [LDXR | 0x8000, ADD, STXR | 0x8000, CBNZ],
+                fused,
+            ),
+            (
+                "operand from address",
+                [LDXR, 0x0B00_0109, STXR, CBNZ],
+                fused,
+            ),
+            ("LDAR", [0x88DF_FC08, ADD, STXR, CBNZ], false),
+            ("loads another register", [LDXR | 1, ADD, STXR, CBNZ], false),
+            (
+                "stores another register",
+                [LDXR, ADD, STXR ^ 2, CBNZ],
+                false,
+            ),
+            ("other address", [LDXR, ADD, STXR | 0x40, CBNZ], false),
+            ("other size", [LDXR, ADD, STXR ^ 0x4000_0000, CBNZ], false),
+            ("other width", [LDXR, ADD | 0x8000_0000, STXR, CBNZ], false),
+            ("other status", [LDXR, ADD, STXR, CBNZ ^ 1], false),
+            ("CBZ", [LDXR, ADD, STXR, CBNZ ^ 0x0100_0000], false),
+            ("other target", [LDXR, ADD, STXR, CBNZ ^ 0x20], false),
+            ("ADDS", [LDXR, ADD | 0x2000_0000, STXR, CBNZ], false),
+            (
+                "old value as operand",
+                [LDXR, 0x0B08_0109, STXR, CBNZ],
+                false,
+            ),
+            (
+                "new value as operand",
+                [LDXR, 0x0B09_0109, STXR, CBNZ],
+                false,
+            ),
+            ("status as operand", [LDXR, 0x0B0A_0109, STXR, CBNZ], false),
+            (
+                "overwrites the address",
+                [LDXR, 0x0B01_0100, 0x880A_7C00, CBNZ],
+                false,
+            ),
+        ];
+        let table = OpCodeTable::new_a64();
+        for (name, code, expected) in cases {
+            let block = decode_single_block(&table, 0, code.len(), |addr| {
+                code.get(usize::try_from(addr / 4).ok()?).copied()
+            });
+            let mut ctx = ArmEmitterContext::new(0, true, false, Aarch32Mode::User, false);
+            assert_eq!(try_emit_exclusive_rmw(&mut ctx, &block), expected, "{name}");
+        }
+    }
+
+    /// Updates of the same memory from several threads must all take effect, whether
+    /// they are single operations or actual exclusive loops.
+    #[test]
+    fn exclusive_read_modify_writes_from_several_threads_are_atomic() {
+        use std::sync::atomic::AtomicU64;
+
+        #[repr(align(16))]
+        struct Counters([AtomicU64; 2]);
+
+        const ITERATIONS: u64 = 20_000;
+        const SUBS_X5_X5_1_B_NE: [u32; 2] = [SUBS_X5_X5_1, 0x5400_0001];
+
+        // All add X1 to the first counter, the last two also X2 to the second.
+        let bodies: [&[u32]; 4] = [
+            // Fused: LDXR X8, [X0]; ADD X9, X8, X1; STXR W10, X9, [X0]; CBNZ W10, .-12
+            &[0xC85F_7C08, 0x8B01_0109, 0xC80A_7C09, 0x35FF_FFAA],
+            // The same with a NOP in between.
+            &[
+                0xC85F_7C08,
+                0x8B01_0109,
+                0xD503_201F,
+                0xC80A_7C09,
+                0x35FF_FF8A,
+            ],
+            // LDXP X8, X9, [X0]; ADD X8, X8, X1; ADD X9, X9, X2;
+            // STXP W10, X8, X9, [X0]; CBNZ W10, .-16
+            &[
+                0xC87F_2408,
+                0x8B01_0108,
+                0x8B02_0129,
+                0xC82A_2408,
+                0x35FF_FF8A,
+            ],
+            &[
+                0xC87F_A408,
+                0x8B01_0108,
+                0x8B02_0129,
+                0xC82A_A408,
+                0x35FF_FF8A,
+            ],
+        ];
+        for high_cq in [false, true] {
+            let counters = Counters([AtomicU64::new(0), AtomicU64::new(0)]);
+            let translator = Translator::new();
+            std::thread::scope(|scope| {
+                for body in bodies {
+                    let (translator, counters) = (&translator, &counters);
+                    scope.spawn(move || {
+                        let mut code = [body, &SUBS_X5_X5_1_B_NE, &[RET]].concat();
+                        let branch = body.len() + 1;
+                        let back = u32::try_from(branch).unwrap().wrapping_neg() & 0x7_FFFF;
+                        code[branch] |= back << 5;
+                        let func = translator
+                            .translate_function(0, high_cq, |addr| {
+                                code.get(usize::try_from(addr / 4).ok()?).copied()
+                            })
+                            .expect("translation succeeds");
+                        let ctx = NativeContext::new();
+                        ctx.set_memory_base(std::ptr::from_ref(counters) as u64);
+                        ctx.set_x(1, 3);
+                        ctx.set_x(2, 5);
+                        ctx.set_x(5, ITERATIONS);
+                        // SAFETY: matching guest ABI; `ctx` and `counters` outlive the
+                        // call.
+                        unsafe { func.execute(ctx.base_ptr()) };
+                        assert_eq!(ctx.get_x(5), 0);
+                    });
+                }
+            });
+            let totals = counters.0.map(AtomicU64::into_inner);
+            assert_eq!(
+                totals,
+                [4 * 3 * ITERATIONS, 2 * 5 * ITERATIONS],
+                "high_cq={high_cq}"
+            );
+        }
+    }
+
+    /// The store-buffer litmus test on real host threads: each thread publishes an
+    /// increasing value and then reads what the other one has published. With a
+    /// Store-Load barrier in between they can never both miss the other's value.
+    #[test]
+    fn full_barriers_order_an_earlier_store_before_a_later_load() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const ITERATIONS: usize = 50_000;
+        // Word offsets of the two published values, 256 bytes apart, of a private
+        // word per thread, and of the threads' logs of what they read.
+        const PUBLISHED: [usize; 2] = [0, 32];
+        const PRIVATE: [usize; 2] = [64, 96];
+        const LOGS: [usize; 2] = [128, 128 + ITERATIONS];
+
+        // X0 = own value, X3 = other thread's value, X4 = log, X7 = private word.
+        let cases: &[(&str, &[u32])] = &[
+            ("STR, DMB ISH", &[STR_X1_X0, dmb(11)]),
+            ("STR, DSB SY", &[STR_X1_X0, dsb(15)]),
+            ("SWPAL, DMB ISH", &[SWPAL_X1_X6_X0, dmb(11)]),
+            (
+                "SWPAL elsewhere, STR, DMB ISH",
+                &[SWPAL_X1_X6_X7, STR_X1_X0, dmb(11)],
+            ),
+        ];
+        for &(name, publish) in cases {
+            for high_cq in [false, true] {
+                let mut code = vec![ADD_X1_X1_1];
+                code.extend_from_slice(publish);
+                code.extend_from_slice(&[LDR_X2_X3, STR_X2_X4_POST_8, SUBS_X5_X5_1]);
+                // B.NE back to the start.
+                let back = u32::try_from(code.len()).unwrap().wrapping_neg() & 0x7_FFFF;
+                code.extend_from_slice(&[0x5400_0001 | (back << 5), RET]);
+
+                let translator = Translator::new();
+                let func = translator
+                    .translate_function(0, high_cq, |addr| {
+                        code.get(usize::try_from(addr / 4).ok()?).copied()
+                    })
+                    .expect("translation succeeds");
+
+                let memory: Vec<AtomicU64> = std::iter::repeat_with(AtomicU64::default)
+                    .take(LOGS[1] + ITERATIONS)
+                    .collect();
+                let start = Barrier::new(2);
+                std::thread::scope(|scope| {
+                    for thread in 0..2 {
+                        let (memory, start, func) = (&memory, &start, &func);
+                        scope.spawn(move || {
+                            let address = |word: usize| word as u64 * 8;
+                            let ctx = NativeContext::new();
+                            ctx.set_memory_base(memory.as_ptr() as u64);
+                            ctx.set_x(0, address(PUBLISHED[thread]));
+                            ctx.set_x(3, address(PUBLISHED[1 - thread]));
+                            ctx.set_x(4, address(LOGS[thread]));
+                            ctx.set_x(5, ITERATIONS as u64);
+                            ctx.set_x(7, address(PRIVATE[thread]));
+                            start.wait();
+                            // SAFETY: matching guest ABI; `ctx` and `memory` outlive the
+                            // call, which stays within `memory`.
+                            unsafe { func.execute(ctx.base_ptr()) };
+                        });
+                    }
+                });
+
+                let log = |thread: usize| &memory[LOGS[thread]..][..ITERATIONS];
+                for (i, seen) in log(0).iter().enumerate() {
+                    // Thread 0 published `i + 1` and then missed `seen + 1`, so thread 1
+                    // must have found `i + 1` after publishing that.
+                    let seen = usize::try_from(seen.load(Ordering::Relaxed)).unwrap();
+                    if let Some(other) = log(1).get(seen) {
+                        assert!(
+                            other.load(Ordering::Relaxed) > i as u64,
+                            "{name} high_cq={high_cq}: both threads missed a store"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A loop polling behind `YIELD` or `WFE` sees the store it waits for, and the
+    /// host call behind the hint leaves every guest register alone.
+    #[test]
+    fn a_spin_wait_hint_keeps_polling_and_clobbers_nothing() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        for hint in [0xD503_203F, 0xD503_205F] {
+            for high_cq in [false, true] {
+                let code = [LDR_X3_X0, hint, CBZ_X3_BACK_8, hint, RET];
+                let translator = Translator::new();
+                let func = translator
+                    .translate_function(0, high_cq, |addr| {
+                        code.get(usize::try_from(addr / 4).ok()?).copied()
+                    })
+                    .expect("translation succeeds");
+
+                let flag = AtomicU64::new(0);
+                let ctx = NativeContext::new();
+                ctx.set_memory_base(flag.as_ptr() as u64);
+                for reg in 1..31 {
+                    ctx.set_x(reg, 0x0101_0101_0101_0101 * reg as u64);
+                    ctx.set_v(reg, V128::from_u64(reg as u64, !0));
+                }
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        flag.store(7, Ordering::Release);
+                    });
+                    // SAFETY: matching guest ABI; `ctx` and `flag` outlive the call, which
+                    // accesses only `flag`.
+                    unsafe { func.execute(ctx.base_ptr()) };
+                });
+                assert_eq!(ctx.get_x(3), 7);
+                for reg in (1..31).filter(|&reg| reg != 3) {
+                    assert_eq!(ctx.get_x(reg), 0x0101_0101_0101_0101 * reg as u64);
+                    let v = V128::from_u64(reg as u64, !0);
+                    assert_eq!(ctx.get_v(reg), v);
+                }
             }
         }
     }
@@ -844,7 +1280,7 @@ mod tests {
             ("STLR W", stlr(2, 0, 3), false),
         ];
 
-        for &(name, inst, expect_mfence) in barrier_cases {
+        for &(name, inst, expect_fence) in barrier_cases {
             let code = [
                 LDR_X2_X1,
                 inst,
@@ -867,14 +1303,14 @@ mod tests {
 
             #[cfg(target_arch = "x86_64")]
             {
-                let has_mfence = bytes.windows(3).any(|w| w == [0x0F, 0xAE, 0xF0]);
+                let has_fence = full_fence_count(bytes) != 0;
                 assert_eq!(
-                    has_mfence, expect_mfence,
-                    "{name}: unexpected x86-64 mfence presence"
+                    has_fence, expect_fence,
+                    "{name}: unexpected x86-64 full fence presence"
                 );
             }
             #[cfg(not(target_arch = "x86_64"))]
-            let _ = expect_mfence;
+            let _ = expect_fence;
 
             // Execute on a real guest buffer (16-byte aligned for 128-bit LDAXP)
             // to verify runtime correctness.

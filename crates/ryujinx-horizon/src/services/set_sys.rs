@@ -111,6 +111,8 @@ impl SystemVersion {
 #[derive(Debug, Clone)]
 pub struct SetSys {
     version: SystemVersion,
+    /// The packed system `nn::settings::LanguageCode`.
+    language: [u8; 8],
     settings: HashMap<String, Vec<u8>>,
     /// The UI theme colour set (C# `SystemState.ThemeColor`): `BasicWhite` (0) /
     /// `BasicBlack` (1). Read by `GetColorSetId`, written by `SetColorSetId`.
@@ -126,10 +128,9 @@ impl SetSys {
     pub fn new(version: SystemVersion) -> Self {
         let mut settings = HashMap::new();
         // LanguageCode "en-US" (packed, null-padded to 8 bytes).
-        let mut lang = b"en-US".to_vec();
-        lang.resize(8, 0);
+        let language = *b"en-US\0\0\0";
         settings.insert("ns.platform_region!platform_region".to_owned(), vec![1]);
-        settings.insert("systemlanguage!language".to_owned(), lang);
+        settings.insert("systemlanguage!language".to_owned(), language.to_vec());
         settings.insert("region!region".to_owned(), 1u32.to_le_bytes().to_vec()); // USA
         settings.insert(
             "time!standard_user_clock_initial_year".to_owned(),
@@ -152,10 +153,19 @@ impl SetSys {
         settings.insert("am!is_debug_mode_enabled".to_owned(), vec![0]);
         Self {
             version,
+            language,
             settings,
             color_set_id: 0,
             device_nickname: "SwitchEmu".to_owned(),
         }
+    }
+
+    /// Report `language` (a packed `nn::settings::LanguageCode`) as the system language.
+    #[must_use]
+    pub fn with_language(mut self, language: u64) -> Self {
+        self.language = language.to_le_bytes();
+        self.set_item("systemlanguage", "language", self.language.to_vec());
+        self
     }
 
     /// Set a settings item value for `"{name}!{key}"`.
@@ -293,12 +303,8 @@ impl IpcService for SetSys {
                 id.resize(16, 0);
                 ServiceReply::ok(id)
             }
-            // GetLanguageCode(0) -> u64 ("en-US").
-            0 => {
-                let mut lang = [0u8; 8];
-                lang[..5].copy_from_slice(b"en-US");
-                ServiceReply::ok(lang.to_vec())
-            }
+            // GetLanguageCode(0) -> u64.
+            0 => ServiceReply::ok(self.language.to_vec()),
             // GetTvSettings(31) -> TvSettings (0x20 bytes; TvResolution::Auto=0,
             // RgbRange::Auto=0, gamma=1.0, contrast_ratio=1.0).
             31 => {
@@ -364,6 +370,24 @@ mod tests {
         v.extend_from_slice(&(key.len() as u32).to_le_bytes());
         v.extend_from_slice(key.as_bytes());
         v
+    }
+
+    #[test]
+    fn configured_language_reaches_both_queries() {
+        let mut svc = SetSys::new(version()).with_language(u64::from_le_bytes(*b"ja\0\0\0\0\0\0"));
+        let request = HipcMessage::default();
+        let code = svc.dispatch(&ServiceContext {
+            command_id: 0,
+            input: &[],
+            request: &request,
+        });
+        assert_eq!(code.output, b"ja\0\0\0\0\0\0");
+        let item = svc.dispatch(&ServiceContext {
+            command_id: command::GET_SETTINGS_ITEM_VALUE,
+            input: &settings_item_request("systemlanguage", "language"),
+            request: &request,
+        });
+        assert_eq!(item.output, code.output);
     }
 
     #[test]

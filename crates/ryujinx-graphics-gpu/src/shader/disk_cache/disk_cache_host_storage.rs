@@ -48,7 +48,7 @@ pub const FILE_FORMAT_VERSION_PACKED: u32 =
 /// changed since, and those are generated again for a different version.
 const SHARED_FORMAT_VERSION_MINOR_MIN: u16 = 2;
 /// Shader codegen version; changing this invalidates cached host SPIR-V & PSOs.
-pub const CODEGEN_VERSION: u32 = 7393;
+pub const CODEGEN_VERSION: u32 = 7395;
 
 const GUEST_TOC_FILE_NAME: &str = "guest.toc";
 const GUEST_DATA_FILE_NAME: &str = "guest.data";
@@ -707,9 +707,9 @@ impl DiskCacheHostStorage {
                     None
                 };
 
-                shaders[index] = Some(CachedShaderStage::new(
+                shaders[index] = Some(CachedShaderStage::new_shared(
                     info,
-                    Some(g.code.clone()),
+                    Some(Arc::clone(&g.code)),
                     Some(g.cb1_data.clone()),
                 ));
             }
@@ -729,6 +729,24 @@ impl DiskCacheHostStorage {
     pub fn add_shader(
         &mut self,
         program: &CachedShaderProgram,
+        host_code: &[u8],
+        capabilities: &Capabilities,
+        streams: Option<&mut DiskCacheOutputStreams>,
+    ) -> Result<(), DiskCacheLoadError> {
+        self.add_shader_with_cb1(program, None, host_code, capabilities, streams)
+    }
+
+    /// Adds a shader program to the cache, sourcing per-stage constant buffer 1
+    /// data from `stage_cb1` when present (falling back to each stage's
+    /// `cb1_data`). Allows long-lived [`CachedShaderProgram`]s to drop dead
+    /// `cb1_data` while still supporting disk cache rebuilds during load.
+    ///
+    /// # Errors
+    /// Returns error on I/O failure.
+    pub fn add_shader_with_cb1(
+        &mut self,
+        program: &CachedShaderProgram,
+        stage_cb1: Option<&[Option<Vec<u8>>]>,
         host_code: &[u8],
         capabilities: &Capabilities,
         mut streams: Option<&mut DiskCacheOutputStreams>,
@@ -759,11 +777,15 @@ impl DiskCacheHostStorage {
             let entry = DataEntry { stages_bit_mask };
             sw.write_pod(&entry)?;
 
-            for shader_opt in &program.shaders {
+            for (index, shader_opt) in program.shaders.iter().enumerate() {
                 let Some(shader) = shader_opt else { continue };
 
                 let code = shader.code.as_deref().unwrap_or(&[]);
-                let cb1 = shader.cb1_data.as_deref().unwrap_or(&[]);
+                let cb1 = stage_cb1
+                    .and_then(|cb1s| cb1s.get(index))
+                    .and_then(Option::as_deref)
+                    .or(shader.cb1_data.as_deref())
+                    .unwrap_or(&[]);
                 let guest_index = self.guest_storage.add_shader(code, cb1)?;
 
                 let stage_entry = DataEntryPerStage {
@@ -997,6 +1019,7 @@ pub fn host_codegen_caps(capabilities: &Capabilities) -> u32 {
     u32::from(capabilities.supports_demote_to_helper_invocation)
         | (u32::from(capabilities.supports_subgroup_quad) << 1)
         | (u32::from(capabilities.supports_shader_float16) << 2)
+        | (u32::from(capabilities.supports_subgroup_arithmetic) << 3)
         | (gather_bias_precision << 8)
 }
 
@@ -1525,7 +1548,7 @@ mod tests {
     #[test]
     fn versions_include_computed_handles() {
         assert_eq!(FILE_FORMAT_VERSION_PACKED, 0x1_0003);
-        assert_eq!(CODEGEN_VERSION, 7393);
+        assert_eq!(CODEGEN_VERSION, 7395);
         assert!(is_compatible_shared_version(0x1_0002));
         assert!(is_compatible_shared_version(0x1_0003));
         for version in [0, 0x1_0000, 0x1_0001, 0x1_0004, 0x2_0002, 0x2_0003] {
@@ -1568,7 +1591,10 @@ mod tests {
             let (codegen_matches, entries) = storage.load_shared_entries()?;
             assert_eq!(entries.len(), 1);
             let guest = &entries[0].guest_shaders;
-            assert_eq!(guest[0].as_ref().unwrap().code, guest_code);
+            assert_eq!(
+                guest[0].as_ref().unwrap().code.as_ref(),
+                guest_code.as_slice()
+            );
             let timestamp = storage.get_shared_timestamp();
             let host = storage.read_host_code(&caps, guest, 0, timestamp, &mut None, &mut None)?;
             Ok::<_, DiskCacheLoadError>((codegen_matches, host))
@@ -1838,16 +1864,16 @@ mod tests {
         let entry = &entries[0];
         assert!(!entry.is_compute);
         assert_eq!(
-            entry.guest_shaders[0].as_ref().unwrap().code,
-            vec![1, 2, 3, 4]
+            entry.guest_shaders[0].as_ref().unwrap().code.as_ref(),
+            &[1, 2, 3, 4]
         );
         assert_eq!(
-            entry.guest_shaders[1].as_ref().unwrap().code,
-            vec![5, 6, 7, 8]
+            entry.guest_shaders[1].as_ref().unwrap().code.as_ref(),
+            &[5, 6, 7, 8]
         );
         assert_eq!(
-            entry.guest_shaders[5].as_ref().unwrap().code,
-            vec![11, 12, 13, 14]
+            entry.guest_shaders[5].as_ref().unwrap().code.as_ref(),
+            &[11, 12, 13, 14]
         );
 
         let expected_ts = storage.get_shared_timestamp();
@@ -1962,7 +1988,7 @@ mod tests {
             let guest = entry.guest_shaders[slot].as_ref()?;
             let accessor = DiskCacheGpuAccessor::new(
                 caps.clone(),
-                guest.code.clone(),
+                guest.code.to_vec(),
                 guest.cb1_data.clone(),
                 Arc::clone(&old),
                 Arc::clone(&new),

@@ -16,6 +16,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use ryujinx_common::hash::Hash128;
@@ -45,7 +46,30 @@ const fn max_tile_bytes(max_bytes: usize) -> usize {
 }
 
 const MIB: usize = 1024 * 1024;
+const MIB_U64: u64 = 1024 * 1024;
 const GIB_U64: u64 = 1024 * 1024 * 1024;
+
+/// Low OS available-RAM threshold (`1536 MiB`) below which the ASTC decode
+/// cache clamps to at most `64 MiB`.
+const PRESSURE_LOW_AVAIL_BYTES: u64 = 1536 * MIB_U64;
+/// Moderate OS available-RAM threshold (`2560 MiB`) below which the ASTC decode
+/// cache clamps to at most `128 MiB`.
+const PRESSURE_MID_AVAIL_BYTES: u64 = 2560 * MIB_U64;
+/// Recovery OS available-RAM threshold (`3584 MiB`) above which pressure
+/// clamping releases back to the session's base budget (hysteresis band
+/// prevents ping-ponging between `2560 MiB` and `3584 MiB`).
+const PRESSURE_RESTORE_AVAIL_BYTES: u64 = 3584 * MIB_U64;
+/// Tight cap applied under severe OS available-RAM pressure (`< 1536 MiB`).
+const PRESSURE_LOW_CAP_BYTES: usize = 64 * MIB;
+/// Moderate cap applied under OS available-RAM pressure (`< 2560 MiB`, or
+/// while waiting for hysteresis recovery below `3584 MiB`).
+const PRESSURE_MID_CAP_BYTES: usize = 128 * MIB;
+/// Minimum interval between OS `MemAvailable` probes inside `HostDataCache::insert`.
+const PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Active guest DRAM size in GiB (`4` default for Switch 1; `6`, `8`, or `12`
+/// for expanded / Switch 2 sessions).
+static GUEST_DRAM_GIB: AtomicU64 = AtomicU64::new(4);
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -151,6 +175,13 @@ struct HostDataCache {
     total_bytes: usize,
     tile_bytes: usize,
     max_bytes: usize,
+    /// Whether the active `max_bytes` is currently clamped by OS memory pressure.
+    pressure_capped: bool,
+    /// Last timestamp at which OS available RAM was sampled in `Self::insert`.
+    last_pressure_check: Option<Instant>,
+    /// True on the process-global cache; false on standalone unit-test caches so
+    /// tests never depend on the host machine's live `MemAvailable`.
+    follow_host_pressure: bool,
 }
 
 impl HostDataCache {
@@ -163,7 +194,51 @@ impl HostDataCache {
             total_bytes: 0,
             tile_bytes: 0,
             max_bytes,
+            pressure_capped: false,
+            last_pressure_check: None,
+            follow_host_pressure: false,
         }
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.evict_to_budget();
+    }
+
+    fn apply_memory_pressure(&mut self, base_bytes: usize, avail_bytes: u64) {
+        let (target_bytes, now_capped) =
+            effective_budget_for_avail(base_bytes, avail_bytes, self.pressure_capped);
+        self.pressure_capped = now_capped;
+        if self.max_bytes != target_bytes || self.total_bytes > target_bytes {
+            self.set_max_bytes(target_bytes);
+        }
+    }
+
+    fn evict_to_budget(&mut self) {
+        if self.max_bytes == 0 {
+            self.entries.clear();
+            self.texture_order.clear();
+            self.tile_order.clear();
+            self.total_bytes = 0;
+            self.tile_bytes = 0;
+            return;
+        }
+        while self.tile_bytes > max_tile_bytes(self.max_bytes) {
+            if !self.evict_oldest_record(true) {
+                break;
+            }
+        }
+        while self.total_bytes > self.max_bytes {
+            let tile_is_oldest = match (self.texture_order.front(), self.tile_order.front()) {
+                (Some((texture, _)), Some((tile, _))) => tile < texture,
+                (None, Some(_)) => true,
+                (_, None) => false,
+            };
+            if !self.evict_oldest_record(tile_is_oldest) {
+                break;
+            }
+        }
+        self.drop_superseded_records();
     }
 
     const fn order_mut(&mut self, is_tile: bool) -> &mut VecDeque<(u64, HostDataKey)> {
@@ -192,6 +267,16 @@ impl HostDataCache {
     }
 
     fn insert(&mut self, key: HostDataKey, data: Arc<Vec<u8>>) {
+        if self.follow_host_pressure
+            && self
+                .last_pressure_check
+                .is_none_or(|t| t.elapsed() >= PRESSURE_CHECK_INTERVAL)
+        {
+            self.last_pressure_check = Some(Instant::now());
+            let base = budget_bytes();
+            let avail = ryujinx_common::system_interop::available_physical_memory_bytes();
+            self.apply_memory_pressure(base, avail);
+        }
         if data.len() > self.max_bytes / MAX_ENTRY_FRACTION {
             return;
         }
@@ -203,22 +288,7 @@ impl HostDataCache {
         if let Some(old) = self.entries.insert(key, Entry { data, stamp }) {
             self.forget_bytes(&key, old.data.len());
         }
-        while self.tile_bytes > max_tile_bytes(self.max_bytes) {
-            if !self.evict_oldest_record(true) {
-                break;
-            }
-        }
-        while self.total_bytes > self.max_bytes {
-            let tile_is_oldest = match (self.texture_order.front(), self.tile_order.front()) {
-                (Some((texture, _)), Some((tile, _))) => tile < texture,
-                (None, Some(_)) => true,
-                (_, None) => false,
-            };
-            if !self.evict_oldest_record(tile_is_oldest) {
-                break;
-            }
-        }
-        self.drop_superseded_records();
+        self.evict_to_budget();
     }
 
     /// Removes the oldest usage record of the given kind, along with its entry
@@ -254,41 +324,135 @@ impl HostDataCache {
     }
 }
 
-/// Host RAM budget: `RYUJINX_ASTC_CACHE_MIB` if set (`0` turns the cache off), or else
-/// chosen by the amount of memory.
-fn budget_bytes() -> usize {
-    static BUDGET: OnceLock<usize> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        budget_for(
-            std::env::var("RYUJINX_ASTC_CACHE_MIB").ok().as_deref(),
+/// Cached `(override_env, host_memory_gib)` so `budget_bytes` reacts
+/// dynamically to `configure_guest_dram_gib` without re-reading env/sysinfo.
+fn host_budget_inputs() -> &'static (Option<String>, u64) {
+    static INPUTS: OnceLock<(Option<String>, u64)> = OnceLock::new();
+    INPUTS.get_or_init(|| {
+        (
+            std::env::var("RYUJINX_ASTC_CACHE_MIB").ok(),
             ryujinx_common::system_interop::total_physical_memory_bytes() / GIB_U64,
         )
     })
 }
 
-/// Budget for a host with `memory_gib` of RAM. Hosts tight on memory (Switch 2 titles
-/// map up to 12 GiB of guest RAM alongside GPU driver staging/backing allocations) keep
-/// the decode cache compact so guest DRAM is never pushed into swap/zram: `192 MiB` on
-/// 8–13 GiB hosts (e.g. 12 GiB machines), `1152 MiB` on 16 GiB nominal hosts
-/// (`14–17 GiB` usable), `1280 MiB` on 18–23 GiB hosts, and `2048 MiB` from 24 GiB
-/// upward. A valid `override_mib` takes precedence.
-fn budget_for(override_mib: Option<&str>, memory_gib: u64) -> usize {
+/// Host RAM budget: `RYUJINX_ASTC_CACHE_MIB` if set (`0` turns the cache off),
+/// or else chosen by host physical RAM and active guest DRAM size.
+fn budget_bytes() -> usize {
+    let (override_mib, memory_gib) = host_budget_inputs();
+    budget_for_session(
+        override_mib.as_deref(),
+        *memory_gib,
+        GUEST_DRAM_GIB.load(Ordering::Acquire),
+    )
+}
+
+/// Budget for a host with `memory_gib` of RAM running a guest with
+/// `guest_dram_gib` GiB of DRAM.
+///
+/// Hosts with `14–23 GiB` RAM running 8–12 GiB Switch 2 / expanded-DRAM titles
+/// shrink the ASTC decode cache sharply so guest DRAM + GPU driver backing
+/// allocations never push the host into swap/zram. A valid `override_mib` takes
+/// precedence.
+fn budget_for_session(override_mib: Option<&str>, memory_gib: u64, guest_dram_gib: u64) -> usize {
     if let Some(mib) = override_mib.and_then(|v| v.trim().parse::<usize>().ok()) {
         return mib.saturating_mul(MIB);
     }
     // Thresholds sit below the nominal size because firmware reserves some.
     match memory_gib {
         24.. => 2048 * MIB,
-        18..=23 => 1280 * MIB,
-        14..=17 => 1152 * MIB,
+        18..=23 => {
+            if guest_dram_gib >= 8 {
+                640 * MIB
+            } else {
+                1280 * MIB
+            }
+        }
+        14..=17 => match guest_dram_gib {
+            8.. => 256 * MIB,
+            6..=7 => 320 * MIB,
+            _ => 512 * MIB,
+        },
         8..=13 => 192 * MIB,
         _ => 128 * MIB,
     }
 }
 
+/// Effective budget under live OS available physical RAM (`avail_bytes`), with
+/// hysteresis between `2560 MiB` and `3584 MiB` so the cache does not thrash
+/// between eviction and refill around a single threshold.
+///
+/// Returns `(effective_bytes, is_pressure_capped)`. When `avail_bytes == 0`
+/// (unknown / unsupported OS), leaves `base_bytes` uncapped.
+const fn effective_budget_for_avail(
+    base_bytes: usize,
+    avail_bytes: u64,
+    was_pressure_capped: bool,
+) -> (usize, bool) {
+    if avail_bytes == 0 {
+        return (base_bytes, false);
+    }
+    if avail_bytes < PRESSURE_LOW_AVAIL_BYTES {
+        let cap = if base_bytes < PRESSURE_LOW_CAP_BYTES {
+            base_bytes
+        } else {
+            PRESSURE_LOW_CAP_BYTES
+        };
+        return (cap, true);
+    }
+    if avail_bytes < PRESSURE_MID_AVAIL_BYTES {
+        let cap = if base_bytes < PRESSURE_MID_CAP_BYTES {
+            base_bytes
+        } else {
+            PRESSURE_MID_CAP_BYTES
+        };
+        return (cap, true);
+    }
+    if avail_bytes >= PRESSURE_RESTORE_AVAIL_BYTES {
+        return (base_bytes, false);
+    }
+    if was_pressure_capped {
+        let cap = if base_bytes < PRESSURE_MID_CAP_BYTES {
+            base_bytes
+        } else {
+            PRESSURE_MID_CAP_BYTES
+        };
+        (cap, true)
+    } else {
+        (base_bytes, false)
+    }
+}
+
+/// Configures the active guest DRAM size in GiB (`4`, `6`, `8`, `12`, ...) and
+/// immediately trims the process-global ASTC decode cache to the new session
+/// budget.
+pub fn configure_guest_dram_gib(dram_gib: u64) {
+    GUEST_DRAM_GIB.store(dram_gib.max(4), Ordering::Release);
+    let base = budget_bytes();
+    let avail = ryujinx_common::system_interop::available_physical_memory_bytes();
+    let mut guard = cache().lock();
+    guard.last_pressure_check = Some(Instant::now());
+    guard.apply_memory_pressure(base, avail);
+}
+
+/// Re-evaluates live OS `MemAvailable` and trims (or restores) the ASTC decode
+/// cache immediately. Called periodically at frame boundaries even on small-VRAM
+/// hosts.
+pub fn trim_for_memory_pressure() {
+    let base = budget_bytes();
+    let avail = ryujinx_common::system_interop::available_physical_memory_bytes();
+    let mut guard = cache().lock();
+    guard.last_pressure_check = Some(Instant::now());
+    guard.apply_memory_pressure(base, avail);
+}
+
 fn cache() -> &'static Mutex<HostDataCache> {
     static CACHE: OnceLock<Mutex<HostDataCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HostDataCache::new(budget_bytes())))
+    CACHE.get_or_init(|| {
+        let mut c = HostDataCache::new(budget_bytes());
+        c.follow_host_pressure = true;
+        Mutex::new(c)
+    })
 }
 
 /// Returns the cached result for `key`, or runs `convert` and remembers what it
@@ -354,27 +518,32 @@ pub fn take_times() -> [u64; 2] {
 
 /// Releases all cached payloads (session teardown).
 pub fn clear() {
-    let old = std::mem::replace(&mut *cache().lock(), HostDataCache::new(budget_bytes()));
+    let mut fresh = HostDataCache::new(budget_bytes());
+    fresh.follow_host_pressure = true;
+    let old = std::mem::replace(&mut *cache().lock(), fresh);
     drop(old);
 }
 
 /// Returns `(hits, misses, resident_bytes, budget_bytes)`, resetting the two
 /// counters.
 pub fn take_stats() -> (u64, u64, usize, usize) {
-    let resident = cache().lock().total_bytes;
+    let guard = cache().lock();
+    let resident = guard.total_bytes;
+    let max_bytes = guard.max_bytes;
+    drop(guard);
     (
         HITS.swap(0, Ordering::Relaxed),
         MISSES.swap(0, Ordering::Relaxed),
         resident,
-        budget_bytes(),
+        max_bytes,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HostDataCache, HostDataKey, MAX_ENTRY_FRACTION, MAX_TILE_PCT, MIB, budget_for,
-        get_or_convert_in, max_tile_bytes,
+        HostDataCache, HostDataKey, MAX_ENTRY_FRACTION, MAX_TILE_PCT, MIB, MIB_U64,
+        budget_for_session, effective_budget_for_avail, get_or_convert_in, max_tile_bytes,
     };
     use crate::image::{FormatInfo, TextureInfo};
     use parking_lot::Mutex;
@@ -439,30 +608,117 @@ mod tests {
 
     #[test]
     fn budget_follows_host_memory_unless_overridden() {
-        assert_eq!(budget_for(None, 7), 128 * MIB);
-        assert_eq!(budget_for(None, 8), 192 * MIB);
-        assert_eq!(budget_for(None, 11), 192 * MIB, "12 GiB nominal");
-        assert_eq!(budget_for(None, 12), 192 * MIB);
-        assert_eq!(budget_for(None, 13), 192 * MIB);
+        assert_eq!(budget_for_session(None, 7, 4), 128 * MIB);
+        assert_eq!(budget_for_session(None, 8, 4), 192 * MIB);
+        assert_eq!(budget_for_session(None, 11, 4), 192 * MIB, "12 GiB nominal");
+        assert_eq!(budget_for_session(None, 12, 4), 192 * MIB);
+        assert_eq!(budget_for_session(None, 13, 4), 192 * MIB);
         assert_eq!(
-            budget_for(None, 14),
-            1152 * MIB,
+            budget_for_session(None, 14, 4),
+            512 * MIB,
             "16 GiB nominal (high reserve)"
         );
-        assert_eq!(budget_for(None, 15), 1152 * MIB, "16 GiB nominal");
-        assert_eq!(budget_for(None, 17), 1152 * MIB);
-        assert_eq!(budget_for(None, 18), 1280 * MIB);
-        assert_eq!(budget_for(None, 23), 1280 * MIB);
-        assert_eq!(budget_for(None, 24), 2048 * MIB);
-        assert_eq!(budget_for(None, 31), 2048 * MIB, "32 GiB nominal");
-        assert_eq!(budget_for(None, 128), 2048 * MIB);
+        assert_eq!(budget_for_session(None, 15, 4), 512 * MIB, "16 GiB nominal");
+        assert_eq!(budget_for_session(None, 17, 4), 512 * MIB);
+        assert_eq!(budget_for_session(None, 18, 4), 1280 * MIB);
+        assert_eq!(budget_for_session(None, 23, 4), 1280 * MIB);
+        assert_eq!(budget_for_session(None, 24, 4), 2048 * MIB);
+        assert_eq!(
+            budget_for_session(None, 31, 4),
+            2048 * MIB,
+            "32 GiB nominal"
+        );
+        assert_eq!(budget_for_session(None, 128, 4), 2048 * MIB);
 
-        assert_eq!(budget_for(Some("768"), 7), 768 * MIB);
-        assert_eq!(budget_for(Some(" 64 "), 128), 64 * MIB);
-        assert_eq!(budget_for(Some("0"), 128), 0, "turned off");
+        assert_eq!(budget_for_session(Some("768"), 7, 12), 768 * MIB);
+        assert_eq!(budget_for_session(Some(" 64 "), 128, 12), 64 * MIB);
+        assert_eq!(budget_for_session(Some("0"), 128, 4), 0, "turned off");
         for invalid in ["", "-1", "1G"] {
-            assert_eq!(budget_for(Some(invalid), 16), 1152 * MIB);
+            assert_eq!(budget_for_session(Some(invalid), 16, 4), 512 * MIB);
         }
+    }
+
+    #[test]
+    fn budget_shrinks_for_switch2_guest_dram_on_16gib_hosts() {
+        // 16 GiB nominal hosts (14..=17 GiB usable): 512 MiB @ 4 GiB, 320 MiB @ 6-7 GiB,
+        // 256 MiB @ 8-12 GiB Switch 2 / expanded DRAM.
+        for mem_gib in [14, 15, 16, 17] {
+            assert_eq!(budget_for_session(None, mem_gib, 4), 512 * MIB);
+            assert_eq!(budget_for_session(None, mem_gib, 6), 320 * MIB);
+            assert_eq!(budget_for_session(None, mem_gib, 7), 320 * MIB);
+            assert_eq!(budget_for_session(None, mem_gib, 8), 256 * MIB);
+            assert_eq!(budget_for_session(None, mem_gib, 12), 256 * MIB);
+        }
+        // 18..=23 GiB hosts halve from 1280 MiB to 640 MiB at >= 8 GiB guest DRAM.
+        for mem_gib in [18, 20, 23] {
+            assert_eq!(budget_for_session(None, mem_gib, 4), 1280 * MIB);
+            assert_eq!(budget_for_session(None, mem_gib, 6), 1280 * MIB);
+            assert_eq!(budget_for_session(None, mem_gib, 8), 640 * MIB);
+            assert_eq!(budget_for_session(None, mem_gib, 12), 640 * MIB);
+        }
+        // 24+ GiB hosts keep full 2048 MiB budget even for 12 GiB Switch 2 titles.
+        assert_eq!(budget_for_session(None, 24, 12), 2048 * MIB);
+        assert_eq!(budget_for_session(None, 32, 12), 2048 * MIB);
+    }
+
+    #[test]
+    fn mem_available_pressure_evicts_and_restores_with_hysteresis() {
+        let base = 256 * MIB;
+        // Unknown avail (0) never clamps.
+        assert_eq!(effective_budget_for_avail(base, 0, false), (base, false));
+        // Inside hysteresis band (2560..3584 MiB) when NOT yet capped -> stays at base.
+        assert_eq!(
+            effective_budget_for_avail(base, 3000 * MIB_U64, false),
+            (base, false)
+        );
+        // Below 2560 MiB -> clamps to 128 MiB and sets pressure_capped.
+        assert_eq!(
+            effective_budget_for_avail(base, 2559 * MIB_U64, false),
+            (128 * MIB, true)
+        );
+        // Below 1536 MiB -> clamps to 64 MiB.
+        assert_eq!(
+            effective_budget_for_avail(base, 1535 * MIB_U64, true),
+            (64 * MIB, true)
+        );
+        // Recovering into 2560..3584 MiB stays capped at 128 MiB (hysteresis).
+        assert_eq!(
+            effective_budget_for_avail(base, 3000 * MIB_U64, true),
+            (128 * MIB, true)
+        );
+        assert_eq!(
+            effective_budget_for_avail(base, 3583 * MIB_U64, true),
+            (128 * MIB, true)
+        );
+        // Reaching >= 3584 MiB restores full base budget and clears pressure_capped.
+        assert_eq!(
+            effective_budget_for_avail(base, 3584 * MIB_U64, true),
+            (base, false)
+        );
+
+        // Verify live cache eviction + restoration through `apply_memory_pressure`.
+        let mut cache = HostDataCache::new(base);
+        let entry_len = 16 * MIB; // <= base / 8 (32 MiB)
+        for seed in 0..10u8 {
+            cache.insert(key(seed), Arc::new(vec![seed; entry_len]));
+        }
+        assert_eq!(cache.total_bytes, 10 * entry_len);
+
+        // Drop avail < 1536 MiB -> trims immediately to <= 64 MiB.
+        cache.apply_memory_pressure(base, 1024 * MIB_U64);
+        assert!(cache.pressure_capped);
+        assert_eq!(cache.max_bytes, 64 * MIB);
+        assert!(cache.total_bytes <= 64 * MIB);
+
+        // Partial recovery to 3000 MiB stays capped at 128 MiB.
+        cache.apply_memory_pressure(base, 3000 * MIB_U64);
+        assert!(cache.pressure_capped);
+        assert_eq!(cache.max_bytes, 128 * MIB);
+
+        // Full recovery to 4096 MiB restores 256 MiB budget.
+        cache.apply_memory_pressure(base, 4096 * MIB_U64);
+        assert!(!cache.pressure_capped);
+        assert_eq!(cache.max_bytes, base);
     }
 
     #[test]

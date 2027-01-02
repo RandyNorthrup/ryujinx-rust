@@ -15,7 +15,7 @@ pub fn run_pass(cfg: &mut ControlFlowGraph, op_id: OperationId) {
 
     match inst {
         Instruction::Add => {
-            let sources: Vec<OperandId> = cfg.operation(op_id).sources.clone();
+            let sources = cfg.operation(op_id).sources.clone();
             if sources.len() >= 2 {
                 if cfg.operand(sources[0]).is_relocatable()
                     || cfg.operand(sources[1]).is_relocatable()
@@ -40,7 +40,7 @@ pub fn run_pass(cfg: &mut ControlFlowGraph, op_id: OperationId) {
 }
 
 fn try_eliminate_bitwise_and(cfg: &mut ControlFlowGraph, op_id: OperationId) {
-    let sources: Vec<OperandId> = cfg.operation(op_id).sources.clone();
+    let sources = cfg.operation(op_id).sources.clone();
     if sources.len() < 2 {
         return;
     }
@@ -61,7 +61,7 @@ fn try_eliminate_bitwise_and(cfg: &mut ControlFlowGraph, op_id: OperationId) {
 }
 
 fn try_eliminate_bitwise_or(cfg: &mut ControlFlowGraph, op_id: OperationId) {
-    let sources: Vec<OperandId> = cfg.operation(op_id).sources.clone();
+    let sources = cfg.operation(op_id).sources.clone();
     if sources.len() < 2 {
         return;
     }
@@ -81,7 +81,7 @@ fn try_eliminate_bitwise_or(cfg: &mut ControlFlowGraph, op_id: OperationId) {
 }
 
 fn try_eliminate_bitwise_xor(cfg: &mut ControlFlowGraph, op_id: OperationId) {
-    let sources: Vec<OperandId> = cfg.operation(op_id).sources.clone();
+    let sources = cfg.operation(op_id).sources.clone();
     if sources.len() < 2 {
         return;
     }
@@ -99,7 +99,7 @@ fn try_eliminate_bitwise_xor(cfg: &mut ControlFlowGraph, op_id: OperationId) {
 }
 
 fn try_eliminate_binary_op_y(cfg: &mut ControlFlowGraph, op_id: OperationId, comparand: u64) {
-    let sources: Vec<OperandId> = cfg.operation(op_id).sources.clone();
+    let sources = cfg.operation(op_id).sources.clone();
     if sources.len() < 2 {
         return;
     }
@@ -116,7 +116,7 @@ fn try_eliminate_binary_commutative(
     op_id: OperationId,
     comparand: u64,
 ) {
-    let sources: Vec<OperandId> = cfg.operation(op_id).sources.clone();
+    let sources = cfg.operation(op_id).sources.clone();
     if sources.len() < 2 {
         return;
     }
@@ -131,7 +131,7 @@ fn try_eliminate_binary_commutative(
 }
 
 fn try_eliminate_conditional_select(cfg: &mut ControlFlowGraph, op_id: OperationId) {
-    let sources: Vec<OperandId> = cfg.operation(op_id).sources.clone();
+    let sources = cfg.operation(op_id).sources.clone();
     if sources.len() < 3 {
         return;
     }
@@ -184,8 +184,8 @@ mod tests {
 
         let op = OperationData {
             instruction: Instruction::Add,
-            sources: vec![OperandId::new(0), OperandId::new(1)],
-            destinations: vec![OperandId::new(2)],
+            sources: [OperandId::new(0), OperandId::new(1)].into(),
+            destinations: [OperandId::new(2)].into(),
             ..OperationData::default()
         };
 
@@ -205,8 +205,8 @@ mod tests {
 
         let op = OperationData {
             instruction: Instruction::BitwiseExclusiveOr,
-            sources: vec![OperandId::new(0), OperandId::new(0)], // x ^ x
-            destinations: vec![OperandId::new(1)],
+            sources: [OperandId::new(0), OperandId::new(0)].into(), // x ^ x
+            destinations: [OperandId::new(1)].into(),
             ..OperationData::default()
         };
 

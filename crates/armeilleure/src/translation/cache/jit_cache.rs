@@ -27,7 +27,7 @@ const CACHE_SIZE: usize = 128 * 1024 * 1024;
 /// on hosts without AVX, reads them through legacy-SSE memory operands that fault
 /// when misaligned. Regions are page-aligned and every allocation size is rounded
 /// up to this value, so every function starts on a multiple of it.
-const CODE_ALIGNMENT: usize = 16;
+pub const CODE_ALIGNMENT: usize = 16;
 
 /// Most regions a cache may have, so that every [`CacheEntry`] offset fits an `i32`.
 const MAX_REGIONS: usize = (1 << 31) / CACHE_SIZE;

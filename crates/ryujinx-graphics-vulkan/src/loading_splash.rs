@@ -494,6 +494,155 @@ impl LoadingSplashOverlay {
     }
 }
 
+/// Rasterizes a sleek mid-game cold shader compile stall card.
+///
+/// Produces a `SPLASH_WIDTH x SPLASH_HEIGHT` RGBA8 frame featuring a compact
+/// dark translucent pill (`"COMPILING SHADERS (N READY, +M ACTIVE)..."`) with
+/// an animated progress shimmer bar.
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub fn render_shader_compile_banner_rgba(
+    compiled_pipelines: u64,
+    compiling_pipelines: u64,
+    elapsed_secs: f32,
+    is_switch2: bool,
+) -> Vec<u8> {
+    let mut canvas = vec![0u8; (SPLASH_WIDTH * SPLASH_HEIGHT * 4) as usize];
+    let accent_a: [u8; 3] = if is_switch2 {
+        [225, 29, 72]
+    } else {
+        [6, 182, 212]
+    };
+    let accent_b: [u8; 3] = if is_switch2 {
+        [249, 115, 22]
+    } else {
+        [59, 130, 246]
+    };
+
+    // Subtle dark midnight backdrop so the compact pill pops cleanly on any display.
+    for y in 0..SPLASH_HEIGHT {
+        let fy = y as f32 / SPLASH_HEIGHT as f32;
+        let r = (10.0 + fy * 8.0) as u8;
+        let g = (15.0 + fy * 11.0) as u8;
+        let b = (27.0 + fy * 18.0) as u8;
+        let row = (y * SPLASH_WIDTH * 4) as usize;
+        for x in 0..SPLASH_WIDTH {
+            let idx = row + (x as usize) * 4;
+            canvas[idx] = r;
+            canvas[idx + 1] = g;
+            canvas[idx + 2] = b;
+            canvas[idx + 3] = 255;
+        }
+    }
+
+    // Centered sleek dark translucent pill card.
+    let pill_w = 660u32;
+    let pill_h = 104u32;
+    let pill_x = (SPLASH_WIDTH - pill_w) / 2;
+    let pill_y = (SPLASH_HEIGHT - pill_h) / 2;
+    fill_rounded_rect(
+        &mut canvas,
+        pill_x.saturating_sub(3),
+        pill_y + 4,
+        pill_w + 6,
+        pill_h + 6,
+        18,
+        [2, 5, 12, 185],
+    );
+    fill_rounded_rect(
+        &mut canvas,
+        pill_x.saturating_sub(1),
+        pill_y.saturating_sub(1),
+        pill_w + 2,
+        pill_h + 2,
+        16,
+        [accent_a[0], accent_a[1], accent_a[2], 195],
+    );
+    fill_rounded_rect(
+        &mut canvas,
+        pill_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        15,
+        [15, 23, 42, 236],
+    );
+
+    let dots = match ((elapsed_secs.max(0.0) * 2.5) as u32) % 4 {
+        0 => "",
+        1 => ".",
+        2 => "..",
+        _ => "...",
+    };
+    let status = format!(
+        "COMPILING SHADERS ({compiled_pipelines} READY, +{compiling_pipelines} ACTIVE){dots}"
+    );
+    draw_text_centered(
+        &mut canvas,
+        SPLASH_WIDTH / 2,
+        pill_y + 22,
+        &status,
+        1,
+        [241, 245, 249, 255],
+    );
+
+    // Compact indeterminate progress bar with sweeping luminous shimmer.
+    let bar_w = pill_w - 72;
+    let bar_h = 12u32;
+    let bar_x = (SPLASH_WIDTH - bar_w) / 2;
+    let bar_y = pill_y + 48;
+    fill_rounded_rect(
+        &mut canvas,
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        6,
+        [30, 41, 59, 255],
+    );
+    stroke_rect(&mut canvas, bar_x, bar_y, bar_w, bar_h, [51, 65, 85, 220]);
+
+    let inner_w = bar_w.saturating_sub(4);
+    let cycle = (elapsed_secs.max(0.0) * 0.65).fract();
+    let shimmer_cx = (bar_x + 2) as f32 + cycle * (inner_w as f32 + 160.0) - 80.0;
+    let shimmer_half = 76.0_f32;
+    for dx in 0..inner_w {
+        let px = bar_x + 2 + dx;
+        let grad_t = dx as f32 / inner_w.max(1) as f32;
+        let base = lerp_rgb(accent_a, accent_b, grad_t);
+        let dist = (px as f32 - shimmer_cx).abs();
+        let boost = if dist < shimmer_half {
+            let s = 1.0 - dist / shimmer_half;
+            s * s
+        } else {
+            0.0
+        };
+        let alpha_mix = 0.25 + 0.75 * boost;
+        let col = [
+            (30.0 + (f32::from(base[0]) - 30.0) * alpha_mix + 95.0 * boost).min(255.0) as u8,
+            (41.0 + (f32::from(base[1]) - 41.0) * alpha_mix + 95.0 * boost).min(255.0) as u8,
+            (59.0 + (f32::from(base[2]) - 59.0) * alpha_mix + 95.0 * boost).min(255.0) as u8,
+            255,
+        ];
+        fill_rect(&mut canvas, px, bar_y + 2, 1, bar_h - 4, col);
+    }
+
+    draw_text_centered(
+        &mut canvas,
+        SPLASH_WIDTH / 2,
+        pill_y + 74,
+        "GAMEPLAY WILL RESUME AUTOMATICALLY ONCE SHADER COMPILATION FINISHES",
+        1,
+        [148, 163, 184, 255],
+    );
+
+    canvas
+}
+
 /// Returns `true` when the downsampled `RGBA8` probe buffer contains real
 /// visual content (logos, text, UI, or 3D artwork) rather than a flat solid
 /// white, black, or gray blank boot frame.
@@ -897,5 +1046,25 @@ mod tests {
         assert_eq!(cjk_lines[0].chars().count(), 70);
         assert_eq!(cjk_lines[1].chars().count(), 70);
         assert!(cjk_lines[1].ends_with("..."));
+    }
+
+    #[test]
+    fn shader_compile_banner_renders_pill_and_animated_shimmer() {
+        use super::render_shader_compile_banner_rgba;
+
+        let frame_a = render_shader_compile_banner_rgba(320, 4, 0.25, true);
+        let frame_b = render_shader_compile_banner_rgba(320, 4, 0.85, true);
+        let expected_len = (SPLASH_WIDTH * SPLASH_HEIGHT * 4) as usize;
+        assert_eq!(frame_a.len(), expected_len);
+        assert_eq!(frame_b.len(), expected_len);
+        assert!(is_frame_non_blank_rgba(&frame_a));
+        assert_ne!(
+            frame_a, frame_b,
+            "animated shimmer and dots must advance across elapsed_secs"
+        );
+
+        let frame_s1 = render_shader_compile_banner_rgba(42, 1, 0.5, false);
+        assert_eq!(frame_s1.len(), expected_len);
+        assert!(is_frame_non_blank_rgba(&frame_s1));
     }
 }

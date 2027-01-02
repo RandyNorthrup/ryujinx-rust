@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
-use ryujinx_graphics_gal::{CounterEvent, ImmediateCounterQueue};
+use ryujinx_graphics_gal::{CounterEvent, CounterPollState, ImmediateCounterQueue};
 
 use super::UnmapEventArgs;
 
@@ -105,9 +105,9 @@ enum CounterEntry {
 
 type CounterMap = HashMap<u64, CounterEntry, BuildHasherDefault<VaHasher>>;
 
-/// Number of 64-bit words in [`CounterCache::live_event_bloom`] (`256 * 64 = 16384` bits = 2 KiB).
-const BLOOM_WORDS: usize = 256;
-/// Total bits in [`CounterCache::live_event_bloom`].
+/// Number of 64-bit words in [`CounterCache::live_event_bloom`] (`32 * 64 = 2048` bits = 256 B).
+const BLOOM_WORDS: usize = 32;
+/// Total bits in [`CounterCache::live_event_bloom`] (`bloom_counts` = `2048 * u16` = 4 KiB L1D-resident).
 const BLOOM_BITS: usize = BLOOM_WORDS * 64;
 /// Number of bits in the single-word 4 KiB-page bloom filter
 /// [`CounterCache::live_page_bloom`], rejecting non-query payload pages in a
@@ -131,16 +131,13 @@ const fn va_page_bloom_bit(gpu_va: u64) -> usize {
     (((gpu_va >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
 }
 
-/// Maps a GPU virtual address to two independent bit indices in `0..16384`
-/// for the 16384-bit 2-hash lock-free bloom filter.
+/// Maps a GPU virtual address to a bit index in `0..2048` for the
+/// L1D-resident 2048-bit 1-hash lock-free bloom filter.
 #[inline]
-const fn va_bloom_hashes(gpu_va: u64) -> (usize, usize) {
+const fn va_bloom_hash(gpu_va: u64) -> usize {
     const SHIFT: u32 = 64 - BLOOM_BITS.trailing_zeros();
     let k = gpu_va >> 2;
-    let h1 = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> SHIFT) as usize;
-    let x = (k ^ (k >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let h2 = ((x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB) >> SHIFT) as usize;
-    (h1, h2)
+    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> SHIFT) as usize
 }
 
 /// Returns `true` when the immediate-counter generation for `kind_idx`
@@ -265,7 +262,7 @@ struct CounterCacheInner {
     /// Total number of live (non-tombstone) entries across all `fifos`.
     pending_writebacks: usize,
     /// Exact per-bit reference counts for [`CounterCache::live_event_bloom`],
-    /// heap-allocated as `u16` (32 KiB, fitting in L1D) saturating stickily at
+    /// heap-allocated as `u16` (4 KiB, L1D-resident) saturating stickily at
     /// `u16::MAX` until the next empty reset (`live_events == 0`).
     bloom_counts: Box<[u16]>,
     /// Exact per-bit reference counts for the 64-bit 4 KiB-page bloom filter
@@ -359,9 +356,10 @@ impl CounterCacheInner {
     }
 }
 
-/// Polls a live pending writeback entry, pushing its resolved payload into
-/// `ready` when complete. Returns `true` if the entry should be removed
-/// (resolved or invalidated).
+/// Polls a live pending writeback entry in a single vtable dispatch via
+/// [`CounterEvent::poll_if_valid`], pushing its resolved payload into `ready`
+/// when complete. Returns `true` if the entry should be removed (resolved or
+/// invalidated).
 #[inline]
 fn poll_pending_writeback(
     entry: &PendingWriteEntry,
@@ -370,20 +368,19 @@ fn poll_pending_writeback(
     let Some(ev) = entry.event.as_ref() else {
         return false;
     };
-    if ev.invalid() {
-        return true;
-    }
-    if let Some(result) = ev.poll_result() {
-        ready.push(ResolvedCounterWrite {
-            gpu_va: entry.gpu_va,
-            pa: entry.meta.pa,
-            remap_gen: entry.meta.remap_gen,
-            result,
-            ticks: entry.meta.ticks,
-        });
-        true
-    } else {
-        false
+    match ev.poll_if_valid() {
+        CounterPollState::Pending => false,
+        CounterPollState::Ready(result) => {
+            ready.push(ResolvedCounterWrite {
+                gpu_va: entry.gpu_va,
+                pa: entry.meta.pa,
+                remap_gen: entry.meta.remap_gen,
+                result,
+                ticks: entry.meta.ticks,
+            });
+            true
+        }
+        CounterPollState::Invalid => true,
     }
 }
 
@@ -422,7 +419,7 @@ pub struct CounterCache {
     /// entries with a live `Some(CounterEvent)`, rejecting non-query payload
     /// pages in one cached `AtomicU64::load(Acquire)` with zero false negatives.
     live_page_bloom: AtomicU64,
-    /// Lock-free 16384-bit (2 KiB) 2-hash VA bloom filter covering all entries
+    /// Lock-free 2048-bit (256 B) 1-hash VA bloom filter covering all entries
     /// in `items` with a live `Some(CounterEvent)` (exact per-bit refcounts
     /// kept under `items` lock).
     live_event_bloom: [AtomicU64; BLOOM_WORDS],
@@ -521,7 +518,7 @@ impl CounterCache {
         self.event_insert_gen.load(Ordering::Acquire)
     }
 
-    /// Lock-free O(1) 4 KiB-page bloom + range + 16384-bit 2-hash VA bloom
+    /// Lock-free O(1) 4 KiB-page bloom + range + 2048-bit 1-hash VA bloom
     /// check indicating whether `gpu_va` may hold a live hardware
     /// [`CounterEvent`]. Guaranteed zero false negatives.
     #[inline]
@@ -539,13 +536,8 @@ impl CounterCache {
         {
             return false;
         }
-        let (h1, h2) = va_bloom_hashes(gpu_va);
-        let b1 =
-            (self.live_event_bloom[h1 >> 6].load(Ordering::Acquire) & (1u64 << (h1 & 63))) != 0;
-        if !b1 {
-            return false;
-        }
-        (self.live_event_bloom[h2 >> 6].load(Ordering::Acquire) & (1u64 << (h2 & 63))) != 0
+        let h = va_bloom_hash(gpu_va);
+        (self.live_event_bloom[h >> 6].load(Ordering::Acquire) & (1u64 << (h & 63))) != 0
     }
 
     /// Updates bloom bits, live VA bounds, and atomic counters when a live
@@ -561,31 +553,18 @@ impl CounterCache {
         if next_p == u16::MAX {
             inner.bloom_saturated = true;
         }
-        let (h1, h2) = va_bloom_hashes(gpu_va);
-        let c1 = inner.bloom_counts[h1];
-        if c1 == 0 {
-            let word = &self.live_event_bloom[h1 >> 6];
+        let h = va_bloom_hash(gpu_va);
+        let c = inner.bloom_counts[h];
+        if c == 0 {
+            let word = &self.live_event_bloom[h >> 6];
             word.store(
-                word.load(Ordering::Relaxed) | (1u64 << (h1 & 63)),
+                word.load(Ordering::Relaxed) | (1u64 << (h & 63)),
                 Ordering::Relaxed,
             );
         }
-        let next1 = c1.saturating_add(1);
-        inner.bloom_counts[h1] = next1;
-        if next1 == u16::MAX {
-            inner.bloom_saturated = true;
-        }
-        let c2 = inner.bloom_counts[h2];
-        if c2 == 0 {
-            let word = &self.live_event_bloom[h2 >> 6];
-            word.store(
-                word.load(Ordering::Relaxed) | (1u64 << (h2 & 63)),
-                Ordering::Relaxed,
-            );
-        }
-        let next2 = c2.saturating_add(1);
-        inner.bloom_counts[h2] = next2;
-        if next2 == u16::MAX {
+        let next = c.saturating_add(1);
+        inner.bloom_counts[h] = next;
+        if next == u16::MAX {
             inner.bloom_saturated = true;
         }
         if gpu_va < inner.min_live_va {
@@ -614,7 +593,7 @@ impl CounterCache {
         self.live_events.store(next_live, Ordering::Relaxed);
     }
 
-    /// Decrements the page bloom and two VA bloom refcounts for `gpu_va` and
+    /// Decrements the page bloom and single VA bloom refcounts for `gpu_va` and
     /// clears any bit that reached zero via `Ordering::Relaxed` (callers emit a
     /// single `fence(Ordering::Release)` before releasing `self.items` lock).
     /// Counts that saturated at `u16::MAX` stay sticky until the next empty reset.
@@ -638,27 +617,15 @@ impl CounterCache {
                 );
             }
         }
-        let (h1, h2) = va_bloom_hashes(gpu_va);
-        let c1 = bloom_counts[h1];
-        if c1 != u16::MAX && c1 != 0 {
-            let next = c1 - 1;
-            bloom_counts[h1] = next;
+        let h = va_bloom_hash(gpu_va);
+        let c = bloom_counts[h];
+        if c != u16::MAX && c != 0 {
+            let next = c - 1;
+            bloom_counts[h] = next;
             if next == 0 {
-                let word = &self.live_event_bloom[h1 >> 6];
+                let word = &self.live_event_bloom[h >> 6];
                 word.store(
-                    word.load(Ordering::Relaxed) & !(1u64 << (h1 & 63)),
-                    Ordering::Relaxed,
-                );
-            }
-        }
-        let c2 = bloom_counts[h2];
-        if c2 != u16::MAX && c2 != 0 {
-            let next = c2 - 1;
-            bloom_counts[h2] = next;
-            if next == 0 {
-                let word = &self.live_event_bloom[h2 >> 6];
-                word.store(
-                    word.load(Ordering::Relaxed) & !(1u64 << (h2 & 63)),
+                    word.load(Ordering::Relaxed) & !(1u64 << (h & 63)),
                     Ordering::Relaxed,
                 );
             }
@@ -967,7 +934,7 @@ impl CounterCache {
     ///
     /// Uses a single lock acquisition and skips the lock entirely when no live
     /// events exist, `gpu_va` lies outside `[min_live_va, max_live_va]`, or the
-    /// lock-free 16384-bit VA bloom filter rules out `gpu_va`.
+    /// lock-free 2048-bit VA bloom filter rules out `gpu_va`.
     pub fn clear_event_if_present(&self, gpu_va: u64) {
         if !self.may_have_live_event(gpu_va) {
             return;
@@ -1104,15 +1071,12 @@ impl CounterCache {
                 if let CounterEntry::Pending { kind, seq } = *occ.get() {
                     let k = usize::from(kind);
                     if let Some(idx) = fifos[k].idx(seq) {
-                        let poll_state = fifos[k].deque[idx].event.as_ref().map(|ev| {
-                            if ev.invalid() {
-                                Err(())
-                            } else {
-                                Ok(ev.poll_result())
-                            }
-                        });
+                        let poll_state = fifos[k].deque[idx]
+                            .event
+                            .as_ref()
+                            .map(|ev| ev.poll_if_valid());
                         match poll_state {
-                            Some(Err(())) => {
+                            Some(CounterPollState::Invalid) => {
                                 occ.remove();
                                 old_to_recycle = fifos[k].take_slot_event(idx);
                                 *pending_writebacks -= 1;
@@ -1122,7 +1086,7 @@ impl CounterCache {
                                 self.len.store(map.len(), Ordering::Release);
                                 compact_kind = Some(k);
                             }
-                            Some(Ok(Some(result))) => {
+                            Some(CounterPollState::Ready(result)) => {
                                 let meta = fifos[k].deque[idx].meta;
                                 occ.remove();
                                 old_to_recycle = fifos[k].take_slot_event(idx);
@@ -1140,7 +1104,7 @@ impl CounterCache {
                                     ticks: meta.ticks,
                                 });
                             }
-                            Some(Ok(None)) | None => {}
+                            Some(CounterPollState::Pending) | None => {}
                         }
                     }
                 }
@@ -1155,6 +1119,38 @@ impl CounterCache {
             old.recycle();
         }
         resolved
+    }
+
+    /// Bulk-clears `inner.map`, both lock-free bloom filters, and all non-empty
+    /// `KindFifo`s after a sweep drained every live entry (`inner.pending_writebacks == 0`).
+    fn bulk_clear_drained(&self, inner: &mut CounterCacheInner, drained_vas: &[u64]) {
+        inner.map.clear();
+        self.live_page_bloom.store(0, Ordering::Relaxed);
+        if drained_vas.len() <= 32 && !inner.bloom_saturated {
+            for &va in drained_vas {
+                inner.page_bloom_counts[va_page_bloom_bit(va)] = 0;
+                let h = va_bloom_hash(va);
+                inner.bloom_counts[h] = 0;
+                let w = &self.live_event_bloom[h >> 6];
+                if w.load(Ordering::Relaxed) != 0 {
+                    w.store(0, Ordering::Relaxed);
+                }
+            }
+        } else {
+            self.clear_all_bloom_locked(inner);
+        }
+        let mut clear_mask = inner.nonempty_kind_mask;
+        while clear_mask != 0 {
+            let k = clear_mask.trailing_zeros() as usize;
+            clear_mask &= clear_mask - 1;
+            let fifo = &mut inner.fifos[k];
+            if !fifo.deque.is_empty() {
+                fifo.head_seq += fifo.deque.len() as u64;
+                fifo.deque.clear();
+            }
+            fifo.pending = 0;
+        }
+        inner.nonempty_kind_mask = 0;
     }
 
     /// Drains all resolved (and drops all invalidated) pending writebacks across
@@ -1193,10 +1189,26 @@ impl CounterCache {
         let mut inner = self.items.lock();
         let mut removed_events = 0usize;
 
-        // Phase 0: O(k) drain of any out-of-band immediate-ready GPU VAs via a
-        // single `map.entry(va)` probe per key.
+        // Phase 0: O(k) drain of any out-of-band immediate-ready GPU VAs.
+        // When every map entry is a pending writeback (no `EventOnly` entries),
+        // defer per-key `map.remove` + bloom decrements so a full Phase-0 drain
+        // (`pending_writebacks == 0`) bulk-clears `map`, both bloom filters,
+        // and all `KindFifo`s in O(1) without per-item HashMap removes or
+        // FIFO tombstones.
         let immediate_overflow = self.immediate_ready.take_overflow();
         let mut phase0_touched_kinds = 0u8;
+        let phase0_all_pending_only = inner.map.len() == inner.pending_writebacks;
+        let mut drained_vas = if phase0_all_pending_only {
+            let mut v = DRAIN_VA_SCRATCH.with(|s| {
+                s.try_borrow_mut()
+                    .map_or_else(|_| Vec::new(), |mut slot| std::mem::take(&mut *slot))
+            });
+            v.clear();
+            v
+        } else {
+            Vec::new()
+        };
+        let mut phase0_removed = 0usize;
         {
             let CounterCacheInner {
                 map,
@@ -1206,25 +1218,64 @@ impl CounterCache {
                 page_bloom_counts,
                 ..
             } = &mut *inner;
-            while let Some(va) = self.immediate_ready.pop() {
-                if let Entry::Occupied(occ) = map.entry(va) {
-                    if let CounterEntry::Pending { kind, seq } = *occ.get() {
+            if phase0_all_pending_only {
+                while let Some(va) = self.immediate_ready.pop() {
+                    if let Some(&CounterEntry::Pending { kind, seq }) = map.get(&va) {
                         let k = usize::from(kind);
                         if let Some(slot_idx) = fifos[k].idx(seq) {
                             if poll_pending_writeback(&fifos[k].deque[slot_idx], ready) {
-                                occ.remove();
                                 if let Some(ev) = fifos[k].take_slot_event(slot_idx) {
                                     to_drop.push(ev);
                                     *pending_writebacks -= 1;
                                 }
-                                self.clear_bloom_va(bloom_counts, page_bloom_counts, va);
-                                removed_events += 1;
+                                drained_vas.push(va);
+                                phase0_removed += 1;
                                 phase0_touched_kinds |= 1u8 << k;
                             }
                         }
                     }
                 }
+            } else {
+                while let Some(va) = self.immediate_ready.pop() {
+                    if let Entry::Occupied(occ) = map.entry(va) {
+                        if let CounterEntry::Pending { kind, seq } = *occ.get() {
+                            let k = usize::from(kind);
+                            if let Some(slot_idx) = fifos[k].idx(seq) {
+                                if poll_pending_writeback(&fifos[k].deque[slot_idx], ready) {
+                                    occ.remove();
+                                    if let Some(ev) = fifos[k].take_slot_event(slot_idx) {
+                                        to_drop.push(ev);
+                                        *pending_writebacks -= 1;
+                                    }
+                                    self.clear_bloom_va(bloom_counts, page_bloom_counts, va);
+                                    removed_events += 1;
+                                    phase0_touched_kinds |= 1u8 << k;
+                                }
+                            }
+                        }
+                    }
+                }
             }
+        }
+        if phase0_all_pending_only && phase0_removed != 0 {
+            if inner.pending_writebacks == 0 && inner.map.len() == phase0_removed {
+                self.bulk_clear_drained(&mut inner, &drained_vas);
+                removed_events += phase0_removed;
+                phase0_touched_kinds = 0;
+            } else {
+                for &va in &drained_vas {
+                    if inner.map.remove(&va).is_some() {
+                        let inner_ref = &mut *inner;
+                        self.clear_bloom_va(
+                            &mut inner_ref.bloom_counts,
+                            &mut inner_ref.page_bloom_counts,
+                            va,
+                        );
+                        removed_events += 1;
+                    }
+                }
+            }
+            drained_vas.clear();
         }
 
         // When only `immediate_ready` triggered this sweep (backend `resolved_gen`
@@ -1247,16 +1298,13 @@ impl CounterCache {
             // defer per-key `map.remove` + bloom decrements so full drains clear
             // `inner.map` and `live_event_bloom` in bulk without 500 hash removes.
             let all_pending_only = inner.map.len() == inner.pending_writebacks;
-            let mut drained_vas = if all_pending_only {
-                let mut v = DRAIN_VA_SCRATCH.with(|s| {
+            if all_pending_only && !phase0_all_pending_only {
+                drained_vas = DRAIN_VA_SCRATCH.with(|s| {
                     s.try_borrow_mut()
                         .map_or_else(|_| Vec::new(), |mut slot| std::mem::take(&mut *slot))
                 });
-                v.clear();
-                v
-            } else {
-                Vec::new()
-            };
+                drained_vas.clear();
+            }
             let mut phase12_removed = 0usize;
             let mut touched_kinds = 0u8;
             let prev_immediate_gen = self.last_immediate_counter_gen.load(Ordering::Acquire);
@@ -1356,37 +1404,7 @@ impl CounterCache {
                     && inner.map.len() == phase12_removed
                 {
                     // Full-drain bulk clear: every live entry drained in this sweep.
-                    inner.map.clear();
-                    self.live_page_bloom.store(0, Ordering::Relaxed);
-                    if drained_vas.len() <= 32 && !inner.bloom_saturated {
-                        for &va in &drained_vas {
-                            inner.page_bloom_counts[va_page_bloom_bit(va)] = 0;
-                            let (h1, h2) = va_bloom_hashes(va);
-                            inner.bloom_counts[h1] = 0;
-                            inner.bloom_counts[h2] = 0;
-                            let w1 = &self.live_event_bloom[h1 >> 6];
-                            if w1.load(Ordering::Relaxed) != 0 {
-                                w1.store(0, Ordering::Relaxed);
-                            }
-                            let w2 = &self.live_event_bloom[h2 >> 6];
-                            if w2.load(Ordering::Relaxed) != 0 {
-                                w2.store(0, Ordering::Relaxed);
-                            }
-                        }
-                    } else {
-                        self.clear_all_bloom_locked(&mut inner);
-                    }
-                    let mut clear_mask = inner.nonempty_kind_mask;
-                    while clear_mask != 0 {
-                        let k = clear_mask.trailing_zeros() as usize;
-                        clear_mask &= clear_mask - 1;
-                        let fifo = &mut inner.fifos[k];
-                        if !fifo.deque.is_empty() {
-                            fifo.head_seq += fifo.deque.len() as u64;
-                            fifo.deque.clear();
-                        }
-                    }
-                    inner.nonempty_kind_mask = 0;
+                    self.bulk_clear_drained(&mut inner, &drained_vas);
                     removed_events += phase12_removed;
                 } else {
                     for &va in &drained_vas {
@@ -1407,15 +1425,15 @@ impl CounterCache {
                         inner.compact_kind_if_sparse(k);
                     }
                 }
-                drained_vas.clear();
-                if drained_vas.capacity() <= 4096 {
-                    DRAIN_VA_SCRATCH.with(|s| {
-                        if let Ok(mut slot) = s.try_borrow_mut() {
-                            *slot = drained_vas;
-                        }
-                    });
-                }
             }
+        }
+        if drained_vas.capacity() > 0 && drained_vas.capacity() <= 4096 {
+            drained_vas.clear();
+            DRAIN_VA_SCRATCH.with(|s| {
+                if let Ok(mut slot) = s.try_borrow_mut() {
+                    *slot = drained_vas;
+                }
+            });
         }
 
         if !skip_fifo_phases && !inner.deferred_recycle.is_empty() {
@@ -1915,24 +1933,22 @@ mod tests {
         assert_eq!(cache.min_live_va.load(Ordering::Acquire), u64::MAX);
         assert_eq!(cache.max_live_va.load(Ordering::Acquire), 0);
 
-        // Insert a live event at `va_a`, find a distinct `va_same_h1` sharing
-        // at least one bloom bit (testing refcounted collision safety), plus an
-        // in-range `va_miss_in_range` and out-of-range VAs (testing both range
-        // bounds and 2048-bit 2-hash bloom fast-skip).
+        // Insert a live event at `va_a`, find a distinct `va_same_bit` sharing
+        // the exact same 2048-bit bloom slot (testing refcounted collision
+        // safety), plus an in-range `va_miss_in_range` and out-of-range VAs
+        // (testing both range bounds and 2048-bit 1-hash bloom fast-skip).
         let va_a = 0x10_0000u64;
-        let (h1_a, h2_a) = va_bloom_hashes(va_a);
+        let h_a = va_bloom_hash(va_a);
         let mut va_same_bit = va_a + 0x10;
-        while va_bloom_hashes(va_same_bit).0 != h1_a {
+        while va_bloom_hash(va_same_bit) != h_a {
             va_same_bit += 0x10;
         }
         let va_hi = va_same_bit + 0x1000;
-        let (h1_b, h2_b) = va_bloom_hashes(va_same_bit);
-        let (h1_hi, h2_hi) = va_bloom_hashes(va_hi);
-        let live_bits = [h1_a, h2_a, h1_b, h2_b, h1_hi, h2_hi];
+        let h_hi = va_bloom_hash(va_hi);
         let mut va_miss_in_range = va_a + 0x10;
         while va_miss_in_range == va_same_bit || {
-            let (mh1, mh2) = va_bloom_hashes(va_miss_in_range);
-            live_bits.contains(&mh1) && live_bits.contains(&mh2)
+            let mh = va_bloom_hash(va_miss_in_range);
+            mh == h_a || mh == h_hi
         } {
             va_miss_in_range += 0x10;
         }
@@ -2832,5 +2848,250 @@ mod tests {
         assert_eq!(cache.live_page_bloom.load(Ordering::Relaxed), 0);
         assert!(!cache.may_have_live_event(query_va));
         assert!(!cache.has_live_events());
+    }
+
+    #[test]
+    fn phase0_immediate_ready_full_drain_bulk_clears_map_bloom_and_fifos() {
+        let cache = CounterCache::new();
+        // Prime `last_flushed_counter_gen == 7` so subsequent Phase-0 sweeps
+        // with `resolved_gen == 7` execute ONLY Phase 0 (`skip_fifo_phases == true`).
+        let mut ready = Vec::new();
+        let seed_va = 0x8000u64;
+        let seed_ev = MockCounterEvent::with_result(1);
+        cache.register_with_writeback(
+            seed_va,
+            Arc::clone(&seed_ev) as _,
+            CounterWritebackMeta {
+                ticks: 10,
+                pa: 0x1000,
+                remap_gen: 0,
+                kind_idx: COUNTER_KIND_SAMPLES_PASSED,
+            },
+            false,
+        );
+        cache.drain_resolved_writebacks(7, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert!(cache.is_empty());
+
+        // 1) Large (> 32 entries) immediate-ready batch across multiple kinds,
+        //    plus a duplicate VA push into `immediate_ready`: Phase 0 drains
+        //    all 48 entries and bulk-clears `map`, both blooms, and all FIFOs.
+        ready.clear();
+        for i in 0..48u64 {
+            let va = 0x10_0000 + i * 0x100;
+            let ev = MockCounterEvent::with_result(100 + i);
+            let kind = (i % 3) as u8;
+            cache.register_with_writeback(
+                va,
+                Arc::clone(&ev) as _,
+                CounterWritebackMeta {
+                    ticks: 20 + i,
+                    pa: 0x20_0000 + i * 0x100,
+                    remap_gen: 0,
+                    kind_idx: kind,
+                },
+                true,
+            );
+            if i == 5 {
+                // Duplicate immediate-ready notification must not double-drain.
+                cache.immediate_ready_notifier().push(va);
+            }
+        }
+        cache.drain_resolved_writebacks(7, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 48);
+        assert!(cache.is_empty());
+        assert!(!cache.has_live_events());
+        assert!(!cache.has_pending_writebacks());
+        assert_eq!(cache.live_page_bloom.load(Ordering::Relaxed), 0);
+        assert!(
+            cache
+                .live_event_bloom
+                .iter()
+                .all(|w| w.load(Ordering::Relaxed) == 0)
+        );
+        {
+            let inner = cache.items.lock();
+            assert!(inner.map.is_empty());
+            assert_eq!(inner.nonempty_kind_mask, 0);
+            assert!(
+                inner
+                    .fifos
+                    .iter()
+                    .all(|f| f.deque.is_empty() && f.pending == 0)
+            );
+            assert!(inner.bloom_counts.iter().all(|&c| c == 0));
+            assert!(inner.page_bloom_counts.iter().all(|&c| c == 0));
+        }
+
+        // 2) Partial Phase-0 drain leaves unresolved entries intact; draining
+        //    the remaining entries via Phase 0 bulk-clears cleanly afterwards.
+        ready.clear();
+        let ev_a = MockCounterEvent::with_result(11);
+        let ev_b = MockCounterEvent::new();
+        let ev_c = MockCounterEvent::with_result(33);
+        for (va, ev, kind) in [
+            (
+                0x20_0000u64,
+                Arc::clone(&ev_a) as Arc<dyn CounterEvent>,
+                0u8,
+            ),
+            (
+                0x20_1000u64,
+                Arc::clone(&ev_b) as Arc<dyn CounterEvent>,
+                1u8,
+            ),
+            (
+                0x20_2000u64,
+                Arc::clone(&ev_c) as Arc<dyn CounterEvent>,
+                2u8,
+            ),
+        ] {
+            cache.register_with_writeback(
+                va,
+                ev,
+                CounterWritebackMeta {
+                    ticks: 50,
+                    pa: va,
+                    remap_gen: 0,
+                    kind_idx: kind,
+                },
+                true,
+            );
+        }
+        cache.drain_resolved_writebacks(7, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 2);
+        assert!(cache.has_live_events());
+        assert!(cache.has_pending_writebacks());
+        assert!(cache.contains(0x20_1000));
+
+        ready.clear();
+        ev_b.resolve(22);
+        cache.immediate_ready_notifier().push(0x20_1000);
+        cache.drain_resolved_writebacks(7, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].gpu_va, ready[0].result), (0x20_1000, 22));
+        assert!(cache.is_empty());
+        assert!(!cache.has_live_events());
+        assert!(!cache.has_pending_writebacks());
+        assert_eq!(cache.live_page_bloom.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.items.lock().nonempty_kind_mask, 0);
+    }
+
+    #[test]
+    fn bloom_2048bit_insert_collision_remove_and_poll_if_valid_single_dispatch() {
+        struct PollIfValidCountingEvent {
+            invalid: AtomicBool,
+            ready: AtomicBool,
+            result: AtomicU64,
+            poll_if_valid_calls: Arc<AtomicUsize>,
+        }
+        impl PollIfValidCountingEvent {
+            fn new(poll_if_valid_calls: Arc<AtomicUsize>) -> Arc<Self> {
+                Arc::new(Self {
+                    invalid: AtomicBool::new(false),
+                    ready: AtomicBool::new(false),
+                    result: AtomicU64::new(0),
+                    poll_if_valid_calls,
+                })
+            }
+            fn resolve(&self, val: u64) {
+                self.result.store(val, Ordering::Release);
+                self.ready.store(true, Ordering::Release);
+            }
+        }
+        impl CounterEvent for PollIfValidCountingEvent {
+            fn invalid(&self) -> bool {
+                self.invalid.load(Ordering::Relaxed)
+            }
+            fn set_invalid(&self, value: bool) {
+                self.invalid.store(value, Ordering::Relaxed);
+            }
+            fn reserve_for_host_access(&self) -> bool {
+                false
+            }
+            fn flush(&self) {}
+            fn poll_result(&self) -> Option<u64> {
+                self.ready
+                    .load(Ordering::Acquire)
+                    .then(|| self.result.load(Ordering::Acquire))
+            }
+            fn poll_if_valid(&self) -> CounterPollState {
+                self.poll_if_valid_calls.fetch_add(1, Ordering::Relaxed);
+                if self.invalid.load(Ordering::Relaxed) {
+                    CounterPollState::Invalid
+                } else if self.ready.load(Ordering::Acquire) {
+                    CounterPollState::Ready(self.result.load(Ordering::Acquire))
+                } else {
+                    CounterPollState::Pending
+                }
+            }
+        }
+
+        assert_eq!(BLOOM_WORDS, 32);
+        assert_eq!(BLOOM_BITS, 2048);
+
+        let cache = CounterCache::new();
+        assert_eq!(cache.live_event_bloom.len(), 32);
+        assert_eq!(cache.items.lock().bloom_counts.len(), 2048);
+
+        // Find two distinct VAs on the same 4 KiB page that collide on the
+        // 2048-bit single-hash bloom slot, plus a third VA on the same page
+        // mapping to a different bloom slot.
+        let va0 = 0x40_0000u64;
+        let h0 = va_bloom_hash(va0);
+        let mut va_collide = va0 + 0x10;
+        while va_bloom_hash(va_collide) != h0 {
+            va_collide += 0x10;
+        }
+        let mut va_other = va0 + 0x10;
+        while va_bloom_hash(va_other) == h0 {
+            va_other += 0x10;
+        }
+
+        let meta = CounterWritebackMeta {
+            ticks: 10,
+            pa: 0x1000,
+            remap_gen: 1,
+            kind_idx: COUNTER_KIND_SAMPLES_PASSED,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ev0 = PollIfValidCountingEvent::new(Arc::clone(&calls));
+        let ev1 = PollIfValidCountingEvent::new(Arc::clone(&calls));
+        let ev_inv = PollIfValidCountingEvent::new(Arc::clone(&calls));
+
+        cache.register_with_writeback(va0, Arc::clone(&ev0) as _, meta, false);
+        assert_eq!(cache.items.lock().bloom_counts[h0], 1);
+        assert!(cache.may_have_live_event(va0));
+        assert!(
+            !cache.may_have_live_event(va_other),
+            "different 2048-bit bloom slot must reject lock-free even on same page"
+        );
+
+        // Colliding insert bumps refcount to 2.
+        cache.register_with_writeback(va_collide, Arc::clone(&ev1) as _, meta, false);
+        assert_eq!(cache.items.lock().bloom_counts[h0], 2);
+
+        // Removing the first colliding VA decrements refcount to 1 and keeps bit set.
+        cache.clear_event_if_present(va0);
+        assert_eq!(cache.items.lock().bloom_counts[h0], 1);
+        assert_ne!(
+            cache.live_event_bloom[h0 >> 6].load(Ordering::Acquire) & (1u64 << (h0 & 63)),
+            0
+        );
+        assert!(cache.may_have_live_event(va_collide));
+
+        // Add an invalidated entry and resolve `ev1`; verify `poll_pending_writeback`
+        // dispatches through `poll_if_valid` once per polled entry.
+        ev_inv.set_invalid(true);
+        cache.register_with_writeback(va_other, Arc::clone(&ev_inv) as _, meta, false);
+        ev1.resolve(777);
+        let mut ready = Vec::new();
+        cache.drain_resolved_writebacks(1, PACKED_IMMEDIATE_TAG, &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].gpu_va, ready[0].result), (va_collide, 777));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(cache.is_empty());
+        assert_eq!(cache.items.lock().bloom_counts[h0], 0);
+        assert_eq!(cache.live_event_bloom[h0 >> 6].load(Ordering::Acquire), 0);
     }
 }

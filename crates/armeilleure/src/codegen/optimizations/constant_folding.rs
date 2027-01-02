@@ -23,7 +23,7 @@ pub fn run_pass(cfg: &mut ControlFlowGraph, op_id: OperationId) {
     }
 
     // Check all sources are constants.
-    let sources: Vec<OperandId> = op.sources.clone();
+    let sources = op.sources.clone();
     for &src in &sources {
         if cfg.operand(src).kind != OperandKind::Constant {
             return;
@@ -260,8 +260,8 @@ mod tests {
 
         let add_op = OperationData {
             instruction: Instruction::Add,
-            sources: vec![s0, s1],
-            destinations: vec![d],
+            sources: [s0, s1].into(),
+            destinations: [d].into(),
             ..OperationData::default()
         };
 

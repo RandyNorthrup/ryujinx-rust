@@ -477,9 +477,10 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn only_store_load_barriers_emit_mfence() {
+    fn only_store_load_barriers_emit_a_full_fence() {
+        use super::super::inst_emit_memory_ex_helper::full_fence_count;
+
         const BX_LR: u32 = 0xE12F_FF1E;
-        const MFENCE: [u8; 3] = [0x0F, 0xAE, 0xF0];
 
         let translator = crate::translation::Translator::new();
         for (name, inst, expected) in [
@@ -490,6 +491,7 @@ mod tests {
             ("DMB ISHST", dmb(10), 0),
             ("DMB ISH", dmb(11), 1),
             ("DSB SY", dsb(15), 1),
+            ("STL", 0xE180_FC91, 2),
         ] {
             for high_cq in [false, true] {
                 let code = [inst, BX_LR];
@@ -498,11 +500,7 @@ mod tests {
                         code.get(usize::try_from(addr / 4).ok()?).copied()
                     })
                     .expect("translation succeeds");
-                let count = func
-                    .code_bytes()
-                    .windows(MFENCE.len())
-                    .filter(|bytes| *bytes == MFENCE)
-                    .count();
+                let count = full_fence_count(func.code_bytes());
                 assert_eq!(count, expected, "{name} high_cq={high_cq}");
             }
         }

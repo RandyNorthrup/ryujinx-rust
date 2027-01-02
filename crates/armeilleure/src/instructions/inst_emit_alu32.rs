@@ -14,7 +14,7 @@ use crate::state::{PState, RegisterAlias};
 use crate::translation::{ArmEmitterContext, CurrOp};
 
 use super::inst_emit_alu_helper::{
-    decode_imm_shift, emit_adcs_c_check, emit_adds_c_check, emit_adds_v_check,
+    decode_imm_shift, emit_adcs_c_check, emit_adds_c_check, emit_adds_v_check, emit_division,
     emit_generic_alu_store_a32, emit_nz_flags_check, emit_reverse_bits_32,
     emit_reverse_bytes_16_32, emit_sbcs_c_check, emit_subs_c_check, emit_subs_v_check, get_alu_m,
     get_alu_n, should_set_flags,
@@ -1057,55 +1057,10 @@ fn get_sat16_fields(ctx: &ArmEmitterContext) -> (i32, i32, u32) {
 // =========================================================================
 
 /// Emit division with divide-by-zero and overflow checks.
-#[allow(clippy::cast_possible_wrap)]
 fn emit_div(ctx: &mut ArmEmitterContext, unsigned: bool) {
     let n = get_alu_n(ctx);
     let m = get_alu_m(ctx, false);
-    let zero = ctx.ctx.const_i32(0);
-
-    let divisor_is_zero = ctx.ctx.i_compare_equal(m, zero);
-
-    let lbl_bad_div = ctx.ctx.label();
-    let lbl_end = ctx.ctx.label();
-
-    ctx.ctx
-        .branch_if_true(lbl_bad_div, divisor_is_zero, BasicBlockFrequency::Default);
-
-    if !unsigned {
-        // ARM behaviour: INT_MIN / -1 = INT_MIN (overflow wraps).
-        let int_min = ctx.ctx.const_i32(i32::MIN);
-        let minus1 = ctx.ctx.const_i32(-1);
-
-        let n_is_int_min = ctx.ctx.i_compare_equal(n, int_min);
-        let m_is_minus1 = ctx.ctx.i_compare_equal(m, minus1);
-
-        let lbl_good_div = ctx.ctx.label();
-        let overflow = ctx.ctx.bitwise_and(n_is_int_min, m_is_minus1);
-
-        ctx.ctx
-            .branch_if_false(lbl_good_div, overflow, BasicBlockFrequency::Default);
-
-        emit_alu_store(ctx, int_min);
-        ctx.ctx.branch(lbl_end);
-
-        ctx.ctx
-            .mark_label(lbl_good_div, BasicBlockFrequency::Default);
-    }
-
-    let res = if unsigned {
-        ctx.ctx.divide_ui(n, m)
-    } else {
-        ctx.ctx.divide(n, m)
-    };
-
-    emit_alu_store(ctx, res);
-    ctx.ctx.branch(lbl_end);
-
-    ctx.ctx
-        .mark_label(lbl_bad_div, BasicBlockFrequency::Default);
-    emit_alu_store(ctx, zero);
-
-    ctx.ctx.mark_label(lbl_end, BasicBlockFrequency::Default);
+    emit_division(ctx, n, m, unsigned, emit_alu_store);
 }
 
 // =========================================================================

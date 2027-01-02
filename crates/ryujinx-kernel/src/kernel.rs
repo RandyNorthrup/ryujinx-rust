@@ -848,6 +848,16 @@ impl ThreadTable {
         }
     }
 
+    fn remove(&mut self, tid: ThreadId) -> Option<KThread> {
+        let idx = tid as usize;
+        if idx < Self::DIRECT_LIMIT {
+            self.direct.get_mut(idx).and_then(Option::take)
+        } else {
+            self.overflow.remove(&tid)
+        }
+    }
+
+    #[cfg(test)]
     fn values(&self) -> impl Iterator<Item = &KThread> {
         self.direct
             .iter()
@@ -867,6 +877,9 @@ pub struct KernelContext {
     memory_manager: Arc<PlMutex<KMemoryManager>>,
     processes: FastIntMap<u64, KProcess>,
     threads: ThreadTable,
+    /// Open handles naming each thread (absent when there are none), so an
+    /// exited thread is reaped once its last handle closes.
+    thread_handle_refs: FastIntMap<ThreadId, u32>,
     events: HashMap<u64, KEvent>,
     /// Externally-owned (HLE service) events, shared with the service host via
     /// `Arc<Mutex<…>>` so a signal on either side is observed by the other. An IPC
@@ -1268,6 +1281,7 @@ impl KernelContext {
             memory_manager: Arc::new(PlMutex::new(KMemoryManager::new(vec![pool]))),
             processes: FastIntMap::default(),
             threads: ThreadTable::default(),
+            thread_handle_refs: FastIntMap::default(),
             events: HashMap::new(),
             service_events: HashMap::new(),
             event_signal_hook: None,
@@ -1414,11 +1428,13 @@ impl KernelContext {
         }
     }
 
-    /// Detaches any host-runtime state object attached to `tid`.
+    /// Detaches any host-runtime state object attached to `tid`, reaping the
+    /// thread if it has already exited and no handle names it.
     pub fn clear_thread_host_data(&mut self, tid: ThreadId) {
         if let Some(thread) = self.threads.get_mut(&tid) {
             thread.host_data = None;
         }
+        self.reap_exited_thread(tid);
     }
 
     /// Returns the host-runtime state object attached to `tid`, if any.
@@ -1806,8 +1822,15 @@ impl KernelContext {
                             drop(mm);
                         }
                     }
-                    KObjectId::Thread(_) => {
+                    KObjectId::Thread(tid) => {
                         self.sync_table.unregister_thread_handle(handle);
+                        if let Some(refs) = self.thread_handle_refs.get_mut(&tid) {
+                            *refs -= 1;
+                            if *refs == 0 {
+                                self.thread_handle_refs.remove(&tid);
+                            }
+                        }
+                        self.reap_exited_thread(tid);
                     }
                     KObjectId::Process(_) => {}
                 }
@@ -2114,6 +2137,7 @@ impl KernelContext {
             .handle_table
             .generate_handle(KObjectId::Thread(tid))?;
         self.sync_table.register_thread_handle(handle, tid);
+        *self.thread_handle_refs.entry(tid).or_insert(0) += 1;
         Ok(handle)
     }
 
@@ -2994,25 +3018,30 @@ impl KernelContext {
     }
 
     /// Returns another runnable thread scheduled on the same active virtual core
-    /// as `tid`, if any. Used to model Horizon OS blocking IPC round-trips when
-    /// a freshly-started lower-priority worker thread shares `tid`'s core.
+    /// as `tid`, of equal or higher priority (a lower number), that `wanted`
+    /// accepts. Used to model Horizon OS blocking IPC round-trips when a
+    /// freshly-started worker thread shares `tid`'s core.
     #[must_use]
-    pub fn other_runnable_on_same_core(&self, tid: ThreadId) -> Option<ThreadId> {
-        let my_core = self
+    pub fn other_runnable_on_same_core(
+        &self,
+        tid: ThreadId,
+        mut wanted: impl FnMut(ThreadId) -> bool,
+    ) -> Option<ThreadId> {
+        let (my_core, my_prio) = self
             .threads
             .get(&tid)
             .filter(|t| t.active_core_valid)
-            .map(|t| t.active_core)?;
-        self.threads
-            .values()
-            .find(|t| {
-                t.id != tid
-                    && !t.terminated
-                    && t.is_runnable()
-                    && t.active_core_valid
-                    && t.active_core == my_core
+            .map(|t| (t.active_core, t.priority))?;
+        let queue = self.scheduler.queue();
+        // Scheduled threads come highest priority first.
+        (0..queue.scheduled_count(my_core))
+            .map_while(|index| queue.scheduled_element_at(my_core, index))
+            .take_while(|other| {
+                self.threads
+                    .get(other)
+                    .is_some_and(|t| t.priority <= my_prio)
             })
-            .map(|t| t.id)
+            .find(|&other| other != tid && wanted(other))
     }
 
     /// Run Horizon OS 2-pass multi-core selection (`KScheduler.SelectThreadsImpl`),
@@ -4330,13 +4359,13 @@ impl KernelContext {
             return Ok(());
         }
         let tid = self.create_thread(pid, "thread", entry, arg, stack, priority, core);
-        let process = self.processes.get_mut(&pid).ok_or(SvcError::NoContext)?;
-        let Ok(handle) = process.handle_table.generate_handle(KObjectId::Thread(tid)) else {
+        let Ok(handle) = self.generate_thread_handle(pid, tid) else {
+            // Nothing can name the thread, so it can never start: drop it.
+            self.terminate_thread(tid);
             guest.write_register(0, result_code_x0(kernel_result::HANDLE_TABLE_FULL));
             guest.write_register(1, 0);
             return Ok(());
         };
-        self.sync_table.register_thread_handle(handle, tid);
         guest.write_register(0, 0);
         guest.write_register(1, handle as u64);
         Ok(())
@@ -4857,13 +4886,15 @@ impl KernelContext {
         }
         let id = self.next_object_id;
         self.next_object_id += 1;
-        self.service_events.insert(id, readable);
-        self.processes
+        let handle = self
+            .processes
             .get_mut(&pid)
             .ok_or(SvcError::NoContext)?
             .handle_table
             .generate_handle(KObjectId::Event(id))
-            .map_err(|_| SvcError::InvalidArgument)
+            .map_err(|_| SvcError::InvalidArgument)?;
+        self.service_events.insert(id, readable);
+        Ok(handle)
     }
 
     fn svc_create_event(
@@ -6880,6 +6911,39 @@ impl KernelContext {
             self.complete_sync_wait(*joiner, WaitTarget::Thread(tid));
         }
         self.wake_threads(&joiners);
+        self.reap_exited_thread(tid);
+    }
+
+    /// Forgets an exited thread once nothing can name it any more: its last
+    /// handle is closed and its host thread, if any, has detached. Whichever of
+    /// the two happens last reaps it, so a long session's thread table stays as
+    /// small as its live thread count. The main thread identifies its process
+    /// and is kept. Thread ids are never reused.
+    fn reap_exited_thread(&mut self, tid: ThreadId) {
+        if self.thread_handle_refs.contains_key(&tid) {
+            return;
+        }
+        let Some(pid) = self
+            .threads
+            .get(&tid)
+            .filter(|t| t.terminated && t.host_data.is_none())
+            .map(|t| t.owner_process_id)
+        else {
+            return;
+        };
+        if let Some(process) = self.processes.get_mut(&pid) {
+            if process.main_thread_id == Some(tid) {
+                return;
+            }
+            process.remove_thread(tid);
+        }
+        self.threads.remove(tid);
+        self.user_mutex_tags.remove(&tid);
+        self.condvar_mutex_address.remove(&tid);
+        self.condvar_timed_out.remove(&tid);
+        self.condvar_invalid_handle.remove(&tid);
+        self.arbiter_timed_out.remove(&tid);
+        self.sleeping_threads.remove(&tid);
     }
 
     fn exit_process(&mut self, pid: u64) {
@@ -7684,6 +7748,159 @@ mod tests {
         assert!(
             kernel.thread(tid).unwrap().is_runnable(),
             "the waiter never parked"
+        );
+    }
+
+    /// Creates a thread through `svcCreateThread`, returning its handle and id.
+    fn svc_spawn_thread(
+        kernel: &mut KernelContext,
+        guest: &mut MockGuest,
+        pid: u64,
+        tid: u32,
+    ) -> (i32, u32) {
+        guest.write_register(1, 0x8000_0000); // entry
+        guest.write_register(2, 0); // argument
+        guest.write_register(3, 0x9800_0000); // stack top
+        guest.write_register(4, 44); // priority
+        guest.write_register(5, 0); // core
+        kernel.handle_svc(svc::CREATE_THREAD, guest, tid).unwrap();
+        assert_eq!(guest.read_register(0), 0);
+        let handle = guest.read_register(1) as i32;
+        (handle, kernel.resolve_thread(pid, handle).unwrap())
+    }
+
+    /// Short-lived threads leave nothing behind once they have exited and their
+    /// handle is closed, in either order.
+    #[test]
+    fn exited_threads_are_reaped_once_their_last_handle_closes() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        let baseline = kernel.threads.values().count();
+        assert_eq!(kernel.process(pid).unwrap().thread_ids, vec![tid]);
+
+        // Far more threads than the handle table or the thread limit could hold.
+        for round in 0..5000 {
+            let (handle, worker) = svc_spawn_thread(&mut kernel, &mut guest, pid, tid);
+            kernel.start_thread(worker);
+            if round % 2 == 0 {
+                kernel
+                    .handle_svc(svc::EXIT_THREAD, &mut guest, worker)
+                    .unwrap();
+                // An open handle still names the exited thread, for joins.
+                assert!(kernel.thread(worker).is_some_and(|t| t.terminated));
+                assert!(kernel.close_handle(pid, handle));
+            } else {
+                assert!(kernel.close_handle(pid, handle));
+                // A live thread outlives its handle.
+                assert!(kernel.thread(worker).is_some_and(|t| !t.terminated));
+                kernel
+                    .handle_svc(svc::EXIT_THREAD, &mut guest, worker)
+                    .unwrap();
+            }
+            assert!(kernel.thread(worker).is_none());
+        }
+
+        assert_eq!(kernel.threads.values().count(), baseline);
+        assert_eq!(kernel.process(pid).unwrap().thread_ids, vec![tid]);
+        assert!(kernel.thread_handle_refs.is_empty());
+        assert!(kernel.thread(tid).unwrap().is_runnable());
+    }
+
+    /// A thread named by two handles survives until both are closed, and one
+    /// whose host thread is still unwinding until that detaches.
+    #[test]
+    fn exited_threads_outlive_every_handle_and_their_host_thread() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        let (first, worker) = svc_spawn_thread(&mut kernel, &mut guest, pid, tid);
+        let second = kernel.generate_thread_handle(pid, worker).unwrap();
+        kernel.start_thread(worker);
+        kernel.attach_thread_host_data(worker, std::sync::Arc::new(()));
+        kernel
+            .handle_svc(svc::EXIT_THREAD, &mut guest, worker)
+            .unwrap();
+
+        assert!(kernel.close_handle(pid, first));
+        assert!(kernel.thread(worker).is_some(), "a handle is still open");
+        assert!(kernel.close_handle(pid, second));
+        assert!(
+            kernel.thread(worker).is_some(),
+            "its host thread is still attached"
+        );
+        kernel.clear_thread_host_data(worker);
+        assert!(kernel.thread(worker).is_none());
+        assert_eq!(kernel.process(pid).unwrap().thread_ids, vec![tid]);
+    }
+
+    /// A thread whose handle could not be allocated is not left behind.
+    #[test]
+    fn create_thread_with_a_full_handle_table_leaves_no_thread() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        while kernel.generate_thread_handle(pid, tid).is_ok() {}
+        let mut guest = MockGuest::new();
+        guest.write_register(1, 0x8000_0000);
+        guest.write_register(3, 0x9800_0000);
+        guest.write_register(4, 44);
+        kernel
+            .handle_svc(svc::CREATE_THREAD, &mut guest, tid)
+            .unwrap();
+        assert_eq!(
+            guest.read_register(0),
+            result_code_x0(ryujinx_horizon_common::kernel_result::HANDLE_TABLE_FULL)
+        );
+        assert_eq!(kernel.process(pid).unwrap().thread_ids, vec![tid]);
+    }
+
+    /// A thread started while paused only becomes runnable on resume.
+    #[test]
+    fn a_thread_started_while_paused_runs_once_resumed() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let worker = kernel.create_thread(pid, "worker", 0x8000_0000, 0, 0x9800_0000, 44, 1);
+        let handle = kernel.generate_thread_handle(pid, worker).unwrap();
+
+        assert_eq!(
+            kernel.set_thread_activity(pid, tid, handle, true),
+            Ok(worker)
+        );
+        kernel.start_thread(worker);
+        assert!(!kernel.thread(worker).unwrap().is_runnable());
+        assert_eq!(
+            kernel.set_thread_activity(pid, tid, handle, false),
+            Ok(worker)
+        );
+        assert!(kernel.thread(worker).unwrap().is_runnable());
+        assert_eq!(kernel.select_scheduled_threads()[1], Some(worker));
+    }
+
+    /// Only an equal or higher priority thread on the caller's own core can
+    /// stand in for it.
+    #[test]
+    fn other_runnable_on_same_core_respects_priority() {
+        let (mut kernel, pid, tid) = kernel_with_thread();
+        let spawn = |kernel: &mut KernelContext, priority, core| {
+            let worker =
+                kernel.create_thread(pid, "worker", 0x8000_0000, 0, 0x9800_0000, priority, core);
+            kernel.start_thread(worker);
+            worker
+        };
+        spawn(&mut kernel, 45, 0);
+        spawn(&mut kernel, 30, 1);
+        assert_eq!(kernel.other_runnable_on_same_core(tid, |_| true), None);
+
+        let equal = spawn(&mut kernel, 44, 0);
+        assert_eq!(
+            kernel.other_runnable_on_same_core(tid, |_| true),
+            Some(equal)
+        );
+        let higher = spawn(&mut kernel, 30, 0);
+        assert_eq!(
+            kernel.other_runnable_on_same_core(tid, |_| true),
+            Some(higher)
+        );
+        // A rejected thread does not hide the next candidate.
+        assert_eq!(
+            kernel.other_runnable_on_same_core(tid, |other| other != higher),
+            Some(equal)
         );
     }
 

@@ -719,6 +719,263 @@ fn cond_ccmp_reg_matches_unicorn() {
     fuzz_match_cond("CCMP W1,W2,#0,NE", &[0x7A42_1020], &[1, 2]);
 }
 
+/// Final registers and flags of our JIT for `words`, and of Unicorn for the same
+/// instructions up to the trailing `RET`. Guest memory starts at `memory_base`.
+fn assert_matches_unicorn(
+    func: &armeilleure::translation::TranslatedFunction,
+    emu: &mut UnicornAArch64,
+    words: &[u32],
+    inputs: &[u64; 31],
+    nzcv: u32,
+    memory_base: u64,
+) {
+    let flag = |bit: u32| (nzcv >> bit) & 1 != 0;
+    let ctx = NativeContext::new();
+    ctx.set_memory_base(memory_base);
+    for (i, &value) in inputs.iter().enumerate() {
+        ctx.set_x(i, value);
+        emu.set_x(i, value);
+    }
+    ctx.set_pstate_flag(PState::NFlag, flag(3));
+    ctx.set_pstate_flag(PState::ZFlag, flag(2));
+    ctx.set_pstate_flag(PState::CFlag, flag(1));
+    ctx.set_pstate_flag(PState::VFlag, flag(0));
+    emu.set_nzcv(flag(3), flag(2), flag(1), flag(0));
+
+    // SAFETY: matching guest ABI; `ctx` and the memory the code accesses are live.
+    unsafe { func.execute(ctx.base_ptr()) };
+    emu.run_block(words, words.len());
+
+    let jit_flags = (
+        ctx.get_pstate_flag(PState::NFlag),
+        ctx.get_pstate_flag(PState::ZFlag),
+        ctx.get_pstate_flag(PState::CFlag),
+        ctx.get_pstate_flag(PState::VFlag),
+    );
+    let jit: [u64; 31] = std::array::from_fn(|i| ctx.get_x(i));
+    let uni: [u64; 31] = std::array::from_fn(|i| emu.get_x(i));
+    assert_eq!(
+        (jit, jit_flags),
+        (uni, emu.get_nzcv()),
+        "words={words:08x?} inputs={inputs:x?} nzcv={nzcv:04b}"
+    );
+}
+
+/// Translate `words`, based at [`BASE`], for the given tier.
+fn translate_words(
+    translator: &Translator,
+    words: &[u32],
+    high_cq: bool,
+) -> armeilleure::translation::TranslatedFunction {
+    translator
+        .translate_function(BASE, high_cq, |addr| {
+            let index = usize::try_from(addr.checked_sub(BASE)? / 4).ok()?;
+            words.get(index).copied()
+        })
+        .expect("translate")
+}
+
+#[test]
+fn division_edge_cases_match_unicorn() {
+    const EDGES: [u64; 18] = [
+        0,
+        1,
+        2,
+        10,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0x8000_0001,
+        0xFFFF_FFFE,
+        0xFFFF_FFFF,
+        0x1_0000_0000,
+        0x1_0000_0001,
+        0x1234_5678_0000_0000,
+        0xFFFF_FFFF_0000_0000,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0x8000_0000_0000_0000,
+        0x8000_0000_0000_0001,
+        0xFFFF_FFFF_FFFF_FFFE,
+        0xFFFF_FFFF_FFFF_FFFF,
+    ];
+    let translator = Translator::new();
+    let mut emu = UnicornAArch64::new();
+    // SDIV and UDIV of X1 by X2, for X and W registers.
+    for opcode in [0x9AC2_0C20, 0x1AC2_0C20, 0x9AC2_0820, 0x1AC2_0820] {
+        // Into X0, over the dividend, and over the divisor.
+        for rd in 0..3 {
+            for high_cq in [false, true] {
+                let words = [opcode | rd, RET];
+                let func = translate_words(&translator, &words, high_cq);
+                emu.flush_code();
+                for n in EDGES {
+                    for m in EDGES {
+                        let mut inputs = [0; 31];
+                        (inputs[1], inputs[2]) = (n, m);
+                        assert_matches_unicorn(&func, &mut emu, &words, &inputs, 0, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_compare_chains_match_unicorn() {
+    const CMP_X1_X2: u32 = 0xEB02_003F;
+    const CMP_W1_W2: u32 = 0x6B02_003F;
+    // The conditional comparisons, to which the condition and the flags are added.
+    const CONDITIONAL: [(&str, u32); 8] = [
+        ("CCMP X3, X4", 0xFA44_0060),
+        ("CCMP W3, W4", 0x7A44_0060),
+        ("CCMN X3, X4", 0xBA44_0060),
+        ("CCMN W3, W4", 0x3A44_0060),
+        ("CCMP X3, #0", 0xFA40_0860),
+        ("CCMP W3, #1", 0x7A41_0860),
+        ("CCMN X3, #1", 0xBA41_0860),
+        ("CCMN W3, #0", 0x3A40_0860),
+    ];
+    const VALUES: [u64; 8] = [
+        0,
+        1,
+        2,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0x8000_0000_0000_0000,
+        u64::MAX,
+    ];
+    let conditional = |rng: &mut Rng, cond: u32| {
+        let random = rng.next_u64();
+        let (_, opcode) = CONDITIONAL[(random >> 32) as usize % CONDITIONAL.len()];
+        opcode | (cond << 12) | (random as u32 & 0xF)
+    };
+    let cset = |rd: u32, cond: u32| 0x9A9F_07E0 | ((cond ^ 1) << 12) | rd;
+    let b_cond_8 = |cond: u32| 0x5400_0040 | cond;
+
+    let translator = Translator::new();
+    let mut emu = UnicornAArch64::new();
+    let mut rng = Rng(0x0CC3_9000_0CC3_9001);
+    for cond in 0..16 {
+        for next_cond in 0..14 {
+            let compare = [CMP_X1_X2, CMP_W1_W2][rng.next_u64() as usize & 1];
+            let first = conditional(&mut rng, cond);
+            let second = conditional(&mut rng, next_cond);
+            let programs: [&[u32]; 4] = [
+                // Nothing to fuse with in front of it, and read by one condition.
+                &[first, cset(0, next_cond), RET],
+                &[compare, first, cset(0, next_cond), RET],
+                // A chain behind a branch, both sides of which read the flags.
+                &[
+                    compare,
+                    first,
+                    b_cond_8(next_cond),
+                    second,
+                    cset(0, cond % 14),
+                    cset(5, next_cond),
+                    RET,
+                ],
+                // The compared registers change before the condition is evaluated.
+                &[
+                    compare,
+                    first,
+                    second,
+                    0xD280_0543, // MOVZ X3, #42
+                    0xD280_0044, // MOVZ X4, #2
+                    b_cond_8(next_cond),
+                    0xD280_0020, // MOVZ X0, #1
+                    cset(5, cond % 14),
+                    RET,
+                ],
+            ];
+            for words in programs {
+                for high_cq in [false, true] {
+                    let func = translate_words(&translator, words, high_cq);
+                    emu.flush_code();
+                    for _ in 0..24 {
+                        let mut inputs = [0; 31];
+                        for input in &mut inputs[1..5] {
+                            *input = VALUES[rng.next_u64() as usize % VALUES.len()];
+                        }
+                        // Mostly equal operands, which random ones hardly ever are.
+                        if rng.next_u64() & 1 == 0 {
+                            inputs[2] = inputs[1];
+                        }
+                        let nzcv = rng.next_u64() as u32 & 0xF;
+                        assert_matches_unicorn(&func, &mut emu, words, &inputs, nzcv, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exclusive_read_modify_write_loops_match_unicorn() {
+    #[repr(align(16))]
+    struct Memory([u64; 2]);
+
+    // Operations on W8, to which the size and the destination are added.
+    const OPERATIONS: [(&str, u32); 14] = [
+        ("ADD #1", 0x1100_0500),
+        ("SUB #1", 0x5100_0500),
+        ("AND #0xF0", 0x121C_0D00),
+        ("ADD W1", 0x0B01_0100),
+        ("SUB W1", 0x4B01_0100),
+        ("AND W1", 0x0A01_0100),
+        ("ORR W1", 0x2A01_0100),
+        ("EOR W1", 0x4A01_0100),
+        ("SUB W1, LSL #3", 0x4B01_0D00),
+        ("ADD W1, UXTB #2", 0x0B21_0900),
+        // Not to be fused: other operations, and operands the loop changes.
+        ("BIC W1", 0x0A21_0100),
+        ("ADDS W1", 0x2B01_0100),
+        ("ADD W8", 0x0B08_0100),
+        ("SUB W9", 0x4B09_0100),
+    ];
+    const CASES: usize = 8;
+
+    let translator = Translator::new();
+    let mut emu = UnicornAArch64::new();
+    let mut rng = Rng(0x0E8C_1051_0E8C_1051);
+    for size in 0..4u32 {
+        for (name, operation) in OPERATIONS {
+            // New value and status register: both their own, or one of them the
+            // register that the old value is loaded to.
+            for (rd, rs) in [(9, 10), (8, 10), (9, 8)] {
+                let ordered = (rng.next_u64() as u32 & 1) << 15;
+                let words = [
+                    (size << 30) | 0x085F_7C08 | ordered, // LD(A)XR W8, [X0]
+                    (u32::from(size == 3) << 31) | operation | rd,
+                    (size << 30) | 0x0800_7C00 | ordered | (rs << 16) | rd, // ST(L)XR
+                    0x35FF_FFA0 | rs,                                       // CBNZ Ws, .-12
+                    0xD503_3BBF,                                            // DMB ISH
+                    0x8B0A_0128,                                            // ADD X8, X9, X10
+                    RET,
+                ];
+                for high_cq in [false, true] {
+                    let func = translate_words(&translator, &words, high_cq);
+                    emu.flush_code();
+                    for _ in 0..CASES {
+                        let mut memory = Memory([rng.next_u64(), rng.next_u64()]);
+                        emu.write_data(0, &memory.0.map(u64::to_le_bytes).concat());
+                        let mut inputs = [0; 31];
+                        inputs.fill_with(|| rng.next_u64());
+                        inputs[0] = UnicornAArch64::data_base();
+                        let memory_base = (std::ptr::from_mut(&mut memory) as u64)
+                            .wrapping_sub(UnicornAArch64::data_base());
+                        assert_matches_unicorn(&func, &mut emu, &words, &inputs, 0, memory_base);
+                        assert_eq!(
+                            memory.0.map(u64::to_le_bytes).concat(),
+                            emu.read_data(0, 16),
+                            "{name} size={size} rd={rd} rs={rs} high_cq={high_cq}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ===========================================================================
 // PC-relative addressing (ADRP / ADR). The rtld computes the addresses of its
 // own data, strings, and GOT this way; the result depends on the *guest PC* of
@@ -3743,5 +4000,122 @@ fn aes_sha256_crc32_pmull_and_simd_mul_hadd_match_unicorn() {
         emu.run_opcodes(&[word]);
         let uni = q_bytes(emu.get_q(0));
         assert_eq!(jit, uni, "{name} diverged vs Unicorn");
+    }
+}
+
+/// Loops over a `switch` with the jump tables that LLVM and GCC emit, where each
+/// index comes from memory and the cases depend on the order they run in.
+#[test]
+fn jump_table_loops_match_unicorn() {
+    const CODE_BASE: u64 = UnicornAArch64::code_base();
+    const DATA_BASE: u64 = UnicornAArch64::data_base();
+    const INDICES: u64 = 0x1000;
+    const LOOP_COUNT: u64 = 64;
+    // Addresses in the code below.
+    const FIRST_CASE: u64 = CODE_BASE + 0x28;
+    const CASE_SIZE: u64 = 12;
+    const ADD_X11_X10_X11_LSL_2: u32 = 0x8B0B_094B;
+    // Instructions that load the entry and add it to the base, the size of an entry,
+    // and the binary logarithm of the unit of its value.
+    const STYLES: [(&str, u32, u32, usize, u32); 5] = [
+        ("LDRB", 0x3868_692B, ADD_X11_X10_X11_LSL_2, 1, 2),
+        ("LDRH", 0x7868_792B, ADD_X11_X10_X11_LSL_2, 2, 2),
+        ("LDRSW", 0xB8A8_792B, 0x8B0B_014B, 4, 0), // ADD X11, X10, X11
+        ("LDR, SXTW", 0xB868_792B, 0x8B2B_C14B, 4, 0), // ADD X11, X10, W11, SXTW
+        ("LDRB UXTW, SXTB", 0x3868_492B, 0x8B2B_894B, 1, 2), // ADD X11, X10, W11, SXTB #2
+    ];
+
+    let mut emu = UnicornAArch64::new();
+    let mut rng = Rng(0x5717_C480_7AB1_E000);
+    for (name, load, add, entry_size, unit_log2) in STYLES {
+        for cases in [1, 2, 7, 16, 40] {
+            let end_of_cases = FIRST_CASE + cases * CASE_SIZE;
+            let b_hi = 0x5400_0008 | (((end_of_cases - CODE_BASE - 0x14) as u32 / 4) << 5);
+            let mut words = vec![
+                0x9000_0089,                                         // ADRP X9, DATA_BASE
+                0x1000_0000 | (0x24 << 3) | 10,                      // ADR  X10, FIRST_CASE
+                0xD503_201F,                                         // NOP
+                0x3840_1468,                                         // LDRB W8, [X3], #1
+                0x7100_001F | (8 << 5) | ((cases as u32 - 1) << 10), // CMP W8, #cases - 1
+                b_hi,
+                load, // W11 or X11, [X9, X8]
+                add,
+                0x9100_0484, // ADD  X4, X4, #1
+                0xD61F_0160, // BR   X11
+            ];
+            assert_eq!(CODE_BASE + words.len() as u64 * 4, FIRST_CASE);
+            for case in 0..cases {
+                let here = FIRST_CASE + case * CASE_SIZE + 8;
+                words.extend([
+                    0x8B00_0000 | ((case as u32 % 5 + 1) << 10), // ADD X0, X0, X0, LSL #n
+                    0xCA08_0000 | ((case as u32) << 10),         // EOR X0, X0, X8, LSL #case
+                    0x1400_0000 | ((end_of_cases + 4 - here) as u32 / 4), // B next
+                ]);
+            }
+            let next = words.len() as u32 + 1;
+            words.extend([
+                0x8B08_0400,                                                   // ADD  X0, X0, X8, LSL #1
+                0xF100_0442,                                                   // SUBS X2, X2, #1
+                0x5400_0001 | ((3u32.wrapping_sub(next + 1) & 0x7_FFFF) << 5), // B.NE loop
+                RET,
+            ]);
+
+            // Guest memory from the code to the end of the data.
+            let mut memory = vec![0u8; (DATA_BASE - CODE_BASE + 0x2000) as usize];
+            for (bytes, word) in memory.chunks_exact_mut(4).zip(&words) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+            let data = (DATA_BASE - CODE_BASE) as usize;
+            for (i, bytes) in memory[data..]
+                .chunks_exact_mut(entry_size)
+                .take(cases as usize)
+                .enumerate()
+            {
+                // The cases are not in the order of their indices.
+                let case = (i as u64 * 3 + 1) % cases;
+                let entry = ((case * CASE_SIZE) as u32 >> unit_log2).to_le_bytes();
+                bytes.copy_from_slice(&entry[..entry_size]);
+            }
+            for index in &mut memory[data + INDICES as usize..][..LOOP_COUNT as usize] {
+                *index = (rng.next_u64() % (cases + cases.div_ceil(4))) as u8;
+            }
+
+            let translator = Translator::new();
+            for high_cq in [false, true] {
+                let func = translator
+                    .translate_function(CODE_BASE, high_cq, |addr| {
+                        let offset = usize::try_from(addr.checked_sub(CODE_BASE)?).ok()?;
+                        let bytes = memory.get(offset..)?.first_chunk()?;
+                        Some(u32::from_le_bytes(*bytes))
+                    })
+                    .expect("translate");
+                // Tier-0 units are limited to 128 instructions.
+                let is_one_unit = high_cq || words.len() <= 128;
+                let ctx = NativeContext::new();
+                ctx.set_memory_base((memory.as_ptr() as u64).wrapping_sub(CODE_BASE));
+                emu.flush_code();
+                emu.write_data(0, &memory[data..]);
+                let mut inputs = [0; 31];
+                inputs[0] = rng.next_u64();
+                inputs[2] = LOOP_COUNT;
+                inputs[3] = DATA_BASE + INDICES;
+                inputs[30] = 0xF000_0000;
+                for (register, &value) in inputs.iter().enumerate() {
+                    ctx.set_x(register, value);
+                    emu.set_x(register, value);
+                }
+                // SAFETY: matching guest ABI; `ctx` and `memory` are live.
+                let next_pc = unsafe { func.execute(ctx.base_ptr()) };
+                let label = format!("{name}, {cases} cases, high_cq {high_cq}");
+                assert_eq!(next_pc == 0xF000_0000, is_one_unit, "{label}");
+                if is_one_unit {
+                    emu.run_block(&words, 16 * LOOP_COUNT as usize);
+                    for register in 0..31 {
+                        let (jit, uni) = (ctx.get_x(register), emu.get_x(register));
+                        assert_eq!(jit, uni, "{label}: X{register}");
+                    }
+                }
+            }
+        }
     }
 }

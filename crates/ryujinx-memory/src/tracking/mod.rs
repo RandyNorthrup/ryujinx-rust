@@ -241,10 +241,10 @@ pub trait TrackableMemory: Send + Sync {
 /// Most regions that one guest write fault makes writable: the one that was written, and
 /// those behind it (see [`VirtualRegionList::signal_writes_ahead`]).
 ///
-/// Batching up to 32 contiguous dirty-ahead regions (128 KiB) across macOS, Linux, and
+/// Batching up to 64 contiguous dirty-ahead regions (256 KiB) across macOS, Linux, and
 /// Windows cuts sequential write-fault `mprotect` / `VirtualProtect` syscalls and TLB
 /// shootdowns by up to 4x.
-const MAX_WRITE_FAULT_REGIONS: usize = 32;
+const MAX_WRITE_FAULT_REGIONS: usize = 64;
 
 /// Most bytes of those regions.
 const MAX_WRITE_FAULT_SIZE: u64 = (MAX_WRITE_FAULT_REGIONS as u64) * 4096;
@@ -252,6 +252,19 @@ const MAX_WRITE_FAULT_SIZE: u64 = (MAX_WRITE_FAULT_REGIONS as u64) * 4096;
 /// Process-unique monotonic ID generator for [`MemoryTrackingInner`] so
 /// per-thread host-region caches never alias across distinct tracking instances.
 static NEXT_TRACKING_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic counter bumped after any [`MemoryTracking::virtual_memory_event`]
+/// processes a tracked write (`write == true`), allowing O(1) BDA idle skip
+/// checks to detect write faults to clean pages of volatile-mixed buffers
+/// whose one-shot `dirty_watcher` is unarmed.
+static GLOBAL_WRITE_FAULT_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Current global tracked write-fault generation counter.
+#[inline]
+#[must_use]
+pub fn global_write_fault_gen() -> u64 {
+    GLOBAL_WRITE_FAULT_GEN.load(Ordering::Acquire)
+}
 
 /// Number of direct-mapped slots in the per-thread host precise-event cache.
 const HOST_PRECISE_CACHE_LEN: usize = 256;
@@ -1143,8 +1156,8 @@ thread_local! {
 
 /// Maximum gap (in guest pages) of already-`NONE` tracked guest pages that
 /// [`normalize_guest_reprotects`] merges between two adjacent `NONE` spans
-/// (`16` pages = `64 KiB`).
-const MAX_NONE_MERGE_GAP_PAGES: u64 = 16;
+/// (`256` pages = `1 MiB`, still clamped within one `1 MiB` chunk).
+const MAX_NONE_MERGE_GAP_PAGES: u64 = 256;
 
 /// `1 MiB` (`1 << 20`) chunk shift (`WinChunk` on Windows, `UnixChunk` on
 /// Linux): gap-bridged `NONE` merges stay strictly inside a single chunk so a
@@ -1772,6 +1785,10 @@ pub struct ReprotectBatch<'a> {
     /// page-flag writes while still deferring all `tracking_reprotect` calls
     /// until [`Self::flush`].
     host_pending: Vec<HostReprotectUpdate>,
+    /// O(1) mirror indicating `pending` may already hold a host (`guest == false`)
+    /// update from an earlier `pending_updates` caller, avoiding an O(N) scan of
+    /// `pending` on every `arm_action_spans_batched` call.
+    has_host_in_pending: bool,
 }
 
 impl<'a> ReprotectBatch<'a> {
@@ -1794,6 +1811,7 @@ impl<'a> ReprotectBatch<'a> {
             tracking: None,
             pending,
             host_pending,
+            has_host_in_pending: false,
         }
     }
 
@@ -1880,16 +1898,22 @@ impl<'a> ReprotectBatch<'a> {
             self.flush();
             self.tracking = Some((tracking, tracking.tracking_lock.lock()));
         }
+        self.has_host_in_pending = true;
         &mut self.pending
     }
 
     /// Takes the tracking lock unless that happened before, and returns both
     /// the guest/general `pending` list and the separate coalesced
-    /// `host_pending` list.
-    pub(crate) fn pending_and_host_updates(
+    /// `host_pending` list, alongside an O(1) flag indicating whether `pending`
+    /// may already contain a host (`guest == false`) entry.
+    pub(crate) fn pending_and_host_updates_flagged(
         &mut self,
         tracking: &'a MemoryTrackingInner,
-    ) -> (&mut Vec<ReprotectUpdate>, &mut Vec<HostReprotectUpdate>) {
+    ) -> (
+        &mut Vec<ReprotectUpdate>,
+        &mut Vec<HostReprotectUpdate>,
+        bool,
+    ) {
         if !matches!(&self.tracking, Some((current, _)) if std::ptr::eq(*current, tracking)) {
             self.flush();
             self.tracking = Some((tracking, tracking.tracking_lock.lock()));
@@ -1900,12 +1924,29 @@ impl<'a> ReprotectBatch<'a> {
                 self.host_pending = recycled;
             }
         }
-        (&mut self.pending, &mut self.host_pending)
+        (
+            &mut self.pending,
+            &mut self.host_pending,
+            self.has_host_in_pending,
+        )
+    }
+
+    /// Takes the tracking lock unless that happened before, and returns both
+    /// the guest/general `pending` list and the separate coalesced
+    /// `host_pending` list.
+    #[cfg(test)]
+    pub(crate) fn pending_and_host_updates(
+        &mut self,
+        tracking: &'a MemoryTrackingInner,
+    ) -> (&mut Vec<ReprotectUpdate>, &mut Vec<HostReprotectUpdate>) {
+        let (pending, host_pending, _) = self.pending_and_host_updates_flagged(tracking);
+        (pending, host_pending)
     }
 
     /// Applies all updates and releases the tracking lock.
     pub fn flush(&mut self) {
         if let Some((tracking, _lock)) = self.tracking.take() {
+            self.has_host_in_pending = false;
             flush_host_pending(tracking, &mut self.host_pending);
             if self.pending.is_empty() {
                 return;
@@ -2938,6 +2979,16 @@ impl MemoryTracking {
         exempt_id: Option<i32>,
         guest: bool,
     ) -> bool {
+        struct WriteFaultGenGuard(bool);
+        impl Drop for WriteFaultGenGuard {
+            #[inline]
+            fn drop(&mut self) {
+                if self.0 {
+                    GLOBAL_WRITE_FAULT_GEN.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
         if precise && !guest && size > 0 {
             if !self.inner.host_region_pages.has_any(address, size) {
                 return true;
@@ -2949,9 +3000,14 @@ impl MemoryTracking {
                 exempt_id,
             };
             if self.try_precise_host_event_fast(event) {
+                if write {
+                    GLOBAL_WRITE_FAULT_GEN.fetch_add(1, Ordering::SeqCst);
+                }
                 return true;
             }
         }
+
+        let mut write_gen_guard = WriteFaultGenGuard(false);
 
         // Look up the virtual region using the region list.
         // Signal up the chain to relevant handles.
@@ -3010,6 +3066,8 @@ impl MemoryTracking {
                 }
                 return true;
             }
+
+            write_gen_guard.0 = write;
 
             // Hot zero-allocation, zero-Arc-clone fast path for non-precise
             // accesses (e.g. guest write faults) where no overlapping handle
@@ -3095,34 +3153,120 @@ impl MemoryTracking {
                     } else {
                         size
                     };
-                    let all_precise = match snapshot {
-                        PreciseHandlesSnapshot::Empty => true,
+                    let mut failed: InlineBuf<Arc<RegionHandleState>, 8> = InlineBuf::new();
+                    match snapshot {
+                        PreciseHandlesSnapshot::Empty => {}
                         PreciseHandlesSnapshot::One(handle) => {
-                            handle.signal_precise(address, actual_size, write)
+                            if !handle.try_signal_precise_only(address, actual_size, write) {
+                                failed.push(handle);
+                            }
                         }
                         PreciseHandlesSnapshot::Many(handles) => {
-                            let mut all = true;
                             for handle in handles {
-                                all &= handle.signal_precise(address, actual_size, write);
+                                if !handle.try_signal_precise_only(address, actual_size, write) {
+                                    failed.push(handle);
+                                }
                             }
-                            all
                         }
                         PreciseHandlesSnapshot::HasPreAction => unreachable!(),
-                    };
-                    if all_precise {
+                    }
+                    if failed.is_empty() {
                         return true;
                     }
-                    // At least one handle fell back to regular signaling; refresh
-                    // protection on the overlapping region(s) outside callbacks.
-                    let mut pending = InlinePending::<8>::new();
+                    if !failed
+                        .iter()
+                        .any(|h| h.has_pending_or_inflight_pre_action())
+                    {
+                        for handle in failed {
+                            handle.signal(address, actual_size, write);
+                        }
+                        // At least one handle fell back to regular signaling; refresh
+                        // protection on the overlapping region(s) outside callbacks.
+                        let mut pending = InlinePending::<8>::new();
+                        {
+                            let list = regions_lock.read();
+                            for r in list.overlaps_slice(address, size) {
+                                pending.add(r.update_protection_deferred());
+                            }
+                            drop(list);
+                        }
+                        pending.flush(&self.inner);
+                        return true;
+                    }
+                    // At least one non-precise handle has a pending/in-flight
+                    // `pre_action`: release `tracking_lock` before invoking it so
+                    // `GPU.MainThread` never deadlocks on global tracking ops.
+                    let mut flush_handles: InlineBuf<Arc<RegionHandleState>, 4> = InlineBuf::new();
+                    let mut handles_to_dirty: InlineBuf<Arc<RegionHandleState>, 4> =
+                        InlineBuf::new();
+                    for handle in failed {
+                        if handle.has_pending_or_inflight_pre_action() {
+                            flush_handles.push(Arc::clone(&handle));
+                        }
+                        if write {
+                            handles_to_dirty.push(handle);
+                        }
+                    }
+                    let mut regions_to_update: InlineBuf<Arc<VirtualRegion>, 8> = InlineBuf::new();
                     {
                         let list = regions_lock.read();
                         for r in list.overlaps_slice(address, size) {
-                            pending.add(r.update_protection_deferred());
+                            regions_to_update.push(Arc::clone(r));
                         }
                         drop(list);
                     }
-                    pending.flush(&self.inner);
+                    drop(lock);
+                    let mut completed_handles: InlineBuf<Arc<RegionHandleState>, 4> =
+                        InlineBuf::new();
+                    let outer_access = CURRENT_ACCESS.with(|access| {
+                        access.replace(Some(TrackedAccess {
+                            address,
+                            size,
+                            write,
+                            guest,
+                        }))
+                    });
+                    let deferred_guard = VmeDeferredReprotectGuard::enter(&self.inner);
+                    for handle in flush_handles {
+                        let work = {
+                            let _relock = self.inner.tracking_lock.lock();
+                            handle.prepare_unlocked_pre_action(address, actual_size, guest)
+                        };
+                        if let Some(work) = work {
+                            completed_handles.push(work.run());
+                        }
+                    }
+                    let deferred_handles = deferred_guard.take_handles();
+                    CURRENT_ACCESS.with(|access| access.set(outer_access));
+                    let _relock = self.inner.tracking_lock.lock();
+                    for handle in handles_to_dirty {
+                        handle.complete_write_signal(true);
+                    }
+                    if guest {
+                        for handle in completed_handles {
+                            handle.clear_rearmed_pre_action_if_idle();
+                        }
+                    }
+                    if deferred_handles.is_empty() {
+                        let mut pending = InlinePending::<8>::new();
+                        for region in regions_to_update {
+                            pending.add(region.update_protection_deferred());
+                        }
+                        pending.flush(&self.inner);
+                    } else {
+                        let mut batched = Vec::with_capacity(
+                            regions_to_update.len() + deferred_handles.len() * 2,
+                        );
+                        for region in regions_to_update {
+                            if let Some(update) = region.update_protection_deferred() {
+                                batched.push(update);
+                            }
+                        }
+                        for handle in deferred_handles {
+                            handle.update_regions_protection_deferred(&mut batched);
+                        }
+                        flush_batched_reprotects(&self.inner, &mut batched);
+                    }
                     return true;
                 }
             }
@@ -5929,19 +6073,20 @@ mod tests {
     }
 
     #[test]
-    fn normalize_guest_reprotects_merges_none_across_up_to_16_already_none_gap_pages() {
+    fn normalize_guest_reprotects_merges_none_across_up_to_256_already_none_gap_pages() {
+        const { assert!(MAX_NONE_MERGE_GAP_PAGES == 256) };
         let (tracking, _mock) = make_tracking();
-        // Track 36 consecutive pages (`0x1_0000..0x3_4000`):
-        // - pages 1..=16 (`0x1_1000..0x2_1000`) armed to `NONE` (16-page `NONE` gap)
-        // - pages 18..=34 (`0x2_2000..0x3_3000`) armed to `NONE` (17-page `NONE` gap)
-        // - page 0 (`0x1_0000`), page 17 (`0x2_1000`), page 35 (`0x3_3000`) left at `READ`
-        let handles: Vec<_> = (0u64..36)
-            .map(|p| tracking.begin_tracking(0x1_0000 + p * 0x1000, 0x1000, 1, RegionFlags::NONE))
+        // Track 256 pages covering one full 1 MiB chunk (`0x10_0000..0x20_0000`):
+        // - page 0 (`0x10_0000`), page 17 (`0x11_1000`), page 255 (`0x1F_F000`) left at `READ`
+        // - pages 1..=16 (`0x10_1000..0x11_1000`, 16-page `NONE` gap) armed to `NONE`
+        // - pages 18..=254 (`0x11_2000..0x1F_F000`, 237-page `NONE` gap) armed to `NONE`
+        let handles: Vec<_> = (0u64..256)
+            .map(|p| tracking.begin_tracking(0x10_0000 + p * 0x1000, 0x1000, 1, RegionFlags::NONE))
             .collect();
         for h in &handles {
             h.reprotect(false);
         }
-        for idx in (1usize..=16).chain(18usize..=34) {
+        for idx in (1usize..=16).chain(18usize..=254) {
             handles[idx].register_action(Box::new(|_, _| {}));
         }
 
@@ -5963,10 +6108,10 @@ mod tests {
         {
             let _lock = tracking.inner().tracking_lock.lock();
 
-            // 1. Gap of 16 already-`NONE` pages (`0x1_1000..0x2_1000`, 64 KiB) merges into 1 span.
+            // 1. Gap of 16 already-`NONE` pages (`0x10_1000..0x11_1000`, 64 KiB) merges into 1 span.
             let group_16 = [
-                (0x1_0000, 0x1_1000, MemoryPermission::NONE, true, 0),
-                (0x2_1000, 0x2_2000, MemoryPermission::NONE, true, 1),
+                (0x10_0000, 0x10_1000, MemoryPermission::NONE, true, 0),
+                (0x11_1000, 0x11_2000, MemoryPermission::NONE, true, 1),
             ];
             normalize_guest_reprotects(
                 tracking.inner(),
@@ -5977,36 +6122,33 @@ mod tests {
             );
             assert_eq!(
                 out,
-                vec![(0x1_0000, 0x1_2000, MemoryPermission::NONE, true)]
+                vec![(0x10_0000, 0x1_2000, MemoryPermission::NONE, true)]
             );
 
-            // 2. Gap of 17 already-`NONE` pages (`0x2_2000..0x3_3000`, 68 KiB) exceeds
-            //    the 16-page cap: stays 2 spans.
+            // 2. Large intra-chunk gap of 237 already-`NONE` pages (`0x11_2000..0x1F_F000`)
+            //    now merges cleanly under `MAX_NONE_MERGE_GAP_PAGES == 256` within the 1 MiB chunk.
             out.clear();
-            let group_17 = [
-                (0x2_1000, 0x2_2000, MemoryPermission::NONE, true, 0),
-                (0x3_3000, 0x3_4000, MemoryPermission::NONE, true, 1),
+            let group_237 = [
+                (0x11_1000, 0x11_2000, MemoryPermission::NONE, true, 0),
+                (0x1F_F000, 0x20_0000, MemoryPermission::NONE, true, 1),
             ];
             normalize_guest_reprotects(
                 tracking.inner(),
-                &group_17,
+                &group_237,
                 &mut endpoints,
                 &mut heap,
                 &mut out,
             );
             assert_eq!(
                 out,
-                vec![
-                    (0x2_1000, 0x1000, MemoryPermission::NONE, true),
-                    (0x3_3000, 0x1000, MemoryPermission::NONE, true),
-                ]
+                vec![(0x11_1000, 0xE_F000, MemoryPermission::NONE, true)]
             );
 
-            // 3. Gap containing a non-`NONE` (`READ`) page (`0x2_1000`) must NOT merge.
+            // 3. Gap containing a non-`NONE` (`READ`) page (`0x11_1000`) must NOT merge.
             out.clear();
             let group_read_gap = [
-                (0x2_0000, 0x2_1000, MemoryPermission::NONE, true, 0),
-                (0x2_2000, 0x2_3000, MemoryPermission::NONE, true, 1),
+                (0x11_0000, 0x11_1000, MemoryPermission::NONE, true, 0),
+                (0x11_2000, 0x11_3000, MemoryPermission::NONE, true, 1),
             ];
             normalize_guest_reprotects(
                 tracking.inner(),
@@ -6018,17 +6160,17 @@ mod tests {
             assert_eq!(
                 out,
                 vec![
-                    (0x2_0000, 0x1000, MemoryPermission::NONE, true),
-                    (0x2_2000, 0x1000, MemoryPermission::NONE, true),
+                    (0x11_0000, 0x1000, MemoryPermission::NONE, true),
+                    (0x11_2000, 0x1000, MemoryPermission::NONE, true),
                 ]
             );
 
             // 4. Overlapping input + 2-page already-`NONE` gap merges cleanly in sweep path.
             out.clear();
             let group_overlap = [
-                (0x1_0000, 0x1_2000, MemoryPermission::NONE, true, 0),
-                (0x1_1000, 0x1_2000, MemoryPermission::NONE, true, 1),
-                (0x1_4000, 0x1_5000, MemoryPermission::NONE, true, 2),
+                (0x10_0000, 0x10_2000, MemoryPermission::NONE, true, 0),
+                (0x10_1000, 0x10_2000, MemoryPermission::NONE, true, 1),
+                (0x10_4000, 0x10_5000, MemoryPermission::NONE, true, 2),
             ];
             normalize_guest_reprotects(
                 tracking.inner(),
@@ -6037,13 +6179,13 @@ mod tests {
                 &mut heap,
                 &mut out,
             );
-            assert_eq!(out, vec![(0x1_0000, 0x5000, MemoryPermission::NONE, true)]);
+            assert_eq!(out, vec![(0x10_0000, 0x5000, MemoryPermission::NONE, true)]);
 
             // 5. Host (`guest == false`) `NONE` spans never bridge across guest `NONE` gaps.
             out.clear();
             let group_host = [
-                (0x1_0000, 0x1_1000, MemoryPermission::NONE, false, 0),
-                (0x1_2000, 0x1_3000, MemoryPermission::NONE, false, 1),
+                (0x10_0000, 0x10_1000, MemoryPermission::NONE, false, 0),
+                (0x10_2000, 0x10_3000, MemoryPermission::NONE, false, 1),
             ];
             normalize_guest_reprotects(
                 tracking.inner(),
@@ -6055,8 +6197,8 @@ mod tests {
             assert_eq!(
                 out,
                 vec![
-                    (0x1_0000, 0x1000, MemoryPermission::NONE, false),
-                    (0x1_2000, 0x1000, MemoryPermission::NONE, false),
+                    (0x10_0000, 0x1000, MemoryPermission::NONE, false),
+                    (0x10_2000, 0x1000, MemoryPermission::NONE, false),
                 ]
             );
 
@@ -6084,6 +6226,41 @@ mod tests {
         }
         drop(boundary_handles);
         drop(handles);
+    }
+
+    #[test]
+    fn snapshot_precise_handles_allows_pending_pre_action_and_runs_precise_action() {
+        let (tracking, _mock) = make_tracking();
+        let addr = 0x30_0000u64;
+        let h1 = tracking.begin_tracking(addr, 0x1000, 1, RegionFlags::NONE);
+        let h2 = tracking.begin_tracking(addr, 0x1000, 2, RegionFlags::NONE);
+        let pre_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pre_hits_c = Arc::clone(&pre_hits);
+        h1.register_action(Box::new(move |_, _| {
+            pre_hits_c.fetch_add(1, Ordering::Relaxed);
+        }));
+        let precise_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p1 = Arc::clone(&precise_hits);
+        h1.register_precise_action(Box::new(move |_, _, _| {
+            p1.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        let p2 = Arc::clone(&precise_hits);
+        h2.register_precise_action(Box::new(move |_, _, _| {
+            p2.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+
+        // First call populates `HOST_PRECISE_CACHE`; second call hits the
+        // lock-free `try_precise_host_event_fast` -> `snapshot_precise_handles`
+        // path even though `h1` has a pending (non-inflight) `pre_action`.
+        assert!(tracking.virtual_memory_event(addr, 16, true, true, None, false));
+        assert!(tracking.virtual_memory_event(addr, 16, true, true, None, false));
+        assert_eq!(precise_hits.load(Ordering::Relaxed), 4);
+        assert_eq!(pre_hits.load(Ordering::Relaxed), 0);
+        assert!(h1.has_pre_action());
+        drop(h2);
+        drop(h1);
     }
 
     /// Address, size, permission and handle IDs of a region.

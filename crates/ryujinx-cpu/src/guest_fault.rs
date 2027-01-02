@@ -201,6 +201,26 @@ const SUBPAGE_STREAK_LIMIT: u32 = 64;
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 const SUBPAGE_DISJOINT_WRITE_STREAK_LIMIT: u32 = 1024;
 
+/// Maximum consecutive disjoint/completed sub-page emulated reads
+/// (`EmulatedRead`) on the same 4 KiB page before falling through to full-page
+/// tracking, preventing >64-word ring reads beside an in-flight sibling GPU
+/// write from dragging the sibling's `sync_number` into `Buffer::external_flush`.
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+const SUBPAGE_DISJOINT_READ_STREAK_LIMIT: u32 = 1024;
+
+/// Streak kind tag: previous fault on the same page was neither a disjoint
+/// write nor a disjoint/completed read (e.g. `EmulatedWriteHit`).
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+const SUBPAGE_STREAK_KIND_OTHER: u8 = 0;
+
+/// Streak kind tag: previous fault on the same page was `EmulatedWrite`.
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+const SUBPAGE_STREAK_KIND_DISJOINT_WRITE: u8 = 1;
+
+/// Streak kind tag: previous fault on the same page was `EmulatedRead`.
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+const SUBPAGE_STREAK_KIND_DISJOINT_READ: u8 = 2;
+
 /// Print accumulated sub-page emulation statistics (`RYUJINX_DIAG_STATS=1`).
 pub fn dump_subpage_diag() {
     let emu_read = SUBPAGE_EMU_READ.load(Ordering::Relaxed);
@@ -382,12 +402,14 @@ thread_local! {
     /// faulting block's register state -- the null base register of a null-pointer
     /// dereference is then read straight out of the context. `0` until set.
     static CURRENT_GUEST_CTX: Cell<u64> = const { Cell::new(0) };
-    /// Consecutive sub-page emulated faults `(guest_page_addr, count, disjoint_write)`
+    /// Consecutive sub-page emulated faults `(guest_page_addr, count, prev_kind)`
     /// on this thread so hot bulk-copy loops fall through to full-page tracking after
-    /// [`SUBPAGE_STREAK_LIMIT`] read/hit faults or
-    /// [`SUBPAGE_DISJOINT_WRITE_STREAK_LIMIT`] disjoint write faults on one 4 KiB page.
+    /// [`SUBPAGE_STREAK_LIMIT`] write-hit faults,
+    /// [`SUBPAGE_DISJOINT_WRITE_STREAK_LIMIT`] disjoint write faults, or
+    /// [`SUBPAGE_DISJOINT_READ_STREAK_LIMIT`] disjoint/completed read faults on one
+    /// 4 KiB page.
     #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
-    static SUBPAGE_STREAK: Cell<(u64, u32, bool)> = const { Cell::new((0, 0, false)) };
+    static SUBPAGE_STREAK: Cell<(u64, u32, u8)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// Publish the guest PC of the block about to execute on this thread.
@@ -2359,18 +2381,19 @@ fn read_insn_bytes_at_rip(rip: u64, out: &mut [u8; 15]) -> usize {
 #[inline]
 fn reset_subpage_streak(page: u64, last_page: u64) {
     if last_page == page {
-        let _ = SUBPAGE_STREAK.try_with(|c| c.set((0, 0, false)));
+        let _ = SUBPAGE_STREAK.try_with(|c| c.set((0, 0, SUBPAGE_STREAK_KIND_OTHER)));
     }
 }
 
 /// Streak limit for an incoming fault given whether the current fault is a
-/// write and whether the previous emulated fault on the same page was a
-/// disjoint write (`EmulatedWrite`).
+/// write and the kind of the previous emulated fault on the same page.
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 #[inline]
-const fn subpage_streak_limit(is_write: bool, prev_disjoint_write: bool) -> u32 {
-    if is_write && prev_disjoint_write {
+const fn subpage_streak_limit(is_write: bool, prev_kind: u8) -> u32 {
+    if is_write && prev_kind == SUBPAGE_STREAK_KIND_DISJOINT_WRITE {
         SUBPAGE_DISJOINT_WRITE_STREAK_LIMIT
+    } else if !is_write && prev_kind == SUBPAGE_STREAK_KIND_DISJOINT_READ {
+        SUBPAGE_DISJOINT_READ_STREAK_LIMIT
     } else {
         SUBPAGE_STREAK_LIMIT
     }
@@ -2379,13 +2402,13 @@ const fn subpage_streak_limit(is_write: bool, prev_disjoint_write: bool) -> u32 
 /// Advance the per-thread sub-page streak for `page`.
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 #[inline]
-fn bump_subpage_streak(page: u64, last_page: u64, streak: u32, is_disjoint_write: bool) {
+fn bump_subpage_streak(page: u64, last_page: u64, streak: u32, kind: u8) {
     let next_streak = if last_page == page {
         streak.saturating_add(1)
     } else {
         1
     };
-    let _ = SUBPAGE_STREAK.try_with(|c| c.set((page, next_streak, is_disjoint_write)));
+    let _ = SUBPAGE_STREAK.try_with(|c| c.set((page, next_streak, kind)));
 }
 
 /// Shared sub-page emulation driver invoked from the OS fault handler on
@@ -2410,10 +2433,12 @@ fn try_emulate_subpage_common(
     }
 
     let page = fault_guest_va & !0xFFF;
-    let (last_page, streak, prev_disjoint_write) =
-        SUBPAGE_STREAK.try_with(Cell::get).unwrap_or((0, 0, false));
-    if last_page == page && streak >= subpage_streak_limit(is_write, prev_disjoint_write) {
-        let _ = SUBPAGE_STREAK.try_with(|c| c.set((0, 0, false)));
+    let (last_page, streak, prev_kind) =
+        SUBPAGE_STREAK
+            .try_with(Cell::get)
+            .unwrap_or((0, 0, SUBPAGE_STREAK_KIND_OTHER));
+    if last_page == page && streak >= subpage_streak_limit(is_write, prev_kind) {
+        let _ = SUBPAGE_STREAK.try_with(|c| c.set((0, 0, SUBPAGE_STREAK_KIND_OTHER)));
         SUBPAGE_CAP.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -2459,17 +2484,17 @@ fn try_emulate_subpage_common(
                 SUBPAGE_DECODE_MISS.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            bump_subpage_streak(page, last_page, streak, false);
+            bump_subpage_streak(page, last_page, streak, SUBPAGE_STREAK_KIND_DISJOINT_READ);
             SUBPAGE_EMU_READ.fetch_add(1, Ordering::Relaxed);
             Some(insn.insn_len)
         }
         SubPageEmulateOutcome::EmulatedWrite => {
-            bump_subpage_streak(page, last_page, streak, true);
+            bump_subpage_streak(page, last_page, streak, SUBPAGE_STREAK_KIND_DISJOINT_WRITE);
             SUBPAGE_EMU_WRITE.fetch_add(1, Ordering::Relaxed);
             Some(insn.insn_len)
         }
         SubPageEmulateOutcome::EmulatedWriteHit => {
-            bump_subpage_streak(page, last_page, streak, false);
+            bump_subpage_streak(page, last_page, streak, SUBPAGE_STREAK_KIND_OTHER);
             SUBPAGE_EMU_WRITE_HIT.fetch_add(1, Ordering::Relaxed);
             Some(insn.insn_len)
         }
@@ -3277,7 +3302,8 @@ mod tests {
                         SubPageEmulateOutcome::EmulatedRead
                     }
                     1 => SubPageEmulateOutcome::EmulatedWrite,
-                    _ => SubPageEmulateOutcome::EmulatedWriteHit,
+                    2 => SubPageEmulateOutcome::EmulatedWriteHit,
+                    _ => SubPageEmulateOutcome::AlreadyCompleted,
                 }
             }
         }
@@ -3287,6 +3313,7 @@ mod tests {
         const {
             assert!(super::SUBPAGE_STREAK_LIMIT == 64);
             assert!(super::SUBPAGE_DISJOINT_WRITE_STREAK_LIMIT == 1024);
+            assert!(super::SUBPAGE_DISJOINT_READ_STREAK_LIMIT == 1024);
         }
         let consult = Arc::new(OutcomeConsult(AtomicU8::new(0)));
         let dyn_consult: Arc<dyn super::SubPageConsult> = Arc::clone(&consult) as _;
@@ -3298,11 +3325,11 @@ mod tests {
         let fault_host = WIN + 0x2000;
         let mut gprs = [0u64; 16];
         gprs[6] = fault_host; // RSI
-        let _ = super::SUBPAGE_STREAK.try_with(|c| c.set((0, 0, false)));
+        let _ = super::SUBPAGE_STREAK.try_with(|c| c.set((0, 0, 0)));
 
-        // 1) Reads cap at `SUBPAGE_STREAK_LIMIT` (64).
+        // 1) Disjoint/completed reads allow up to `SUBPAGE_DISJOINT_READ_STREAK_LIMIT` (1024).
         consult.0.store(0, Ordering::Relaxed);
-        for i in 0..super::SUBPAGE_STREAK_LIMIT {
+        for i in 0..super::SUBPAGE_DISJOINT_READ_STREAK_LIMIT {
             assert_eq!(
                 super::try_emulate_subpage_common(
                     fault_host,
@@ -3314,7 +3341,7 @@ mod tests {
                     |_, _, _| false,
                 ),
                 Some(2),
-                "read {i} must emulate"
+                "disjoint read {i} must emulate"
             );
         }
         assert_eq!(
@@ -3328,7 +3355,23 @@ mod tests {
                 |_, _, _| false,
             ),
             None,
-            "read 65 must hit SUBPAGE_STREAK_LIMIT"
+            "disjoint read 1025 must hit SUBPAGE_DISJOINT_READ_STREAK_LIMIT"
+        );
+
+        // 1b) `AlreadyCompleted` still returns `None` immediately so idle pages lift on fault #1.
+        consult.0.store(3, Ordering::Relaxed);
+        assert_eq!(
+            super::try_emulate_subpage_common(
+                fault_host,
+                false,
+                load_insn.as_ptr() as u64,
+                &mut gprs,
+                false,
+                |_| None,
+                |_, _, _| false,
+            ),
+            None,
+            "AlreadyCompleted must return None immediately on fault #1"
         );
 
         // 2) Write hits cap at `SUBPAGE_STREAK_LIMIT` (64).

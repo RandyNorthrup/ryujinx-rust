@@ -403,11 +403,32 @@ pub trait BackendRenderer {
         self.get_buffer_data(buffer, offset, size)
     }
 
+    /// Non-blocking read of `[offset, offset + size)` from an already-retired
+    /// readback snapshot (zero GPU stall). Returns `None` when no up-to-date
+    /// retired snapshot covers the range or the backend does not retain retired
+    /// snapshots.
+    fn try_get_retired_buffer_data(
+        &self,
+        _buffer: BufferHandle,
+        _offset: i32,
+        _size: i32,
+    ) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Query backend capabilities.
     fn get_capabilities(&self) -> Capabilities;
 
     /// Get the current sync point.
     fn get_current_sync(&self) -> u64;
+
+    /// Latest sync point for which everything that was deleted before its creation is gone.
+    ///
+    /// That can be later than [`Self::get_current_sync`], as backends keep what the GPU may
+    /// still use, and do not look all the time whether it has finished.
+    fn get_cleanup_sync(&self) -> u64 {
+        self.get_current_sync()
+    }
 
     /// Get hardware info.
     fn get_hardware_info(&self) -> HardwareInfo;
@@ -525,6 +546,25 @@ pub trait BackendRenderer {
     /// data cache invalidation or BDA-writing draw occurs.
     fn set_buffer_data_ubo_inline(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
         self.set_buffer_data(buffer, offset, data);
+    }
+
+    /// Upload an inline uniform buffer update via zero-copy staging callback.
+    fn set_buffer_data_ubo_inline_with(
+        &self,
+        buffer: BufferHandle,
+        offset: usize,
+        size: usize,
+        write_fn: &mut dyn FnMut(&mut [u8]),
+    ) {
+        if size == 0 {
+            return;
+        }
+        let Ok(offset_i32) = i32::try_from(offset) else {
+            return;
+        };
+        let mut tmp = vec![0u8; size];
+        write_fn(&mut tmp);
+        self.set_buffer_data_ubo_inline(buffer, offset_i32, &tmp);
     }
 
     /// Whether buffers in host memory are cached by the CPU, so that reading them
@@ -902,6 +942,12 @@ pub trait Pipeline: Send + Sync {
     fn set_index_buffer(&self, buffer: BufferRange, index_type: IndexType);
     /// Bind an image to a shader stage.
     fn set_image(&self, stage: ShaderStage, binding: i32, texture: &Self::Texture);
+    /// Bind multiple storage image slots for `stage` in a single batch.
+    fn set_images(&self, stage: ShaderStage, bindings: &[(i32, &Self::Texture)]) {
+        for &(binding, texture) in bindings {
+            self.set_image(stage, binding, texture);
+        }
+    }
     /// Bind an image array.
     fn set_image_array(&self, stage: ShaderStage, binding: i32, array: &Self::ImageArray);
     /// Bind an image array (separate set).
@@ -987,7 +1033,8 @@ pub trait Pipeline: Send + Sync {
     fn set_transform_feedback_buffers(&self, buffers: &[BufferRange]);
     /// Set uniform buffers.
     fn set_uniform_buffers(&self, buffers: &[BufferAssignment]);
-    /// Set user clip distance.
+    /// Set user clip distance. The shaders get the mask from the support buffer and write `0.0`
+    /// to disabled clip distances, so backends that clip against all of them can ignore this.
     fn set_user_clip_distance(&self, index: i32, enable_clip: bool);
     /// Commit any updated graphics draw buffers (index, vertex, storage, and
     /// uniform buffers) in a single call, allowing backends to acquire pipeline
@@ -1181,6 +1228,7 @@ pub trait Pipeline: Send + Sync {
             depth_stencil: Option<&Self::Texture>,
         );
         set_image_mut => set_image(stage: ShaderStage, binding: i32, texture: &Self::Texture);
+        set_images_mut => set_images(stage: ShaderStage, bindings: &[(i32, &Self::Texture)]);
         set_image_array_mut => set_image_array(
             stage: ShaderStage,
             binding: i32,
@@ -1383,6 +1431,16 @@ pub trait Texture: Send + Sync {
             self.set_data_region(data, layer, level, region);
         }
     }
+    /// Give back the memory of `(layer, level, region)` subregions that the guest no longer
+    /// has mapped, once the GPU is done with it. They have to be the same ones that were
+    /// passed to [`Self::upload_sparse_regions`]; others are ignored, and what they share
+    /// with a region that is still there stays bound. Does nothing if not sparse.
+    fn unbind_sparse_regions(&self, _regions: Vec<(i32, i32, Rectangle<i32>)>) {}
+    /// Take the `(layer, level, region)` subregions that [`Self::upload_sparse_regions`]
+    /// had no memory for since the last call, to upload them again.
+    fn take_failed_sparse_regions(&self) -> Vec<(i32, i32, Rectangle<i32>)> {
+        Vec::new()
+    }
     /// Set buffer storage for buffer textures.
     fn set_storage(&self, buffer: BufferRange);
     /// Release this texture.
@@ -1451,6 +1509,18 @@ pub enum ReportedCounter {
     Pending(Arc<dyn CounterEvent>),
 }
 
+/// Combined validity and readiness outcome returned by
+/// [`CounterEvent::poll_if_valid`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterPollState {
+    /// The counter is still valid and its GPU result has not resolved yet.
+    Pending,
+    /// The counter is valid and its GPU result has resolved to the value.
+    Ready(u64),
+    /// The counter has been marked invalid and should be discarded.
+    Invalid,
+}
+
 /// Performance counter event.
 ///
 /// Corresponds to C# `ICounterEvent : IDisposable`.
@@ -1490,6 +1560,27 @@ pub trait CounterEvent: Send + Sync {
     /// caller holds the sole strong reference instead of freeing and
     /// reallocating on the next [`BackendRenderer::report_counter_arc`].
     fn recycle(self: Arc<Self>) {}
+
+    /// Creates a lightweight sibling handle observing the same underlying
+    /// pending counter result while keeping invalidation state (`invalid` /
+    /// `set_invalid`) isolated per handle.
+    ///
+    /// Returns `None` if `self` is already invalid or the backend does not
+    /// support pending counter sharing.
+    fn share_pending(&self) -> Option<Arc<dyn CounterEvent>> {
+        None
+    }
+
+    /// Combined validity and readiness poll in a single virtual dispatch.
+    fn poll_if_valid(&self) -> CounterPollState {
+        if self.invalid() {
+            CounterPollState::Invalid
+        } else if let Some(v) = self.poll_result() {
+            CounterPollState::Ready(v)
+        } else {
+            CounterPollState::Pending
+        }
+    }
 }
 
 /// Windowing / presentation surface.
@@ -1528,6 +1619,9 @@ pub trait ImageArray: Send + Sync {
     type Texture: Texture;
     /// Bind images to array slots.
     fn set_images(&self, index: i32, images: &[&Self::Texture]);
+    /// Empty array slots whose images are gone, so that shaders find nothing there. Indices
+    /// outside of the array are ignored.
+    fn clear_images(&self, _indices: &[i32]) {}
 }
 
 /// Texture array.
@@ -1554,6 +1648,9 @@ pub trait TextureArray: Send + Sync {
             self.set_textures(index, &[texture]);
         }
     }
+    /// Remove the textures, but not the samplers, from array slots whose textures are gone,
+    /// so that shaders find nothing there. Indices outside of the array are ignored.
+    fn clear_textures(&self, _indices: &[i32]) {}
 }
 
 // ---------------------------------------------------------------------------
