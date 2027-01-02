@@ -1271,6 +1271,21 @@ fn try_generate_multi_target_storage_op(
 
     target_cbs.sort_unstable();
 
+    // Reserve the storage buffers up front, so that the decision about the fallback and
+    // the key of the function are both based on the targets that end up in the function.
+    let is_write = operation.inst == Instruction::STORE || operation.inst.is_atomic();
+    let traced_targets_count = target_cbs.len();
+    target_cbs.retain(|&target_cb| {
+        let (sb_cb_slot, sb_cb_offset) = unpack_cb_slot_and_offset(target_cb);
+        resource_manager
+            .try_get_storage_buffer_binding(sb_cb_slot, sb_cb_offset, is_write)
+            .is_some()
+    });
+    let has_unreserved_target = target_cbs.len() != traced_targets_count;
+    if has_unreserved_target && target_cbs.is_empty() && !can_bda {
+        return None;
+    }
+
     if target_cbs.is_empty() {
         if can_bda && bda_global_name(operation).is_some() {
             return Some(CallTarget::Bda);
@@ -1324,11 +1339,20 @@ fn try_generate_multi_target_storage_op(
         ));
     }
 
-    let bda_fallback_fid = if has_untraced_phi && can_bda {
+    let needs_fallback = has_untraced_phi || has_unreserved_target;
+    let bda_fallback_fid = if needs_fallback && can_bda {
         try_generate_bda_global_op(gts_ctx, hfm, resource_manager, operation)
     } else {
         None
     };
+    if has_unreserved_target && bda_fallback_fid.is_none() {
+        gpu_accessor.log(&format!(
+            "Failed to reserve {} of {traced_targets_count} storage buffers for global memory \
+             operation \"{:?}\".",
+            traced_targets_count - target_cbs.len(),
+            operation.inst
+        ));
+    }
     let has_bda_fallback = bda_fallback_fid.is_some();
 
     if let Some(fid) = gts_ctx.try_get_function_id(operation, true, has_bda_fallback, &target_cbs) {
@@ -1395,14 +1419,12 @@ fn try_generate_multi_target_storage_op(
             &search_result,
         );
 
-        // If generation failed, skip this target.
-        {
-            let result_val_opt = result_value?;
-            if let Some(rv) = result_val_opt {
-                ctx.return_val(rv);
-            } else {
-                ctx.return_void();
-            }
+        // All targets have a binding at this point, so that this only fails for
+        // operations that are not supported on any storage buffer.
+        if let Some(rv) = result_value? {
+            ctx.return_val(rv);
+        } else {
+            ctx.return_void();
         }
 
         ctx.mark_label(lbl_skip);
@@ -1786,7 +1808,7 @@ fn generate_atomic_storage_op(
                 Instruction::ATOMIC_COMPARE_AND_SWAP,
                 StorageKind::StorageBuffer,
                 Some(d),
-                &[binding_op, e0, word_offset, value, cmp],
+                &[binding_op, e0, word_offset, cmp, value],
             );
             Some(d)
         }
@@ -2832,17 +2854,21 @@ fn find_base_address_cb_from_memory(
     if let Some(op) = operation {
         if let Some((mem_type, base_offset, co)) = try_get_memory_offsets(defs, op) {
             if let Some(result) = gts_ctx.try_get_memory_target_cb(mem_type, base_offset, co) {
-                if result.offset.is_some() || !needs_offset {
-                    if const_offset != 0 {
-                        return SearchResult::with_offset(
-                            result.sb_cb_slot,
-                            result.sb_cb_offset,
-                            result.offset.unwrap(),
-                            result.const_offset + const_offset,
-                        );
-                    }
-                    return result;
-                }
+                // Without an offset, the one in the storage buffer is computed from the
+                // full address, which includes the constant already.
+                let Some(offset) = result.offset else {
+                    return if needs_offset {
+                        SearchResult::NOT_FOUND
+                    } else {
+                        result
+                    };
+                };
+                return SearchResult::with_offset(
+                    result.sb_cb_slot,
+                    result.sb_cb_offset,
+                    offset,
+                    result.const_offset.wrapping_add(const_offset),
+                );
             }
         }
     }
@@ -3942,5 +3968,179 @@ mod tests {
             lower_unknown(StorageKind::GlobalMemory64),
             lower_unknown(StorageKind::GlobalMemory)
         );
+    }
+
+    /// Number of storage buffers that a shader can use.
+    const STORAGE_BUFFER_SLOTS: i32 = 16;
+
+    /// Runs the pass on blocks of Maxwell code, after `used_slots` storage buffers were
+    /// reserved by other code. Returns all generated functions.
+    fn lower_blocks(
+        blocks: &mut [BasicBlock],
+        supports_bda: bool,
+        used_slots: i32,
+    ) -> Vec<IrFunction> {
+        let stage = ShaderStage::Compute;
+        let gpu_accessor = Arc::new(TestGpuAccessor { supports_bda });
+        let mut manager = ResourceManager::new(stage, gpu_accessor.clone(), None);
+        for slot in 0..used_slots {
+            let binding = manager.try_get_storage_buffer_binding(1, slot * 4, false);
+            assert!(binding.is_some());
+        }
+        let mut hfm = HelperFunctionManager::new(Vec::new(), stage);
+        run_pass(
+            &mut hfm,
+            blocks,
+            &mut manager,
+            gpu_accessor.as_ref(),
+            TargetLanguage::Spirv,
+            false,
+        );
+        hfm.into_function_list()
+    }
+
+    /// Creates blocks that start with one operation on global memory. Its address is a
+    /// phi of the storage buffers at the given offsets of constant buffer 0.
+    fn multi_target_blocks(
+        inst: Instruction,
+        dest: Option<Operand>,
+        values: &[Operand],
+        base_offsets: [i32; 2],
+    ) -> Vec<BasicBlock> {
+        let mut blocks: Vec<_> = (0..3).map(BasicBlock::with_index).collect();
+        let address = [0, 1].map(|half| {
+            let dest = emitter_context::local();
+            let mut phi = PhiNode::new(dest);
+            for (pred, base) in base_offsets.iter().enumerate() {
+                phi.add_source(pred + 1, Operand::from_cbuf(0, base + half));
+            }
+            blocks[0].append(IrNode::Phi(phi));
+            dest
+        });
+        blocks[0].append(IrNode::Op(Operation::with_storage(
+            inst,
+            StorageKind::GlobalMemory,
+            dest,
+            [address.as_slice(), values].concat(),
+        )));
+        blocks
+    }
+
+    fn find_operations(blocks: &[BasicBlock], inst: Instruction) -> Vec<&Operation> {
+        let nodes = blocks.iter().flat_map(|block| &block.operations);
+        let operations = nodes.filter_map(IrNode::as_operation);
+        operations.filter(|op| op.inst == inst).collect()
+    }
+
+    #[test]
+    fn multi_target_compare_and_swap_compares_before_swapping() {
+        let inst = Instruction::ATOMIC_COMPARE_AND_SWAP;
+        let (compare, new) = (Operand::constant(7), Operand::constant(9));
+        let dest = Some(emitter_context::local());
+        let mut blocks = multi_target_blocks(inst, dest, &[compare, new], [0x58, 0x60]);
+        let functions = lower_blocks(&mut blocks, false, 0);
+
+        let calls = find_operations(&blocks, Instruction::CALL);
+        assert_eq!(calls[0].sources[3..], [compare, new]);
+        assert_eq!(functions.len(), 1);
+        let swaps = find_operations(&functions[0].blocks, inst);
+        assert_eq!(swaps.len(), 2);
+        for swap in swaps {
+            assert_eq!(swap.storage_kind, StorageKind::StorageBuffer);
+            // The function takes the address, followed by the operands of the call.
+            let args = [2, 3].map(emitter_context::argument);
+            assert_eq!(swap.sources[3..], args);
+        }
+    }
+
+    #[test]
+    fn spilled_pointers_with_several_offsets_are_resolved() {
+        let base = [0x58, 0x59].map(|offset| Operand::from_cbuf(0, offset));
+        let (memory, slot) = (Operand::constant(0), Operand::constant(4));
+        let load = |ctx: &mut EmitterContext, kind, address: [Operand; 2]| {
+            let dest = emitter_context::local();
+            ctx.add_with_storage(Instruction::LOAD, kind, Some(dest), &address);
+            dest
+        };
+        let store = |ctx: &mut EmitterContext, value| {
+            ctx.add_with_storage(
+                Instruction::STORE,
+                StorageKind::LocalMemory,
+                None,
+                &[memory, slot, value],
+            );
+        };
+
+        let mut ctx = EmitterContext::new();
+        store(&mut ctx, base[0]);
+        for _ in 0..2 {
+            let pointer = load(&mut ctx, StorageKind::LocalMemory, [memory, slot]);
+            let next = ctx.i_add(pointer, Operand::constant(16));
+            store(&mut ctx, next);
+        }
+        let pointer = load(&mut ctx, StorageKind::LocalMemory, [memory, slot]);
+        let address = ctx.i_add(pointer, Operand::constant(8));
+        let dest = load(&mut ctx, StorageKind::GlobalMemory, [address, base[1]]);
+        let mut blocks = vec![BasicBlock::with_index(0)];
+        blocks[0].operations = ctx.get_operations();
+        assert_eq!(lower_blocks(&mut blocks, false, 0).len(), 0);
+
+        // The constant is part of the address, and must not be added once more.
+        let offsets = find_operations(&blocks, Instruction::SUBTRACT);
+        assert_eq!(offsets.len(), 1);
+        assert_eq!(offsets[0].sources, [address, base[0]]);
+        let shifts = find_operations(&blocks, Instruction::SHIFT_RIGHT_U32);
+        assert_eq!(*shifts[0].source(0), offsets[0].dests[0]);
+        let loads = find_operations(&blocks, Instruction::LOAD);
+        let load = loads.last().unwrap();
+        assert_eq!(load.storage_kind, StorageKind::StorageBuffer);
+        assert_eq!(load.dests, [dest]);
+        assert_eq!(*load.source(2), shifts[0].dests[0]);
+    }
+
+    #[test]
+    fn multi_target_accesses_without_free_slots_use_bda() {
+        for free_slots in 0..=2 {
+            for (inst, name) in [
+                (Instruction::LOAD, "BdaGlobalLoad32"),
+                (Instruction::STORE, "BdaGlobalStore32"),
+            ] {
+                let mut blocks = if inst == Instruction::LOAD {
+                    multi_target_blocks(inst, Some(emitter_context::local()), &[], [0x58, 0x60])
+                } else {
+                    multi_target_blocks(inst, None, &[Operand::constant(9)], [0x58, 0x60])
+                };
+                let functions = lower_blocks(&mut blocks, true, STORAGE_BUFFER_SLOTS - free_slots);
+
+                let called_function = |blocks: &[BasicBlock]| {
+                    let calls = find_operations(blocks, Instruction::CALL);
+                    let call = calls.first()?;
+                    Some(&functions[call.source(0).value as usize])
+                };
+                let helper = called_function(&blocks).expect("the access must not be dropped");
+                if free_slots == 0 {
+                    assert_eq!(helper.name, name);
+                    continue;
+                }
+                // The targets without a storage buffer are left to the fallback.
+                let has_fallback = free_slots == 1;
+                let accesses = find_operations(&helper.blocks, inst);
+                assert_eq!(accesses.len(), free_slots as usize);
+                let fallback =
+                    called_function(&helper.blocks).map(|function| function.name.as_str());
+                assert_eq!(fallback, has_fallback.then_some(name));
+                assert_eq!(helper.name.ends_with("_BdaFallback"), has_fallback);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_target_accesses_without_bda_keep_the_reserved_targets() {
+        let dest = Some(emitter_context::local());
+        let mut blocks = multi_target_blocks(Instruction::LOAD, dest, &[], [0x58, 0x60]);
+        let functions = lower_blocks(&mut blocks, false, STORAGE_BUFFER_SLOTS - 1);
+        assert_eq!(functions.len(), 1);
+        let loads = find_operations(&functions[0].blocks, Instruction::LOAD);
+        assert_eq!(loads.len(), 1);
     }
 }

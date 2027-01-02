@@ -599,16 +599,21 @@ fn initialize_vertex_outputs(context: &mut EmitterContext, clip_distances_writte
     // unwritten elements do not leave undefined values for hardware clipping
     // (Vulkan enables clipping for all elements of the declared array).
     if clip_distances_written != 0 {
-        for i in 0..8 {
-            context.store_io_indexed(
-                StorageKind::Output,
-                &[
-                    const_val(IoVariable::ClipDistance as i32),
-                    const_val(i),
-                    const_f(0.0),
-                ],
-            );
-        }
+        initialize_clip_distances(context, u8::MAX);
+    }
+}
+
+/// Stores `0.0` to the clip distances in the bitmask `elements`.
+pub(super) fn initialize_clip_distances(context: &mut EmitterContext, elements: u8) {
+    for i in (0..8).filter(|i| elements & (1 << i) != 0) {
+        context.store_io_indexed(
+            StorageKind::Output,
+            &[
+                const_val(crate::ir::IoVariable::ClipDistance as i32),
+                const_val(i),
+                const_f(0.0),
+            ],
+        );
     }
 }
 
@@ -1169,7 +1174,8 @@ fn emit_ops(context: &mut EmitterContext, block: &Block, _options: TranslationOp
 ///
 /// Shader A's user-attribute stores become temp copies, returns become
 /// branches to shader B. Shader B's user-attribute loads read from those
-/// temps.
+/// temps. The remaining functions of shader B follow those of shader A, and its calls
+/// are updated accordingly.
 pub fn combine(a: &[FunctionCode], b: &[FunctionCode], a_start: usize) -> Vec<FunctionCode> {
     let mut output = Vec::with_capacity(a.len() + b.len() - 1);
     let mut ops: Vec<IrNode> = Vec::new();
@@ -1177,6 +1183,7 @@ pub fn combine(a: &[FunctionCode], b: &[FunctionCode], a_start: usize) -> Vec<Fu
         vec![None; attribute_consts::USER_ATTRIBUTES_COUNT as usize * 4];
 
     let lbl_b = label();
+    let b_function_offset = a.len() as i32 - 1;
 
     // Shader A: rewrite stores and returns.
     for node in a[0].code.iter().skip(a_start) {
@@ -1229,7 +1236,7 @@ pub fn combine(a: &[FunctionCode], b: &[FunctionCode], a_start: usize) -> Vec<Fu
                 }
             }
         }
-        ops.push(node.clone());
+        ops.push(offset_called_function(node, b_function_offset));
     }
 
     output.push(FunctionCode::new(ops));
@@ -1238,10 +1245,24 @@ pub fn combine(a: &[FunctionCode], b: &[FunctionCode], a_start: usize) -> Vec<Fu
         output.push(FunctionCode::new(fc.code.clone()));
     }
     for fc in b.iter().skip(1) {
-        output.push(FunctionCode::new(fc.code.clone()));
+        let code = fc.code.iter();
+        let code = code.map(|node| offset_called_function(node, b_function_offset));
+        output.push(FunctionCode::new(code.collect()));
     }
 
     output
+}
+
+/// Clones `node`, and adds `offset` to the id of the called function if it is a call.
+fn offset_called_function(node: &IrNode, offset: i32) -> IrNode {
+    let mut node = node.clone();
+    if let Some(op) = node
+        .as_operation_mut()
+        .filter(|op| op.inst == Instruction::CALL)
+    {
+        op.sources[0] = const_val(op.sources[0].value + offset);
+    }
+    node
 }
 
 fn is_load_user_defined(op: &Operation) -> bool {
@@ -1463,5 +1484,50 @@ mod tests {
             !reads_stale_r4,
             "deferred instruction body must not read stale pre-instruction R4"
         );
+    }
+
+    #[test]
+    fn combine_offsets_calls_of_shader_b() {
+        // Each program has a main function and some subroutines. All of them call the
+        // first subroutine, and the last one marks who is calling.
+        let program = |mark: i32, subroutines_count: usize| -> Vec<FunctionCode> {
+            let function = |index: usize| {
+                let mut ctx = EmitterContext::new();
+                ctx.add(Instruction::COPY, Some(local()), &[const_val(mark)]);
+                if index < subroutines_count {
+                    let id = index as i32 + 1;
+                    ctx.add(Instruction::CALL, None, &[const_val(id)]);
+                }
+                ctx.add(Instruction::RETURN, None, &[]);
+                FunctionCode::new(ctx.get_operations())
+            };
+            (0..=subroutines_count).map(function).collect()
+        };
+        let find_sources = |function: &FunctionCode, inst| -> Vec<i32> {
+            let operations = function.code.iter().filter_map(IrNode::as_operation);
+            let operations = operations.filter(|op| op.inst == inst);
+            operations.map(|op| op.sources[0].value).collect()
+        };
+        let (mark_a, mark_b) = (100, 200);
+
+        let combined = combine(&program(mark_a, 1), &program(mark_b, 1), 0);
+        let calls = find_sources(&combined[0], Instruction::CALL);
+        assert_eq!(calls, [1, 2]);
+
+        // The functions called by the subroutines of shader B are found as well.
+        let combined = combine(&program(mark_a, 2), &program(mark_b, 3), 0);
+        let marks = |function| find_sources(function, Instruction::COPY);
+        assert_eq!(combined.len(), 6);
+        assert_eq!(
+            find_sources(&combined[0], Instruction::CALL),
+            [1, 3],
+            "the main functions call the first subroutines"
+        );
+        for (caller, callee, mark) in [(1, 2, mark_a), (3, 4, mark_b), (4, 5, mark_b)] {
+            let calls = find_sources(&combined[caller], Instruction::CALL);
+            assert_eq!(calls, [callee as i32]);
+            assert_eq!(marks(&combined[caller]), [mark]);
+            assert_eq!(marks(&combined[callee]), [mark]);
+        }
     }
 }
