@@ -23,3 +23,7 @@ pub use delay::{DelayEffect, DelayParameters};
 pub use delay_line::{DecayDelay, DelayLine};
 pub use limiter::{LimiterEffect, LimiterParameters};
 pub use reverb::{ReverbEarlyMode, ReverbEffect, ReverbLateMode, ReverbParameter, ReverbState};
+
+/// The maximum channel count an effect supports. Mirrors C#
+/// `Constants.ChannelCountMax`.
+pub(crate) const CHANNEL_COUNT_MAX: usize = 6;
