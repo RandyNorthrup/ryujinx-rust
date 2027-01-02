@@ -19,7 +19,7 @@
 )]
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -370,9 +370,7 @@ pub trait GuestContext {
 }
 
 /// Read a 32-bit guest mutex lock word at `address` (little-endian, `Acquire`).
-/// An unmapped/short read yields `0`, which the `ArbitrateLock` caller treats
-/// as "owner changed" -- it acquires without blocking rather than parking
-/// forever.
+/// An unmapped/short read yields `0`.
 fn read_lock_word(guest: &impl GuestContext, address: u64) -> u32 {
     guest.atomic_load_u32(address).unwrap_or(0)
 }
@@ -942,8 +940,8 @@ pub struct KernelContext {
     /// Threads blocked in a positive-duration `svcSleepThread(ns)` awaiting
     /// wakeup from the kernel timer (`KTimeManager`).
     sleeping_threads: FastIntSet<ThreadId>,
-    /// Strings emitted via `svcOutputDebugString`.
-    pub debug_output: Vec<String>,
+    /// The last `DEBUG_OUTPUT_ENTRIES` strings emitted via `svcOutputDebugString`.
+    pub debug_output: VecDeque<String>,
     next_pid: u64,
     next_tid: ThreadId,
     next_object_id: u64,
@@ -1030,6 +1028,12 @@ const fn cancelled_code() -> u32 {
 /// C# `KThread.MaxWaitSyncObjects`: the most handles one
 /// `svcWaitSynchronization` accepts.
 const MAX_WAIT_SYNC_OBJECTS: usize = 64;
+
+/// The longest string one `svcOutputDebugString` accepts, in bytes.
+const MAX_DEBUG_STRING_SIZE: u64 = 64 * 1024;
+
+/// How many strings [`KernelContext::debug_output`] keeps.
+const DEBUG_OUTPUT_ENTRIES: usize = 256;
 
 /// Wait targets kept inline before a [`WaitTargets`] spills to the heap; guests
 /// rarely wait on more than a few handles.
@@ -1285,7 +1289,7 @@ impl KernelContext {
             sync_waits: FastIntMap::default(),
             ipc_event_waits: FastIntMap::default(),
             sleeping_threads: FastIntSet::default(),
-            debug_output: Vec::new(),
+            debug_output: VecDeque::new(),
             next_pid: 1,
             next_tid: 1,
             next_object_id: 1,
@@ -2377,13 +2381,14 @@ impl KernelContext {
 
     /// Unmaps a shared-memory region previously mapped by
     /// [`map_shared_memory`](Self::map_shared_memory) (`svcUnmapSharedMemory`),
-    /// returning the range to the unmapped state. `size` must be a non-zero
-    /// multiple of the page size.
+    /// returning the range to the unmapped state. `va` and `size` must be those of
+    /// the mapping: a partial unmap would free physical pages still in use.
     ///
     /// # Errors
     ///
-    /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown,
-    /// `size` is not a non-zero page multiple, or the range is not shared memory.
+    /// Returns [`ryujinx_horizon_common::Result`] if the process is unknown, no
+    /// shared memory was mapped at `va`, or `size` is not the size it was mapped
+    /// with.
     pub fn unmap_shared_memory(
         &mut self,
         pid: u64,
@@ -2397,12 +2402,18 @@ impl KernelContext {
             .processes
             .get_mut(&pid)
             .ok_or(ryujinx_horizon_common::kernel_result::INVALID_HANDLE)?;
+        let &(pa, mapped_size) = self
+            .shared_memory_mappings
+            .get(&(pid, va))
+            .ok_or(ryujinx_horizon_common::kernel_result::INVALID_MEM_STATE)?;
+        if size != mapped_size {
+            return Err(ryujinx_horizon_common::kernel_result::INVALID_SIZE);
+        }
         process
             .page_table
             .unmap_pages(va, size / PAGE_SIZE, MemoryState::SHARED_MEMORY)?;
-        if let Some((pa, mapped_size)) = self.shared_memory_mappings.remove(&(pid, va)) {
-            self.free_shared_memory_pa(pa, mapped_size);
-        }
+        self.shared_memory_mappings.remove(&(pid, va));
+        self.free_shared_memory_pa(pa, size);
         Ok(())
     }
 
@@ -3872,16 +3883,34 @@ impl KernelContext {
                 let owner_handle = guest.read_register(0) as u32;
                 let address = guest.read_register(1);
                 let requester_tag = guest.read_register(2) as u32;
-                let mutex_value = read_lock_word(guest, address);
+                if (address & 3) != 0 {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_ADDRESS),
+                    );
+                    return Ok(());
+                }
+                let Some(mutex_value) = guest.atomic_load_u32(address) else {
+                    guest.write_register(
+                        0,
+                        result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_MEM_STATE),
+                    );
+                    return Ok(());
+                };
                 // Only block if the lock word still names `owner_handle` with the
                 // has-listeners bit. If the owner already released it (the word
                 // changed), acquisition succeeds immediately and the guest retries
                 // its userspace CAS -- blocking here would deadlock.
                 if mutex_value == (owner_handle | MUTEX_HAS_LISTENERS_MASK) {
-                    let owner_tid =
-                        self.resolve_thread(pid, i32::from_ne_bytes(owner_handle.to_ne_bytes()));
+                    // Nobody would ever unlock the mutex of a closed handle.
+                    let Some(owner_tid) =
+                        self.resolve_thread(pid, i32::from_ne_bytes(owner_handle.to_ne_bytes()))
+                    else {
+                        guest.write_register(0, u64::from(invalid_handle_code()));
+                        return Ok(());
+                    };
                     self.user_mutex_tags.insert(current_tid, requester_tag);
-                    self.arbitrate_lock_wait_with_owner(address, current_tid, owner_tid);
+                    self.arbitrate_lock_wait_with_owner(address, current_tid, Some(owner_tid));
                 }
                 guest.write_register(0, 0);
                 Ok(())
@@ -4239,14 +4268,24 @@ impl KernelContext {
     fn svc_output_debug_string(&mut self, guest: &mut impl GuestContext) {
         static SVC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let ptr = guest.read_register(0);
-        let len = guest.read_register(1) as usize;
-        let bytes = guest.read_memory(ptr, len);
+        let len = guest.read_register(1);
+        if len > MAX_DEBUG_STRING_SIZE {
+            guest.write_register(
+                0,
+                result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_SIZE),
+            );
+            return;
+        }
+        let bytes = guest.read_memory(ptr, len as usize);
         let text = String::from_utf8_lossy(&bytes).into_owned();
         // The guest's diagnostic channel; surface it like C# `Logger` does.
         if *SVC_TRACE.get_or_init(|| std::env::var_os("RYUJINX_SVC_TRACE").is_some()) {
             eprintln!("[guest] {text}");
         }
-        self.debug_output.push(text);
+        if self.debug_output.len() == DEBUG_OUTPUT_ENTRIES {
+            self.debug_output.pop_front();
+        }
+        self.debug_output.push_back(text);
         guest.write_register(0, 0);
     }
 
@@ -7928,8 +7967,10 @@ mod tests {
         kernel.start_thread(waiter);
 
         let mutex = 0x1000u64;
-        let owner_tag = 0x2000_0001u32;
-        let waiter_tag = 0x2000_0002u32;
+        let [owner_tag, waiter_tag] = [owner, waiter].map(|tid| {
+            let handle = kernel.generate_thread_handle(pid, tid).unwrap();
+            u32::from_ne_bytes(handle.to_ne_bytes())
+        });
         let mut guest = MockGuest::new();
 
         // The owner already released the mutex (lock word no longer names it):
@@ -7976,6 +8017,60 @@ mod tests {
             waiter_tag,
             "the unlock writes the new owner's tag into the guest lock word"
         );
+    }
+
+    #[test]
+    fn arbitrate_lock_rejects_dead_owners_and_invalid_addresses() {
+        /// Registers, and no memory at all.
+        struct UnmappedGuest([u64; 3]);
+        impl GuestContext for UnmappedGuest {
+            fn read_register(&self, index: usize) -> u64 {
+                self.0[index]
+            }
+            fn write_register(&mut self, index: usize, value: u64) {
+                self.0[index] = value;
+            }
+            fn read_memory(&self, _address: u64, _len: usize) -> Vec<u8> {
+                Vec::new()
+            }
+            fn write_memory(&mut self, _address: u64, _data: &[u8]) {}
+        }
+
+        let (mut kernel, pid, owner) = kernel_with_thread();
+        let waiter = kernel.create_thread(pid, "waiter", 0x8000_0000, 0, 0x9000_0000, 44, 0);
+        kernel.start_thread(waiter);
+        let owner_handle = kernel.generate_thread_handle(pid, owner).unwrap();
+        let owner_tag = u32::from_ne_bytes(owner_handle.to_ne_bytes());
+        let mut guest = MockGuest::new();
+        let word = (owner_tag | MUTEX_HAS_LISTENERS_MASK).to_le_bytes();
+        let lock = |kernel: &mut KernelContext, guest: &mut MockGuest, address: u64| {
+            guest.write_memory(address, &word);
+            guest.write_register(0, u64::from(owner_tag));
+            guest.write_register(1, address);
+            kernel
+                .handle_svc(svc::ARBITRATE_LOCK, guest, waiter)
+                .unwrap();
+            guest.read_register(0)
+        };
+
+        assert_eq!(
+            lock(&mut kernel, &mut guest, 0x1002),
+            result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_ADDRESS)
+        );
+        assert!(kernel.close_handle(pid, owner_handle));
+        assert_eq!(
+            lock(&mut kernel, &mut guest, 0x1000),
+            u64::from(invalid_handle_code())
+        );
+        let mut unmapped = UnmappedGuest([u64::from(owner_tag), 0x1000, 0]);
+        kernel
+            .handle_svc(svc::ARBITRATE_LOCK, &mut unmapped, waiter)
+            .unwrap();
+        assert_eq!(
+            unmapped.0[0],
+            result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_MEM_STATE)
+        );
+        assert!(kernel.thread(waiter).unwrap().is_runnable());
     }
 
     /// A condition-variable wait that times out (no signal beat the timer) wakes
@@ -8945,6 +9040,86 @@ mod tests {
             guest.read_register(0),
             result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_CPU_CORE)
         );
+    }
+
+    #[test]
+    fn debug_output_is_bounded() {
+        let (mut kernel, _pid, tid) = kernel_with_thread();
+        let mut guest = MockGuest::new();
+        guest.memory.resize(0x1_0001, b'x');
+        let mut output = |guest: &mut MockGuest, len: u64| {
+            guest.write_register(0, 0x1000);
+            guest.write_register(1, len);
+            kernel
+                .handle_svc(svc::OUTPUT_DEBUG_STRING, guest, tid)
+                .unwrap();
+            guest.read_register(0)
+        };
+
+        // Oversized strings are rejected unread: the mock panics out of bounds.
+        let invalid_size = result_code_x0(ryujinx_horizon_common::kernel_result::INVALID_SIZE);
+        for len in [0x1_0001, 1 << 40, u64::MAX] {
+            assert_eq!(output(&mut guest, len), invalid_size);
+        }
+        assert_eq!(output(&mut guest, 0x1_0000), 0);
+        assert_eq!(output(&mut guest, 0), 0);
+
+        for index in 0..300u32 {
+            guest.write_memory(0x1000, format!("{index:03}").as_bytes());
+            assert_eq!(output(&mut guest, 3), 0);
+        }
+        assert_eq!(kernel.debug_output.len(), 256);
+        assert_eq!(kernel.debug_output.front().unwrap(), "044");
+        assert_eq!(kernel.debug_output.back().unwrap(), "299");
+    }
+
+    #[test]
+    fn partial_shared_memory_unmaps_are_rejected() {
+        use ryujinx_horizon_common::kernel_result;
+
+        let (mut kernel, pid, _tid) = kernel_with_thread();
+        let va = kernel
+            .process(pid)
+            .unwrap()
+            .page_table
+            .layout()
+            .stack_region_start;
+        kernel.map_shared_memory(pid, va, 0x3000).unwrap();
+        kernel.map_shared_memory(pid, va + 0x3000, 0x1000).unwrap();
+        let free = kernel.shared_memory_free.clone();
+
+        for (address, size, expected) in [
+            (va, 0x1000, kernel_result::INVALID_SIZE),
+            // Both mappings at once.
+            (va, 0x4000, kernel_result::INVALID_SIZE),
+            (va, u64::MAX - 0xFFF, kernel_result::INVALID_SIZE),
+            (va + 0x1000, 0x2000, kernel_result::INVALID_MEM_STATE),
+            (va + 0x4000, 0x1000, kernel_result::INVALID_MEM_STATE),
+        ] {
+            assert_eq!(
+                kernel.unmap_shared_memory(pid, address, size),
+                Err(expected),
+                "{address:#x} {size:#x}"
+            );
+        }
+        let page_table = &kernel.process(pid).unwrap().page_table;
+        for page in 0..4 {
+            assert_eq!(
+                page_table.query_memory(va + page * 0x1000).state,
+                MemoryState::SHARED_MEMORY
+            );
+        }
+        assert_eq!(kernel.shared_memory_free, free);
+
+        kernel.unmap_shared_memory(pid, va, 0x3000).unwrap();
+        assert_eq!(
+            kernel.unmap_shared_memory(pid, va, 0x3000),
+            Err(kernel_result::INVALID_MEM_STATE)
+        );
+        kernel
+            .unmap_shared_memory(pid, va + 0x3000, 0x1000)
+            .unwrap();
+        assert!(kernel.shared_memory_mappings.is_empty());
     }
 
     #[test]

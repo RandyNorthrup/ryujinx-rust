@@ -14,6 +14,9 @@
 //! the C# port is reproduced deliberately, bug for bug; the comments cite the
 //! C# method at each site. Rule fields are little-endian; `TZif` header/body
 //! integers are big-endian (C# `Detzcode32`/`Detzcode64`).
+//!
+//! The one deliberate difference: rules and `TZif` blobs come from the guest, so
+//! malformed ones are rejected where C#'s span indexers throw.
 
 /// Byte length of the `nn::time::TimeZoneRule` wire struct.
 pub const TIME_ZONE_RULE_SIZE: usize = 0x4000;
@@ -175,6 +178,32 @@ impl TimeZoneRule {
         self.0[OFF_GO_AHEAD] = u8::from(value);
     }
 
+    /// Whether the conversions can follow every count and index in the rule
+    /// without leaving its fixed arrays. Always true of a parsed or zeroed rule.
+    fn is_convertible(&self) -> bool {
+        let Some(time_count) = usize::try_from(self.time_count())
+            .ok()
+            .filter(|&count| count <= TZ_MAX_TIMES)
+        else {
+            return false;
+        };
+        if time_count == 0 && (self.go_ahead() || self.go_back()) {
+            return false;
+        }
+        // An abbreviation has to end inside the pool.
+        let Some(last_nul) = self.chars().iter().rposition(|&byte| byte == 0) else {
+            return false;
+        };
+        let usable = |ty: usize| {
+            ty < TZ_MAX_TYPES
+                && usize::try_from(self.tti(ty).abbr_index).is_ok_and(|index| index <= last_nul)
+        };
+        usize::try_from(self.default_type()).is_ok_and(usable)
+            && self.0[OFF_TYPES..OFF_TYPES + time_count]
+                .iter()
+                .all(|&ty| usable(usize::from(ty)))
+    }
+
     /// `Ats[index]`. Panics past 1000 entries, where C#'s span indexer throws.
     fn at(&self, index: usize) -> i64 {
         assert!(index < TZ_MAX_TIMES, "TimeZoneRule.Ats index out of range");
@@ -310,19 +339,16 @@ pub struct CalendarAdditionalInfo {
 
 // -- Small numeric helpers. --
 
-/// C# `IsLeap`, returned as the `_yearLengths`/`_monthsLengths` index.
-const fn is_leap(year: i32) -> usize {
+/// C# `IsLeap`, returned as the `_yearLengths`/`_monthsLengths` index. 64-bit,
+/// where C# truncates the year to `int`: the truncated leap status disagrees
+/// with [`get_leap_days`], and the year walk of [`create_calendar_time`] then
+/// never settles for some years past `i32::MAX`.
+const fn is_leap(year: i64) -> usize {
     if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
         1
     } else {
         0
     }
-}
-
-/// C# unchecked `(int)` cast of a `long`: two's-complement truncation.
-const fn truncate_i32(value: i64) -> i32 {
-    let raw = value.to_le_bytes();
-    i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
 }
 
 /// C# unchecked `(sbyte)` cast of an `int`.
@@ -346,8 +372,8 @@ const fn truncate_u32(value: i64) -> u32 {
     u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
 }
 
-/// Index cast for counts the parser validated as non-negative. A corrupt rule
-/// buffer panics here, exactly where C#'s negative span index would throw.
+/// Index cast for counts already validated as non-negative, by the parser or by
+/// [`TimeZoneRule::is_convertible`].
 fn idx(value: i32) -> usize {
     usize::try_from(value).expect("TimeZoneRule count/index went negative")
 }
@@ -584,7 +610,7 @@ fn get_rule(name: &[u8], position: &mut usize) -> Option<PosixRule> {
 /// C# `TransitionTime`: seconds from Jan 1 of `year` to the rule's transition.
 /// All divisions/modulo are C-truncating, which Rust's native ops already are.
 fn transition_time(year: i32, rule: &PosixRule, offset: i32) -> i32 {
-    let leap = is_leap(year);
+    let leap = is_leap(i64::from(year));
     let value = match rule.rule_type {
         RuleType::JulianDay => {
             let mut value = (rule.day - 1) * SECONDS_PER_DAY;
@@ -689,7 +715,7 @@ fn build_dst_transitions(
     let mut jan_offset = 0i32;
     let mut year_beginning = 1970i32;
     loop {
-        let year_seconds = YEAR_LENGTHS[is_leap(year_beginning - 1)] * SECONDS_PER_DAY;
+        let year_seconds = YEAR_LENGTHS[is_leap(i64::from(year_beginning) - 1)] * SECONDS_PER_DAY;
         year_beginning -= 1;
         if increment_overflow64(&mut jan_first, -i64::from(year_seconds)) {
             jan_offset = -year_seconds;
@@ -705,7 +731,7 @@ fn build_dst_transitions(
     while year < year_limit {
         let start_time = transition_time(year, start, std_offset);
         let end_time = transition_time(year, end, dst_offset);
-        let year_seconds = YEAR_LENGTHS[is_leap(year)] * SECONDS_PER_DAY;
+        let year_seconds = YEAR_LENGTHS[is_leap(i64::from(year))] * SECONDS_PER_DAY;
         let reversed = end_time < start_time;
         let (first, second) = if reversed {
             (end_time, start_time)
@@ -767,7 +793,8 @@ fn parse_dst_zone<'a>(
     char_count: &mut usize,
 ) -> Option<(&'a [u8], usize)> {
     let (dest_name, dest_len) = parse_zone_name(name, position)?;
-    if dest_len == 0 {
+    // The quirky length can run past the name buffer, where C# throws.
+    if dest_len == 0 || dest_len > dest_name.len() {
         return None;
     }
     *char_count += dest_len + 1;
@@ -1073,10 +1100,17 @@ fn parse_abbreviation_chars(out: &mut TimeZoneRule, work: &[u8], cursor: &mut us
     out.chars_mut()[char_count] = 0;
 }
 
+/// Read one 0/1 flag byte; `None` for any other value or when the data ends.
+fn read_flag(work: &[u8], cursor: &mut usize) -> Option<bool> {
+    let flag = *work.get(*cursor)?;
+    *cursor += 1;
+    (flag < 2).then_some(flag != 0)
+}
+
 /// isstd/isgmt flag passes. C# BUG, reproduced: **both** loops gate on
 /// `ttisSTDCount` -- when it is zero the isgmt bytes are neither applied nor
 /// consumed, and when it is non-zero the isgmt loop reads `typeCount` bytes
-/// even if `ttisGMTCount` was zero.
+/// even if `ttisGMTCount` was zero (which fails when the file has no more data).
 fn parse_std_gmt_flags(
     out: &mut TimeZoneRule,
     work: &[u8],
@@ -1088,11 +1122,10 @@ fn parse_std_gmt_flags(
         if ttis_std_count == 0 {
             tti.is_std = false;
         } else {
-            if work[*cursor] >= 2 {
+            let Some(flag) = read_flag(work, cursor) else {
                 return false;
-            }
-            tti.is_std = work[*cursor] != 0;
-            *cursor += 1;
+            };
+            tti.is_std = flag;
         }
         out.set_tti(i, tti);
     }
@@ -1101,11 +1134,10 @@ fn parse_std_gmt_flags(
         if ttis_std_count == 0 {
             tti.is_gmt = false;
         } else {
-            if work[*cursor] >= 2 {
+            let Some(flag) = read_flag(work, cursor) else {
                 return false;
-            }
-            tti.is_gmt = work[*cursor] != 0;
-            *cursor += 1;
+            };
+            tti.is_gmt = flag;
         }
         out.set_tti(i, tti);
     }
@@ -1184,20 +1216,15 @@ fn merge_posix_rules(out: &mut TimeZoneRule, temp: &mut TimeZoneRule) {
 }
 
 /// Handle the trailing `\n<posix name>\n` block of a cooked `TZif` file.
-///
-/// Panics (like C#'s `InvalidOperationException`) when the trailer exceeds
-/// `TzNameMax + 1` bytes -- Nintendo aborts there too.
-fn apply_posix_trailer(out: &mut TimeZoneRule, work: &[u8], position: usize) {
-    // C# computes nRead = streamLength - position and fails on < 0; the cursor
-    // can never pass the end here without having panicked on a short read.
-    let n_read = work.len() - position;
-    assert!(
-        n_read <= TZ_NAME_MAX + 1,
-        "POSIX TZ name in TZif trailer exceeds {} bytes (C# throws)",
-        TZ_NAME_MAX + 1
-    );
+/// Returns `false` when it exceeds `TzNameMax + 1` bytes, where Nintendo aborts
+/// and C# throws `InvalidOperationException`.
+fn apply_posix_trailer(out: &mut TimeZoneRule, trailer: &[u8]) -> bool {
+    let n_read = trailer.len();
     let mut temp_name = [0u8; TZ_NAME_MAX + 1];
-    temp_name[..n_read].copy_from_slice(&work[position..]);
+    let Some(read) = temp_name.get_mut(..n_read) else {
+        return false;
+    };
+    read.copy_from_slice(trailer);
     if n_read > 2
         && temp_name[0] == b'\n'
         && temp_name[n_read - 1] == b'\n'
@@ -1211,6 +1238,7 @@ fn apply_posix_trailer(out: &mut TimeZoneRule, work: &[u8], position: usize) {
             merge_posix_rules(out, &mut temp_rules);
         }
     }
+    true
 }
 
 /// C# `TimeTypeEquals`: two type indexes are equal when every field matches
@@ -1298,13 +1326,6 @@ fn select_default_type(out: &TimeZoneRule) -> i32 {
 /// The input is Nintendo's "cooked" single-header 64-bit `TZif`: one 0x2C-byte
 /// header (magic/version never validated) followed by 64-bit transition data
 /// and an optional trailing `\n<POSIX TZ name>\n` block.
-///
-/// # Panics
-///
-/// Like the C# code: when the trailing POSIX name block exceeds 256 bytes
-/// (Nintendo aborts; C# throws `InvalidOperationException`), or when an
-/// adversarial `ttisSTDCount`/`ttisGMTCount` combination makes the (buggy,
-/// faithfully reproduced) flag passes read past the supplied data.
 pub fn parse_time_zone_binary(out: &mut TimeZoneRule, tzif: &[u8]) -> bool {
     out.0.fill(0);
     let Some(counts) = read_tzif_counts(tzif) else {
@@ -1325,8 +1346,7 @@ pub fn parse_time_zone_binary(out: &mut TimeZoneRule, tzif: &[u8]) -> bool {
     if !parse_std_gmt_flags(out, work, &mut cursor, counts.ttis_std) {
         return false;
     }
-    apply_posix_trailer(out, work, cursor);
-    if out.type_count() == 0 {
+    if !apply_posix_trailer(out, &work[cursor..]) || out.type_count() == 0 {
         return false;
     }
     compute_repeat_flags(out);
@@ -1346,7 +1366,7 @@ fn create_calendar_time(
     let mut year = 1970i64;
     let mut time_days = time / i64::from(SECONDS_PER_DAY);
     let mut remaining_seconds = time % i64::from(SECONDS_PER_DAY);
-    while time_days < 0 || time_days >= i64::from(YEAR_LENGTHS[is_leap(truncate_i32(year))]) {
+    while time_days < 0 || time_days >= i64::from(YEAR_LENGTHS[is_leap(year)]) {
         let time_delta = time_days / 366;
         let mut delta = time_delta;
         if delta == 0 {
@@ -1376,10 +1396,10 @@ fn create_calendar_time(
         if increment_overflow64(&mut year, -1) {
             return Err(time_rc::OUT_OF_RANGE);
         }
-        day_of_year += i64::from(YEAR_LENGTHS[is_leap(truncate_i32(year))]);
+        day_of_year += i64::from(YEAR_LENGTHS[is_leap(year)]);
     }
-    while day_of_year >= i64::from(YEAR_LENGTHS[is_leap(truncate_i32(year))]) {
-        day_of_year -= i64::from(YEAR_LENGTHS[is_leap(truncate_i32(year))]);
+    while day_of_year >= i64::from(YEAR_LENGTHS[is_leap(year)]) {
+        day_of_year -= i64::from(YEAR_LENGTHS[is_leap(year)]);
         if increment_overflow64(&mut year, 1) {
             return Err(time_rc::OUT_OF_RANGE);
         }
@@ -1411,7 +1431,7 @@ fn create_calendar_time(
     remaining_seconds %= 3600;
     calendar.minute = truncate_i8_from_i64(remaining_seconds / 60);
     calendar.second = truncate_i8_from_i64(remaining_seconds % 60);
-    let month_lengths = &MONTH_LENGTHS[is_leap(truncate_i32(year))];
+    let month_lengths = &MONTH_LENGTHS[is_leap(year)];
     let mut month = 0i8;
     while day_of_year >= i64::from(month_lengths[idx8(month)]) {
         day_of_year -= i64::from(month_lengths[idx8(month)]);
@@ -1446,10 +1466,12 @@ fn to_calendar_time_repeating(
     } else {
         time.wrapping_sub(seconds)
     };
-    if new_time < first && new_time > last {
+    // C# tests `&&`, which never holds, and recurses; a guest rule claiming to
+    // repeat over less than 400 years would then recurse without end.
+    if new_time < first || new_time > last {
         return Err(time_rc::TIME_NOT_FOUND);
     }
-    let (mut calendar, info) = to_calendar_time(rule, new_time)?;
+    let (mut calendar, info) = to_calendar_time_covered(rule, new_time)?;
     calendar.year = if time < first {
         calendar.year.wrapping_sub(years)
     } else {
@@ -1464,15 +1486,22 @@ fn to_calendar_time_repeating(
 ///
 /// # Errors
 ///
-/// [`time_rc::OUT_OF_RANGE`] when the year walk overflows, and
-/// [`time_rc::TIME_NOT_FOUND`] when the repeating-rule adjustment cannot land
-/// inside the rule's covered range.
-///
-/// # Panics
-///
-/// On a corrupt rule buffer whose counts or indexes exceed the fixed arrays --
-/// the same places C#'s span indexers throw.
+/// [`time_rc::TIME_ZONE_CONVERSION_FAILED`] for a corrupt rule buffer whose
+/// counts or indexes exceed the fixed arrays, [`time_rc::OUT_OF_RANGE`] when the
+/// year walk overflows, and [`time_rc::TIME_NOT_FOUND`] when the repeating-rule
+/// adjustment cannot land inside the rule's covered range.
 pub fn to_calendar_time(
+    rule: &TimeZoneRule,
+    time: i64,
+) -> Result<(CalendarTimeInternal, CalendarAdditionalInfo), u32> {
+    if !rule.is_convertible() {
+        return Err(time_rc::TIME_ZONE_CONVERSION_FAILED);
+    }
+    to_calendar_time_checked(rule, time)
+}
+
+/// [`to_calendar_time`] for a rule known to be convertible.
+fn to_calendar_time_checked(
     rule: &TimeZoneRule,
     time: i64,
 ) -> Result<(CalendarTimeInternal, CalendarAdditionalInfo), u32> {
@@ -1481,6 +1510,15 @@ pub fn to_calendar_time(
     {
         return to_calendar_time_repeating(rule, time);
     }
+    to_calendar_time_covered(rule, time)
+}
+
+/// Convert `time` with the type in effect at it, without the repeating-rule
+/// adjustment.
+fn to_calendar_time_covered(
+    rule: &TimeZoneRule,
+    time: i64,
+) -> Result<(CalendarTimeInternal, CalendarAdditionalInfo), u32> {
     let tti_index = if rule.time_count() == 0 || time < rule.at(0) {
         idx(rule.default_type())
     } else {
@@ -1562,7 +1600,7 @@ fn normalize_calendar(ct: &mut CalendarTimeInternal) -> Result<i32, u32> {
         } else {
             year
         };
-        day += YEAR_LENGTHS[is_leap(truncate_i32(li))];
+        day += YEAR_LENGTHS[is_leap(li)];
     }
     while day > 366 {
         let li = if ct.month > 1 {
@@ -1570,13 +1608,13 @@ fn normalize_calendar(ct: &mut CalendarTimeInternal) -> Result<i32, u32> {
         } else {
             year
         };
-        day -= YEAR_LENGTHS[is_leap(truncate_i32(li))];
+        day -= YEAR_LENGTHS[is_leap(li)];
         if increment_overflow64(&mut year, 1) {
             return Err(time_rc::OVERFLOW);
         }
     }
     loop {
-        let month_length = MONTH_LENGTHS[is_leap(truncate_i32(year))][idx8(ct.month)];
+        let month_length = MONTH_LENGTHS[is_leap(year)][idx8(ct.month)];
         if day <= month_length {
             break;
         }
@@ -1627,7 +1665,7 @@ fn posix_binary_search(
         } else if pivot > high {
             pivot = high;
         }
-        let direction = to_calendar_time(rule, pivot).map_or_else(
+        let direction = to_calendar_time_checked(rule, pivot).map_or_else(
             |_| if pivot > 0 { 1 } else { -1 },
             |(candidate, _)| compare_calendar(&candidate, target),
         );
@@ -1669,14 +1707,14 @@ fn posix_binary_search(
 ///
 /// # Errors
 ///
-/// [`time_rc::OVERFLOW`] when normalizing a field overflows, and
-/// [`time_rc::TIME_NOT_FOUND`] when no POSIX time maps to the calendar time.
-///
-/// # Panics
-///
-/// On a corrupt rule buffer whose counts or indexes exceed the fixed arrays --
-/// the same places C#'s span indexers throw.
+/// [`time_rc::TIME_ZONE_CONVERSION_FAILED`] for a corrupt rule buffer whose
+/// counts or indexes exceed the fixed arrays, [`time_rc::OVERFLOW`] when
+/// normalizing a field overflows, and [`time_rc::TIME_NOT_FOUND`] when no POSIX
+/// time maps to the calendar time.
 pub fn to_posix_time(rule: &TimeZoneRule, calendar: CalendarTimeInternal) -> Result<i64, u32> {
+    if !rule.is_convertible() {
+        return Err(time_rc::TIME_ZONE_CONVERSION_FAILED);
+    }
     let mut ct = calendar;
     let saved_seconds = normalize_calendar(&mut ct)?;
     posix_binary_search(rule, &ct, saved_seconds)
@@ -1755,6 +1793,202 @@ mod tests {
         let mut rule = TimeZoneRule::new();
         assert!(parse_time_zone_binary(&mut rule, file), "parse failed");
         rule
+    }
+
+    /// `rule` with `patch` written at `offset`.
+    fn patched(rule: &TimeZoneRule, offset: usize, patch: &[u8]) -> TimeZoneRule {
+        let mut bytes = rule.as_bytes().to_vec();
+        bytes[offset..offset + patch.len()].copy_from_slice(patch);
+        TimeZoneRule::from_bytes(&bytes).expect("exact size")
+    }
+
+    /// A deterministic xorshift generator for the malformed-input sweeps.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, limit: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(limit).unwrap()).unwrap()
+        }
+
+        /// Mostly the values that sit on a bound, otherwise anything.
+        fn byte(&mut self) -> u8 {
+            let any = self.next().to_le_bytes()[0];
+            [0, 1, 2, 0x7F, 0x80, 0xFF, any, any][self.below(8)]
+        }
+    }
+
+    /// Every count and index a guest can corrupt is refused by both conversions.
+    #[test]
+    fn corrupt_rules_fail_the_conversion() {
+        let valid = parsed(&dst_tzif());
+        let epoch = CalendarTimeInternal {
+            year: 1970,
+            day: 1,
+            ..Default::default()
+        };
+        assert!(to_calendar_time(&valid, 0).is_ok());
+        assert!(to_calendar_time(&TimeZoneRule::new(), 0).is_ok());
+
+        let corrupt = [
+            ("negative TimeCount", 0x0000, (-1i32).to_le_bytes().to_vec()),
+            ("large TimeCount", 0x0000, 1001i32.to_le_bytes().to_vec()),
+            (
+                "repeats without transitions",
+                0x0000,
+                [0i32, 2, 8, 0x0101].map(i32::to_le_bytes).concat()[..14].to_vec(),
+            ),
+            ("Types entry", 0x1F4E, vec![128]),
+            ("negative index", 0x2336 + 8, (-1i32).to_le_bytes().to_vec()),
+            ("large index", 0x2336 + 8, 512i32.to_le_bytes().to_vec()),
+            ("unterminated Chars", 0x2B36, vec![b'A'; 512]),
+            (
+                "negative DefaultType",
+                0x2D38,
+                (-1i32).to_le_bytes().to_vec(),
+            ),
+            ("large DefaultType", 0x2D38, 128i32.to_le_bytes().to_vec()),
+        ];
+        for (what, offset, patch) in corrupt {
+            let rule = patched(&valid, offset, &patch);
+            for time in [i64::MIN, 0, 1_500_000, 3_000_000, i64::MAX] {
+                assert_eq!(
+                    to_calendar_time(&rule, time).err(),
+                    Some(time_rc::TIME_ZONE_CONVERSION_FAILED),
+                    "{what} at {time}"
+                );
+            }
+            assert_eq!(
+                to_posix_time(&rule, epoch),
+                Err(time_rc::TIME_ZONE_CONVERSION_FAILED),
+                "{what}"
+            );
+        }
+    }
+
+    /// A rule that claims to repeat but covers less than 400 years has no answer
+    /// outside its range, and does not recurse looking for one.
+    #[test]
+    fn short_repeating_rule_finds_no_time() {
+        let rule = patched(&parsed(&dst_tzif()), 0x000C, &[1, 1]);
+        for time in [0, 3_000_000] {
+            assert_eq!(
+                to_calendar_time(&rule, time).err(),
+                Some(time_rc::TIME_NOT_FOUND)
+            );
+        }
+        assert!(to_calendar_time(&rule, 1_500_000).is_ok());
+    }
+
+    /// Flag bytes missing from the end of the file, and a trailer longer than
+    /// the name buffer, fail the parse.
+    #[test]
+    fn short_flags_and_long_trailers_fail_the_parse() {
+        let mut rule = TimeZoneRule::new();
+        // ttisSTD = 1 with ttisGMT = 0: the size check covers one flag byte but
+        // the passes read two.
+        let mut body = vec![0; 6];
+        body.extend_from_slice(b"UTC\0");
+        body.push(1);
+        assert!(!parse_time_zone_binary(
+            &mut rule,
+            &tzif([0, 1, 0, 0, 1, 4], &body)
+        ));
+
+        let mut file = dst_tzif();
+        file.resize(file.len() + 256, b'A');
+        assert!(parse_time_zone_binary(&mut rule, &file), "fills the buffer");
+        file.push(b'A');
+        assert!(!parse_time_zone_binary(&mut rule, &file));
+    }
+
+    /// The dest-name length counts from the start of the whole name (C# quirk),
+    /// so a long std name pushes it past the buffer: the trailer is ignored.
+    #[test]
+    fn dest_name_past_the_buffer_ignores_the_trailer() {
+        let without = parsed(&dst_tzif());
+        let mut file = dst_tzif();
+        file.extend_from_slice(b"\n<");
+        file.extend_from_slice(&[b'A'; 130]);
+        file.extend_from_slice(b">5BCD,M3.2.0,M11.1.0\n");
+        assert_eq!(parsed(&file).as_bytes(), without.as_bytes());
+    }
+
+    /// The year walk settles for years whose low 32 bits have another leap
+    /// status: December 31 of the leap year 2147483796.
+    #[test]
+    fn years_past_i32_convert() {
+        let time = 67_767_980_935_507_200;
+        let (calendar, info) = to_calendar_time(&TimeZoneRule::new(), time).expect("converts");
+        assert_eq!(calendar.year, 2_147_483_796);
+        assert_eq!((calendar.month, calendar.day), (11, 31));
+        assert_eq!(info.day_of_year, 365);
+    }
+
+    /// No malformed rule or file panics, overflows or hangs.
+    #[test]
+    fn malformed_input_never_panics() {
+        let mut random = Random(0x5EED_CAFE_F00D_1234);
+        let rules = [parsed(&utc_tzif()), parsed(&dst_tzif())];
+        for _ in 0..3000 {
+            let mut bytes = rules[random.below(2)].as_bytes().to_vec();
+            for _ in 0..=random.below(4) {
+                // The counts and flags, the first transitions, types and time
+                // type infos, the abbreviations, and the default type.
+                let (start, len) = [
+                    (0x0000, 0x0E),
+                    (0x000E, 0x20),
+                    (0x1F4E, 4),
+                    (0x2336, 0x30),
+                    (0x2B36, 0x10),
+                    (0x2D38, 4),
+                ][random.below(6)];
+                bytes[start + random.below(len)] = random.byte();
+            }
+            let rule = TimeZoneRule::from_bytes(&bytes).expect("exact size");
+            let time = i64::from_ne_bytes(random.next().to_ne_bytes()) >> random.below(64);
+            let _ = to_calendar_time(&rule, time);
+            let field = |random: &mut Random| i8::from_ne_bytes([random.byte()]);
+            let calendar = CalendarTimeInternal {
+                year: time >> 48,
+                month: field(&mut random),
+                day: field(&mut random),
+                hour: field(&mut random),
+                minute: field(&mut random),
+                second: field(&mut random),
+            };
+            let _ = to_posix_time(&rule, calendar);
+        }
+
+        let mut posix_file = dst_tzif();
+        posix_file.extend_from_slice(b"\nEST5EDT,M3.2.0,M11.1.0\n");
+        let files = [utc_tzif(), dst_tzif(), posix_file];
+        for _ in 0..3000 {
+            let mut file = files[random.below(3)].clone();
+            for _ in 0..random.below(5) {
+                // Skip the 0x14 bytes that are never read.
+                let index = 0x14 + random.below(file.len() - 0x14);
+                file[index] = random.byte();
+            }
+            if random.below(4) == 0 {
+                file.truncate(random.below(file.len() + 1));
+            }
+            let mut rule = TimeZoneRule::new();
+            if parse_time_zone_binary(&mut rule, &file) {
+                let time = i64::from_ne_bytes(random.next().to_ne_bytes()) >> random.below(64);
+                assert_ne!(
+                    to_calendar_time(&rule, time).err(),
+                    Some(time_rc::TIME_ZONE_CONVERSION_FAILED),
+                    "a parsed rule is always convertible"
+                );
+            }
+        }
     }
 
     /// The result-code values match the contract's raw numbers.

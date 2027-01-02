@@ -246,6 +246,13 @@ pub struct ArmEmitterContext {
     /// The current decoded opcode being emitted.
     pub curr_op: Option<CurrOp>,
 
+    /// The A64 opcode that directly follows [`curr_op`](Self::curr_op) in its
+    /// block, if any.
+    next_op: Option<OpCode>,
+    /// Whether the previous instruction's emitter already did the work of the
+    /// current `AESMC` / `AESIMC`.
+    aes_mix_fused: bool,
+
     /// Entry address of the function being translated.
     pub entry_address: u64,
 
@@ -308,6 +315,8 @@ impl ArmEmitterContext {
         Self {
             ctx: EmitterContext::new(),
             curr_op: None,
+            next_op: None,
+            aes_mix_fused: false,
             entry_address,
             high_cq,
             has_ptc,
@@ -324,6 +333,28 @@ impl ArmEmitterContext {
             call_continues: false,
             address_labels: Vec::new(),
         }
+    }
+
+    /// Make `block[index]` the current opcode.
+    pub fn set_curr_op_in_block(&mut self, block: &[OpCode], index: usize) {
+        self.curr_op = Some(CurrOp::A64(block[index]));
+        self.next_op = block.get(index + 1).copied();
+    }
+
+    /// For an `AESE` / `AESD` writing `Vd`: whether the next instruction is
+    /// `mix Vd, Vd`, which it can then do as part of its own round. If so, the
+    /// next instruction will emit nothing.
+    pub fn try_fuse_aes_mix(&mut self, mix: InstName, rd: u32) -> bool {
+        self.aes_mix_fused = self
+            .next_op
+            .is_some_and(|op| op.inst_name() == mix && op.simd_rd() == rd && op.simd_rn() == rd);
+        self.aes_mix_fused
+    }
+
+    /// Whether the current `AESMC` / `AESIMC` was fused into the previous
+    /// instruction. Clears the mark.
+    pub const fn take_aes_mix_fused(&mut self) -> bool {
+        std::mem::replace(&mut self.aes_mix_fused, false)
     }
 
     /// Mark that this block performs FP arithmetic, so its body is bracketed with

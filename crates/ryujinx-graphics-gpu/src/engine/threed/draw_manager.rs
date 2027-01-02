@@ -488,6 +488,24 @@ fn compute_clear_update_flags(
     update_flags
 }
 
+/// Looks up the host buffers with the commands and the count of an indirect draw.
+///
+/// Looking up the count can replace the buffer that the commands were found in. If
+/// `removal_generation` tells so, they are looked up again.
+fn resolve_commands_and_count(
+    removal_generation: impl Fn() -> u64,
+    commands: impl Fn() -> BufferRange,
+    count: impl FnOnce() -> BufferRange,
+) -> (BufferRange, BufferRange) {
+    let mut command_buffer = commands();
+    let generation = removal_generation();
+    let count_buffer = count();
+    if removal_generation() != generation {
+        command_buffer = commands();
+    }
+    (command_buffer, count_buffer)
+}
+
 // ---------------------------------------------------------------------------
 // DrawManager
 // ---------------------------------------------------------------------------
@@ -2419,15 +2437,14 @@ where
         let pipeline = context.renderer().pipeline();
 
         if has_count {
-            let indirect_buffer = deps.buffer_cache.get_buffer_range_from_multi(
-                indirect_buffer_range,
-                BufferStage::Indirect,
-                false,
-            );
-            let parameter_buffer = deps.buffer_cache.get_buffer_range_from_multi(
-                parameter_buffer_range,
-                BufferStage::Indirect,
-                false,
+            let cache = &*deps.buffer_cache;
+            let buffer = |range: &MultiRange| {
+                cache.get_buffer_range_from_multi(range, BufferStage::Indirect, false)
+            };
+            let (indirect_buffer, parameter_buffer) = resolve_commands_and_count(
+                || cache.removal_generation(),
+                || buffer(indirect_buffer_range),
+                || buffer(parameter_buffer_range),
             );
 
             let t_gal = super::state_updater::draw_diag::sample_start(
@@ -3400,6 +3417,56 @@ mod tests {
                 IndirectDrawType::INDEXED,
             );
         });
+    }
+
+    #[test]
+    fn commands_are_looked_up_again_if_the_count_replaces_their_buffer() {
+        use std::cell::{Cell, RefCell};
+
+        const COMMANDS: u64 = 0x3000;
+        const COUNT: u64 = 0x1000;
+
+        // Returns both ranges, and how often the commands were looked up.
+        let resolve = |merged_size: Option<u64>| {
+            let (renderer, phys, ctx) = make_test_deps(0x10000);
+            let cache = RefCell::new(BufferCache::new(renderer, phys, ctx));
+            for address in [COMMANDS, COUNT] {
+                let mut cache = cache.borrow_mut();
+                cache.create_buffer(address, 0x1000, BufferStage::Indirect);
+            }
+            let range = |address, size| {
+                let cache = cache.borrow();
+                cache.get_buffer_range(address, size, BufferStage::Indirect, false)
+            };
+            let lookups = Cell::new(0);
+            let (commands, count) = resolve_commands_and_count(
+                || cache.borrow().removal_generation(),
+                || {
+                    lookups.set(lookups.get() + 1);
+                    range(COMMANDS, 0x14)
+                },
+                || {
+                    if let Some(size) = merged_size {
+                        let mut cache = cache.borrow_mut();
+                        cache.create_buffer(COUNT, size, BufferStage::Indirect);
+                    }
+                    range(COUNT, 4)
+                },
+            );
+            assert_eq!(commands, range(COMMANDS, 0x14), "is up to date");
+            assert_eq!(count, range(COUNT, 4), "is up to date");
+            (commands, count, lookups.get())
+        };
+
+        for merged_size in [None, Some(0x1000)] {
+            let (commands, count, lookups) = resolve(merged_size);
+            assert_ne!(commands.handle, count.handle);
+            assert_eq!((commands.offset, count.offset, lookups), (0, 0, 1));
+        }
+        // From the count to the end of the commands.
+        let (commands, count, lookups) = resolve(Some(0x3000));
+        assert_eq!(commands.handle, count.handle);
+        assert_eq!((commands.offset, count.offset, lookups), (0x2000, 0, 2));
     }
 
     #[test]

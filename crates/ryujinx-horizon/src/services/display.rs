@@ -221,6 +221,28 @@ impl CompositorControl {
     }
 }
 
+/// How the compositor treats the `swap_interval` of each layer's buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwapPacing {
+    /// Compose a layer once per `swap_interval` refresh ticks.
+    Interval,
+    /// Compose a layer once per refresh tick (Turbo Mode).
+    EveryTick,
+    /// Compose a layer whenever it has a buffer (`VSync` unbounded).
+    Immediate,
+}
+
+impl SwapPacing {
+    /// The pacing of a refresh tick with or without Turbo Mode.
+    const fn per_tick(turbo: bool) -> Self {
+        if turbo {
+            Self::EveryTick
+        } else {
+            Self::Interval
+        }
+    }
+}
+
 /// Decides which refresh ticks owe the guest a frame and which pulse `VSync`.
 ///
 /// Refresh ticks stay on a fixed grid. A frame that misses its due tick is
@@ -230,7 +252,8 @@ impl CompositorControl {
 /// `refresh / swap_interval`.
 #[derive(Debug, Clone, Copy)]
 struct SwapCadence {
-    /// The most recent frame's `swap_interval` (`0` = unbounded).
+    /// The most recent frame's `swap_interval` (`0` = unbounded); with several
+    /// active layers, the ticks until the first of them is due.
     swap_interval: i32,
     /// Refresh ticks to skip before the next frame is due.
     delay: i32,
@@ -281,6 +304,82 @@ impl SwapCadence {
         let pulsed_early = self.pulsed_early;
         self.pulsed_early = false;
         composed || !pulsed_early
+    }
+}
+
+/// Politely defers early-boot `VSync` pulses while a cold-JIT compile burst is
+/// active so sibling asset-loader threads stay ahead of frame-counted boot state
+/// machines.
+///
+/// A boot ends after its first [`Self::MAX_FRAMES`] frames (composed or direct) or
+/// [`Self::MAX_TICKS`] pulses, whichever comes first, and all of its deferrals
+/// together take no longer than [`Self::BUDGET`]: a loading screen that presents
+/// nothing while it compiles must not be slowed down for as long as it runs.
+struct BootJitDeferral {
+    /// Frames presented outside the binder.
+    direct_frames: Arc<AtomicU64>,
+    /// `VSync` pulses so far, with or without a frame.
+    ticks: u64,
+    /// How much longer this boot may be deferred.
+    remaining: Duration,
+}
+
+impl BootJitDeferral {
+    /// Quiesce window (10 ms) after the most recent cold-JIT compile during early
+    /// boot so consecutive compiles do not leak premature `VSync` ticks.
+    const QUIESCE_NS: u64 = 10_000_000;
+    /// Maximum per-tick deferral while waiting for an early-boot cold-JIT burst.
+    const MAX_DEFER: Duration = Duration::from_millis(400);
+    /// Maximum deferral of one boot in total.
+    const BUDGET: Duration = Duration::from_millis(1500);
+    /// Number of frames after which a title is past its boot.
+    const MAX_FRAMES: u64 = 40;
+    /// Number of pulses after which a title is past its boot even if it has not
+    /// presented [`Self::MAX_FRAMES`] frames (10 s at 60 Hz).
+    const MAX_TICKS: u64 = 600;
+
+    const fn new(direct_frames: Arc<AtomicU64>) -> Self {
+        Self {
+            direct_frames,
+            ticks: 0,
+            remaining: Self::BUDGET,
+        }
+    }
+
+    /// Wait for an active cold-JIT burst to end if the title, which has presented
+    /// `boot_frames` frames through the binder, is still booting. Returns `true` if
+    /// deferred.
+    fn defer(
+        &mut self,
+        boot_frames: u64,
+        stop_thread: &AtomicBool,
+        sleep_timer: &ryujinx_common::system_interop::HighResSleepTimer,
+    ) -> bool {
+        use ryujinx_common::performance_counter::PerformanceCounter;
+        let direct_frames = self.direct_frames.load(Ordering::Acquire);
+        if boot_frames.saturating_add(direct_frames) >= Self::MAX_FRAMES
+            || self.ticks >= Self::MAX_TICKS
+            || self.remaining.is_zero()
+            || !PerformanceCounter::is_jit_compile_burst_active(Self::QUIESCE_NS)
+        {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        let limit = Self::MAX_DEFER.min(self.remaining);
+        while PerformanceCounter::is_jit_compile_burst_active(Self::QUIESCE_NS)
+            && !stop_thread.load(Ordering::Acquire)
+            && started.elapsed() < limit
+        {
+            sleep_timer.sleep(Duration::from_millis(2));
+        }
+        self.remaining = self.remaining.saturating_sub(started.elapsed());
+        true
+    }
+
+    /// Pulse `VSync` on `displays`, counting the tick.
+    fn pulse(&mut self, displays: &SharedDisplay) {
+        self.ticks = self.ticks.saturating_add(1);
+        displays.lock().signal_all_vsync();
     }
 }
 
@@ -390,6 +489,7 @@ impl VsyncCompositor {
     fn compose_late_frame(
         stop: &AtomicBool,
         displays: &SharedDisplay,
+        pacing: SwapPacing,
         next_vsync_wall: std::time::Instant,
         wall_interval_ns: u64,
     ) -> Option<i32> {
@@ -406,7 +506,7 @@ impl VsyncCompositor {
                 break None;
             }
             // Also covers a frame queued before `unpark_on_queue` was armed.
-            let composed = super::binder::compose_one_frame(displays);
+            let composed = super::binder::compose_due_layers(displays, pacing);
             if composed.is_some() {
                 break composed;
             }
@@ -458,37 +558,6 @@ impl VsyncCompositor {
             displays: None,
             handle: Some(handle),
         }
-    }
-
-    /// Quiesce window (10 ms) after the most recent cold-JIT compile during early
-    /// boot so consecutive compiles do not leak premature `VSync` ticks.
-    const BOOT_JIT_QUIESCE_NS: u64 = 10_000_000;
-    /// Maximum per-tick deferral while waiting for an early-boot cold-JIT burst.
-    const BOOT_JIT_MAX_DEFER: Duration = Duration::from_millis(400);
-
-    /// Politely defer an early-boot `VSync` pulse (`boot_frames < 40`, counting
-    /// both composed and direct frames) while a cold-JIT compile burst is active
-    /// so sibling asset-loader threads stay ahead of frame-counted boot state
-    /// machines. Returns `true` if deferred.
-    fn defer_boot_jit_burst(
-        boot_frames: u64,
-        stop_thread: &AtomicBool,
-        sleep_timer: &ryujinx_common::system_interop::HighResSleepTimer,
-    ) -> bool {
-        use ryujinx_common::performance_counter::PerformanceCounter;
-        if boot_frames >= 40
-            || !PerformanceCounter::is_jit_compile_burst_active(Self::BOOT_JIT_QUIESCE_NS)
-        {
-            return false;
-        }
-        let defer_deadline = std::time::Instant::now() + Self::BOOT_JIT_MAX_DEFER;
-        while PerformanceCounter::is_jit_compile_burst_active(Self::BOOT_JIT_QUIESCE_NS)
-            && !stop_thread.load(Ordering::Acquire)
-            && std::time::Instant::now() < defer_deadline
-        {
-            sleep_timer.sleep(Duration::from_millis(2));
-        }
-        true
     }
 
     /// Returns the shared live [`CompositorControl`] handle for mid-game `VSync`,
@@ -583,6 +652,7 @@ impl VsyncCompositor {
                 // Counts frames composed from the binder only: a Switch 2 frame
                 // presented outside it must not start `in_boot_pacing` below.
                 let mut boot_frames: u64 = 0;
+                let mut boot_jit = BootJitDeferral::new(Arc::clone(&direct_frames));
                 let mut last_direct_frames = direct_frames.load(Ordering::Acquire);
                 let mut next_vsync_wall =
                     std::time::Instant::now() + Duration::from_nanos(init_wall_interval_ns);
@@ -621,10 +691,13 @@ impl VsyncCompositor {
                         // Host VSync Unbounded (frame 0 or steady state >= 20) or
                         // guest `swap_interval == 0`: keep `unpark_on_queue` armed
                         // for the whole unbounded phase so a `QueueBuffer` arriving
-                        // between `compose_one_frame` and `park_timeout` never loses
+                        // between `compose_due_layers` and `park_timeout` never loses
                         // a wakeup token.
                         displays_thread.lock().set_unpark_on_queue(true);
-                        let composed = super::binder::compose_one_frame(&displays_thread);
+                        let composed = super::binder::compose_due_layers(
+                            &displays_thread,
+                            SwapPacing::Immediate,
+                        );
                         if let Some(next_si) = composed {
                             boot_frames = boot_frames.saturating_add(1);
                             if !force_unbounded {
@@ -632,12 +705,8 @@ impl VsyncCompositor {
                             } else if boot_frames < 20 {
                                 cadence.on_composed(next_si.max(1), false);
                             }
-                            let _ = Self::defer_boot_jit_burst(
-                                boot_frames.saturating_add(direct_frames.load(Ordering::Acquire)),
-                                &stop_thread,
-                                &sleep_timer,
-                            );
-                            displays_thread.lock().signal_all_vsync();
+                            let _ = boot_jit.defer(boot_frames, &stop_thread, &sleep_timer);
+                            boot_jit.pulse(&displays_thread);
                             if (!force_unbounded && cadence.swap_interval > 0)
                                 || (force_unbounded && boot_frames < 20)
                             {
@@ -668,17 +737,13 @@ impl VsyncCompositor {
                         // mid-frame CPU/GPU work): pace fallback VSync signals at the
                         // real-time native cadence so games waiting on VSync never stall,
                         // while politely yielding during early-boot cold-JIT bursts.
-                        if Self::defer_boot_jit_burst(
-                            boot_frames.saturating_add(direct_frames.load(Ordering::Acquire)),
-                            &stop_thread,
-                            &sleep_timer,
-                        ) {
+                        if boot_jit.defer(boot_frames, &stop_thread, &sleep_timer) {
                             next_vsync_wall =
                                 std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
                         }
                         let now = std::time::Instant::now();
                         if now >= next_vsync_wall {
-                            displays_thread.lock().signal_all_vsync();
+                            boot_jit.pulse(&displays_thread);
                             next_vsync_wall = now + Duration::from_nanos(wall_interval_ns);
                         }
                         let wait = next_vsync_wall
@@ -690,13 +755,17 @@ impl VsyncCompositor {
                     last_direct_frames = direct_frames.load(Ordering::Acquire);
                     let mut d = displays_thread.lock();
                     d.set_unpark_on_queue(false);
+                    d.begin_refresh();
                     let has_layers = d.layer_count() > 0;
                     drop(d);
 
+                    let pacing = SwapPacing::per_tick(turbo_active);
                     let frame_due = cadence.tick();
                     let mut composed_this_tick = false;
                     if frame_due {
-                        if let Some(next_si) = super::binder::compose_one_frame(&displays_thread) {
+                        if let Some(next_si) =
+                            super::binder::compose_due_layers(&displays_thread, pacing)
+                        {
                             composed_this_tick = true;
                             boot_frames = boot_frames.saturating_add(1);
                             cadence.on_composed(next_si, turbo_active);
@@ -708,18 +777,14 @@ impl VsyncCompositor {
                     // machines (e.g. Pokémon Legends: Z-A `LanguageSelectText`); uses a
                     // 10 ms quiesce window so brief gaps between consecutive cold-JIT
                     // compiles do not leak premature VSync ticks. Zero cost on warm PPTC
-                    // or once past initial boot (40 composed or direct frames).
-                    if Self::defer_boot_jit_burst(
-                        boot_frames.saturating_add(direct_frames.load(Ordering::Acquire)),
-                        &stop_thread,
-                        &sleep_timer,
-                    ) {
+                    // or once past initial boot (see `BootJitDeferral`).
+                    if boot_jit.defer(boot_frames, &stop_thread, &sleep_timer) {
                         next_vsync_wall =
                             std::time::Instant::now() + Duration::from_nanos(wall_interval_ns);
                     }
 
                     if cadence.take_pulse(composed_this_tick) {
-                        displays_thread.lock().signal_all_vsync();
+                        boot_jit.pulse(&displays_thread);
                     }
 
                     // Adaptive VSync (`Switch` and `Custom`): the frame due on
@@ -733,17 +798,14 @@ impl VsyncCompositor {
                         if let Some(next_si) = Self::compose_late_frame(
                             &stop_thread,
                             &displays_thread,
+                            pacing,
                             next_vsync_wall,
                             wall_interval_ns,
                         ) {
                             boot_frames = boot_frames.saturating_add(1);
                             cadence.on_late_composed(next_si, turbo_active);
-                            let _ = Self::defer_boot_jit_burst(
-                                boot_frames.saturating_add(direct_frames.load(Ordering::Acquire)),
-                                &stop_thread,
-                                &sleep_timer,
-                            );
-                            displays_thread.lock().signal_all_vsync();
+                            let _ = boot_jit.defer(boot_frames, &stop_thread, &sleep_timer);
+                            boot_jit.pulse(&displays_thread);
                         }
                     }
                     Self::wait_next_vsync(
@@ -815,6 +877,8 @@ pub struct Layer {
     pub state: LayerState,
     /// The layer's frame buffer queue (producer = guest, consumer = compositor).
     pub queue: BufferQueue,
+    /// The refresh tick its next frame is due on, `None` before its first.
+    due_tick: Option<u64>,
 }
 
 /// One open display and its layers.
@@ -872,10 +936,9 @@ pub struct DisplayManager {
     /// One-shot events of the guest threads that wait for the next `VSync` pulse
     /// after presenting a frame outside the binder.
     direct_pace_waiters: Vec<ServiceEvent>,
-    /// Shared buffer-free event handed out by `IHOSBinderDriver::GetNativeHandle`
-    /// and signaled whenever `SurfaceFlinger` releases a buffer slot back to
-    /// the producer (mirrors C# `BufferQueueCore.WaitBufferFreeEvent`).
-    buffer_event: ServiceEvent,
+    /// Number of refresh ticks the compositor has started, which the layers'
+    /// `swap_interval`s are counted in.
+    refresh_tick: u64,
     /// Whether a [`VsyncCompositor`] bound to this display manager is actively
     /// driving `SurfaceFlinger` composition at 60 Hz / `swap_interval`.
     compositor_active: bool,
@@ -1023,13 +1086,6 @@ impl DisplayManager {
         }
     }
 
-    /// A clone of the shared `SurfaceFlinger` buffer-free event handed out by
-    /// `IHOSBinderDriver::GetNativeHandle` and signaled on buffer release.
-    #[must_use]
-    pub fn buffer_event(&self) -> ServiceEvent {
-        self.buffer_event.clone()
-    }
-
     /// Whether a [`VsyncCompositor`] is currently driving `SurfaceFlinger`
     /// composition for this display manager.
     #[must_use]
@@ -1144,13 +1200,55 @@ impl DisplayManager {
         }
     }
 
-    /// Open layer IDs sorted newest-first so the compositor prioritizes the
-    /// active render layer (matching C# `SurfaceFlinger.RenderLayerId`).
-    #[must_use]
-    pub fn layer_ids_newest_first(&self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self.layers.keys().copied().collect();
+    /// Start the next refresh tick.
+    const fn begin_refresh(&mut self) {
+        self.refresh_tick = self.refresh_tick.saturating_add(1);
+    }
+
+    /// The layers whose next frame is due by now, sorted newest-first so the
+    /// compositor prioritizes the active render layer (matching C#
+    /// `SurfaceFlinger.RenderLayerId`).
+    pub(crate) fn due_layers(&self, pacing: SwapPacing) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .layers
+            .iter()
+            .filter(|(_, layer)| {
+                pacing == SwapPacing::Immediate
+                    || layer.due_tick.is_none_or(|due| due <= self.refresh_tick)
+            })
+            .map(|(&id, _)| id)
+            .collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
         ids
+    }
+
+    /// Schedule the next frame of each layer that was just composed (its id and
+    /// its buffer's `swap_interval`). Returns the number of ticks until the first
+    /// layer is due, or `0` if none of the composed ones is bounded.
+    pub(crate) fn record_composed(&mut self, composed: &[(u64, i32)], pacing: SwapPacing) -> i32 {
+        for &(layer_id, swap_interval) in composed {
+            let ticks = if pacing == SwapPacing::EveryTick {
+                1
+            } else {
+                swap_interval.max(1).unsigned_abs()
+            };
+            if let Some(layer) = self.layers.get_mut(&layer_id) {
+                layer.due_tick = Some(self.refresh_tick.saturating_add(ticks.into()));
+            }
+        }
+        if composed
+            .iter()
+            .all(|&(_, swap_interval)| swap_interval <= 0)
+        {
+            return 0;
+        }
+        let next = self
+            .layers
+            .values()
+            .filter_map(|layer| layer.due_tick)
+            .min();
+        let ticks = next.map_or(1, |due| due.saturating_sub(self.refresh_tick));
+        i32::try_from(ticks).unwrap_or(i32::MAX).max(1)
     }
 
     /// Pulse the vsync event -- the compositor's once-per-frame
@@ -1235,6 +1333,7 @@ impl DisplayManager {
                 display_id,
                 state,
                 queue: BufferQueue::new(DEFAULT_LAYER_SLOTS),
+                due_tick: None,
             },
         );
         Ok(layer_id)
@@ -1290,6 +1389,8 @@ impl DisplayManager {
         if let Some(display) = self.displays.get_mut(&layer.display_id) {
             display.layers.retain(|&l| l != layer_id);
         }
+        // Nothing releases the layer's buffers any more.
+        layer.queue.free_event().signal();
         Ok(())
     }
 
@@ -2729,6 +2830,77 @@ mod tests {
     }
 
     #[test]
+    fn boot_jit_deferral_is_capped_per_tick_and_per_boot() {
+        use super::BootJitDeferral;
+        use ryujinx_common::performance_counter::PerformanceCounter;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::time::{Duration, Instant};
+
+        let _exclusive = JIT_BURST_LOCK.write();
+        let stop = AtomicBool::new(false);
+        let timer = ryujinx_common::system_interop::HighResSleepTimer::new();
+        let _burst = PerformanceCounter::enter_jit_compile();
+
+        let direct = Arc::new(AtomicU64::new(BootJitDeferral::MAX_FRAMES - 1));
+        assert!(!BootJitDeferral::new(direct).defer(1, &stop, &timer));
+        let mut boot = BootJitDeferral::new(Arc::default());
+        assert!(!boot.defer(BootJitDeferral::MAX_FRAMES, &stop, &timer));
+        let started = Instant::now();
+        assert!(boot.defer(0, &stop, &timer));
+        let first = started.elapsed();
+        assert!(first >= BootJitDeferral::MAX_DEFER, "{first:?}");
+        let mut deferrals = 1;
+        while boot.defer(0, &stop, &timer) {
+            deferrals += 1;
+            assert!(deferrals <= 4, "1500 ms last for four ticks of 400 ms");
+        }
+        assert!(started.elapsed() >= BootJitDeferral::BUDGET);
+        assert!(boot.remaining.is_zero());
+
+        // A title that presents nothing leaves its boot after enough pulses too.
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let mut boot = BootJitDeferral::new(Arc::default());
+        for _ in 0..BootJitDeferral::MAX_TICKS {
+            boot.pulse(&displays);
+        }
+        assert!(displays.lock().vsync_event().is_signaled());
+        let started = Instant::now();
+        assert!(!boot.defer(0, &stop, &timer));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(boot.remaining, BootJitDeferral::BUDGET);
+    }
+
+    #[test]
+    fn loading_screens_without_frames_regain_full_vsync_rate() {
+        use ryujinx_common::configuration::VSyncMode;
+        use ryujinx_common::performance_counter::PerformanceCounter;
+        use std::time::{Duration, Instant};
+
+        let _exclusive = JIT_BURST_LOCK.write();
+        let _burst = PerformanceCounter::enter_jit_compile();
+        for mode in [VSyncMode::Switch, VSyncMode::Unbounded] {
+            let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+            let _compositor =
+                VsyncCompositor::start_for_displays_with_mode(Arc::clone(&displays), mode, 60);
+            let vsync = displays.lock().vsync_event();
+            // Deferred pulses come 400 ms apart, so 20 of them would take 8 s.
+            let started = Instant::now();
+            let mut pulses = 0;
+            while pulses < 20 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "{mode:?} is still deferred after {pulses} pulses"
+                );
+                if vsync.is_signaled() {
+                    vsync.clear();
+                    pulses += 1;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[test]
     fn direct_frames_postpone_the_unbounded_fallback_pulse() {
         use ryujinx_common::configuration::VSyncMode;
         use std::time::{Duration, Instant};
@@ -2910,6 +3082,7 @@ mod tests {
             let composed = VsyncCompositor::compose_late_frame(
                 &AtomicBool::new(false),
                 &displays,
+                super::SwapPacing::Interval,
                 start + Duration::from_nanos(interval_ns),
                 interval_ns,
             );
@@ -3083,6 +3256,102 @@ mod tests {
         };
         queue.queue_with_metadata(slot, meta).expect("queue");
         d.notify_buffer_queued();
+    }
+
+    /// The refresh ticks (of `ticks`) on which each of two layers that always have
+    /// a frame ready is composed, given their `swap_interval`s.
+    fn composed_ticks(intervals: [i32; 2], pacing: super::SwapPacing, ticks: u64) -> [Vec<u64>; 2] {
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let layers = intervals.map(|_| displays.lock().create_managed_layer());
+        let mut cadence = super::SwapCadence::new(1);
+        let mut composed_at = [Vec::new(), Vec::new()];
+        for tick in 1..=ticks {
+            for (layer, interval) in layers.into_iter().zip(intervals) {
+                let pending = {
+                    let mut d = displays.lock();
+                    d.layer_queue_mut(layer).unwrap().queued_count()
+                };
+                if pending == 0 {
+                    queue_frame(&displays, layer, interval);
+                }
+            }
+            displays.lock().begin_refresh();
+            if cadence.tick() {
+                // Only the first attempt on a tick may find a frame.
+                let next = crate::services::binder::compose_due_layers(&displays, pacing)
+                    .expect("a layer is due");
+                cadence.on_composed(next, pacing == super::SwapPacing::EveryTick);
+                let again = crate::services::binder::compose_due_layers(&displays, pacing);
+                assert_eq!(again, None);
+            }
+            for (layer, composed_at) in layers.into_iter().zip(&mut composed_at) {
+                let mut d = displays.lock();
+                if d.layer_queue_mut(layer).unwrap().queued_count() == 0 {
+                    composed_at.push(tick);
+                }
+            }
+        }
+        composed_at
+    }
+
+    #[test]
+    fn layers_keep_their_own_swap_interval() {
+        use super::SwapPacing;
+
+        let every = |n: usize| (1..=12).step_by(n).collect::<Vec<u64>>();
+        for (intervals, [first, second]) in [
+            ([1, 1], [1, 1]),
+            ([1, 2], [1, 2]),
+            ([2, 1], [2, 1]),
+            ([2, 3], [2, 3]),
+            // Unbounded, but the other layer is not.
+            ([0, 2], [1, 2]),
+        ] {
+            let composed = composed_ticks(intervals, SwapPacing::Interval, 12);
+            assert_eq!(composed, [every(first), every(second)], "{intervals:?}");
+        }
+        let turbo = composed_ticks([2, 3], SwapPacing::EveryTick, 12);
+        assert_eq!(turbo, [every(1), every(1)]);
+    }
+
+    #[test]
+    fn compositor_thread_drains_every_layer() {
+        use ryujinx_common::configuration::VSyncMode;
+        use std::time::{Duration, Instant};
+
+        let _no_burst = JIT_BURST_LOCK.read();
+        for mode in [VSyncMode::Switch, VSyncMode::Unbounded] {
+            let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+            let layers = [(); 2].map(|()| displays.lock().create_managed_layer());
+            for _ in 0..4 {
+                for layer in layers {
+                    queue_frame(&displays, layer, 1);
+                }
+            }
+            let compositor =
+                VsyncCompositor::start_for_displays_with_mode(Arc::clone(&displays), mode, 60);
+            let start = Instant::now();
+            loop {
+                let pending = layers.map(|layer| {
+                    let mut d = displays.lock();
+                    d.layer_queue_mut(layer).unwrap().queued_count()
+                });
+                // The layers advance together instead of one after the other.
+                assert!(
+                    pending[0].abs_diff(pending[1]) <= 1,
+                    "{mode:?}: {pending:?}"
+                );
+                if pending == [0, 0] {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "{mode:?}: {pending:?}"
+                );
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            drop(compositor);
+        }
     }
 
     /// Queues `frames` frames on a fresh layer composed by a running compositor,

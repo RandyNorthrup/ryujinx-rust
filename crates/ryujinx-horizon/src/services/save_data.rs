@@ -553,10 +553,15 @@ impl SaveDataStore {
                 let Some(id) = name.to_str().and_then(|n| u64::from_str_radix(n, 16).ok()) else {
                     continue;
                 };
-                let Ok(bytes) = std::fs::read(entry.path().join("ExtraData0")) else {
-                    continue;
-                };
-                let Some(extra) = SaveDataExtraData::parse(&bytes) else {
+                // Claim the id even when the extra data is beyond repair, so a
+                // new save is never created on top of that directory.
+                if id & SAVE_INDEXER_ID == 0 {
+                    state.last_published_id = state.last_published_id.max(id);
+                }
+                let Ok(extra) = load_extra_data(&entry.path()) else {
+                    tracing::warn!(
+                        "save data {id:016x} has no readable extra data; leaving it out of the index"
+                    );
                     continue;
                 };
                 state.entries.push(IndexEntry {
@@ -565,9 +570,6 @@ impl SaveDataStore {
                     save_data_id: id,
                     size: extra.data_size,
                 });
-                if id & SAVE_INDEXER_ID == 0 {
-                    state.last_published_id = state.last_published_id.max(id);
-                }
             }
         }
     }
@@ -619,8 +621,7 @@ impl SaveDataStore {
             journal_size: info.journal_size,
             commit_id: fresh_commit_id(),
         };
-        std::fs::write(dir.join("ExtraData0"), extra.encode()).map_err(|_| rc::DATA_CORRUPTED)?;
-        std::fs::write(dir.join("ExtraData1"), extra.encode()).map_err(|_| rc::DATA_CORRUPTED)?;
+        store_extra_data(&dir, &extra.encode())?;
 
         state.entries.push(IndexEntry {
             space_id: space,
@@ -740,8 +741,7 @@ impl SaveDataStore {
         }
         let dir = self.save_dir(entry.space_id, entry.attribute.ty, save_data_id)?;
         drop(state);
-        let bytes = std::fs::read(dir.join("ExtraData0")).map_err(|_| rc::TARGET_NOT_FOUND)?;
-        SaveDataExtraData::parse(&bytes).ok_or(rc::DATA_CORRUPTED)
+        load_extra_data(&dir)
     }
 
     /// Overwrite the masked bytes of a save's extra data (fsp-srv cmd 59
@@ -772,9 +772,7 @@ impl SaveDataStore {
             state.find_by_id(save_data_id).ok_or(rc::TARGET_NOT_FOUND)?
         };
         let dir = self.save_dir(entry.space_id, entry.attribute.ty, save_data_id)?;
-        std::fs::write(dir.join("ExtraData1"), merged).map_err(|_| rc::DATA_CORRUPTED)?;
-        std::fs::write(dir.join("ExtraData0"), merged).map_err(|_| rc::DATA_CORRUPTED)?;
-        Ok(())
+        store_extra_data(&dir, &merged)
     }
 
     /// Extend a save's data and journal sizes (`fsp-srv` `ExtendSaveDataFileSystem`,
@@ -813,9 +811,7 @@ impl SaveDataStore {
             info
         };
         let dir = self.save_dir(entry_space_id, entry_ty, save_data_id)?;
-        std::fs::write(dir.join("ExtraData1"), encoded).map_err(|_| rc::DATA_CORRUPTED)?;
-        std::fs::write(dir.join("ExtraData0"), encoded).map_err(|_| rc::DATA_CORRUPTED)?;
-        Ok(())
+        store_extra_data(&dir, &encoded)
     }
 
     /// All saves of a space, ordered by save-data id (the indexer enumeration
@@ -1043,6 +1039,86 @@ fn fresh_commit_id() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Crash-safe extra-data blobs
+// ---------------------------------------------------------------------------
+
+/// Read a save's extra data, falling back to the `ExtraData1` copy when
+/// `ExtraData0` is missing or torn.
+///
+/// # Errors
+///
+/// `TargetNotFound` when `ExtraData0` is unreadable and the fs data-corrupted
+/// result when it is torn, if `ExtraData1` cannot stand in for it.
+fn load_extra_data(save_dir: &Path) -> Result<SaveDataExtraData, u32> {
+    let read = |name: &str| {
+        let bytes = std::fs::read(save_dir.join(name)).map_err(|_| rc::TARGET_NOT_FOUND)?;
+        // A crash can also leave a blob at its full length but never written.
+        // Real extra data always carries an attribute, so it is never all zero.
+        if bytes.iter().all(|&b| b == 0) {
+            return Err(rc::DATA_CORRUPTED);
+        }
+        SaveDataExtraData::parse(&bytes).ok_or(rc::DATA_CORRUPTED)
+    };
+    read("ExtraData0").or_else(|err| {
+        let extra = read("ExtraData1").map_err(|_| err)?;
+        tracing::warn!(
+            "ExtraData0 of the save in {} is missing or damaged; using ExtraData1",
+            save_dir.display()
+        );
+        Ok(extra)
+    })
+}
+
+/// Write a save's extra data to both blobs. `ExtraData1` goes first, so a crash
+/// at any point leaves at least one blob complete.
+fn store_extra_data(save_dir: &Path, bytes: &[u8]) -> Result<(), u32> {
+    /// Concurrent writers would otherwise share the temporary file.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = locked(&WRITER);
+    for name in ["ExtraData1", "ExtraData0"] {
+        let path = save_dir.join(name);
+        write_atomic(&path, bytes).map_err(|err| {
+            tracing::warn!("failed to write {}: {err}", path.display());
+            rc::DATA_CORRUPTED
+        })?;
+    }
+    Ok(())
+}
+
+/// Replace the file at `path` with `bytes` through a flushed temporary file, so
+/// a crash leaves either the old contents or the new ones, never a mix.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    let written = std::fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| rename_with_retry(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// `std::fs::rename` (which replaces an existing file on every host), retried
+/// briefly while the host refuses access: on Windows a virus scanner or search
+/// indexer may hold a freshly written file for a few milliseconds.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for delay_ms in [1, 5, 20] {
+        match std::fs::rename(from, to) {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            done => return done,
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+// ---------------------------------------------------------------------------
 // The directory-save journal (LibHac DirectorySaveDataFileSystem)
 // ---------------------------------------------------------------------------
 
@@ -1109,7 +1185,13 @@ impl SaveJournal {
             write_locks: Arc::clone(write_locks),
             open_rw_saves: acquired_rw,
         };
-        std::fs::create_dir_all(journal.committed_dir()).map_err(|_| rc::DATA_CORRUPTED)?;
+        {
+            // Read-only opens bypass the writer lock, so keep them from seeing
+            // the gap between the two renames of a commit in progress.
+            let _swap = locked(open_rw_saves);
+            journal.recover_committed()?;
+            std::fs::create_dir_all(journal.committed_dir()).map_err(|_| rc::DATA_CORRUPTED)?;
+        }
         if journaling {
             // Working copy := committed copy (discard uncommitted state).
             replace_dir(&journal.committed_dir(), &journal.working_dir())?;
@@ -1150,16 +1232,62 @@ impl SaveJournal {
         }
     }
 
-    /// `Commit`: atomically publish `/1` -> `/0` via `/_` and `/old` backup
-    /// (recovering `/old` on failure) and stamp `ExtraData1` -> `ExtraData0`
+    /// Restore a `/0` that went missing when the process died between the two
+    /// renames of [`Self::commit`].
+    ///
+    /// The commit renames `/0` away only after `/_` is complete, so `/_` holds
+    /// everything the guest asked to commit and is preferred over `/_old`, the
+    /// state before that commit. An existing `/0` is never touched.
+    ///
+    /// # Errors
+    ///
+    /// The fs data-corrupted result when the host refuses the rename. The
+    /// recoverable data stays where it is, for the next attempt.
+    fn recover_committed(&self) -> Result<(), u32> {
+        let committed = self.committed_dir();
+        if self.mode == JournalMode::Direct || committed.exists() {
+            return Ok(());
+        }
+        let Some(source) = ["_", "_old"]
+            .map(|name| self.save_dir.join(name))
+            .into_iter()
+            .find(|dir| dir.is_dir())
+        else {
+            return Ok(());
+        };
+        rename_with_retry(&source, &committed).map_err(|err| {
+            tracing::warn!(
+                "save data {:016x} was left mid-commit and {} could not be restored: {err}",
+                self.save_data_id,
+                source.display()
+            );
+            rc::DATA_CORRUPTED
+        })?;
+        tracing::warn!(
+            "save data {:016x} was left mid-commit; restored it from {}",
+            self.save_data_id,
+            source.display()
+        );
+        Ok(())
+    }
+
+    /// `Commit`: atomically publish `/1` -> `/0` via `/_` and `/_old` backup
+    /// (recovering `/_old` on failure) and stamp `ExtraData1` -> `ExtraData0`
     /// with a fresh `commit_id` and UTC `timestamp`.
     fn commit(&self) -> Result<(), u32> {
         if self.mode != JournalMode::Journaled {
             return Ok(());
         }
+        let swap_lock = || self.open_rw_saves.as_ref().map(|rw| locked(rw));
         let temp = self.save_dir.join("_");
         let backup = self.save_dir.join("_old");
         let committed = self.committed_dir();
+        {
+            // An earlier commit of this session may have failed halfway; `/_`
+            // and `/_old` are only disposable while `/0` exists.
+            let _swap = swap_lock();
+            self.recover_committed()?;
+        }
         if temp.exists() {
             std::fs::remove_dir_all(&temp).map_err(|_| rc::DATA_CORRUPTED)?;
         }
@@ -1167,31 +1295,50 @@ impl SaveJournal {
             std::fs::remove_dir_all(&backup).map_err(|_| rc::DATA_CORRUPTED)?;
         }
         copy_dir(&self.working_dir(), &temp)?;
-        let had_committed = committed.exists();
-        if had_committed {
-            std::fs::rename(&committed, &backup).map_err(|_| rc::DATA_CORRUPTED)?;
-        }
-        if std::fs::rename(&temp, &committed).is_err() {
+        // Recovery trusts `/_` once `/0` is gone, so it has to be on the disk
+        // before the first rename.
+        sync_tree(&temp);
+        {
+            let _swap = swap_lock();
+            let had_committed = committed.exists();
             if had_committed {
-                let _ = std::fs::rename(&backup, &committed);
+                rename_with_retry(&committed, &backup).map_err(|_| rc::DATA_CORRUPTED)?;
             }
-            return Err(rc::DATA_CORRUPTED);
+            if rename_with_retry(&temp, &committed).is_err() {
+                if had_committed {
+                    let _ = rename_with_retry(&backup, &committed);
+                }
+                return Err(rc::DATA_CORRUPTED);
+            }
         }
         if backup.exists() {
             let _ = std::fs::remove_dir_all(&backup);
         }
         // Update ExtraData1 -> ExtraData0 with fresh commit_id and UTC timestamp.
-        let extra0 = self.save_dir.join("ExtraData0");
-        if let Ok(bytes) = std::fs::read(&extra0) {
-            if let Some(mut extra) = SaveDataExtraData::parse(&bytes) {
-                extra.timestamp = posix_now();
-                extra.commit_id = fresh_commit_id();
-                let encoded = extra.encode();
-                let _ = std::fs::write(self.save_dir.join("ExtraData1"), encoded);
-                let _ = std::fs::write(&extra0, encoded);
-            }
+        // The data is already published, so a failure here (logged by the
+        // writer) does not fail the commit.
+        if let Ok(mut extra) = load_extra_data(&self.save_dir) {
+            extra.timestamp = posix_now();
+            extra.commit_id = fresh_commit_id();
+            let _ = store_extra_data(&self.save_dir, &extra.encode());
         }
         Ok(())
+    }
+}
+
+/// Flush every file under `dir` to the disk. Best effort: a file the host will
+/// not open for writing (a read-only attribute, say) is skipped.
+fn sync_tree(dir: &Path) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            sync_tree(&path);
+        } else if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.sync_all();
+        }
     }
 }
 
@@ -1564,17 +1711,15 @@ impl HostFileSystem {
     /// save filesystems, or the host volume's space for SD/BIS direct mounts.
     fn space_size(&self, free: bool) -> ServiceReply {
         if self.journal.save_data_id != 0 {
-            if let Ok(bytes) = std::fs::read(self.journal.save_dir.join("ExtraData0")) {
-                if let Some(extra) = SaveDataExtraData::parse(&bytes) {
-                    if extra.data_size > 0 {
-                        let value = if free {
-                            let used = dir_used_bytes(&self.journal.working_dir());
-                            extra.data_size.saturating_sub(used).max(0)
-                        } else {
-                            extra.data_size
-                        };
-                        return ServiceReply::ok(value.to_le_bytes().to_vec());
-                    }
+            if let Ok(extra) = load_extra_data(&self.journal.save_dir) {
+                if extra.data_size > 0 {
+                    let value = if free {
+                        let used = dir_used_bytes(&self.journal.working_dir());
+                        extra.data_size.saturating_sub(used).max(0)
+                    } else {
+                        extra.data_size
+                    };
+                    return ServiceReply::ok(value.to_le_bytes().to_vec());
                 }
             }
         }
@@ -2484,6 +2629,171 @@ mod tests {
         );
         assert_eq!(reply.result, 0);
         assert_eq!(reply.output, 1u32.to_le_bytes());
+    }
+
+    /// Creates a save holding `/slot` (`contents`) and `/dir/nested`, committed,
+    /// and returns its host directory.
+    fn committed_save(store: &SaveDataStore, contents: &[u8]) -> PathBuf {
+        let attribute = account_attribute();
+        let id = store
+            .create(space_id::USER, &attribute, &creation_info())
+            .unwrap();
+        let (_, journal) = store.open(space_id::USER, &attribute).unwrap();
+        std::fs::write(journal.working_dir().join("slot"), contents).unwrap();
+        std::fs::create_dir(journal.working_dir().join("dir")).unwrap();
+        std::fs::write(journal.working_dir().join("dir/nested"), b"nested").unwrap();
+        journal.commit().unwrap();
+        store.save_dir(space_id::USER, attribute.ty, id).unwrap()
+    }
+
+    /// Opens the save of [`committed_save`] on a fresh store, as the next boot
+    /// does, and returns `/slot`. The rest of the save has to be there as well.
+    fn slot_after_reboot(root: &Path, read_only: bool) -> Vec<u8> {
+        let store = SaveDataStore::new(root.to_path_buf());
+        let (_, journal) = store
+            .open_with_mode(space_id::USER, &account_attribute(), read_only)
+            .unwrap();
+        let dir = journal.working_dir();
+        assert_eq!(std::fs::read(dir.join("dir/nested")).unwrap(), b"nested");
+        std::fs::read(dir.join("slot")).unwrap()
+    }
+
+    /// The process died between `/0` -> `/_old` and `/_` -> `/0`. Whichever of
+    /// the two copies is left, the next open restores it, and the save stays
+    /// intact through the next commit (which deletes `/_` and `/_old`).
+    #[test]
+    fn open_recovers_a_save_left_without_its_committed_directory() {
+        for leftover in ["_", "_old"] {
+            for read_only in [false, true] {
+                let root = temp_root("recover");
+                let dir = committed_save(&SaveDataStore::new(root.clone()), b"progress");
+                std::fs::rename(dir.join("0"), dir.join(leftover)).unwrap();
+                std::fs::remove_dir_all(dir.join("1")).unwrap();
+
+                let what = format!("{leftover}, read_only {read_only}");
+                assert_eq!(slot_after_reboot(&root, read_only), b"progress", "{what}");
+                assert_eq!(
+                    std::fs::read(dir.join("0/slot")).unwrap(),
+                    b"progress",
+                    "{what}"
+                );
+
+                let store = SaveDataStore::new(root.clone());
+                let (_, journal) = store.open(space_id::USER, &account_attribute()).unwrap();
+                journal.commit().unwrap();
+                drop(journal);
+                assert!(!dir.join("_").exists() && !dir.join("_old").exists());
+                assert_eq!(slot_after_reboot(&root, false), b"progress", "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_prefers_the_new_commit_over_the_previous_one() {
+        let root = temp_root("recover-both");
+        let dir = committed_save(&SaveDataStore::new(root.clone()), b"old");
+        copy_dir(&dir.join("0"), &dir.join("_")).unwrap();
+        std::fs::write(dir.join("_/slot"), b"new").unwrap();
+        std::fs::rename(dir.join("0"), dir.join("_old")).unwrap();
+        assert_eq!(slot_after_reboot(&root, false), b"new");
+    }
+
+    /// A crash while `/_` was still being copied leaves `/0` in place; the
+    /// partial copy must not replace it.
+    #[test]
+    fn an_existing_committed_directory_wins_over_a_partial_copy() {
+        let root = temp_root("recover-partial");
+        let dir = committed_save(&SaveDataStore::new(root.clone()), b"progress");
+        std::fs::create_dir(dir.join("_")).unwrap();
+        std::fs::write(dir.join("_/slot"), b"pro").unwrap();
+        assert_eq!(slot_after_reboot(&root, false), b"progress");
+    }
+
+    /// A commit that could neither publish nor roll back leaves `/0` missing
+    /// while the session goes on. The next commit must not start by deleting
+    /// the only committed copy.
+    #[test]
+    fn commit_restores_a_missing_committed_directory_before_cleaning_up() {
+        let root = temp_root("recover-commit");
+        let store = SaveDataStore::new(root.clone());
+        let dir = committed_save(&store, b"first");
+        let (_, journal) = store.open(space_id::USER, &account_attribute()).unwrap();
+        std::fs::rename(dir.join("0"), dir.join("_old")).unwrap();
+        // The copy of `/1` fails: it is not a directory any more.
+        std::fs::rename(dir.join("1"), dir.join("aside")).unwrap();
+        std::fs::write(dir.join("1"), b"").unwrap();
+        assert_eq!(journal.commit().unwrap_err(), rc::DATA_CORRUPTED);
+        assert_eq!(std::fs::read(dir.join("0/slot")).unwrap(), b"first");
+
+        std::fs::remove_file(dir.join("1")).unwrap();
+        std::fs::rename(dir.join("aside"), dir.join("1")).unwrap();
+        std::fs::write(dir.join("1/slot"), b"second").unwrap();
+        journal.commit().unwrap();
+        drop(journal);
+        assert_eq!(slot_after_reboot(&root, false), b"second");
+    }
+
+    #[test]
+    fn extra_data_writes_replace_the_file_or_leave_it_untouched() {
+        let dir = temp_root("atomic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ExtraData0");
+        write_atomic(&file, b"first").unwrap();
+        write_atomic(&file, b"second, longer").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"second, longer");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file is left behind"
+        );
+
+        // The new contents cannot be staged, so the old ones have to survive.
+        std::fs::create_dir(dir.join("ExtraData0.tmp")).unwrap();
+        assert!(write_atomic(&file, b"third").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"second, longer");
+    }
+
+    #[test]
+    fn a_damaged_extra_data_blob_does_not_hide_the_save() {
+        type Damage = fn(&Path);
+        let damages: [(&str, Damage); 3] = [
+            ("missing", |blob| std::fs::remove_file(blob).unwrap()),
+            ("torn", |blob| std::fs::write(blob, [1; 7]).unwrap()),
+            ("unwritten", |blob| {
+                std::fs::write(blob, [0; SaveDataExtraData::SIZE]).unwrap();
+            }),
+        ];
+        for (what, damage) in damages {
+            let root = temp_root("torn-extra");
+            let dir = committed_save(&SaveDataStore::new(root.clone()), b"progress");
+            damage(&dir.join("ExtraData0"));
+            assert_eq!(slot_after_reboot(&root, false), b"progress", "{what}");
+
+            // The next commit repairs the damaged blob.
+            let store = SaveDataStore::new(root);
+            let (_, journal) = store.open(space_id::USER, &account_attribute()).unwrap();
+            journal.commit().unwrap();
+            let bytes = std::fs::read(dir.join("ExtraData0")).unwrap();
+            let extra = SaveDataExtraData::parse(&bytes).unwrap();
+            assert_eq!(extra.attribute, account_attribute(), "{what}");
+        }
+    }
+
+    /// With both blobs gone the save cannot be indexed, but its directory must
+    /// not be handed to the next save that is created.
+    #[test]
+    fn a_new_save_never_reuses_an_unreadable_directory() {
+        let root = temp_root("unreadable-extra");
+        let dir = committed_save(&SaveDataStore::new(root.clone()), b"progress");
+        for blob in ["ExtraData0", "ExtraData1"] {
+            std::fs::write(dir.join(blob), []).unwrap();
+        }
+        let store = SaveDataStore::new(root);
+        let id = store
+            .create(space_id::USER, &account_attribute(), &creation_info())
+            .unwrap();
+        assert_eq!(id, 2);
+        assert_eq!(std::fs::read(dir.join("0/slot")).unwrap(), b"progress");
     }
 
     #[test]

@@ -103,7 +103,6 @@ pub fn emit_sbfm(ctx: &mut ArmEmitterContext) {
     let shift = v.shift;
     let rd = v.rd;
     let rn = v.rn;
-    let tmask = v.tmask;
     let bits_count = ctx
         .curr_op
         .as_ref()
@@ -144,26 +143,21 @@ pub fn emit_sbfm(ctx: &mut ArmEmitterContext) {
         #[allow(clippy::cast_possible_wrap)]
         set_int_or_zr(ctx, rd as i32, ext);
     } else {
-        // General case: rotate + sign-extend + mask + merge.
+        // SBFX: move the field to the top, then arithmetic-shift it back down.
         #[allow(clippy::cast_possible_wrap)]
-        let mut res = get_int_or_zr(ctx, rn as i32);
+        let n = get_int_or_zr(ctx, rn as i32);
+
+        let left = bits_count - 1 - pos;
+        #[allow(clippy::cast_possible_wrap)]
+        let shl_amt = ctx.ctx.const_i32(left as i32);
+        let top = ctx.ctx.shift_left(n, shl_amt);
 
         #[allow(clippy::cast_possible_wrap)]
-        let shl_amt = ctx.ctx.const_i32((bits_count - 1 - pos) as i32);
-        res = ctx.ctx.shift_left(res, shl_amt);
+        let sar_amt = ctx.ctx.const_i32((left + shift) as i32);
+        let res = ctx.ctx.shift_right_si(top, sar_amt);
 
         #[allow(clippy::cast_possible_wrap)]
-        let sar_amt = ctx.ctx.const_i32((bits_count - 1) as i32);
-        res = ctx.ctx.shift_right_si(res, sar_amt);
-
-        let inv_tmask = ctx.ctx.const_typed(op_type, !tmask);
-        res = ctx.ctx.bitwise_and(res, inv_tmask);
-
-        let n2 = get_bfm_n(ctx);
-
-        let result = ctx.ctx.bitwise_or(res, n2);
-        #[allow(clippy::cast_possible_wrap)]
-        set_int_or_zr(ctx, rd as i32, result);
+        set_int_or_zr(ctx, rd as i32, res);
     }
 }
 

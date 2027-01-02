@@ -23,22 +23,25 @@
     clippy::zero_prefixed_literal
 )]
 
-use crate::intermediate_repr::{Intrinsic, OperandType};
+use crate::intermediate_repr::Intrinsic;
 use crate::translation::ArmEmitterContext;
 
 use super::inst_emit_helper::get_vec;
-use super::inst_emit_simd_helper::{
-    emit_float_abs, emit_round_by_rmode, emit_scalar_binary_op_by_elem_f, emit_scalar_binary_op_f,
-    emit_scalar_binary_op_f_intrinsic, emit_scalar_unary_op_f, emit_scalar_unary_op_f_intrinsic,
-    emit_soft_float_call, emit_sse2_scalar_pairwise_op_f, emit_sse2_vector_across_vector_op_f,
-    emit_sse2_vector_max_min_op_f, emit_sse2_vector_pairwise_op_f, emit_sse41_max_min_num_op_f,
-    emit_sse41_process_nans_op_f, emit_sse41_recip_step_select_op_f, emit_sse41_round_32_exp8_op_f,
-    emit_sse41_scalar_round_op_f, emit_sse41_vector_round_op_f, emit_vector_binary_op_by_elem_f,
-    emit_vector_binary_op_f, emit_vector_binary_op_f_intrinsic, emit_vector_unary_op_f,
-    emit_vector_unary_op_f_intrinsic, fp_rounding_mode, read_simd_op, read_simd_reg_elem_f_op,
-    read_simd_reg_op, read_simd_reg_ra_op, x86_get_all_elements_f32, x86_get_all_elements_f64,
-    x86_get_scalar_f32, x86_get_scalar_f64,
+use super::inst_emit_simd_arithmetic_fp16::{
+    emit_fp16_binary, emit_fp16_multiply_add, emit_fp16_negated_multiply, is_fp16_op,
 };
+use super::inst_emit_simd_helper::{
+    emit_float_abs, emit_max_min_op_f, emit_recip_step_select_op_f, emit_round_by_rmode,
+    emit_scalar_binary_op_by_elem_f, emit_scalar_binary_op_f, emit_scalar_binary_op_f_intrinsic,
+    emit_scalar_unary_op_f, emit_scalar_unary_op_f_intrinsic, emit_soft_float_call,
+    emit_sse2_scalar_pairwise_op_f, emit_sse2_vector_across_vector_op_f,
+    emit_sse2_vector_pairwise_op_f, emit_sse41_round_32_exp8_op_f, emit_sse41_scalar_round_op_f,
+    emit_sse41_vector_round_op_f, emit_vector_binary_op_by_elem_f, emit_vector_binary_op_f,
+    emit_vector_binary_op_f_intrinsic, emit_vector_unary_op_f, emit_vector_unary_op_f_intrinsic,
+    fp_rounding_mode, read_simd_op, read_simd_reg_elem_f_op, read_simd_reg_op, read_simd_reg_ra_op,
+    x86_get_all_elements_f32, x86_get_all_elements_f64, x86_get_scalar_f32, x86_get_scalar_f64,
+};
+use super::soft_float;
 
 // =========================================================================
 // Fabd -- Floating-point Absolute Difference
@@ -166,10 +169,16 @@ pub fn emit_fabs_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fadd_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fadd_f16 as *const ());
+    }
     emit_scalar_binary_op_f_intrinsic(ctx, Intrinsic::X86_ADDSS, Intrinsic::X86_ADDSD);
 }
 
 pub fn emit_fadd_v(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fadd_f16 as *const ());
+    }
     emit_vector_binary_op_f_intrinsic(ctx, Intrinsic::X86_ADDPS, Intrinsic::X86_ADDPD);
 }
 
@@ -178,61 +187,24 @@ pub fn emit_fadd_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_faddp_s(ctx: &mut ArmEmitterContext) {
-    let op = read_simd_op(ctx);
-    let n = get_vec(ctx, op.rn as i32);
-
-    if (op.size & 1) == 0 {
-        let e0 = ctx.ctx.vector_extract(OperandType::FP32, n, 0);
-        let e1 = ctx.ctx.vector_extract(OperandType::FP32, n, 1);
-        let zero = ctx.ctx.vector_zero();
-        let v0 = ctx.ctx.vector_insert(zero, e0, 0);
-        let v1 = ctx.ctx.vector_insert(zero, e1, 0);
-        let res = emit_sse41_process_nans_op_f(
-            ctx,
-            |c, o1, o2| c.ctx.add_intrinsic(Intrinsic::X86_ADDSS, &[o1, o2]),
-            true,
-            Some(v0),
-            Some(v1),
-        );
-        let res = ctx.ctx.vector_zero_upper96(res);
-        let d = get_vec(ctx, op.rd as i32);
-        ctx.ctx.copy_to(d, res);
-    } else {
-        let e0 = ctx.ctx.vector_extract(OperandType::FP64, n, 0);
-        let e1 = ctx.ctx.vector_extract(OperandType::FP64, n, 1);
-        let zero = ctx.ctx.vector_zero();
-        let v0 = ctx.ctx.vector_insert(zero, e0, 0);
-        let v1 = ctx.ctx.vector_insert(zero, e1, 0);
-        let res = emit_sse41_process_nans_op_f(
-            ctx,
-            |c, o1, o2| c.ctx.add_intrinsic(Intrinsic::X86_ADDSD, &[o1, o2]),
-            true,
-            Some(v0),
-            Some(v1),
-        );
-        let res = ctx.ctx.vector_zero_upper64(res);
-        let d = get_vec(ctx, op.rd as i32);
-        ctx.ctx.copy_to(d, res);
-    }
+    emit_sse2_scalar_pairwise_op_f(ctx, |c, op1, op2| {
+        let inst = if read_simd_op(c).size & 1 == 0 {
+            Intrinsic::X86_ADDSS
+        } else {
+            Intrinsic::X86_ADDSD
+        };
+        c.ctx.add_intrinsic(inst, &[op1, op2])
+    });
 }
 
 pub fn emit_faddp_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_process_nans_op_f(
-            c,
-            |c2, o1, o2| {
-                let iop = read_simd_op(c2);
-                let add_inst = if (iop.size & 1) == 0 {
-                    Intrinsic::X86_ADDPS
-                } else {
-                    Intrinsic::X86_ADDPD
-                };
-                c2.ctx.add_intrinsic(add_inst, &[o1, o2])
-            },
-            false,
-            Some(op1),
-            Some(op2),
-        )
+        let inst = if read_simd_op(c).size & 1 == 0 {
+            Intrinsic::X86_ADDPS
+        } else {
+            Intrinsic::X86_ADDPD
+        };
+        c.ctx.add_intrinsic(inst, &[op1, op2])
     });
 }
 
@@ -241,10 +213,16 @@ pub fn emit_faddp_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fdiv_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fdiv_f16 as *const ());
+    }
     emit_scalar_binary_op_f_intrinsic(ctx, Intrinsic::X86_DIVSS, Intrinsic::X86_DIVSD);
 }
 
 pub fn emit_fdiv_v(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fdiv_f16 as *const ());
+    }
     emit_vector_binary_op_f_intrinsic(ctx, Intrinsic::X86_DIVPS, Intrinsic::X86_DIVPD);
 }
 
@@ -253,6 +231,9 @@ pub fn emit_fdiv_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fmadd_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, false, false);
+    }
     let op = read_simd_reg_ra_op(ctx);
     let d = get_vec(ctx, op.rd as i32);
     let a = get_vec(ctx, op.ra as i32);
@@ -279,24 +260,59 @@ pub fn emit_fmadd_s(ctx: &mut ArmEmitterContext) {
 // Fmax -- Floating-point Maximum
 // =========================================================================
 
+/// Half-precision `FMAX`, `FMIN`, `FMAXNM` and `FMINNM`.
+fn emit_fp16_max_min(ctx: &mut ArmEmitterContext, is_max: bool, is_num: bool) {
+    let fn_ptr = match (is_max, is_num) {
+        (true, false) => soft_float::jit::fmax_f16 as *const (),
+        (false, false) => soft_float::jit::fmin_f16 as *const (),
+        (true, true) => soft_float::jit::fmaxnm_f16 as *const (),
+        (false, true) => soft_float::jit::fminnm_f16 as *const (),
+    };
+    emit_fp16_binary(ctx, fn_ptr);
+}
+
+/// Shared body of scalar `FMAX`, `FMIN`, `FMAXNM` and `FMINNM`.
+fn emit_max_min_s(ctx: &mut ArmEmitterContext, is_max: bool, is_num: bool) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_max_min(ctx, is_max, is_num);
+    }
+    let op = read_simd_reg_op(ctx);
+    let n = get_vec(ctx, op.rn as i32);
+    let m = get_vec(ctx, op.rm as i32);
+    let res = emit_max_min_op_f(ctx, n, m, is_max, is_num, true);
+    let res = if op.size & 1 == 0 {
+        ctx.ctx.vector_zero_upper96(res)
+    } else {
+        ctx.ctx.vector_zero_upper64(res)
+    };
+    let d = get_vec(ctx, op.rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
+
+/// Shared body of vector `FMAX`, `FMIN`, `FMAXNM` and `FMINNM`.
+fn emit_max_min_v(ctx: &mut ArmEmitterContext, is_max: bool, is_num: bool) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_max_min(ctx, is_max, is_num);
+    }
+    let op = read_simd_reg_op(ctx);
+    let n = get_vec(ctx, op.rn as i32);
+    let m = get_vec(ctx, op.rm as i32);
+    let res = emit_max_min_op_f(ctx, n, m, is_max, is_num, false);
+    let res = if op.is_simd64 {
+        ctx.ctx.vector_zero_upper64(res)
+    } else {
+        res
+    };
+    let d = get_vec(ctx, op.rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
+
 pub fn emit_fmax_s(ctx: &mut ArmEmitterContext) {
-    emit_sse41_process_nans_op_f(
-        ctx,
-        |c, op1, op2| emit_sse2_vector_max_min_op_f(c, op1, op2, true),
-        true,
-        None,
-        None,
-    );
+    emit_max_min_s(ctx, true, false);
 }
 
 pub fn emit_fmax_v(ctx: &mut ArmEmitterContext) {
-    emit_sse41_process_nans_op_f(
-        ctx,
-        |c, op1, op2| emit_sse2_vector_max_min_op_f(c, op1, op2, true),
-        false,
-        None,
-        None,
-    );
+    emit_max_min_v(ctx, true, false);
 }
 
 // =========================================================================
@@ -304,11 +320,11 @@ pub fn emit_fmax_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fmaxnm_s(ctx: &mut ArmEmitterContext) {
-    emit_sse41_max_min_num_op_f(ctx, true, true, None, None);
+    emit_max_min_s(ctx, true, true);
 }
 
 pub fn emit_fmaxnm_v(ctx: &mut ArmEmitterContext) {
-    emit_sse41_max_min_num_op_f(ctx, true, false, None, None);
+    emit_max_min_v(ctx, true, true);
 }
 
 // =========================================================================
@@ -317,13 +333,13 @@ pub fn emit_fmaxnm_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fmaxnmp_s(ctx: &mut ArmEmitterContext) {
     emit_sse2_scalar_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_max_min_num_op_f(c, true, true, Some(op1), Some(op2))
+        emit_max_min_op_f(c, op1, op2, true, true, true)
     });
 }
 
 pub fn emit_fmaxnmp_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_max_min_num_op_f(c, true, false, Some(op1), Some(op2))
+        emit_max_min_op_f(c, op1, op2, true, true, false)
     });
 }
 
@@ -333,7 +349,7 @@ pub fn emit_fmaxnmp_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fmaxnmv_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_across_vector_op_f(ctx, |c, op1, op2| {
-        emit_sse41_max_min_num_op_f(c, true, false, Some(op1), Some(op2))
+        emit_max_min_op_f(c, op1, op2, true, true, false)
     });
 }
 
@@ -343,25 +359,13 @@ pub fn emit_fmaxnmv_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fmaxp_s(ctx: &mut ArmEmitterContext) {
     emit_sse2_scalar_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_process_nans_op_f(
-            c,
-            |c2, o1, o2| emit_sse2_vector_max_min_op_f(c2, o1, o2, true),
-            true,
-            Some(op1),
-            Some(op2),
-        )
+        emit_max_min_op_f(c, op1, op2, true, false, true)
     });
 }
 
 pub fn emit_fmaxp_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_process_nans_op_f(
-            c,
-            |c2, o1, o2| emit_sse2_vector_max_min_op_f(c2, o1, o2, true),
-            false,
-            Some(op1),
-            Some(op2),
-        )
+        emit_max_min_op_f(c, op1, op2, true, false, false)
     });
 }
 
@@ -371,13 +375,7 @@ pub fn emit_fmaxp_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fmaxv_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_across_vector_op_f(ctx, |c, op1, op2| {
-        emit_sse41_process_nans_op_f(
-            c,
-            |c2, o1, o2| emit_sse2_vector_max_min_op_f(c2, o1, o2, true),
-            false,
-            Some(op1),
-            Some(op2),
-        )
+        emit_max_min_op_f(c, op1, op2, true, false, false)
     });
 }
 
@@ -386,23 +384,11 @@ pub fn emit_fmaxv_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fmin_s(ctx: &mut ArmEmitterContext) {
-    emit_sse41_process_nans_op_f(
-        ctx,
-        |c, op1, op2| emit_sse2_vector_max_min_op_f(c, op1, op2, false),
-        true,
-        None,
-        None,
-    );
+    emit_max_min_s(ctx, false, false);
 }
 
 pub fn emit_fmin_v(ctx: &mut ArmEmitterContext) {
-    emit_sse41_process_nans_op_f(
-        ctx,
-        |c, op1, op2| emit_sse2_vector_max_min_op_f(c, op1, op2, false),
-        false,
-        None,
-        None,
-    );
+    emit_max_min_v(ctx, false, false);
 }
 
 // =========================================================================
@@ -410,11 +396,11 @@ pub fn emit_fmin_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fminnm_s(ctx: &mut ArmEmitterContext) {
-    emit_sse41_max_min_num_op_f(ctx, false, true, None, None);
+    emit_max_min_s(ctx, false, true);
 }
 
 pub fn emit_fminnm_v(ctx: &mut ArmEmitterContext) {
-    emit_sse41_max_min_num_op_f(ctx, false, false, None, None);
+    emit_max_min_v(ctx, false, true);
 }
 
 // =========================================================================
@@ -423,13 +409,13 @@ pub fn emit_fminnm_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fminnmp_s(ctx: &mut ArmEmitterContext) {
     emit_sse2_scalar_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_max_min_num_op_f(c, false, true, Some(op1), Some(op2))
+        emit_max_min_op_f(c, op1, op2, false, true, true)
     });
 }
 
 pub fn emit_fminnmp_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_max_min_num_op_f(c, false, false, Some(op1), Some(op2))
+        emit_max_min_op_f(c, op1, op2, false, true, false)
     });
 }
 
@@ -439,7 +425,7 @@ pub fn emit_fminnmp_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fminnmv_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_across_vector_op_f(ctx, |c, op1, op2| {
-        emit_sse41_max_min_num_op_f(c, false, false, Some(op1), Some(op2))
+        emit_max_min_op_f(c, op1, op2, false, true, false)
     });
 }
 
@@ -449,25 +435,13 @@ pub fn emit_fminnmv_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fminp_s(ctx: &mut ArmEmitterContext) {
     emit_sse2_scalar_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_process_nans_op_f(
-            c,
-            |c2, o1, o2| emit_sse2_vector_max_min_op_f(c2, o1, o2, false),
-            true,
-            Some(op1),
-            Some(op2),
-        )
+        emit_max_min_op_f(c, op1, op2, false, false, true)
     });
 }
 
 pub fn emit_fminp_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_pairwise_op_f(ctx, |c, op1, op2| {
-        emit_sse41_process_nans_op_f(
-            c,
-            |c2, o1, o2| emit_sse2_vector_max_min_op_f(c2, o1, o2, false),
-            false,
-            Some(op1),
-            Some(op2),
-        )
+        emit_max_min_op_f(c, op1, op2, false, false, false)
     });
 }
 
@@ -477,13 +451,7 @@ pub fn emit_fminp_v(ctx: &mut ArmEmitterContext) {
 
 pub fn emit_fminv_v(ctx: &mut ArmEmitterContext) {
     emit_sse2_vector_across_vector_op_f(ctx, |c, op1, op2| {
-        emit_sse41_process_nans_op_f(
-            c,
-            |c2, o1, o2| emit_sse2_vector_max_min_op_f(c2, o1, o2, false),
-            false,
-            Some(op1),
-            Some(op2),
-        )
+        emit_max_min_op_f(c, op1, op2, false, false, false)
     });
 }
 
@@ -516,11 +484,17 @@ fn emit_scalar_fused_by_elem(ctx: &mut ArmEmitterContext, inst32: Intrinsic, ins
 }
 
 pub fn emit_fmla_se(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, false, false);
+    }
     // Scalar by-element fused multiply-add: Rd += Rn * Rm[index]
     emit_scalar_fused_by_elem(ctx, Intrinsic::X86_VFMADD231SS, Intrinsic::X86_VFMADD231SD);
 }
 
 pub fn emit_fmla_v(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, false, false);
+    }
     let op = read_simd_reg_op(ctx);
     let d = get_vec(ctx, op.rd as i32);
     let n = get_vec(ctx, op.rn as i32);
@@ -546,6 +520,9 @@ pub fn emit_fmla_v(ctx: &mut ArmEmitterContext) {
 }
 
 pub fn emit_fmla_ve(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, false, false);
+    }
     let op = read_simd_reg_elem_f_op(ctx);
     let d = get_vec(ctx, op.rd as i32);
     let n = get_vec(ctx, op.rn as i32);
@@ -581,6 +558,9 @@ pub fn emit_fmla_ve(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fmls_se(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, false, true);
+    }
     // Scalar by-element fused multiply-subtract: Rd -= Rn * Rm[index]
     emit_scalar_fused_by_elem(
         ctx,
@@ -590,6 +570,9 @@ pub fn emit_fmls_se(ctx: &mut ArmEmitterContext) {
 }
 
 pub fn emit_fmls_v(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, false, true);
+    }
     let op = read_simd_reg_op(ctx);
     let d = get_vec(ctx, op.rd as i32);
     let n = get_vec(ctx, op.rn as i32);
@@ -615,6 +598,9 @@ pub fn emit_fmls_v(ctx: &mut ArmEmitterContext) {
 }
 
 pub fn emit_fmls_ve(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, false, true);
+    }
     let op = read_simd_reg_elem_f_op(ctx);
     let d = get_vec(ctx, op.rd as i32);
     let n = get_vec(ctx, op.rn as i32);
@@ -650,6 +636,9 @@ pub fn emit_fmls_ve(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fmsub_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, false, true);
+    }
     let op = read_simd_reg_ra_op(ctx);
     let d = get_vec(ctx, op.rd as i32);
     let a = get_vec(ctx, op.ra as i32);
@@ -677,18 +666,30 @@ pub fn emit_fmsub_s(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fmul_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fmul_f16 as *const ());
+    }
     emit_scalar_binary_op_f_intrinsic(ctx, Intrinsic::X86_MULSS, Intrinsic::X86_MULSD);
 }
 
 pub fn emit_fmul_se(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fmul_f16 as *const ());
+    }
     emit_scalar_binary_op_by_elem_f(ctx, |c, op1, op2| c.ctx.multiply(op1, op2));
 }
 
 pub fn emit_fmul_v(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fmul_f16 as *const ());
+    }
     emit_vector_binary_op_f_intrinsic(ctx, Intrinsic::X86_MULPS, Intrinsic::X86_MULPD);
 }
 
 pub fn emit_fmul_ve(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fmul_f16 as *const ());
+    }
     let op = read_simd_reg_elem_f_op(ctx);
     let n = get_vec(ctx, op.rn as i32);
     let m = get_vec(ctx, op.rm as i32);
@@ -824,6 +825,9 @@ pub fn emit_fneg_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fnmadd_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, true, true);
+    }
     let op = read_simd_reg_ra_op(ctx);
     let d = get_vec(ctx, op.rd as i32);
     let a = get_vec(ctx, op.ra as i32);
@@ -855,6 +859,9 @@ pub fn emit_fnmadd_s(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fnmsub_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_multiply_add(ctx, true, false);
+    }
     let op = read_simd_reg_ra_op(ctx);
     let d = get_vec(ctx, op.rd as i32);
     let a = get_vec(ctx, op.ra as i32);
@@ -886,6 +893,9 @@ pub fn emit_fnmsub_s(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fnmul_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_negated_multiply(ctx);
+    }
     emit_scalar_binary_op_f(ctx, |c, op1, op2| {
         let prod = c.ctx.multiply(op1, op2);
         c.ctx.negate(prod)
@@ -952,7 +962,7 @@ pub fn emit_frecps_s(ctx: &mut ArmEmitterContext) {
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_VFNMADD231SS, &[mask, n, m]);
-        let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask, true, size_f);
+        let res = emit_recip_step_select_op_f(ctx, n, m, res, mask, size_f);
         let res = ctx.ctx.vector_zero_upper96(res);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
@@ -961,7 +971,7 @@ pub fn emit_frecps_s(ctx: &mut ArmEmitterContext) {
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_VFNMADD231SD, &[mask, n, m]);
-        let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask, true, size_f);
+        let res = emit_recip_step_select_op_f(ctx, n, m, res, mask, size_f);
         let res = ctx.ctx.vector_zero_upper64(res);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
@@ -979,7 +989,7 @@ pub fn emit_frecps_v(ctx: &mut ArmEmitterContext) {
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_VFNMADD231PS, &[mask, n, m]);
-        let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask, false, size_f);
+        let res = emit_recip_step_select_op_f(ctx, n, m, res, mask, size_f);
         let res = if op.is_simd64 {
             ctx.ctx.vector_zero_upper64(res)
         } else {
@@ -992,7 +1002,7 @@ pub fn emit_frecps_v(ctx: &mut ArmEmitterContext) {
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_VFNMADD231PD, &[mask, n, m]);
-        let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask, false, size_f);
+        let res = emit_recip_step_select_op_f(ctx, n, m, res, mask, size_f);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
     }
@@ -1169,7 +1179,7 @@ pub fn emit_frsqrts_s(ctx: &mut ArmEmitterContext) {
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_MULSS, &[mask_half, res]);
-        let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask_one_half, true, size_f);
+        let res = emit_recip_step_select_op_f(ctx, n, m, res, mask_one_half, size_f);
         let res = ctx.ctx.vector_zero_upper96(res);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
@@ -1184,7 +1194,7 @@ pub fn emit_frsqrts_s(ctx: &mut ArmEmitterContext) {
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_MULSD, &[mask_half, res]);
-        let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask_one_half, true, size_f);
+        let res = emit_recip_step_select_op_f(ctx, n, m, res, mask_one_half, size_f);
         let res = ctx.ctx.vector_zero_upper64(res);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
@@ -1208,7 +1218,7 @@ pub fn emit_frsqrts_v(ctx: &mut ArmEmitterContext) {
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_MULPS, &[mask_half, res]);
-        let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask_one_half, false, size_f);
+        let res = emit_recip_step_select_op_f(ctx, n, m, res, mask_one_half, size_f);
         let res = if op.is_simd64 {
             ctx.ctx.vector_zero_upper64(res)
         } else {
@@ -1227,7 +1237,7 @@ pub fn emit_frsqrts_v(ctx: &mut ArmEmitterContext) {
         let res = ctx
             .ctx
             .add_intrinsic(Intrinsic::X86_MULPD, &[mask_half, res]);
-        let res = emit_sse41_recip_step_select_op_f(ctx, n, m, res, mask_one_half, false, size_f);
+        let res = emit_recip_step_select_op_f(ctx, n, m, res, mask_one_half, size_f);
         let d = get_vec(ctx, op.rd as i32);
         ctx.ctx.copy_to(d, res);
     }
@@ -1250,9 +1260,15 @@ pub fn emit_fsqrt_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 
 pub fn emit_fsub_s(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fsub_f16 as *const ());
+    }
     emit_scalar_binary_op_f_intrinsic(ctx, Intrinsic::X86_SUBSS, Intrinsic::X86_SUBSD);
 }
 
 pub fn emit_fsub_v(ctx: &mut ArmEmitterContext) {
+    if is_fp16_op(ctx) {
+        return emit_fp16_binary(ctx, soft_float::jit::fsub_f16 as *const ());
+    }
     emit_vector_binary_op_f_intrinsic(ctx, Intrinsic::X86_SUBPS, Intrinsic::X86_SUBPD);
 }

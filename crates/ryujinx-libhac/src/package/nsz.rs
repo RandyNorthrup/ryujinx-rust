@@ -19,9 +19,12 @@
 //! (so standard [`crate::nca::Nca`] reads work transparently) or direct
 //! decompressed plaintext section bytes!
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use super::nsp::{has_extension, open_entry};
 use crate::crypto::aes128_ctr;
 use crate::fs::{FsError, PartitionEntry, PartitionFileSystem, read_u32, read_u64};
 
@@ -29,6 +32,13 @@ use crate::fs::{FsError, PartitionEntry, PartitionFileSystem, read_u32, read_u64
 pub const NCZ_HEADER_SIZE: usize = 0x4000;
 const NCZ_SECTION_MAGIC: &[u8; 8] = b"NCZSECTN";
 const NCZ_BLOCK_MAGIC: &[u8; 8] = b"NCZBLOCK";
+/// Size of one section descriptor in the `NCZSECTN` table.
+const NCZ_SECTION_ENTRY_SIZE: usize = 0x40;
+/// Block-size exponents the `NCZBLOCK` format allows (16 KiB to 4 GiB).
+const NCZ_BLOCK_EXPONENTS: RangeInclusive<u8> = 14..=32;
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+/// Upper bound on the decompressed bytes one [`Ncz`] keeps cached.
+const NCZ_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Errors from parsing or decompressing an NSZ / NCZ container.
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +88,101 @@ pub enum NczCompression {
     },
 }
 
+/// Allocates a zeroed buffer, reporting failure instead of aborting when a
+/// header asks for more memory than the host has.
+fn try_zeroed(len: usize) -> Result<Vec<u8>, NszError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| NszError::MalformedNcz)?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+/// Decompresses one Zstd `NCZBLOCK` block that must yield `expected` bytes.
+fn decompress_block(comp: &[u8], expected: usize) -> Result<Vec<u8>, NszError> {
+    const MAX_INITIAL_RESERVE: usize = 16 * 1024 * 1024;
+    // Check the size the frame declares before allocating for it.
+    if let Ok(Some(declared)) = zstd::zstd_safe::get_frame_content_size(comp) {
+        if declared != expected as u64 {
+            return Err(NszError::MalformedNcz);
+        }
+    }
+    let mut block = Vec::new();
+    block
+        .try_reserve_exact(expected.min(MAX_INITIAL_RESERVE))
+        .map_err(|_| NszError::MalformedNcz)?;
+    let limit = u64::try_from(expected)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut reader = std::io::Read::take(
+        zstd::stream::read::Decoder::new(comp).map_err(|e| NszError::Zstd(e.to_string()))?,
+        limit,
+    );
+    std::io::Read::read_to_end(&mut reader, &mut block)
+        .map_err(|e| NszError::Zstd(e.to_string()))?;
+    if block.len() != expected {
+        return Err(NszError::MalformedNcz);
+    }
+    Ok(block)
+}
+
+/// Stored form of one `NCZBLOCK` block.
+enum StoredBlock<'a> {
+    /// Uncompressed bytes, already trimmed to the block's decompressed length.
+    Literal(&'a [u8]),
+    /// A Zstd frame.
+    Zstd {
+        comp: &'a [u8],
+        decompressed_len: usize,
+    },
+}
+
+/// Least-recently-used cache of decompressed `NCZBLOCK` blocks, bounded by
+/// [`NCZ_BLOCK_CACHE_BYTES`].
+#[derive(Debug, Default)]
+struct NczBlockCache {
+    /// Block index to its bytes and the `clock` value of its last use.
+    blocks: HashMap<usize, (Arc<Vec<u8>>, u64)>,
+    bytes: usize,
+    clock: u64,
+    #[cfg(test)]
+    decompressions: usize,
+}
+
+impl NczBlockCache {
+    fn get(&mut self, index: usize) -> Option<Arc<Vec<u8>>> {
+        self.clock += 1;
+        let (block, last_use) = self.blocks.get_mut(&index)?;
+        *last_use = self.clock;
+        Some(Arc::clone(block))
+    }
+
+    fn insert(&mut self, index: usize, block: Arc<Vec<u8>>) {
+        #[cfg(test)]
+        {
+            self.decompressions += 1;
+        }
+        // Another reader may have cached the same block in the meantime.
+        if block.len() > NCZ_BLOCK_CACHE_BYTES || self.blocks.contains_key(&index) {
+            return;
+        }
+        while self.bytes + block.len() > NCZ_BLOCK_CACHE_BYTES {
+            let oldest = self
+                .blocks
+                .iter()
+                .min_by_key(|(_, (_, last_use))| *last_use)
+                .map(|(&oldest, _)| oldest);
+            let Some((evicted, _)) = oldest.and_then(|oldest| self.blocks.remove(&oldest)) else {
+                break;
+            };
+            self.bytes -= evicted.len();
+        }
+        self.clock += 1;
+        self.bytes += block.len();
+        self.blocks.insert(index, (block, self.clock));
+    }
+}
+
 /// Parsed metadata of one `.ncz` compressed NCA file.
 #[derive(Debug, Clone)]
 pub struct Ncz {
@@ -87,6 +192,8 @@ pub struct Ncz {
     pub compression: NczCompression,
     /// Total reconstructed uncompressed NCA size in bytes.
     pub uncompressed_size: u64,
+    /// Recently decompressed blocks, shared by all clones of this `Ncz`.
+    block_cache: Arc<Mutex<NczBlockCache>>,
 }
 
 impl Ncz {
@@ -105,12 +212,18 @@ impl Ncz {
         let count_u64 = read_u64(ncz_data, NCZ_HEADER_SIZE + 8).ok_or(NszError::MalformedNcz)?;
         let count = usize::try_from(count_u64).map_err(|_| NszError::MalformedNcz)?;
         let mut cursor = NCZ_HEADER_SIZE + 16;
+        if count > (ncz_data.len() - cursor) / NCZ_SECTION_ENTRY_SIZE {
+            return Err(NszError::MalformedNcz);
+        }
 
-        let mut sections = Vec::with_capacity(count);
+        let mut sections = Vec::new();
+        sections
+            .try_reserve_exact(count)
+            .map_err(|_| NszError::MalformedNcz)?;
         let mut max_end = NCZ_HEADER_SIZE as u64;
         for _ in 0..count {
             let entry = ncz_data
-                .get(cursor..cursor + 0x40)
+                .get(cursor..cursor + NCZ_SECTION_ENTRY_SIZE)
                 .ok_or(NszError::MalformedNcz)?;
             let offset = read_u64(entry, 0x00).ok_or(NszError::MalformedNcz)?;
             let size = read_u64(entry, 0x08).ok_or(NszError::MalformedNcz)?;
@@ -127,7 +240,7 @@ impl Ncz {
                 crypto_key,
                 crypto_counter,
             });
-            cursor += 0x40;
+            cursor += NCZ_SECTION_ENTRY_SIZE;
         }
 
         let compression = if ncz_data.get(cursor..cursor + 8) == Some(NCZ_BLOCK_MAGIC.as_slice()) {
@@ -135,6 +248,9 @@ impl Ncz {
                 .get(cursor..cursor + 24)
                 .ok_or(NszError::MalformedNcz)?;
             let exp = hdr[11];
+            if !NCZ_BLOCK_EXPONENTS.contains(&exp) {
+                return Err(NszError::MalformedNcz);
+            }
             let block_size = 1usize
                 .checked_shl(u32::from(exp))
                 .ok_or(NszError::MalformedNcz)?;
@@ -148,6 +264,7 @@ impl Ncz {
                 .ok_or(NszError::MalformedNcz)?;
             cursor += sizes_len;
 
+            // `num_blocks` is bounded by the size table just read.
             let mut blocks = Vec::with_capacity(num_blocks);
             let mut blk_off = cursor;
             for i in 0..num_blocks {
@@ -177,7 +294,71 @@ impl Ncz {
             sections,
             compression,
             uncompressed_size: max_end,
+            block_cache: Arc::default(),
         })
+    }
+
+    fn lock_block_cache(&self) -> MutexGuard<'_, NczBlockCache> {
+        // A panic in another reader leaves at worst a stale byte count, so the
+        // cache stays usable.
+        self.block_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Locates `NCZBLOCK` block `index`, or fails if it lies outside `blocks`
+    /// or past `decompressed_size`.
+    fn stored_block<'a>(
+        ncz_data: &'a [u8],
+        blocks: &[(usize, usize)],
+        block_size: usize,
+        decompressed_size: u64,
+        index: usize,
+    ) -> Result<StoredBlock<'a>, NszError> {
+        let &(file_off, comp_len) = blocks.get(index).ok_or(NszError::MalformedNcz)?;
+        let comp = file_off
+            .checked_add(comp_len)
+            .and_then(|end| ncz_data.get(file_off..end))
+            .ok_or(NszError::MalformedNcz)?;
+        let block_start = (index as u64).saturating_mul(block_size as u64);
+        let decompressed_len = usize::try_from(
+            decompressed_size
+                .saturating_sub(block_start)
+                .min(block_size as u64),
+        )
+        .map_err(|_| NszError::MalformedNcz)?;
+        if decompressed_len == 0 && comp_len != 0 {
+            return Err(NszError::MalformedNcz);
+        }
+        // Uncompressed literal block fallback per NCZBLOCK spec, including
+        // final tail blocks whose uncompressed length < block_size.
+        if comp_len == block_size
+            || (comp_len == decompressed_len && !comp.starts_with(&ZSTD_FRAME_MAGIC))
+        {
+            return Ok(StoredBlock::Literal(&comp[..decompressed_len]));
+        }
+        Ok(StoredBlock::Zstd {
+            comp,
+            decompressed_len,
+        })
+    }
+
+    /// Returns the decompressed bytes of Zstd block `index`, from the cache when
+    /// it was read recently.
+    fn cached_block(
+        &self,
+        index: usize,
+        comp: &[u8],
+        decompressed_len: usize,
+    ) -> Result<Arc<Vec<u8>>, NszError> {
+        let cached = self.lock_block_cache().get(index);
+        if let Some(block) = cached {
+            return Ok(block);
+        }
+        // Decompress without the lock so readers of other blocks can proceed.
+        let block = Arc::new(decompress_block(comp, decompressed_len)?);
+        self.lock_block_cache().insert(index, Arc::clone(&block));
+        Ok(block)
     }
 
     /// Reads the raw decompressed (post-`NCZ` plaintext for CTR sections) bytes
@@ -229,34 +410,28 @@ impl Ncz {
                         .map_err(|_| NszError::MalformedNcz)?;
                     let blk_in = usize::try_from(pos % (*block_size as u64))
                         .map_err(|_| NszError::MalformedNcz)?;
-                    let &(file_off, comp_len) =
-                        blocks.get(blk_idx).ok_or(NszError::MalformedNcz)?;
-                    let comp = ncz_data
-                        .get(file_off..file_off + comp_len)
-                        .ok_or(NszError::MalformedNcz)?;
-                    let block_start = (blk_idx as u64).saturating_mul(*block_size as u64);
-                    let expected_uncomp = usize::try_from(
-                        decompressed_size
-                            .saturating_sub(block_start)
-                            .min(*block_size as u64),
-                    )
-                    .unwrap_or(*block_size);
-                    // Uncompressed literal block fallback per NCZBLOCK spec, including
-                    // final tail blocks whose uncompressed length < block_size.
-                    let is_zstd_frame = comp.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]);
-                    let decomp = if comp_len == *block_size
-                        || (comp_len == expected_uncomp && !is_zstd_frame)
-                    {
-                        comp.to_vec()
-                    } else {
-                        zstd::bulk::decompress(comp, expected_uncomp.max(*block_size))
-                            .map_err(|e| NszError::Zstd(e.to_string()))?
+                    let decompressed;
+                    let block = match Self::stored_block(
+                        ncz_data,
+                        blocks,
+                        *block_size,
+                        *decompressed_size,
+                        blk_idx,
+                    )? {
+                        StoredBlock::Literal(bytes) => bytes,
+                        StoredBlock::Zstd {
+                            comp,
+                            decompressed_len,
+                        } => {
+                            decompressed = self.cached_block(blk_idx, comp, decompressed_len)?;
+                            decompressed.as_slice()
+                        }
                     };
-                    let take = (decomp.len().saturating_sub(blk_in)).min(out.len() - dst_pos);
+                    let take = block.len().saturating_sub(blk_in).min(out.len() - dst_pos);
                     if take == 0 {
                         return Err(NszError::MalformedNcz);
                     }
-                    out[dst_pos..dst_pos + take].copy_from_slice(&decomp[blk_in..blk_in + take]);
+                    out[dst_pos..dst_pos + take].copy_from_slice(&block[blk_in..blk_in + take]);
                     dst_pos += take;
                     pos += take as u64;
                 }
@@ -331,29 +506,28 @@ impl Ncz {
                 decompressed_size,
                 blocks,
             } => {
-                for (blk_idx, &(file_off, comp_len)) in blocks.iter().enumerate() {
-                    let comp = ncz_data
-                        .get(file_off..file_off + comp_len)
-                        .ok_or(NszError::MalformedNcz)?;
-                    let block_start = (blk_idx as u64).saturating_mul(*block_size as u64);
-                    let expected_uncomp = usize::try_from(
-                        decompressed_size
-                            .saturating_sub(block_start)
-                            .min(*block_size as u64),
-                    )
-                    .unwrap_or(*block_size);
-                    let is_zstd_frame = comp.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]);
-                    if comp_len == *block_size || (comp_len == expected_uncomp && !is_zstd_frame) {
-                        out.write_all(comp)
-                            .map_err(|e| NszError::Zstd(e.to_string()))?;
-                        written = written.saturating_add(comp.len() as u64);
-                    } else {
-                        let decomp = zstd::bulk::decompress(comp, expected_uncomp.max(*block_size))
-                            .map_err(|e| NszError::Zstd(e.to_string()))?;
-                        out.write_all(&decomp)
-                            .map_err(|e| NszError::Zstd(e.to_string()))?;
-                        written = written.saturating_add(decomp.len() as u64);
-                    }
+                for blk_idx in 0..blocks.len() {
+                    let decompressed;
+                    let block = match Self::stored_block(
+                        ncz_data,
+                        blocks,
+                        *block_size,
+                        *decompressed_size,
+                        blk_idx,
+                    )? {
+                        StoredBlock::Literal(bytes) => bytes,
+                        StoredBlock::Zstd {
+                            comp,
+                            decompressed_len,
+                        } => {
+                            // Each block is visited once, so bypass the cache.
+                            decompressed = decompress_block(comp, decompressed_len)?;
+                            decompressed.as_slice()
+                        }
+                    };
+                    out.write_all(block)
+                        .map_err(|e| NszError::Zstd(e.to_string()))?;
+                    written = written.saturating_add(block.len() as u64);
                 }
             }
         }
@@ -366,13 +540,16 @@ impl Ncz {
     ///
     /// # Errors
     ///
-    /// Returns [`NszError`] if decompression fails.
+    /// Returns [`NszError`] if `length` runs past the NCA or decompression fails.
     pub fn reconstruct_nca_prefix(
         &self,
         ncz_data: &[u8],
         length: usize,
     ) -> Result<Vec<u8>, NszError> {
-        let mut buf = vec![0u8; length];
+        if length as u64 > self.uncompressed_size {
+            return Err(NszError::MalformedNcz);
+        }
+        let mut buf = try_zeroed(length)?;
         self.read_decompressed_range(ncz_data, 0, &mut buf)?;
         self.apply_section_crypto(0, &mut buf);
         Ok(buf)
@@ -442,30 +619,28 @@ impl Nsz {
     /// Returns the raw bytes of an entry named `name`.
     #[must_use]
     pub fn open<'a>(&self, data: &'a [u8], name: &str) -> Option<&'a [u8]> {
-        self.pfs.open(data, name)
+        open_entry(&self.pfs, data, name)
     }
 
     /// Opens an NCA by its canonical `<id>.nca` name, falling back to `<id>.ncz`.
     /// Returns `(is_ncz, bytes)`.
     #[must_use]
     pub fn open_nca_or_ncz<'a>(&self, data: &'a [u8], nca_name: &str) -> Option<(bool, &'a [u8])> {
-        if let Some(raw) = self.pfs.open(data, nca_name) {
+        if let Some(raw) = self.open(data, nca_name) {
             return Some((false, raw));
         }
         let compressed_name = nca_name
             .strip_suffix(".nca")
             .map(|stem| format!("{stem}.ncz"))?;
-        self.pfs.open(data, &compressed_name).map(|raw| (true, raw))
+        self.open(data, &compressed_name).map(|raw| (true, raw))
     }
 
     /// Iterates `.nca` and `.ncz` entries.
     pub fn nca_entries(&self) -> impl Iterator<Item = &PartitionEntry> {
-        self.pfs.entries().iter().filter(|e| {
-            matches!(
-                Path::new(&e.name).extension().and_then(|s| s.to_str()),
-                Some("nca" | "ncz")
-            )
-        })
+        self.pfs
+            .entries()
+            .iter()
+            .filter(|e| has_extension(&e.name, "nca") || has_extension(&e.name, "ncz"))
     }
 
     /// Iterates `.tik` ticket entries.
@@ -473,20 +648,53 @@ impl Nsz {
         self.pfs
             .entries()
             .iter()
-            .filter(|e| Path::new(&e.name).extension() == Some("tik".as_ref()))
+            .filter(|e| has_extension(&e.name, "tik"))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{NCZ_HEADER_SIZE, Ncz, NczCompression};
+    use super::{
+        NCZ_BLOCK_CACHE_BYTES, NCZ_HEADER_SIZE, Ncz, NczBlockCache, NczCompression, Nsz, NszError,
+    };
+    use std::sync::Arc;
+
+    /// Builds an `.ncz` with one unencrypted section and the given stored
+    /// `NCZBLOCK` blocks.
+    fn build_blocked(exp: u8, decompressed_size: u64, blocks: &[&[u8]]) -> Vec<u8> {
+        let mut out = vec![0xBBu8; NCZ_HEADER_SIZE];
+        out.extend_from_slice(b"NCZSECTN");
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&(NCZ_HEADER_SIZE as u64).to_le_bytes());
+        out.extend_from_slice(&decompressed_size.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes()); // crypto_type = None
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&[0u8; 32]); // key + counter
+        out.extend_from_slice(b"NCZBLOCK");
+        out.extend_from_slice(&[2, 1, 0, exp]); // ver=2, type=1, unused=0
+        out.extend_from_slice(&u32::try_from(blocks.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&decompressed_size.to_le_bytes());
+        for block in blocks {
+            out.extend_from_slice(&u32::try_from(block.len()).unwrap().to_le_bytes());
+        }
+        for block in blocks {
+            out.extend_from_slice(block);
+        }
+        out
+    }
+
+    fn pattern(len: u32) -> Vec<u8> {
+        (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+    }
+
+    fn decompressions(ncz: &Ncz) -> usize {
+        ncz.lock_block_cache().decompressions
+    }
 
     #[test]
     fn round_trips_solid_and_block_ncz_streams() {
         // Synthetic NCZ payload after the 0x4000 header.
-        let payload: Vec<u8> = (0..1024u32)
-            .map(|i| u8::try_from(i % 251).unwrap())
-            .collect();
+        let payload = pattern(24 * 1024);
 
         // 1. Solid Zstd NCZ
         let mut solid = vec![0xAAu8; NCZ_HEADER_SIZE];
@@ -513,34 +721,184 @@ mod tests {
         assert_eq!(&streamed[..NCZ_HEADER_SIZE], &solid[..NCZ_HEADER_SIZE]);
         assert_eq!(&streamed[NCZ_HEADER_SIZE..], &payload[..]);
 
-        // 2. NCZBLOCK random-access NCZ (2 blocks of 512 bytes each, exp = 9)
-        let mut blocked = vec![0xBBu8; NCZ_HEADER_SIZE];
-        blocked.extend_from_slice(b"NCZSECTN");
-        blocked.extend_from_slice(&1u64.to_le_bytes());
-        blocked.extend_from_slice(&(NCZ_HEADER_SIZE as u64).to_le_bytes());
-        blocked.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        blocked.extend_from_slice(&1u64.to_le_bytes());
-        blocked.extend_from_slice(&0u64.to_le_bytes());
-        blocked.extend_from_slice(&[0u8; 32]);
-
-        let b0 = zstd::bulk::compress(&payload[..512], 3).unwrap();
-        let b1 = zstd::bulk::compress(&payload[512..], 3).unwrap();
-        blocked.extend_from_slice(b"NCZBLOCK");
-        blocked.extend_from_slice(&[2, 1, 0, 9]); // ver=2, type=1, unused=0, exp=9 (512B)
-        blocked.extend_from_slice(&2u32.to_le_bytes()); // num_blocks = 2
-        blocked.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        blocked.extend_from_slice(&u32::try_from(b0.len()).unwrap().to_le_bytes());
-        blocked.extend_from_slice(&u32::try_from(b1.len()).unwrap().to_le_bytes());
-        blocked.extend_from_slice(&b0);
-        blocked.extend_from_slice(&b1);
+        // 2. NCZBLOCK random-access NCZ (16 KiB block plus an 8 KiB tail)
+        let b0 = zstd::bulk::compress(&payload[..0x4000], 3).unwrap();
+        let b1 = zstd::bulk::compress(&payload[0x4000..], 3).unwrap();
+        let blocked = build_blocked(14, payload.len() as u64, &[&b0, &b1]);
 
         let ncz_b = Ncz::parse(&blocked).unwrap();
         assert!(matches!(ncz_b.compression, NczCompression::Block { .. }));
         // Cross-block read spanning block 0 and block 1.
         let mut cross = vec![0u8; 200];
         ncz_b
-            .read_decompressed_range(&blocked, NCZ_HEADER_SIZE as u64 + 450, &mut cross)
+            .read_decompressed_range(&blocked, NCZ_HEADER_SIZE as u64 + 0x3F80, &mut cross)
             .unwrap();
-        assert_eq!(cross, payload[450..650]);
+        assert_eq!(cross, payload[0x3F80..0x3F80 + 200]);
+
+        let mut streamed = Vec::new();
+        let total = ncz_b.decompress_to_writer(&blocked, &mut streamed).unwrap();
+        assert_eq!(total, (NCZ_HEADER_SIZE + payload.len()) as u64);
+        assert_eq!(&streamed[NCZ_HEADER_SIZE..], &payload[..]);
+    }
+
+    #[test]
+    fn rejects_section_count_larger_than_the_table() {
+        let mut ncz = build_blocked(14, 4, &[b"abcd"]);
+        for count in [u64::MAX, u64::MAX / 0x40, 1 << 40, 3] {
+            ncz[NCZ_HEADER_SIZE + 8..NCZ_HEADER_SIZE + 16].copy_from_slice(&count.to_le_bytes());
+            assert!(
+                matches!(Ncz::parse(&ncz), Err(NszError::MalformedNcz)),
+                "count {count:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_block_exponents_outside_the_format_range() {
+        for exp in [0, 9, 13, 33, 63, 64, 255] {
+            let ncz = build_blocked(exp, 4, &[b"abcd"]);
+            assert!(
+                matches!(Ncz::parse(&ncz), Err(NszError::MalformedNcz)),
+                "exponent {exp}"
+            );
+        }
+        for exp in [14, 20, 31] {
+            let ncz = build_blocked(exp, 4, &[b"abcd"]);
+            let parsed = Ncz::parse(&ncz).unwrap();
+            let mut out = [0u8; 4];
+            parsed
+                .read_decompressed_range(&ncz, NCZ_HEADER_SIZE as u64, &mut out)
+                .unwrap();
+            assert_eq!(&out, b"abcd", "exponent {exp}");
+        }
+    }
+
+    #[test]
+    fn rejects_blocks_with_the_wrong_decompressed_size() {
+        // A bomb: the frame expands to 1 MiB where the header allows 16 KiB.
+        let bomb = zstd::bulk::compress(&vec![0u8; 1024 * 1024], 3).unwrap();
+        // A frame shorter than the block it should fill.
+        let short = zstd::bulk::compress(&pattern(100), 3).unwrap();
+        // The same bomb as a streamed frame, which declares no content size.
+        let undeclared = zstd::stream::encode_all(&vec![0u8; 1024 * 1024][..], 3).unwrap();
+        for block in [&bomb, &short, &undeclared] {
+            let ncz = build_blocked(14, 0x4000, &[block]);
+            let parsed = Ncz::parse(&ncz).unwrap();
+            let mut out = [0u8; 16];
+            assert!(
+                parsed
+                    .read_decompressed_range(&ncz, NCZ_HEADER_SIZE as u64, &mut out)
+                    .is_err()
+            );
+            assert!(parsed.decompress_to_writer(&ncz, &mut Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_reads_past_the_decompressed_size() {
+        let ncz = build_blocked(14, 4, &[b"abcd"]);
+        let parsed = Ncz::parse(&ncz).unwrap();
+        let mut out = [0u8; 5];
+        assert!(
+            parsed
+                .read_decompressed_range(&ncz, NCZ_HEADER_SIZE as u64, &mut out)
+                .is_err()
+        );
+        assert!(parsed.reconstruct_nca_prefix(&ncz, usize::MAX).is_err());
+        assert_eq!(
+            parsed
+                .reconstruct_nca_prefix(&ncz, NCZ_HEADER_SIZE + 4)
+                .unwrap()[NCZ_HEADER_SIZE..],
+            *b"abcd"
+        );
+    }
+
+    #[test]
+    fn repeated_reads_in_one_block_decompress_it_once() {
+        const READ: usize = 4 * 1024;
+        let payload = pattern(1024 * 1024);
+        let comp = zstd::bulk::compress(&payload, 3).unwrap();
+        let ncz = build_blocked(20, payload.len() as u64, &[&comp]);
+        let parsed = Ncz::parse(&ncz).unwrap();
+
+        for i in 0..100 {
+            // Clones share the cache, as `NczSliceRef` clones do in the HLE.
+            let reader = parsed.clone();
+            let at = i * (READ + 7);
+            let mut out = vec![0u8; READ];
+            reader
+                .read_decompressed_range(&ncz, (NCZ_HEADER_SIZE + at) as u64, &mut out)
+                .unwrap();
+            assert_eq!(out, payload[at..at + READ], "read {i}");
+        }
+        assert_eq!(decompressions(&parsed), 1);
+    }
+
+    #[test]
+    fn literal_blocks_are_read_without_decompressing() {
+        let payload = pattern(0x4000 + 100);
+        let ncz = build_blocked(
+            14,
+            payload.len() as u64,
+            &[&payload[..0x4000], &payload[0x4000..]],
+        );
+        let parsed = Ncz::parse(&ncz).unwrap();
+        let mut out = vec![0u8; payload.len()];
+        parsed
+            .read_decompressed_range(&ncz, NCZ_HEADER_SIZE as u64, &mut out)
+            .unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(decompressions(&parsed), 0);
+    }
+
+    #[test]
+    fn block_cache_evicts_the_least_recently_used_block_within_its_cap() {
+        let quarter = NCZ_BLOCK_CACHE_BYTES / 4;
+        let mut cache = NczBlockCache::default();
+        for index in 0..4 {
+            cache.insert(index, Arc::new(vec![0u8; quarter]));
+        }
+        assert_eq!(cache.bytes, NCZ_BLOCK_CACHE_BYTES);
+        assert!(cache.get(0).is_some());
+        cache.insert(4, Arc::new(vec![0u8; quarter]));
+        assert_eq!(cache.bytes, NCZ_BLOCK_CACHE_BYTES);
+        assert!(cache.get(1).is_none());
+        for index in [0, 2, 3, 4] {
+            assert!(cache.get(index).is_some(), "block {index}");
+        }
+
+        // A block larger than the cap must not flush the others.
+        cache.insert(5, Arc::new(vec![0u8; NCZ_BLOCK_CACHE_BYTES + 1]));
+        assert!(cache.get(5).is_none());
+        assert_eq!(cache.blocks.len(), 4);
+    }
+
+    #[test]
+    fn nsz_entries_match_case_insensitively() {
+        let names = b"AB.NCA\0CD.NCZ\0AB.TIK\0";
+        let mut nsz = b"PFS0".to_vec();
+        nsz.extend_from_slice(&3u32.to_le_bytes());
+        nsz.extend_from_slice(&u32::try_from(names.len()).unwrap().to_le_bytes());
+        nsz.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..3u32 {
+            nsz.extend_from_slice(&u64::from(i).to_le_bytes());
+            nsz.extend_from_slice(&1u64.to_le_bytes());
+            nsz.extend_from_slice(&(i * 7).to_le_bytes());
+            nsz.extend_from_slice(&0u32.to_le_bytes());
+        }
+        nsz.extend_from_slice(names);
+        nsz.extend_from_slice(b"123");
+
+        let parsed = Nsz::read(&nsz).unwrap();
+        assert_eq!(parsed.nca_entries().count(), 2);
+        assert_eq!(parsed.ticket_entries().count(), 1);
+        assert_eq!(
+            parsed.open_nca_or_ncz(&nsz, "ab.nca"),
+            Some((false, &b"1"[..]))
+        );
+        assert_eq!(
+            parsed.open_nca_or_ncz(&nsz, "cd.nca"),
+            Some((true, &b"2"[..]))
+        );
     }
 }

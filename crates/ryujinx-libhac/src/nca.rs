@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::bktr::{
     BktrSection, CompressedBlockCache, CompressedSection, CompressionInfo, PatchInfo, SparseInfo,
-    SparseSection,
+    SparseSection, read_to_vec,
 };
 use crate::crypto::{
     aes128_ctr, aes128_ecb_decrypt_block, aes128_xts_decrypt_nintendo, verify_rsa2048_pss_sha256,
@@ -121,6 +121,28 @@ impl NcaSection {
     #[must_use]
     pub const fn section_ctr_raw(&self) -> u64 {
         self.section_ctr
+    }
+
+    /// Constructs an unencrypted `RomFS` section of `size` bytes at the start of
+    /// the NCA, for unit tests in sibling modules.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn test_dummy(size: u64) -> Self {
+        Self {
+            index: 0,
+            offset: 0,
+            size,
+            fs_type: FsType::RomFs,
+            encryption: EncryptionType::None,
+            meta_data_hash_type: 0,
+            data_offset: 0,
+            data_size: size,
+            section_ctr: 0,
+            patch_info: None,
+            sparse_info: None,
+            sparse_cache: Arc::new(OnceLock::new()),
+            compression_info: None,
+        }
     }
 }
 
@@ -519,11 +541,10 @@ impl Nca {
             .ok_or(NcaError::NoSection)?;
         if section.compression_info.is_some() {
             let compressed = CompressedSection::open(self, data, index)?;
-            let out_len = usize::try_from(compressed.fs_size()).map_err(|_| NcaError::Truncated)?;
-            let mut out = vec![0u8; out_len];
             let mut cache = CompressedBlockCache::default();
-            compressed.read_fs_range_cached(self, data, 0, &mut out, &mut cache)?;
-            return Ok(out);
+            return read_to_vec(0, compressed.fs_size(), |offset, out| {
+                compressed.read_fs_range_cached(self, data, offset, out, &mut cache)
+            });
         }
         let full = self.decrypt_section(data, index)?;
         let start = usize::try_from(section.data_offset).map_err(|_| NcaError::Truncated)?;

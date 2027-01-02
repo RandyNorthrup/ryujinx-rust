@@ -9,6 +9,9 @@
 //! `Plane` pointers become safe slices). A decoder fills a [`FrameBuffer`]; the
 //! VIC reads it back to convert to the guest's pixel format.
 
+/// The chroma sample that carries no colour.
+const NEUTRAL_CHROMA: u8 = 128;
+
 /// Whether a frame is progressive or interlaced. Port of C# `FrameField`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FrameField {
@@ -59,7 +62,8 @@ pub struct FrameBuffer {
 
 impl FrameBuffer {
     /// Allocates a progressive YUV 4:2:0 buffer of `width` x `height` (chroma is
-    /// half-resolution, rounded up; planes are tightly packed).
+    /// half-resolution, rounded up; planes are tightly packed). It starts black:
+    /// chroma is centred on 128, so anything a decoder leaves uncovered is not green.
     #[must_use]
     pub fn new(width: usize, height: usize) -> Self {
         let uv_width = width.div_ceil(2);
@@ -71,8 +75,8 @@ impl FrameBuffer {
             uv_height,
             field: FrameField::Progressive,
             y: vec![0; width * height],
-            u: vec![0; uv_width * uv_height],
-            v: vec![0; uv_width * uv_height],
+            u: vec![NEUTRAL_CHROMA; uv_width * uv_height],
+            v: vec![NEUTRAL_CHROMA; uv_width * uv_height],
         }
     }
 
@@ -155,5 +159,13 @@ mod tests {
     fn odd_dimensions_round_chroma_up() {
         let frame = FrameBuffer::new(65, 49);
         assert_eq!((frame.uv_width(), frame.uv_height()), (33, 25));
+    }
+
+    #[test]
+    fn new_frames_are_black_with_neutral_chroma() {
+        let frame = FrameBuffer::new(16, 16);
+        assert!(frame.y_plane().iter().all(|&y| y == 0));
+        assert!(frame.u_plane().iter().all(|&u| u == 128));
+        assert!(frame.v_plane().iter().all(|&v| v == 128));
     }
 }

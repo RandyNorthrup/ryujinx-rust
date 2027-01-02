@@ -23,7 +23,7 @@ use crate::decoders::operand_enums::{
     RoundMode, RoundMode2, SReg, ShflMode, VoteMode,
 };
 use crate::enums::{ShaderStage, TargetLanguage};
-use crate::instructions::inst_emit_alu_helper::get_pred_logical_op;
+use crate::instructions::inst_emit_alu_helper::{fp_multiply_zero_cond, get_pred_logical_op};
 use crate::instructions::inst_emit_conversion::{emit_f2f, emit_f2i, emit_i2f};
 use crate::instructions::inst_emit_float_comparison::get_fp_comparison;
 use crate::instructions::inst_emit_helper::set_dest;
@@ -187,23 +187,6 @@ fn flush_denormal_for_compare(
     )
 }
 
-fn a_fmz(
-    context: &mut EmitterContext,
-    x: AmpereOp,
-    a: Operand,
-    b: Operand,
-    res: Operand,
-    zero_product: Operand,
-) -> Operand {
-    if !x.bit(76) {
-        return res;
-    }
-    let a_zero = context.fp_compare_equal(a, const_f(0.0), Instruction::FP32);
-    let b_zero = context.fp_compare_equal(b, const_f(0.0), Instruction::FP32);
-    let any_zero = context.bitwise_or(a_zero, b_zero);
-    context.conditional_select(any_zero, zero_product, res)
-}
-
 pub(crate) fn fp_min_max(
     context: &mut EmitterContext,
     pred: Operand,
@@ -222,6 +205,10 @@ pub(crate) fn fp_min_max(
 pub fn a_fadd(context: &mut EmitterContext) {
     let x = AmpereOp::from_inst(&context.curr_op);
     let (a, b) = a_second(context, x, false, true, true);
+    // Switch 2 Ampere shaders set `.FTZ` (bit 80) on nearly every `RoundMode::Rn`
+    // FP32 ALU op; per-operand software `fp_flush_signed` expands each op by 12-16
+    // instructions and regresses 4K GPU throughput ~3.6x. Keep software FTZ gated
+    // to non-Rn rounding modes until FP32 FTZ uses SPIR-V `DenormFlushToZero`.
     let mode = decode_round_mode(x.bits(78, 80));
     let ftz = mode != RoundMode::Rn && x.bit(80);
     let fa = a_float(context, a, Instruction::FP32);
@@ -254,7 +241,7 @@ pub fn a_fmul(context: &mut EmitterContext) {
     fa = fp_flush_signed(context, fa, ftz);
     fb = fp_flush_signed(context, fb, ftz);
     let prod = context.fp_multiply(fa, fb, Instruction::FP32);
-    let mut res = a_fmz(context, x, fa, fb, prod, const_f(0.0));
+    let mut res = fp_multiply_zero_cond(context, fa, fb, prod, const_f(0.0), x.bit(76));
     if let Some(sf) = scale_f {
         res = context.fp_multiply(res, sf, Instruction::FP32);
     }
@@ -275,7 +262,7 @@ pub fn a_ffma(context: &mut EmitterContext) {
     let fc = a_float(context, c, Instruction::FP32);
     let fc = fp_flush_signed(context, fc, ftz);
     let fma = context.fp_fused_multiply_add(fa, fb, fc, Instruction::FP32);
-    let res = a_fmz(context, x, fa, fb, fma, fc);
+    let res = fp_multiply_zero_cond(context, fa, fb, fma, fc, x.bit(76));
     let res = fp_flush_signed(context, res, ftz);
     let sat = context.fp_saturate_cond(res, x.bit(77), Instruction::FP32);
     a_set(context, x, sat, false);
@@ -2416,22 +2403,30 @@ pub fn a_bmsk(context: &mut EmitterContext) {
 }
 
 pub fn a_pixel_covered(context: &mut EmitterContext) {
+    // The modes are not numbered like `PixMode` on Maxwell. They are the sample count, the
+    // coverage mask, the centroid offset, the sample index and the inner coverage.
+    const COVERAGE_MASK: i32 = 1;
+    const MY_INDEX: i32 = 3;
+
     let x = AmpereOp::from_inst(&context.curr_op);
     let form = x.bits(78, 81);
-    if !matches!(form, 1 | 3) || context.definitions.stage != ShaderStage::Fragment {
+    let io_variable = match form {
+        COVERAGE_MASK => IoVariable::SampleMask,
+        MY_INDEX => IoVariable::SampleId,
+        _ => IoVariable::Invalid,
+    };
+    if io_variable == IoVariable::Invalid || context.definitions.stage != ShaderStage::Fragment {
         a_fail(context, &format!("0x925 form {form}"));
         a_set(context, x, const_val(1), false);
         return;
     }
-    if form == 3 {
-        let sid = context.load_io(StorageKind::Input, IoVariable::SampleId as i32, None);
-        a_set(context, x, sid, false);
-        return;
+    let mut sources = vec![const_val(io_variable as i32)];
+    if io_variable == IoVariable::SampleMask {
+        // The first word, which has the 32 lowest samples.
+        sources.push(const_val(0));
     }
-    // `IoVariable::ThreadKill` maps to SPIR-V `BuiltIn::HelperInvocation`.
-    let helper = context.load_io(StorageKind::Input, IoVariable::ThreadKill as i32, None);
-    let covered = context.conditional_select(helper, const_val(0), const_val(1));
-    a_set(context, x, covered, false);
+    let value = context.load_io_indexed(StorageKind::Input, &sources);
+    a_set(context, x, value, false);
 }
 
 // ===========================================================================
@@ -2631,6 +2626,8 @@ mod tests {
     use super::*;
     use crate::descriptors::SetBindingPair;
     use crate::gpu_accessor::{GpuAccessor, NullGpuAccessor};
+    use crate::ir::IrNode;
+    use crate::ir::interpreter::{self, Values};
     use crate::translation::target::TranslationFlags;
     use crate::translation::translation_options::TranslationOptions;
     use crate::translation::translator;
@@ -2784,19 +2781,33 @@ mod tests {
 
     type Emitter = fn(&mut EmitterContext);
 
-    /// The IR instructions that an emitter adds for `inst`.
-    fn emitted(emitter: Emitter, inst: u128, target_language: TargetLanguage) -> Vec<Instruction> {
+    /// The IR that an emitter adds for `inst` in a fragment shader.
+    fn emitted_nodes(emitter: Emitter, inst: u128, target_language: TargetLanguage) -> Vec<IrNode> {
         let inst = on_registers(inst);
         let mut context = EmitterContext::new();
         context.set_gpu_accessor(Arc::new(NullGpuAccessor));
         context.options.target_language = target_language;
+        context.definitions.stage = ShaderStage::Fragment;
         context.curr_op = super::super::get_op(0, inst as u64, (inst >> 64) as u64);
         emitter(&mut context);
-        context
-            .get_operations()
+        context.get_operations()
+    }
+
+    /// The IR instructions that an emitter adds for `inst`.
+    fn emitted(emitter: Emitter, inst: u128, target_language: TargetLanguage) -> Vec<Instruction> {
+        emitted_nodes(emitter, inst, target_language)
             .iter()
             .filter_map(|node| node.as_operation().map(|op| op.inst))
             .collect()
+    }
+
+    /// Runs the IR of an emitter and returns the result for values of `R0` to `R2`.
+    fn run_emitted(emitter: Emitter, inst: u128, inputs: [u32; 3]) -> u32 {
+        let nodes = emitted_nodes(emitter, inst, TargetLanguage::Spirv);
+        let gpr = |index| register(index, RegisterType::Gpr);
+        let mut values: Values = [gpr(0), gpr(1), gpr(2)].into_iter().zip(inputs).collect();
+        interpreter::run(&nodes, &mut values);
+        values[&gpr(3)]
     }
 
     fn is_half2(inst: Instruction) -> bool {
@@ -3314,6 +3325,136 @@ mod tests {
             // The GLSL backend does not implement the operations.
             let glsl = emitted(emitter, inst, TargetLanguage::Glsl);
             assert!(!glsl.iter().copied().any(is_half2));
+        }
+    }
+
+    const FADD: u128 = 0x221;
+    const FMUL: u128 = 0x220;
+    const FFMA: u128 = 0x223;
+    /// The minimum, as the predicate is `PT`.
+    const FMNMX: u128 = 0x209 | (7 << 87);
+    const FMZ: u128 = 1 << 76;
+
+    #[test]
+    fn ftz_avoids_software_flush_bloat_on_rn_and_flushes_non_rn() {
+        const SUBNORMAL: u32 = 0x0000_0001;
+        const NEG_SUBNORMAL: u32 = 0x807f_ffff;
+        const NEG_ZERO: u32 = 0x8000_0000;
+        let one = 1.0_f32.to_bits();
+        let half = 0.5_f32.to_bits();
+        let min_normal = f32::MIN_POSITIVE.to_bits();
+        // `(1.5 - 1.0) * 2^-126`.
+        let above_min_normal = (1.5 * f32::MIN_POSITIVE).to_bits();
+
+        // Guard against 3.6x GPU ALU bloat: `RoundMode::Rn` (0) with `.FTZ` must
+        // not emit per-operand software `fp_flush_signed` compares/selects.
+        for (emitter, inst) in [
+            (a_fadd as Emitter, FADD),
+            (a_fmul as Emitter, FMUL),
+            (a_ffma as Emitter, FFMA),
+            (a_fmnmx as Emitter, FMNMX),
+        ] {
+            let without_ftz = emitted(emitter, inst, TargetLanguage::Spirv);
+            let with_ftz_rn = emitted(emitter, inst | FTZ, TargetLanguage::Spirv);
+            assert_eq!(with_ftz_rn, without_ftz, "Rn FTZ bloated {inst:#x}");
+        }
+
+        // Non-Rn rounding modes still apply software FTZ accurately on FADD/FMUL/FFMA.
+        let cases: [(Emitter, u128, [u32; 3], u32, u32); 8] = [
+            (a_fadd, FADD, [SUBNORMAL, 0, 0], SUBNORMAL, 0),
+            (
+                a_fadd,
+                FADD,
+                [NEG_ZERO, NEG_SUBNORMAL, 0],
+                NEG_SUBNORMAL,
+                NEG_ZERO,
+            ),
+            (
+                a_fadd,
+                FADD | NEG_A,
+                [above_min_normal, min_normal, 0],
+                0x8040_0000,
+                NEG_ZERO,
+            ),
+            (
+                a_fmul,
+                FMUL,
+                [NEG_SUBNORMAL, one, 0],
+                NEG_SUBNORMAL,
+                NEG_ZERO,
+            ),
+            (a_fmul, FMUL, [min_normal, half, 0], 0x0040_0000, 0),
+            (a_ffma, FFMA, [SUBNORMAL, one, 0], SUBNORMAL, 0),
+            (
+                a_ffma,
+                FFMA,
+                [NEG_ZERO, one, NEG_SUBNORMAL],
+                NEG_SUBNORMAL,
+                NEG_ZERO,
+            ),
+            (a_ffma, FFMA, [min_normal, half, 0], 0x0040_0000, 0),
+        ];
+        for (emitter, inst, inputs, kept, flushed) in cases {
+            for round_mode in 1..4 {
+                let inst = inst | (round_mode << 78);
+                let case = format!("{inst:#x} on {inputs:x?}");
+                assert_eq!(run_emitted(emitter, inst, inputs), kept, "{case}");
+                assert_eq!(run_emitted(emitter, inst | FTZ, inputs), flushed, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn fmz_only_checks_factors_that_can_be_zero() {
+        let infinity = f32::INFINITY.to_bits();
+        let three = 3.0_f32.to_bits();
+        for (emitter, inst, expected) in [
+            (a_fmul as Emitter, FMUL, 0),
+            (a_ffma as Emitter, FFMA, three),
+        ] {
+            for inputs in [[0, infinity, three], [infinity, 0, three]] {
+                let res = f32::from_bits(run_emitted(emitter, inst, inputs));
+                assert!(res.is_nan(), "{inst:#x}");
+                assert_eq!(run_emitted(emitter, inst | FMZ, inputs), expected);
+            }
+
+            // With an immediate as `B`, which takes the place of its register.
+            let with_immediate = |value: u32| {
+                let inst = (inst & !0xe00) | 0x800;
+                (inst | (u128::from(value) << 32)) & !(1 << 32)
+            };
+            let two = with_immediate(2.0_f32.to_bits());
+            let opcodes = |inst| emitted(emitter, inst, TargetLanguage::Spirv);
+            assert_eq!(opcodes(two | FMZ), opcodes(two));
+            assert_ne!(opcodes(with_immediate(0) | FMZ), opcodes(with_immediate(0)));
+        }
+    }
+
+    #[test]
+    fn pixel_queries_load_their_input() {
+        const PIXLD: u128 = 0x925;
+        for form in 0..8 {
+            let inst = PIXLD | (form << 78);
+            let nodes = emitted_nodes(a_pixel_covered, inst, TargetLanguage::Spirv);
+            let operations: Vec<_> = nodes.iter().filter_map(IrNode::as_operation).collect();
+            let result = operations.last().unwrap();
+            assert_eq!(result.inst, Instruction::COPY);
+            assert_eq!(result.dests, [register(3, RegisterType::Gpr)]);
+
+            let expected = match form {
+                1 => vec![IoVariable::SampleMask as i32, 0],
+                3 => vec![IoVariable::SampleId as i32],
+                _ => {
+                    assert_eq!(result.sources, [const_val(1)]);
+                    continue;
+                }
+            };
+            let load = operations[0];
+            assert_eq!(load.inst, Instruction::LOAD);
+            assert_eq!(load.storage_kind, StorageKind::Input);
+            let sources: Vec<i32> = load.sources.iter().map(|source| source.value).collect();
+            assert_eq!(sources, expected);
+            assert_eq!(result.sources, load.dests);
         }
     }
 }

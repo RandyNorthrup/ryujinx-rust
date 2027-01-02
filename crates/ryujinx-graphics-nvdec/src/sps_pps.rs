@@ -35,6 +35,23 @@ const ZIG_ZAG_SCAN: [u8; 16] = [
     7, 11, 14, 15, //
 ];
 
+/// Largest picture width, in macroblocks, or height, in map units (8192 pixels).
+const MAX_PICTURE_SIZE_IN_MBS: u32 = 512;
+
+/// Whether every guest-supplied field is inside the range H.264 allows it.
+/// libavcodec would reject the parameter sets otherwise, along with any slice that
+/// refers to them.
+pub(crate) const fn is_valid(picture_info: &H264PictureInfo) -> bool {
+    picture_info.log2_max_frame_num_minus4 <= 12
+        && picture_info.pic_order_cnt_type <= 2
+        && (picture_info.pic_order_cnt_type != 0
+            || picture_info.log2_max_pic_order_cnt_lsb_minus4 <= 12)
+        && picture_info.pic_width_in_mbs_minus1 < MAX_PICTURE_SIZE_IN_MBS
+        && picture_info.pic_height_in_map_units_minus1 < MAX_PICTURE_SIZE_IN_MBS
+        && picture_info.num_ref_idx_l0_active_minus1 <= 31
+        && picture_info.num_ref_idx_l1_active_minus1 <= 31
+}
+
 /// Builds the SPS + PPS NAL units (Annex-B, `00 00 01` start codes) for
 /// `picture_info`, ready to be prepended to a header-less slice.
 #[must_use]
@@ -146,7 +163,8 @@ pub fn reconstruct(picture_info: &H264PictureInfo) -> Vec<u8> {
 }
 
 /// Writes a 4x4 (16-entry) or 8x8 (64-entry) scaling list as `se(v)` deltas, in
-/// the libavcodec zig-zag scan order.
+/// the libavcodec zig-zag scan order. Deltas are coded modulo 256, as the
+/// decoder adds them, which keeps them in the `-128..=127` the spec requires.
 fn write_scaling_list(writer: &mut H264BitStreamWriter, list: &[u8]) {
     let scan: &[u8] = if list.len() == 16 {
         &ZIG_ZAG_SCAN
@@ -154,17 +172,23 @@ fn write_scaling_list(writer: &mut H264BitStreamWriter, list: &[u8]) {
         &ZIG_ZAG_DIRECT
     };
 
-    let mut last_scale = 8i32;
+    let mut last_scale = 8u8;
     for &scan_index in scan {
-        let value = i32::from(list[usize::from(scan_index)]);
-        writer.write_se(value - last_scale);
+        let value = list[usize::from(scan_index)];
+        let delta = i8::from_ne_bytes([value.wrapping_sub(last_scale)]);
+        writer.write_se(i32::from(delta));
+        if value == 0 {
+            // A zero scale ends the list: the decoder reads no further deltas.
+            return;
+        }
         last_scale = value;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::reconstruct;
+    use super::{ZIG_ZAG_DIRECT, ZIG_ZAG_SCAN, is_valid, reconstruct, write_scaling_list};
+    use crate::bitstream_writer::H264BitStreamWriter;
     use ryujinx_graphics_video::h264::{H264Flags, H264PictureInfo};
 
     /// Finds the byte index of each `00 00 01` start code in `data`.
@@ -208,6 +232,40 @@ mod tests {
             } else {
                 (1u32 << zeros) - 1 + self.bits(zeros)
             }
+        }
+        fn se(&mut self) -> i32 {
+            let code = self.ue();
+            let magnitude = i32::try_from(code.div_ceil(2)).unwrap();
+            if code % 2 == 0 { -magnitude } else { magnitude }
+        }
+    }
+
+    /// Reads a scaling list back the way libavcodec does, rejecting the
+    /// out-of-range deltas it rejects.
+    fn read_scaling_list(reader: &mut BitReader<'_>, scan: &[u8]) -> Vec<u8> {
+        let mut scales = vec![0u8; scan.len()];
+        let (mut last, mut next) = (8i32, 8i32);
+        for &scan_index in scan {
+            if next != 0 {
+                let delta = reader.se();
+                assert!((-128..=127).contains(&delta), "delta {delta}");
+                next = (last + delta) & 0xff;
+            }
+            if next != 0 {
+                last = next;
+            }
+            scales[usize::from(scan_index)] = u8::try_from(last).unwrap();
+        }
+        scales
+    }
+
+    fn valid_info() -> H264PictureInfo {
+        H264PictureInfo {
+            pic_width_in_mbs_minus1: 7,
+            pic_height_in_map_units_minus1: 3,
+            chroma_format_idc: 1,
+            flags: H264Flags::FRAME_MBS_ONLY,
+            ..H264PictureInfo::default()
         }
     }
 
@@ -268,5 +326,70 @@ mod tests {
         assert_eq!(r.ue(), 7); // pic_width_in_mbs_minus1
         assert_eq!(r.ue(), 3); // pic_height_in_map_units_minus1
         assert_eq!(r.bits(1), 1); // frame_mbs_only_flag
+    }
+
+    #[test]
+    fn scaling_list_deltas_wrap_into_the_signed_byte_range() {
+        // 1 <-> 255 steps are +-254 unwrapped.
+        for scan in [&ZIG_ZAG_SCAN[..], &ZIG_ZAG_DIRECT[..]] {
+            let mut list = vec![0u8; scan.len()];
+            for (i, &scan_index) in scan.iter().enumerate() {
+                list[usize::from(scan_index)] = [255, 1, 200, 16][i % 4];
+            }
+            let mut writer = H264BitStreamWriter::new();
+            write_scaling_list(&mut writer, &list);
+            writer.end();
+            let data = writer.into_bytes();
+            let mut reader = BitReader {
+                data: &data,
+                pos: 0,
+            };
+            assert_eq!(read_scaling_list(&mut reader, scan), list);
+            assert_eq!(reader.bits(1), 1, "the stop bit must follow the last delta");
+        }
+    }
+
+    #[test]
+    fn a_zero_scale_ends_the_list() {
+        let mut list = [32u8; 16];
+        list[usize::from(ZIG_ZAG_SCAN[3])] = 0;
+        let mut writer = H264BitStreamWriter::new();
+        write_scaling_list(&mut writer, &list);
+        writer.end();
+        let data = writer.into_bytes();
+        let mut reader = BitReader {
+            data: &data,
+            pos: 0,
+        };
+        assert_eq!(read_scaling_list(&mut reader, &ZIG_ZAG_SCAN), [32; 16]);
+        assert_eq!(reader.bits(1), 1, "no deltas may follow the zero scale");
+    }
+
+    #[test]
+    fn rejects_out_of_range_fields() {
+        assert!(is_valid(&valid_info()));
+
+        let cases: [fn(&mut H264PictureInfo); 8] = [
+            |info| info.log2_max_frame_num_minus4 = 13,
+            |info| info.pic_order_cnt_type = 3,
+            |info| info.log2_max_pic_order_cnt_lsb_minus4 = 13,
+            |info| info.pic_width_in_mbs_minus1 = u32::MAX,
+            |info| info.pic_width_in_mbs_minus1 = 512,
+            // A one-macroblock-high interlaced picture wraps to this.
+            |info| info.pic_height_in_map_units_minus1 = u32::MAX,
+            |info| info.num_ref_idx_l0_active_minus1 = 32,
+            |info| info.num_ref_idx_l1_active_minus1 = u32::MAX,
+        ];
+        for (i, corrupt) in cases.iter().enumerate() {
+            let mut info = valid_info();
+            corrupt(&mut info);
+            assert!(!is_valid(&info), "case {i}");
+        }
+
+        // The LSB width is not coded for the other picture order count types.
+        let mut info = valid_info();
+        info.pic_order_cnt_type = 2;
+        info.log2_max_pic_order_cnt_lsb_minus4 = u32::MAX;
+        assert!(is_valid(&info));
     }
 }

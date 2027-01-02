@@ -603,8 +603,10 @@ pub(crate) fn emit_suld_ext(
                 &sources_list,
                 x_index,
                 x_base,
+                texels_per_word(access_log2, texel_log2),
                 &dests,
             );
+            extend_loaded_value(context, size, &dests);
             return;
         }
 
@@ -642,29 +644,23 @@ pub(crate) fn emit_suld_ext(
             &sources_list,
         );
 
-        // Sign/zero extension for sub-32-bit types.
-        if !dests.is_empty() {
-            match size {
-                SuSize::U8 => {
-                    let ext = zero_extend_to_32(context, dests[0], 8);
-                    context.copy_to(dests[0], ext);
-                }
-                SuSize::U16 => {
-                    let ext = zero_extend_to_32(context, dests[0], 16);
-                    context.copy_to(dests[0], ext);
-                }
-                SuSize::S8 => {
-                    let ext = sign_extend_to_32(context, dests[0], 8);
-                    context.copy_to(dests[0], ext);
-                }
-                SuSize::S16 => {
-                    let ext = sign_extend_to_32(context, dests[0], 16);
-                    context.copy_to(dests[0], ext);
-                }
-                _ => {}
-            }
-        }
+        extend_loaded_value(context, size, &dests);
     }
+}
+
+/// Sign or zero extends the result of loads of sub-32-bit types.
+fn extend_loaded_value(context: &mut EmitterContext, size: SuSize, dests: &[Operand]) {
+    let Some(&dest) = dests.first() else {
+        return;
+    };
+    let ext = match size {
+        SuSize::U8 => zero_extend_to_32(context, dest, 8),
+        SuSize::U16 => zero_extend_to_32(context, dest, 16),
+        SuSize::S8 => sign_extend_to_32(context, dest, 8),
+        SuSize::S16 => sign_extend_to_32(context, dest, 16),
+        _ => return,
+    };
+    context.copy_to(dest, ext);
 }
 
 fn emit_suld(
@@ -932,6 +928,7 @@ pub(crate) fn emit_sust_ext(
                 &sources_list,
                 x_index,
                 x_base,
+                texels_per_word(access_log2, texel_log2),
                 &words,
             );
             return;
@@ -1192,6 +1189,34 @@ const fn unformatted_split_plan(
     }
 }
 
+/// Number of texels that each 32-bit register of a split access has data for. This is less
+/// than what fits in a register for 8-bit and 16-bit accesses.
+const fn texels_per_word(access_log2: i32, texel_log2: i32) -> i32 {
+    let word_log2 = if access_log2 < 2 { access_log2 } else { 2 };
+    if texel_log2 < word_log2 {
+        1 << (word_log2 - texel_log2)
+    } else {
+        1
+    }
+}
+
+/// Converts a normalized value to the integer that it is stored as, where `scale` is the
+/// integer for 1.0. The product is not exact, so it needs to be rounded to nearest.
+fn denormalize(
+    context: &mut EmitterContext,
+    value: Operand,
+    scale: f32,
+    is_signed: bool,
+) -> Operand {
+    let scaled = context.fp_multiply(value, emitter_context::const_f(scale), Instruction::FP32);
+    let rounded = context.fp_round(scaled, Instruction::FP32);
+    if is_signed {
+        context.fp32_convert_to_s32(rounded)
+    } else {
+        context.fp32_convert_to_u32(rounded)
+    }
+}
+
 fn emit_split_image_store(
     context: &mut EmitterContext,
     sampler_type: SamplerType,
@@ -1202,6 +1227,7 @@ fn emit_split_image_store(
     base_coords: &[Operand],
     x_index: usize,
     x_base: Operand,
+    texels_per_word: i32,
     words: &[Operand],
 ) {
     let emit_one = |ctx: &mut EmitterContext, x_off: i32, vals: &[Operand]| {
@@ -1218,10 +1244,10 @@ fn emit_split_image_store(
 
     match texel_log2 {
         0 => {
-            // 1 byte/texel: 4 texels per 32-bit word (or 2 for U16/S16, handled by words.len()).
+            // 1 byte/texel: 4 texels per 32-bit word (or 2 for U16/S16).
             let mut x_off = 0i32;
             for &w in words {
-                for b in 0..4i32 {
+                for b in 0..texels_per_word {
                     let bit = emitter_context::const_val(b * 8);
                     let val = match format {
                         TextureFormat::R8Uint => {
@@ -1409,6 +1435,7 @@ fn emit_split_image_load(
     base_coords: &[Operand],
     x_index: usize,
     x_base: Operand,
+    texels_per_word: i32,
     dests: &[Operand],
 ) {
     let load_one = |ctx: &mut EmitterContext, x_off: i32, comp_mask: i32, out: &[Operand]| {
@@ -1433,26 +1460,12 @@ fn emit_split_image_load(
         0 => {
             for (w_idx, &dst) in dests.iter().enumerate() {
                 let mut acc = emitter_context::const_val(0);
-                for b in 0..4i32 {
+                for b in 0..texels_per_word {
                     let t = emitter_context::local();
-                    load_one(context, (w_idx as i32) * 4 + b, 1, &[t]);
+                    load_one(context, (w_idx as i32) * texels_per_word + b, 1, &[t]);
                     let raw = match format {
-                        TextureFormat::R8Unorm => {
-                            let s = context.fp_multiply(
-                                t,
-                                emitter_context::const_f(255.0),
-                                Instruction::FP32,
-                            );
-                            context.fp32_convert_to_u32(s)
-                        }
-                        TextureFormat::R8Snorm => {
-                            let s = context.fp_multiply(
-                                t,
-                                emitter_context::const_f(127.0),
-                                Instruction::FP32,
-                            );
-                            context.fp32_convert_to_s32(s)
-                        }
+                        TextureFormat::R8Unorm => denormalize(context, t, 255.0, false),
+                        TextureFormat::R8Snorm => denormalize(context, t, 127.0, true),
                         _ => t,
                     };
                     acc = context.bitfield_insert(
@@ -1493,32 +1506,10 @@ fn emit_split_image_load(
                         let t1 = emitter_context::local();
                         load_one(context, x0, 1, &[t0]);
                         load_one(context, x0 + 1, 1, &[t1]);
-                        let scale = if format == TextureFormat::R16Unorm {
-                            65535.0
-                        } else {
-                            32767.0
-                        };
-                        let s0 = context.fp_multiply(
-                            t0,
-                            emitter_context::const_f(scale),
-                            Instruction::FP32,
-                        );
-                        let s1 = context.fp_multiply(
-                            t1,
-                            emitter_context::const_f(scale),
-                            Instruction::FP32,
-                        );
-                        let (i0, i1) = if format == TextureFormat::R16Unorm {
-                            (
-                                context.fp32_convert_to_u32(s0),
-                                context.fp32_convert_to_u32(s1),
-                            )
-                        } else {
-                            (
-                                context.fp32_convert_to_s32(s0),
-                                context.fp32_convert_to_s32(s1),
-                            )
-                        };
+                        let is_signed = format == TextureFormat::R16Snorm;
+                        let scale = if is_signed { 32767.0 } else { 65535.0 };
+                        let i0 = denormalize(context, t0, scale, is_signed);
+                        let i1 = denormalize(context, t1, scale, is_signed);
                         context.bitfield_insert(
                             i0,
                             i1,
@@ -1536,20 +1527,10 @@ fn emit_split_image_load(
                             for (c, val) in [r, g].into_iter().enumerate() {
                                 let raw = match format {
                                     TextureFormat::R8G8Unorm => {
-                                        let s = context.fp_multiply(
-                                            val,
-                                            emitter_context::const_f(255.0),
-                                            Instruction::FP32,
-                                        );
-                                        context.fp32_convert_to_u32(s)
+                                        denormalize(context, val, 255.0, false)
                                     }
                                     TextureFormat::R8G8Snorm => {
-                                        let s = context.fp_multiply(
-                                            val,
-                                            emitter_context::const_f(127.0),
-                                            Instruction::FP32,
-                                        );
-                                        context.fp32_convert_to_s32(s)
+                                        denormalize(context, val, 127.0, true)
                                     }
                                     _ => val,
                                 };
@@ -1579,5 +1560,262 @@ fn emit_split_image_load(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::enums::ShaderStage;
+    use crate::gpu_accessor::GpuAccessor;
+    use crate::ir::{IrNode, OperandType};
+    use crate::translation::resource_manager::ResourceManager;
+
+    /// Accessor for shaders where all images have the same format.
+    struct FormatGpuAccessor(TextureFormat);
+
+    impl GpuAccessor for FormatGpuAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_texture_format(&self, _handle: i32, _cbuf_slot: i32) -> TextureFormat {
+            self.0
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
+
+    /// `R2`, which has the X coordinate of all accesses.
+    const X: i32 = 2;
+    /// `R8`, which has the data of all accesses.
+    const DATA: i32 = 8;
+
+    fn gpr(index: i32) -> Operand {
+        emitter_context::register_from(Register::new(index, RegisterType::Gpr))
+    }
+
+    fn new_context(format: TextureFormat) -> EmitterContext {
+        let accessor: Arc<dyn GpuAccessor> = Arc::new(FormatGpuAccessor(format));
+        let mut ctx = EmitterContext::new();
+        ctx.set_gpu_accessor(Arc::clone(&accessor));
+        let stage = ShaderStage::Compute;
+        ctx.set_resource_manager(ResourceManager::new(stage, accessor, None));
+        ctx
+    }
+
+    /// Emits `SUST.D.<size>` to a 2D image with `format`.
+    fn emit_store(format: TextureFormat, size: SuSize, byte_address: bool) -> Vec<IrNode> {
+        let mut ctx = new_context(format);
+        emit_sust(
+            &mut ctx,
+            CacheOpSt::Wb,
+            SuDim::Dim2d,
+            size,
+            0,
+            SuRgba::R,
+            X,
+            DATA,
+            0,
+            false,
+            byte_address,
+            false,
+        );
+        ctx.get_operations()
+    }
+
+    /// Emits `SULD.D.<size>` from a 2D image with `format`.
+    fn emit_load(format: TextureFormat, size: SuSize, byte_address: bool) -> Vec<IrNode> {
+        let mut ctx = new_context(format);
+        emit_suld(
+            &mut ctx,
+            CacheOpLd::Ca,
+            SuDim::Dim2d,
+            size,
+            0,
+            SuRgba::R,
+            X,
+            DATA,
+            0,
+            false,
+            byte_address,
+            false,
+        );
+        ctx.get_operations()
+    }
+
+    /// Converts a texel like a host that rounds down. Only zero and one are always exact.
+    fn normalize(texel: i32, max: f32) -> u32 {
+        let value = (texel as f32 / max).max(-1.0);
+        value.to_bits() - u32::from(value.fract() != 0.0)
+    }
+
+    /// Executes operations on a row of texels of an image with a single 8-bit component.
+    fn execute(
+        operations: &[IrNode],
+        format: TextureFormat,
+        registers: &mut HashMap<Operand, u32>,
+        image: &mut HashMap<u32, u8>,
+    ) {
+        for node in operations {
+            let op = match node {
+                IrNode::TextureOp(tex_op) => &tex_op.op,
+                node => node.as_operation().expect("operation"),
+            };
+            let value = |index: usize| {
+                let source = op.source(index);
+                if source.op_type == OperandType::Constant {
+                    source.value as u32
+                } else {
+                    registers.get(source).copied().unwrap_or(0)
+                }
+            };
+            let float = |index: usize| f32::from_bits(value(index));
+            let signed = |texel: u8| i32::from(texel as i8);
+            let result = match op.inst {
+                Instruction::COPY => value(0),
+                Instruction::ADD => value(0).wrapping_add(value(1)),
+                Instruction::SHIFT_LEFT => value(0) << value(1),
+                Instruction::SHIFT_RIGHT_S32 => ((value(0) as i32) >> value(1)) as u32,
+                Instruction::BITWISE_AND => value(0) & value(1),
+                Instruction::BITFIELD_EXTRACT_U32 => {
+                    value(0) << (32 - value(1) - value(2)) >> (32 - value(2))
+                }
+                Instruction::BITFIELD_EXTRACT_S32 => {
+                    let shifted = value(0) << (32 - value(1) - value(2));
+                    (shifted as i32 >> (32 - value(2))) as u32
+                }
+                Instruction::BITFIELD_INSERT => {
+                    let mask = (u32::MAX >> (32 - value(3))) << value(2);
+                    value(0) & !mask | value(1) << value(2) & mask
+                }
+                Instruction::CONVERT_U32_TO_FP32 => (value(0) as f32).to_bits(),
+                Instruction::CONVERT_S32_TO_FP32 => (value(0) as i32 as f32).to_bits(),
+                Instruction::CONVERT_FP32_TO_U32 => float(0) as u32,
+                Instruction::CONVERT_FP32_TO_S32 => float(0) as i32 as u32,
+                inst if inst == Instruction::FP32 | Instruction::MULTIPLY => {
+                    (float(0) * float(1)).to_bits()
+                }
+                inst if inst == Instruction::FP32 | Instruction::ROUND => {
+                    float(0).round_ties_even().to_bits()
+                }
+                Instruction::IMAGE_LOAD => {
+                    let texel = image.get(&value(0)).copied().unwrap_or(0);
+                    match format {
+                        TextureFormat::R8Uint => u32::from(texel),
+                        TextureFormat::R8Sint => signed(texel) as u32,
+                        TextureFormat::R8Unorm => normalize(i32::from(texel), 255.0),
+                        _ => normalize(signed(texel), 127.0),
+                    }
+                }
+                Instruction::IMAGE_STORE => {
+                    let texel = match format {
+                        TextureFormat::R8Uint | TextureFormat::R8Sint => value(2) as u8,
+                        TextureFormat::R8Unorm => (float(2) * 255.0).round() as u8,
+                        _ => (float(2).max(-1.0) * 127.0).round() as i8 as u8,
+                    };
+                    image.insert(value(0), texel);
+                    continue;
+                }
+                inst => panic!("unexpected {inst:?}"),
+            };
+            registers.insert(op.dests[0], result);
+        }
+    }
+
+    #[test]
+    fn accesses_to_images_with_smaller_texels_only_use_their_own_texels() {
+        for format in [
+            TextureFormat::R8Uint,
+            TextureFormat::R8Sint,
+            TextureFormat::R8Unorm,
+            TextureFormat::R8Snorm,
+        ] {
+            for (size, bytes) in [
+                (SuSize::U16, 2),
+                (SuSize::S16, 2),
+                (SuSize::B32, 4),
+                (SuSize::B64, 8),
+            ] {
+                for byte_address in [false, true] {
+                    let data = [0xA1B2_9234_u32, 0x7F01_C3E5];
+                    let x = if byte_address { 3 * bytes } else { 3 };
+                    let mut registers = HashMap::from([
+                        (gpr(X), x),
+                        (gpr(DATA), data[0]),
+                        (gpr(DATA + 1), data[1]),
+                    ]);
+                    let mut image = HashMap::new();
+                    let store = emit_store(format, size, byte_address);
+                    execute(&store, format, &mut registers, &mut image);
+
+                    let mut texels: Vec<_> = image.iter().map(|(&x, &texel)| (x, texel)).collect();
+                    texels.sort_unstable();
+                    let stored = data.iter().flat_map(|word| word.to_le_bytes());
+                    let expected: Vec<_> = (3 * bytes..4 * bytes).zip(stored).collect();
+                    assert_eq!(texels, expected, "{format:?} {size:?}");
+
+                    // The texels after the ones that are loaded must not be used.
+                    image.insert(4 * bytes, 0x55);
+                    let load = emit_load(format, size, byte_address);
+                    execute(&load, format, &mut registers, &mut image);
+                    let expected = match size {
+                        SuSize::U16 => 0x9234,
+                        SuSize::S16 => 0xFFFF_9234,
+                        _ => data[0],
+                    };
+                    assert_eq!(registers[&gpr(DATA)], expected, "{format:?} {size:?}");
+                    if size == SuSize::B64 {
+                        assert_eq!(registers[&gpr(DATA + 1)], data[1], "{format:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_loads_of_normalized_formats_are_exact() {
+        for format in [TextureFormat::R8Unorm, TextureFormat::R8Snorm] {
+            let load = emit_load(format, SuSize::U16, false);
+            for texel in 0..=u8::MAX {
+                // Both -128 and -127 are -1.0.
+                if format == TextureFormat::R8Snorm && texel == 0x80 {
+                    continue;
+                }
+                let mut registers = HashMap::new();
+                let mut image = HashMap::from([(0, texel)]);
+                execute(&load, format, &mut registers, &mut image);
+                assert_eq!(registers[&gpr(DATA)], u32::from(texel), "{format:?}");
+            }
+        }
     }
 }

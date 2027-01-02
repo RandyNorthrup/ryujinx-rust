@@ -21,8 +21,6 @@
 //! Algorithm derived from the BSD-3-Clause `hexkyz/zstd` (`zbic`) reference
 //! and RFC 8878.
 
-use std::io::Cursor;
-
 /// Little-endian magic bytes for a `ZBIC` frame (`0x4349_425A`).
 pub const ZBIC_MAGIC: [u8; 4] = *b"ZBIC";
 /// Little-endian magic bytes for a standard RFC 8878 Zstandard frame (`0xFD2F_B528`).
@@ -30,6 +28,9 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// Mask and prefix for RFC 8878 skippable frames (`0x184D_2A50..=0x184D_2A5F`).
 const SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
 const SKIPPABLE_MAGIC_PREFIX: u32 = 0x184D_2A50;
+
+/// An LZ4 block expands to less than this many times its compressed size.
+pub(crate) const LZ4_MAX_RATIO: usize = 255;
 
 /// Maximum symbol value for FSE-compressed Huffman weights.
 const HUF_MAX_WEIGHT_SV: u32 = 12;
@@ -892,43 +893,67 @@ pub fn transcode_zbic_to_zstd(src: &[u8]) -> Result<Vec<u8>, ZbicError> {
     Ok(out)
 }
 
-/// Decompresses a `ZBIC` (or standard Zstandard) stream into a `Vec<u8>`.
+/// Decompresses a `ZBIC` (or standard Zstandard) stream into a `Vec<u8>` of
+/// exactly `expected_size` bytes.
 ///
-/// When `expected_size > 0`, pre-allocates the output buffer and verifies the
-/// decompressed byte count matches `expected_size`.
+/// The output buffer never grows past `expected_size`, so a frame that expands
+/// further fails without being decompressed in full.
 ///
 /// # Errors
 ///
 /// Returns [`ZbicError`] if transcoding fails, Zstandard decompression fails,
-/// or the output length does not match `expected_size` (when non-zero).
+/// or the output length does not match `expected_size`.
 pub fn decompress_zbic(src: &[u8], expected_size: usize) -> Result<Vec<u8>, ZbicError> {
+    const MAX_INITIAL_RESERVE: usize = 16 * 1024 * 1024;
+    let transcoded;
     let std_zstd = if is_zbic(src) {
-        transcode_zbic_to_zstd(src)?
+        transcoded = transcode_zbic_to_zstd(src)?;
+        transcoded.as_slice()
     } else if src.len() >= 4 && src[..4] == ZSTD_MAGIC {
-        src.to_vec()
+        src
     } else {
         return Err(ZbicError::BadMagic);
     };
 
-    let decoded = if expected_size > 0 {
-        zstd::bulk::decompress(&std_zstd, expected_size)
-            .or_else(|_| zstd::stream::decode_all(Cursor::new(&std_zstd)))
-            .map_err(|_| ZbicError::DecompressFailed)?
-    } else {
-        zstd::stream::decode_all(Cursor::new(&std_zstd)).map_err(|_| ZbicError::DecompressFailed)?
-    };
-
-    if expected_size > 0 && decoded.len() != expected_size {
+    let mut decoded = Vec::new();
+    decoded
+        .try_reserve_exact(expected_size.min(MAX_INITIAL_RESERVE))
+        .map_err(|_| ZbicError::DecompressFailed)?;
+    let limit = u64::try_from(expected_size)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut reader = std::io::Read::take(
+        zstd::stream::read::Decoder::new(std_zstd).map_err(|_| ZbicError::DecompressFailed)?,
+        limit,
+    );
+    std::io::Read::read_to_end(&mut reader, &mut decoded)
+        .map_err(|_| ZbicError::DecompressFailed)?;
+    if decoded.len() != expected_size {
         return Err(ZbicError::DecompressFailed);
     }
     Ok(decoded)
 }
 
+/// Decompresses an LZ4 block that must yield exactly `expected_size` bytes.
+///
+/// `expected_size` comes from an untrusted header, so sizes the block cannot
+/// expand to are rejected before allocating.
+pub(crate) fn decompress_lz4_block(src: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+    if expected_size > src.len().saturating_mul(LZ4_MAX_RATIO) {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected_size).ok()?;
+    out.resize(expected_size, 0);
+    let written = lz4_flex::block::decompress_into(src, &mut out).ok()?;
+    (written == expected_size).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        BIC_TABLE, ZBIC_MAGIC, ZbicError, decompress_zbic, fse_read_ncount_bic,
-        fse_write_ncount_normal, is_zbic, transcode_zbic_to_zstd,
+        BIC_TABLE, ZBIC_MAGIC, ZbicError, decompress_lz4_block, decompress_zbic,
+        fse_read_ncount_bic, fse_write_ncount_normal, is_zbic, transcode_zbic_to_zstd,
     };
 
     /// Test helper: encodes an FSE normalized-count table using BIC
@@ -1072,5 +1097,34 @@ mod tests {
         assert!(is_zbic(&frame));
         let out = decompress_zbic(&frame, 15).expect("decompress synthetic ZBIC");
         assert_eq!(out, b"hello world!!!!");
+    }
+
+    #[test]
+    fn rejects_zstd_frames_that_do_not_match_the_expected_size() {
+        let plain = vec![0u8; 8 * 1024 * 1024];
+        let sized = zstd::bulk::compress(&plain, 3).expect("compress");
+        // Streamed frames carry no content size, so only the output reveals it.
+        let unsized_frame = zstd::stream::encode_all(plain.as_slice(), 3).expect("compress");
+        assert!(zstd::zstd_safe::get_frame_content_size(&unsized_frame).is_ok_and(|s| s.is_none()));
+
+        for frame in [&sized, &unsized_frame] {
+            for wrong in [0, 1, 4096, plain.len() - 1, plain.len() + 1] {
+                assert_eq!(
+                    decompress_zbic(frame, wrong),
+                    Err(ZbicError::DecompressFailed)
+                );
+            }
+            assert!(decompress_zbic(frame, plain.len()).is_ok_and(|out| out == plain));
+        }
+    }
+
+    #[test]
+    fn lz4_blocks_must_match_the_expected_size() {
+        let plain = vec![7u8; 100_000];
+        let block = lz4_flex::block::compress(&plain);
+        assert_eq!(decompress_lz4_block(&block, plain.len()), Some(plain));
+        for wrong in [0, 99_999, 100_001, usize::MAX] {
+            assert_eq!(decompress_lz4_block(&block, wrong), None);
+        }
     }
 }
