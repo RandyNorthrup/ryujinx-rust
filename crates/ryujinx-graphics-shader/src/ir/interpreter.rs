@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use super::{Instruction, IrNode, Operand, OperandType, Operation};
+use super::{Instruction, IrFunction, IrNode, Operand, OperandType, Operation, StorageKind};
 
 /// Values of registers, local variables and arguments.
 pub type Values = HashMap<Operand, u32>;
@@ -22,6 +22,22 @@ pub const fn truth(value: bool) -> u32 {
 ///
 /// Panics if the code reads a value that was not set, or has unsupported instructions.
 pub fn run(code: &[IrNode], values: &mut Values) -> Option<u32> {
+    run_with_memory(code, values, &mut |op, _| {
+        panic!("unexpected access {op:?}")
+    })
+}
+
+/// Like [`run`], with `access` to perform the operations on memory and other lanes, and the
+/// calls. It gets the values of the sources and returns the result.
+///
+/// # Panics
+///
+/// Panics if the code reads a value that was not set, or has unsupported instructions.
+pub fn run_with_memory(
+    code: &[IrNode],
+    values: &mut Values,
+    access: &mut dyn FnMut(&Operation, &[u32]) -> u32,
+) -> Option<u32> {
     let ops: Vec<&Operation> = code
         .iter()
         .map(|node| match node {
@@ -56,7 +72,23 @@ pub fn run(code: &[IrNode], values: &mut Values) -> Option<u32> {
             Instruction::BRANCH_IF_FALSE => src[0] == 0,
             Instruction::BRANCH_IF_TRUE => src[0] != 0,
             inst => {
-                values.insert(op.dests[0], evaluate(inst, &src));
+                let is_access = op.storage_kind != StorageKind::None
+                    || matches!(
+                        inst,
+                        Instruction::CALL
+                            | Instruction::BALLOT
+                            | Instruction::SHUFFLE
+                            | Instruction::SUBGROUP_REDUCE
+                            | Instruction::VOTE_ALL
+                    );
+                let value = if is_access {
+                    access(op, &src)
+                } else {
+                    evaluate(inst, &src)
+                };
+                if let Some(&dest) = op.dest() {
+                    values.insert(dest, value);
+                }
                 continue;
             }
         };
@@ -65,6 +97,36 @@ pub fn run(code: &[IrNode], values: &mut Values) -> Option<u32> {
         }
     }
     None
+}
+
+/// Like [`run_with_memory`], for a function with blocks.
+///
+/// # Panics
+///
+/// Panics if the code reads a value that was not set, or has unsupported instructions.
+pub fn run_function(
+    function: &IrFunction,
+    arguments: &[u32],
+    access: &mut dyn FnMut(&Operation, &[u32]) -> u32,
+) -> Option<u32> {
+    let label = |block: usize| Operand::label(block as i32);
+    let mut code = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        code.push(IrNode::Op(Operation::with_dest(
+            Instruction::MARK_LABEL,
+            Some(label(index)),
+            Vec::new(),
+        )));
+        code.extend(block.operations.iter().cloned());
+        if let (Some(target), Some(IrNode::Op(op))) = (block.branch(), code.last_mut()) {
+            op.dests = vec![label(target)];
+        }
+    }
+    let mut values = (0..)
+        .map(Operand::argument)
+        .zip(arguments.iter().copied())
+        .collect();
+    run_with_memory(&code, &mut values, access)
 }
 
 /// Computes the result of an instruction that has no side effects.

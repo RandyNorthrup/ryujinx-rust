@@ -281,6 +281,10 @@ bitflags! {
         const HALF2_MUL = 129;
         /// Fused multiply-add of three packed FP16 pairs.
         const HALF2_FMA = 130;
+        /// Combines the values of all active lanes of the subgroup. The operation index is
+        /// the opcode of the instruction that combines two values. Only the SPIR-V backend
+        /// implements it.
+        const SUBGROUP_REDUCE = 131;
     }
 }
 
@@ -289,7 +293,7 @@ pub const INSTRUCTION_MASK: u32 = 0xFFFF;
 
 /// Number of opcodes (sentinel value).
 #[allow(dead_code)]
-pub const INSTRUCTION_COUNT: u32 = 131;
+pub const INSTRUCTION_COUNT: u32 = 132;
 
 impl Instruction {
     /// Get the base opcode without type modifiers.

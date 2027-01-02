@@ -19,6 +19,7 @@ use crate::instructions::attribute_map;
 use crate::ir::IoVariable;
 use crate::program::GpuGraphicsState;
 use crate::translation::aggregate_type::AggregateType;
+use crate::translation::attribute_consts;
 use crate::translation::shader_header::ImapPixelType;
 use crate::translation::transform_feedback_output::TransformFeedbackOutput;
 
@@ -185,6 +186,29 @@ impl ShaderDefinitions {
             return self.transform_feedback_at(location);
         }
         None
+    }
+
+    /// The transform-feedback descriptor for the `gl_ClipDistance` array, if any of its
+    /// elements is captured.
+    ///
+    /// Only the whole array can be captured, so this has the offset of the first element,
+    /// even if that is not captured itself.
+    #[must_use]
+    pub fn try_get_clip_distance_transform_feedback_output(
+        &self,
+    ) -> Option<TransformFeedbackOutput> {
+        self.try_get_transform_feedback_output(IoVariable::ClipDistance, 0, 0)?;
+        let first_word = attribute_consts::CLIP_DISTANCE_0 as usize / 4;
+        self.transform_feedback_outputs
+            .iter()
+            .skip(first_word)
+            .zip((0..8).map(|index| index * 4))
+            .filter(|(tfo, _)| tfo.valid)
+            .map(|(tfo, element_offset)| TransformFeedbackOutput {
+                offset: tfo.offset - element_offset,
+                ..*tfo
+            })
+            .find(|tfo| tfo.offset >= 0)
     }
 
     /// The transform-feedback descriptor for the `vec4` user-defined output at

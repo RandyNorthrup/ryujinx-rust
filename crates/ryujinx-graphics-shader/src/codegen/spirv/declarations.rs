@@ -713,7 +713,7 @@ fn declare_images(context: &mut CodeGenContext<'_>) {
                 .module
                 .decorate(variable, spirv::Decoration::NonWritable, &[]);
         }
-        if !is_read && image.format == TextureFormat::Unknown {
+        if !is_read && image.format.is_unknown() {
             context
                 .module
                 .decorate(variable, spirv::Decoration::NonReadable, &[]);
@@ -836,10 +836,13 @@ fn declare_per_vertex_block(context: &mut CodeGenContext<'_>) {
         (IoVariable::PointSize, 1u32),
         (IoVariable::ClipDistance, 2u32),
     ] {
-        if let Some(tf) = context
-            .definitions
-            .try_get_transform_feedback_output(io_var, 0, 0)
-        {
+        let definitions = &context.definitions;
+        let tf = if io_var == IoVariable::ClipDistance {
+            definitions.try_get_clip_distance_transform_feedback_output()
+        } else {
+            definitions.try_get_transform_feedback_output(io_var, 0, 0)
+        };
+        if let Some(tf) = tf {
             context.module.member_decorate(
                 out_struct,
                 field_index,
@@ -1244,7 +1247,9 @@ fn sampler_type_to_dim(sampler_type: SamplerType) -> spirv::Dim {
 #[allow(clippy::too_many_lines)]
 const fn get_image_format(format: TextureFormat) -> spirv::ImageFormat {
     match format {
-        TextureFormat::Unknown => spirv::ImageFormat::Unknown,
+        TextureFormat::Unknown | TextureFormat::UnknownUint | TextureFormat::UnknownSint => {
+            spirv::ImageFormat::Unknown
+        }
         TextureFormat::R8Unorm => spirv::ImageFormat::R8,
         TextureFormat::R8Snorm => spirv::ImageFormat::R8Snorm,
         TextureFormat::R8Uint => spirv::ImageFormat::R8ui,
@@ -1571,6 +1576,56 @@ mod tests {
             } else {
                 assert_eq!(out_xfb_count, 0);
             }
+        }
+    }
+
+    #[test]
+    fn clip_distances_are_captured_from_any_component() {
+        // Captured elements with their offsets, and the offset of the array.
+        for (captured, expected) in [
+            (vec![], None),
+            (vec![(0, 16)], Some(16)),
+            (vec![(0, 16), (1, 20), (2, 24)], Some(16)),
+            (vec![(2, 24), (3, 28)], Some(16)),
+            (vec![(5, 36)], Some(16)),
+            // The array would begin before the buffer for the first one.
+            (vec![(1, 0), (4, 32)], Some(16)),
+            (vec![(2, 0)], None),
+        ] {
+            let mut defs = ShaderDefinitions::graphics(
+                ShaderStage::Vertex,
+                GpuGraphicsState::default(),
+                false,
+                1,
+                OutputTopology::TriangleStrip,
+                3,
+            );
+            let mut tf_outputs = vec![TransformFeedbackOutput::default(); 0xc0];
+            let mut vec_map = 0u64;
+            for &(element, offset) in &captured {
+                // `gl_ClipDistance` begins at attribute byte offset 0x2c0.
+                let word = 0x2c0 / 4 + element;
+                tf_outputs[word] = TransformFeedbackOutput::new(1, offset, 64);
+                vec_map |= 1 << (word / 4);
+            }
+            defs.set_transform_feedback(vec_map, tf_outputs);
+
+            let host = HostCapabilities::default();
+            let parsed = generate_empty_stage(&defs, &ShaderProperties::new(), &host);
+            let decorations: Vec<(u32, u32, u32)> = parsed
+                .member_decorations
+                .iter()
+                .filter(|(_, _, decoration, _)| *decoration != spirv::Decoration::BuiltIn as u32)
+                .map(|(_, member, decoration, args)| (*member, *decoration, args[0]))
+                .collect();
+            let expected = expected.map_or(vec![], |offset| {
+                vec![
+                    (2, spirv::Decoration::XfbBuffer as u32, 1),
+                    (2, spirv::Decoration::XfbStride as u32, 64),
+                    (2, spirv::Decoration::Offset as u32, offset),
+                ]
+            });
+            assert_eq!(decorations, expected, "{captured:?}");
         }
     }
 

@@ -1179,7 +1179,9 @@ const fn unformatted_split_plan(
         TextureFormat::R32G32B32A32Float
         | TextureFormat::R32G32B32A32Uint
         | TextureFormat::R32G32B32A32Sint
-        | TextureFormat::Unknown => return None,
+        | TextureFormat::Unknown
+        | TextureFormat::UnknownUint
+        | TextureFormat::UnknownSint => return None,
     };
 
     if texel_log2 < access_log2 {
@@ -1799,6 +1801,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn images_without_a_format_have_the_component_type_of_the_texture() {
+        // The accessor supports loads and stores without a format.
+        for (format, expected) in [
+            (TextureFormat::R32Uint, TextureFormat::UnknownUint),
+            (TextureFormat::R16G16Sint, TextureFormat::UnknownSint),
+            (TextureFormat::R8G8B8A8Unorm, TextureFormat::Unknown),
+            (TextureFormat::Unknown, TextureFormat::Unknown),
+        ] {
+            let mut ctx = new_context(format);
+            let (size, rgba) = (SuSize::B32, SuRgba::Rgba);
+            let dim = SuDim::Dim2d;
+            let (load, store) = (CacheOpLd::Ca, CacheOpSt::Wb);
+            emit_suld(
+                &mut ctx, load, dim, size, 0, rgba, X, DATA, 0, true, false, false,
+            );
+            emit_sust(
+                &mut ctx, store, dim, size, 0, rgba, X, DATA, 0, true, false, false,
+            );
+            let formats: Vec<_> = ctx
+                .operations_slice(0..ctx.operations_count())
+                .iter()
+                .filter_map(IrNode::as_texture_op)
+                .map(|tex_op| (tex_op.op.inst, tex_op.format))
+                .collect();
+            assert_eq!(
+                formats,
+                [
+                    (Instruction::IMAGE_LOAD, expected),
+                    (Instruction::IMAGE_STORE, expected)
+                ]
+            );
+
+            // Both use one binding, and only the shader needs to know the component type.
+            let images = ctx.resource_manager_mut().get_image_descriptors(true);
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].format, TextureFormat::Unknown);
         }
     }
 

@@ -525,14 +525,34 @@ pub enum TextureFormat {
     R10G10B10A2Uint,
     /// R11G11B10 float.
     R11G11B10Float,
+    /// Unknown format with unsigned integer components.
+    UnknownUint,
+    /// Unknown format with signed integer components.
+    UnknownSint,
 }
 
 impl TextureFormat {
+    /// Returns `true` for the formats that images are declared without a format for.
+    #[must_use]
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::UnknownUint | Self::UnknownSint)
+    }
+
+    /// Unknown format with the same type of components.
+    #[must_use]
+    pub const fn to_unknown(self) -> Self {
+        match self.component_type() {
+            AggregateType::U32 => Self::UnknownUint,
+            AggregateType::S32 => Self::UnknownSint,
+            _ => Self::Unknown,
+        }
+    }
+
     /// GLSL image format qualifier string.
     #[must_use]
     pub const fn to_glsl_format(self) -> &'static str {
         match self {
-            Self::Unknown => "",
+            Self::Unknown | Self::UnknownUint | Self::UnknownSint => "",
             Self::R8Unorm => "r8",
             Self::R8Snorm => "r8_snorm",
             Self::R8Uint => "r8ui",
@@ -588,7 +608,8 @@ impl TextureFormat {
             | Self::R8G8B8A8Uint
             | Self::R16G16B16A16Uint
             | Self::R32G32B32A32Uint
-            | Self::R10G10B10A2Uint => AggregateType::U32,
+            | Self::R10G10B10A2Uint
+            | Self::UnknownUint => AggregateType::U32,
             Self::R8Sint
             | Self::R16Sint
             | Self::R32Sint
@@ -597,7 +618,8 @@ impl TextureFormat {
             | Self::R32G32Sint
             | Self::R8G8B8A8Sint
             | Self::R16G16B16A16Sint
-            | Self::R32G32B32A32Sint => AggregateType::S32,
+            | Self::R32G32B32A32Sint
+            | Self::UnknownSint => AggregateType::S32,
             _ => AggregateType::FP32,
         }
     }

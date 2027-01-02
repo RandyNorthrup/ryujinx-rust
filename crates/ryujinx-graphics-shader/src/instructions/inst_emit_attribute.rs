@@ -31,6 +31,7 @@ use crate::translation::target::TargetApi;
 
 use super::attribute_map;
 use super::inst_emit_helper::{get_dest, get_src_reg};
+use super::inst_emit_move::emit_load_subgroup_lane_id;
 
 // =======================================================================
 // AL2P (address load to predicate)
@@ -87,6 +88,8 @@ pub(crate) fn emit_ald(
     let prim_vertex = if has_prim_vertex {
         let src_b_op = get_src_reg(context, src_b, false);
         Some(context.copy(src_b_op))
+    } else if attribute_map::has_invocation_id(stage, is_output_flag) && !is_patch {
+        Some(get_output_invocation_id(context, src_b))
     } else {
         None
     };
@@ -529,6 +532,22 @@ pub(crate) fn emit_out(context: &mut EmitterContext, emit: bool, cut: bool) {
     }
 }
 
+/// Returns the invocation of a tessellation control shader whose outputs are loaded, which
+/// is the current one without an index in `src_b`.
+///
+/// The index is the lane of the invocation. Those of a patch are in consecutive lanes, so
+/// guest code adds `SR_LANEID - SR_INVOCATION_ID` to the invocation, which is undone here.
+fn get_output_invocation_id(context: &mut EmitterContext, src_b: i32) -> Operand {
+    let invocation_id = context.load_io(StorageKind::Input, IoVariable::InvocationId as i32, None);
+    if src_b == register_consts::REGISTER_ZERO_INDEX {
+        return invocation_id;
+    }
+    let lane = get_src_reg(context, src_b, false);
+    let current_lane = emit_load_subgroup_lane_id(context);
+    let distance = context.i_subtract(lane, current_lane);
+    context.i_add(invocation_id, distance)
+}
+
 const fn has_primitive_vertex_attr(attr: i32) -> bool {
     attr != attribute_consts::PRIMITIVE_ID as i32
         && attr != attribute_consts::TESS_COORD_X as i32
@@ -659,5 +678,86 @@ fn try_convert_id_to_index_for_vulkan(context: &mut EmitterContext, attr: i32) -
         Some(context.load_io(StorageKind::Input, IoVariable::VertexIndex as i32, None))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::enums::OutputTopology;
+    use crate::gpu_accessor::NullGpuAccessor;
+    use crate::ir::Instruction;
+    use crate::ir::interpreter::{Values, run_with_memory};
+    use crate::program::GpuGraphicsState;
+    use crate::translation::shader_definitions::ShaderDefinitions;
+
+    #[test]
+    fn tessellation_control_outputs_are_loaded_from_the_requested_invocation() {
+        const RZ: i32 = register_consts::REGISTER_ZERO_INDEX;
+        const INDEX: i32 = 4;
+
+        let position = attribute_consts::POSITION_X as i32 + 4;
+        let user = attribute_consts::USER_ATTRIBUTE_BASE as i32 + 0x18;
+        let user_id = IoVariable::UserDefined as u32;
+        // The second invocation of the patch is in lane 9.
+        let (lane, invocation) = (9, 1);
+        for (src_b, requested) in [(INDEX, 0), (INDEX, 1), (INDEX, 2), (RZ, invocation)] {
+            for (attribute, is_phys, expected) in [
+                (
+                    position,
+                    false,
+                    vec![IoVariable::Position as u32, requested, 1],
+                ),
+                (user, false, vec![user_id, 1, requested, 2]),
+                (user, true, vec![user_id, requested, 1, 2]),
+            ] {
+                let mut context = EmitterContext::new();
+                context.set_gpu_accessor(Arc::new(NullGpuAccessor));
+                context.definitions = ShaderDefinitions::graphics(
+                    ShaderStage::TessellationControl,
+                    GpuGraphicsState::default(),
+                    false,
+                    3,
+                    OutputTopology::PointList,
+                    0,
+                );
+                emit_ald(
+                    &mut context,
+                    0,
+                    5,
+                    src_b,
+                    attribute,
+                    0,
+                    false,
+                    true,
+                    is_phys,
+                );
+
+                let gpr = |index| emitter_context::register(index, RegisterType::Gpr);
+                let mut values = Values::from([
+                    (gpr(INDEX), lane - invocation + requested),
+                    (gpr(5), attribute as u32),
+                ]);
+                let code = context.operations_slice(0..context.operations_count());
+                let mut loads = Vec::new();
+                run_with_memory(code, &mut values, &mut |op, src| {
+                    assert_eq!(op.inst, Instruction::LOAD);
+                    if op.storage_kind == StorageKind::Output {
+                        loads.push(src.to_vec());
+                        return 0x1234;
+                    }
+                    assert_eq!(op.storage_kind, StorageKind::Input);
+                    match IoVariable::from_i32(src[0] as i32) {
+                        Some(IoVariable::SubgroupLaneId) => lane,
+                        Some(IoVariable::InvocationId) => invocation,
+                        other => panic!("{other:?}"),
+                    }
+                });
+                assert_eq!(loads, [expected]);
+                assert_eq!(values[&gpr(0)], 0x1234);
+            }
+        }
     }
 }
