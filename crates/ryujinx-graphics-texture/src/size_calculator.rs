@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Randy Northrup
 
-use ryujinx_common::utilities::bit_utils::{align_up_i32, div_round_up_i32};
+use ryujinx_common::utilities::bit_utils::{align_up_i32, align_up_u64, div_round_up_i32};
 
 use crate::block_linear_constants::{GOB_HEIGHT, GOB_SIZE, GOB_STRIDE};
 use crate::size::Size;
-use crate::size_info::SizeInfo;
+use crate::size_info::{SizeInfo, saturate_to_i32};
 
 const STRIDE_ALIGNMENT: i32 = 32;
 
@@ -24,6 +24,9 @@ fn calculate_3d_offset_count(levels: i32, mut depth: i32) -> i32 {
 }
 
 /// Compute block-linear texture size information.
+///
+/// Sizes are computed with 64 bits, as those of sparse textures and of invalid
+/// descriptors can exceed 2 GiB.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn get_block_linear_texture_size(
@@ -42,8 +45,8 @@ pub fn get_block_linear_texture_size(
 ) -> SizeInfo {
     let is_3d = depth > 1 || gob_blocks_in_z > 1;
 
-    let mut layer_size: i32 = 0;
-    let mut layer_size_aligned: i32 = 0;
+    let mut layer_size: u64 = 0;
+    let mut layer_size_aligned: u64 = 0;
 
     let offset_count = if is_3d {
         calculate_3d_offset_count(levels, depth) as usize
@@ -52,7 +55,7 @@ pub fn get_block_linear_texture_size(
     };
 
     let mut all_offsets = vec![0i32; offset_count];
-    let mut mip_offsets = vec![0i32; levels as usize];
+    let mut mip_offsets = vec![0u64; levels as usize];
     let mut slice_sizes = vec![0i32; levels as usize];
     let mut level_sizes = vec![0i32; levels as usize];
 
@@ -80,7 +83,8 @@ pub fn get_block_linear_texture_size(
             mip_gob_blocks_in_z >>= 1;
         }
 
-        let width_in_gobs = div_round_up_i32(w * bytes_per_pixel, GOB_STRIDE);
+        let row_size = w as u64 * bytes_per_pixel as u64;
+        let width_in_gobs = row_size.div_ceil(GOB_STRIDE as u64);
 
         let alignment = if d < gob_blocks_in_z || w <= gob_width || h <= gob_height {
             1
@@ -88,49 +92,51 @@ pub fn get_block_linear_texture_size(
             gob_blocks_in_tile_x
         };
 
-        let width_in_gobs = align_up_i32(width_in_gobs, alignment);
+        let width_in_gobs = align_up_u64(width_in_gobs, alignment as u64);
 
         let total_blocks_of_gobs_in_z = div_round_up_i32(d, mip_gob_blocks_in_z);
         let total_blocks_of_gobs_in_y =
             div_round_up_i32(div_round_up_i32(h, GOB_HEIGHT), mip_gob_blocks_in_y);
 
-        let rob_size = width_in_gobs * mip_gob_blocks_in_y * mip_gob_blocks_in_z * GOB_SIZE;
+        let gob_size = (mip_gob_blocks_in_y * GOB_SIZE) as u64;
+        let slice_size = width_in_gobs
+            .saturating_mul(gob_size)
+            .saturating_mul(total_blocks_of_gobs_in_y as u64);
 
         let lu = level as usize;
         mip_offsets[lu] = layer_size;
-        slice_sizes[lu] = total_blocks_of_gobs_in_y * rob_size;
-        level_sizes[lu] = total_blocks_of_gobs_in_z * slice_sizes[lu];
+        let mut slices_size = slice_size.saturating_mul(mip_gob_blocks_in_z as u64);
+        let mut level_size = slices_size.saturating_mul(total_blocks_of_gobs_in_z as u64);
 
-        layer_size_aligned += level_sizes[lu];
+        layer_size_aligned = layer_size_aligned.saturating_add(level_size);
 
         if is_3d {
-            let gob_size = mip_gob_blocks_in_y * GOB_SIZE;
-            let slice_size = total_blocks_of_gobs_in_y * width_in_gobs * gob_size;
             let base_offset = layer_size;
             let mask = gob_blocks_in_z - 1;
 
             for z in 0..d {
-                let z_low = z & mask;
-                let z_high = z & !mask;
-                all_offsets[(z as usize) + depth_level_offset] =
-                    base_offset + z_low * gob_size + z_high * slice_size;
+                let z_low = (z & mask) as u64;
+                let z_high = (z & !mask) as u64;
+                let offset = base_offset
+                    .saturating_add(z_low * gob_size)
+                    .saturating_add(z_high.saturating_mul(slice_size));
+                all_offsets[(z as usize) + depth_level_offset] = saturate_to_i32(offset);
             }
 
             let gob_remainder_z = d % mip_gob_blocks_in_z;
             if gob_remainder_z != 0 && level == levels - 1 {
-                level_sizes[lu] -= gob_size * (mip_gob_blocks_in_z - gob_remainder_z);
-                if slice_sizes[lu] > level_sizes[lu] {
-                    slice_sizes[lu] = level_sizes[lu];
-                }
+                level_size -= gob_size * (mip_gob_blocks_in_z - gob_remainder_z) as u64;
+                slices_size = slices_size.min(level_size);
             }
         }
 
-        layer_size += level_sizes[lu];
+        slice_sizes[lu] = saturate_to_i32(slices_size);
+        level_sizes[lu] = saturate_to_i32(level_size);
+        layer_size = layer_size.saturating_add(level_size);
         depth_level_offset += d as usize;
     }
 
-    let total_size_u64: u64;
-    let layer_size_u64: u64;
+    let total_size: u64;
 
     if layers > 1 {
         layer_size_aligned = align_layer_size(
@@ -143,36 +149,29 @@ pub fn get_block_linear_texture_size(
             gob_blocks_in_tile_x,
         );
 
-        let aligned_u64 = u64::try_from(layer_size_aligned).unwrap_or(0);
-        let gpu_layer_u64 = u64::try_from(gpu_layer_size).unwrap_or(0);
-        let layers_u64 = u64::try_from(layers).unwrap_or(0);
+        let gpu_layer_size = u64::try_from(gpu_layer_size).unwrap_or(0);
 
         if layer_size_aligned < gpu_layer_size {
-            total_size_u64 = (layers_u64.saturating_sub(1))
-                .saturating_mul(gpu_layer_u64)
-                .saturating_add(aligned_u64);
+            total_size = (layers as u64 - 1)
+                .saturating_mul(gpu_layer_size)
+                .saturating_add(layer_size_aligned);
             layer_size_aligned = gpu_layer_size;
-            layer_size_u64 = gpu_layer_u64;
         } else {
-            total_size_u64 = aligned_u64.saturating_mul(layers_u64);
-            layer_size_u64 = aligned_u64;
+            total_size = layer_size_aligned.saturating_mul(layers as u64);
         }
+        layer_size = layer_size_aligned;
     } else {
-        layer_size_u64 = u64::try_from(layer_size).unwrap_or(0);
-        total_size_u64 = layer_size_u64;
+        total_size = layer_size;
     }
-
-    let total_size = total_size_u64.min(i32::MAX as u64) as i32;
 
     if !is_3d {
         for layer in 0..layers {
             let base_index = (layer * levels) as usize;
-            let base_offset_u64 = (layer as u64).saturating_mul(layer_size_u64);
+            let base_offset = (layer as u64).saturating_mul(layer_size);
 
-            for level in 0..levels as usize {
-                let off_u64 =
-                    base_offset_u64.saturating_add(u64::try_from(mip_offsets[level]).unwrap_or(0));
-                all_offsets[base_index + level] = off_u64.min(i32::MAX as u64) as i32;
+            for (level, &mip_offset) in mip_offsets.iter().enumerate() {
+                all_offsets[base_index + level] =
+                    saturate_to_i32(base_offset.saturating_add(mip_offset));
             }
         }
     }
@@ -184,10 +183,10 @@ pub fn get_block_linear_texture_size(
         level_sizes,
         depth,
         levels,
-        layer_size_aligned,
+        saturate_to_i32(layer_size_aligned),
+        saturate_to_i32(total_size),
+        layer_size,
         total_size,
-        layer_size_u64,
-        total_size_u64,
         is_3d,
     )
 }
@@ -195,19 +194,23 @@ pub fn get_block_linear_texture_size(
 /// Compute linear texture size information.
 #[must_use]
 pub fn get_linear_texture_size(stride: i32, height: i32, block_height: i32) -> SizeInfo {
-    let total_size = stride * div_round_up_i32(height, block_height);
-    SizeInfo::new_linear(total_size)
+    let rows = u64::try_from(div_round_up_i32(height, block_height)).unwrap_or(0);
+    let total_size = u64::try_from(stride).unwrap_or(0).saturating_mul(rows);
+    let mut size_info = SizeInfo::new_linear(saturate_to_i32(total_size));
+    size_info.layer_size_u64 = total_size;
+    size_info.total_size_u64 = total_size;
+    size_info
 }
 
 fn align_layer_size(
-    mut size: i32,
+    size: u64,
     height: i32,
     depth: i32,
     block_height: i32,
     mut gob_blocks_in_y: i32,
     mut gob_blocks_in_z: i32,
     gob_blocks_in_tile_x: i32,
-) -> i32 {
+) -> u64 {
     if gob_blocks_in_tile_x < 2 {
         let height = div_round_up_i32(height, block_height);
 
@@ -218,19 +221,11 @@ fn align_layer_size(
         while depth <= (gob_blocks_in_z >> 1) && gob_blocks_in_z != 1 {
             gob_blocks_in_z >>= 1;
         }
-
-        let block_of_gobs_size = gob_blocks_in_y * gob_blocks_in_z * GOB_SIZE;
-        let size_in_block_of_gobs = size / block_of_gobs_size;
-
-        if size != size_in_block_of_gobs * block_of_gobs_size {
-            size = (size_in_block_of_gobs + 1) * block_of_gobs_size;
-        }
-    } else {
-        let alignment = gob_blocks_in_tile_x * GOB_SIZE * gob_blocks_in_y * gob_blocks_in_z;
-        size = align_up_i32(size, alignment);
     }
 
-    size
+    let block_of_gobs_size = gob_blocks_in_y * gob_blocks_in_z * GOB_SIZE;
+    let alignment = (gob_blocks_in_tile_x.max(1) * block_of_gobs_size) as u64;
+    size.div_ceil(alignment).saturating_mul(alignment)
 }
 
 /// Get the aligned dimensions of a block-linear texture.
@@ -386,5 +381,46 @@ mod tests {
         assert_eq!(bc6h.total_size_u64, 0x1_6AD8_0000);
         assert_eq!(bc6h.total_size, i32::MAX);
         assert_eq!(bc6h.layer_level_offset_u64(67, 0), 67 * 0x556_0000);
+    }
+
+    #[test]
+    fn textures_of_4_gib_or_more_do_not_overflow() {
+        // Exactly 4 GiB, which is 0 when truncated to 32 bits.
+        let size = 16384;
+        let info = get_block_linear_texture_size(size, size, 1, 1, 1, 1, 1, 16, 16, 1, 1, 0);
+        assert_eq!(info.total_size_u64, 1 << 32);
+        assert_eq!(info.layer_size_u64, 1 << 32);
+        assert_eq!((info.total_size, info.layer_size), (i32::MAX, i32::MAX));
+        assert_eq!(info.slice_sizes, [i32::MAX]);
+        assert_eq!(info.level_sizes, [i32::MAX]);
+        assert_eq!(info.find_view(0), Some((0, 0)));
+
+        // Levels and layers after the first one start beyond 4 GiB.
+        let info = get_block_linear_texture_size(size, size, 1, 3, 2, 1, 1, 16, 16, 1, 1, 0);
+        let offset = (1 << 32) + (1 << 30);
+        assert_eq!(info.layer_level_offset_u64(0, 2), offset);
+        assert_eq!(
+            info.layer_level_offset_u64(1, 1),
+            offset + (1 << 28) + (1 << 32)
+        );
+        assert_eq!(info.get_mip_offset(2), i32::MAX);
+        assert_eq!(info.level_sizes, [i32::MAX, 1 << 30, 1 << 28]);
+        assert_eq!(info.all_offsets[1..], [i32::MAX; 5]);
+
+        // The largest 3D texture that a descriptor can have, which has over 1 PiB.
+        let (width, height, depth) = (1 << 16, 1 << 16, 1 << 14);
+        let info =
+            get_block_linear_texture_size(width, height, depth, 15, 1, 1, 1, 16, 32, 32, 1, 0);
+        assert!(info.total_size_u64 > 1 << 50);
+        assert_eq!(info.total_size, i32::MAX);
+        assert_eq!(info.all_offsets.len(), (1 << 15) - 1);
+        for region in info.all_regions() {
+            assert!(region.offset >= 0 && region.size >= 0);
+        }
+
+        let info = get_linear_texture_size(size * 16, size, 1);
+        assert_eq!(info.total_size_u64, 1 << 32);
+        assert_eq!(info.layer_size_u64, 1 << 32);
+        assert_eq!(info.total_size, i32::MAX);
     }
 }

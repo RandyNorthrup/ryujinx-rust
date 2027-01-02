@@ -9,6 +9,8 @@
 pub mod basic_block;
 mod function;
 mod instruction;
+#[cfg(test)]
+pub mod interpreter;
 mod io_variable;
 mod ir_node;
 mod operand;

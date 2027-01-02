@@ -1796,21 +1796,21 @@ impl EmitterContext {
         d
     }
 
-    /// Atomic compare-and-swap.
+    /// Atomic compare-and-swap. Stores `value` if the memory contains `compare`.
     pub fn atomic_compare_and_swap(
         &mut self,
         sk: StorageKind,
         e0: Operand,
         e1: Operand,
-        value: Operand,
         compare: Operand,
+        value: Operand,
     ) -> Operand {
         let d = local();
         self.add_with_storage(
             Instruction::ATOMIC_COMPARE_AND_SWAP,
             sk,
             Some(d),
-            &[e0, e1, value, compare],
+            &[e0, e1, compare, value],
         );
         d
     }

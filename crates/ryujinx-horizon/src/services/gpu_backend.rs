@@ -174,6 +174,10 @@ pub trait GpuChannelBackend: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Release one Host1x 32-bit SMMU mapping previously returned by
+    /// [`map_host1x_buffer`](Self::map_host1x_buffer).
+    fn unmap_host1x_buffer(&self, _dma_va: u32) {}
+
     /// Create a per-channel Host1x/NVDEC decoder context (C#
     /// `Host1xDevice.CreateContext`), returning its opaque context ID (`-1` if
     /// unsupported).

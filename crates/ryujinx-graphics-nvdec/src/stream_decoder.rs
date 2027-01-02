@@ -67,8 +67,28 @@ impl StreamCodec {
             Self::Vp8 => &[c"vp8"],
             Self::Hevc => &[c"hevc"],
             Self::Vp9 => &[c"vp9"],
-            Self::Av1 => &[c"libdav1d", c"av1"],
+            Self::Av1 => &[c"libdav1d", c"libaom-av1"],
         }
+    }
+
+    /// Finds the libavcodec decoder for this codec, or null if this `FFmpeg`
+    /// build has none that decodes in software.
+    fn find_decoder(self) -> *const ffi::AVCodec {
+        for decoder_name in self.decoder_names() {
+            // SAFETY: `decoder_name` is NUL-terminated; the result is a static
+            // immutable `AVCodec` descriptor or null if unsupported.
+            let found = unsafe { ffi::avcodec_find_decoder_by_name(decoder_name.as_ptr()) };
+            if !found.is_null() {
+                return found;
+            }
+        }
+        if self == Self::Av1 {
+            // Looking AV1 up by id can yield the native `av1` decoder, which opens
+            // without a hardware device but then fails every packet.
+            return ptr::null();
+        }
+        // SAFETY: as above, for a lookup by codec id.
+        unsafe { ffi::avcodec_find_decoder(self.av_codec_id()) }
     }
 }
 
@@ -146,25 +166,11 @@ impl StreamDecoder {
         let name = codec.name();
         ffmpeg::init().map_err(|e| FfmpegError::Unavailable(format!("{name}: {e}")))?;
 
-        // SAFETY: `avcodec_find_decoder_by_name` / `avcodec_find_decoder`
-        // return a static immutable `AVCodec` descriptor or null if unsupported.
-        let av_codec = unsafe {
-            let mut found = ptr::null();
-            for decoder_name in codec.decoder_names() {
-                found = ffi::avcodec_find_decoder_by_name(decoder_name.as_ptr());
-                if !found.is_null() {
-                    break;
-                }
-            }
-            if found.is_null() {
-                ffi::avcodec_find_decoder(codec.av_codec_id())
-            } else {
-                found
-            }
-        };
+        let av_codec = codec.find_decoder();
         if av_codec.is_null() {
             return Err(FfmpegError::Unavailable(format!(
-                "{name}: decoder not found"
+                "{name}: no software decoder found (tried {:?})",
+                codec.decoder_names()
             )));
         }
 
@@ -594,6 +600,23 @@ mod tests {
             assert_eq!(dec.codec(), codec);
             assert!(dec.flush().is_empty());
             dec.reset();
+        }
+    }
+
+    #[test]
+    fn av1_never_falls_back_to_the_hwaccel_only_decoder() {
+        assert!(!StreamCodec::Av1.decoder_names().contains(&c"av1"));
+        let found = StreamCodec::Av1.find_decoder();
+        if found.is_null() {
+            assert!(StreamDecoder::new(StreamCodec::Av1).is_err());
+        } else {
+            // SAFETY: a non-null `AVCodec` is a static descriptor with a
+            // NUL-terminated name.
+            let name = unsafe { CStr::from_ptr((*found).name) };
+            assert!(
+                StreamCodec::Av1.decoder_names().contains(&name),
+                "picked {name:?}"
+            );
         }
     }
 

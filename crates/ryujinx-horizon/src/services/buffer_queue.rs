@@ -12,6 +12,8 @@
 
 use std::collections::VecDeque;
 
+use crate::sf::event::ServiceEvent;
+
 /// Maximum number of buffer slots (matches the Android/NVN limit).
 pub const MAX_BUFFER_SLOTS: usize = 64;
 
@@ -228,6 +230,9 @@ pub enum BufferQueueError {
     /// The slot is not in the state the operation requires.
     #[error("buffer slot is in the wrong state for this operation")]
     WrongState,
+    /// The slot has been queued again since the frame the operation refers to.
+    #[error("buffer slot holds a newer frame")]
+    StaleFrame,
     /// No queued buffer is available to acquire.
     #[error("no queued buffer to acquire")]
     Empty,
@@ -256,6 +261,9 @@ pub struct BufferQueue {
     pub default_format: u32,
     /// `BufferQueueCore.OverrideMaxBufferCount` (0 = unset).
     override_max_buffer_count: usize,
+    /// `BufferQueueCore.WaitBufferFreeEvent`: the producer waits on it for a
+    /// free slot.
+    free_event: ServiceEvent,
 }
 
 impl BufferQueue {
@@ -272,7 +280,16 @@ impl BufferQueue {
             default_height: 1,
             default_format: 1, // PixelFormat.Rgba8888
             override_max_buffer_count: 0,
+            free_event: ServiceEvent::new(),
         }
+    }
+
+    /// The event the producer waits on for a free slot. Signal and clear it only
+    /// while holding the lock that guards this queue: clearing it after a
+    /// concurrent release loses that release's wakeup.
+    #[must_use]
+    pub const fn free_event(&self) -> &ServiceEvent {
+        &self.free_event
     }
 
     /// The number of slots.
@@ -606,16 +623,21 @@ impl BufferQueue {
         Ok((index, self.slots[index].frame_number))
     }
 
-    /// Consumer: return an acquired slot to the free pool. Mirrors
-    /// `ReleaseBuffer`.
+    /// Consumer: return the slot that [`acquire`](Self::acquire) handed out for
+    /// `frame_number` to the free pool. Mirrors `ReleaseBuffer`.
     ///
     /// # Errors
     ///
-    /// [`BufferQueueError::BadSlot`] / [`BufferQueueError::WrongState`].
-    pub fn release(&mut self, index: usize) -> Result<(), BufferQueueError> {
+    /// [`BufferQueueError::BadSlot`] / [`BufferQueueError::WrongState`], or
+    /// [`BufferQueueError::StaleFrame`] if the producer freed the slot meanwhile
+    /// and it holds another frame by now.
+    pub fn release(&mut self, index: usize, frame_number: u64) -> Result<(), BufferQueueError> {
         let slot = self.slots.get_mut(index).ok_or(BufferQueueError::BadSlot)?;
         if slot.state != BufferState::Acquired {
             return Err(BufferQueueError::WrongState);
+        }
+        if slot.frame_number != frame_number {
+            return Err(BufferQueueError::StaleFrame);
         }
         slot.state = BufferState::Free;
         Ok(())
@@ -628,8 +650,8 @@ impl BufferQueue {
     /// never recycled and the producer blocks forever waiting for a free slot.
     pub fn present_all(&mut self) -> usize {
         let mut freed = 0;
-        while let Ok((index, _)) = self.acquire() {
-            if self.release(index).is_ok() {
+        while let Ok((index, frame_number)) = self.acquire() {
+            if self.release(index, frame_number).is_ok() {
                 freed += 1;
             }
         }
@@ -657,7 +679,7 @@ mod tests {
         assert_eq!(frame, 1);
         assert_eq!(q.state(slot), Some(BufferState::Acquired));
 
-        q.release(slot).expect("release");
+        q.release(slot, frame).expect("release");
         assert_eq!(q.state(slot), Some(BufferState::Free));
         assert_eq!(q.acquire(), Err(BufferQueueError::Empty));
     }
@@ -736,10 +758,31 @@ mod tests {
             let slot = q.dequeue().unwrap();
             acquired_order.push(slot);
             q.queue(slot).unwrap();
-            let (acq, _) = q.acquire().unwrap();
+            let (acq, frame) = q.acquire().unwrap();
             assert_eq!(acq, slot);
-            q.release(slot).unwrap();
+            q.release(slot, frame).unwrap();
         }
         assert_eq!(acquired_order, vec![0, 1, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn release_ignores_a_frame_the_slot_no_longer_holds() {
+        let mut q = BufferQueue::new(1);
+        let present = |q: &mut BufferQueue| {
+            let slot = q.dequeue().unwrap();
+            q.queue(slot).unwrap();
+            q.acquire().unwrap()
+        };
+        let (slot, old) = present(&mut q);
+        // The producer reconnects while the consumer still holds the frame.
+        q.free_all_buffers();
+        assert_eq!(q.release(slot, old), Err(BufferQueueError::WrongState));
+
+        let (same_slot, new) = present(&mut q);
+        assert_eq!(same_slot, slot);
+        assert_eq!(q.release(slot, old), Err(BufferQueueError::StaleFrame));
+        assert_eq!(q.state(slot), Some(BufferState::Acquired));
+        q.release(slot, new).expect("current frame");
+        assert_eq!(q.state(slot), Some(BufferState::Free));
     }
 }

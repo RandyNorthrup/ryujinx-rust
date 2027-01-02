@@ -985,7 +985,7 @@ pub fn convert_linear_to_linear_strided(
     let h = div_round_up_i32(height, block_height);
 
     let in_stride = align_up_i32(w * bytes_per_pixel, HOST_STRIDE_ALIGNMENT);
-    let line_size = width * bytes_per_pixel;
+    let line_size = w * bytes_per_pixel;
 
     if in_stride == stride {
         if output.is_empty() {
@@ -1471,6 +1471,49 @@ mod tests {
                 roundtrip, arr_src,
                 "parallel multi-layer split mismatch (ampere_gob={ampere_gob})"
             );
+        }
+    }
+
+    #[test]
+    fn strided_linear_rows_of_compressed_textures_are_measured_in_blocks() {
+        // 16x8 texels are 4x2 blocks of 8 bytes, without space for 16 texels in a row.
+        let (width, height, block, bpp) = (16, 8, 4, 8);
+        let (row_bytes, stride) = (32, 48);
+        let data: Vec<u8> = (1..=2 * row_bytes as u8).collect();
+        let mut expected = vec![0u8; 2 * stride];
+        for (output, input) in expected.chunks_mut(stride).zip(data.chunks(row_bytes)) {
+            output[..row_bytes].copy_from_slice(input);
+        }
+
+        let mut output = Vec::new();
+        let guest_stride = stride as i32;
+        convert_linear_to_linear_strided(
+            &mut output,
+            width,
+            height,
+            block,
+            block,
+            guest_stride,
+            bpp,
+            &data,
+        );
+        assert_eq!(output, expected);
+
+        // Bytes past the end of each row are kept.
+        let mut output = vec![0xCC; 2 * stride];
+        convert_linear_to_linear_strided(
+            &mut output,
+            width,
+            height,
+            block,
+            block,
+            guest_stride,
+            bpp,
+            &data,
+        );
+        for (output, expected) in output.chunks(stride).zip(expected.chunks(stride)) {
+            assert_eq!(output[..row_bytes], expected[..row_bytes]);
+            assert!(output[row_bytes..].iter().all(|&byte| byte == 0xCC));
         }
     }
 }

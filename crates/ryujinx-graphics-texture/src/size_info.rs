@@ -7,7 +7,7 @@ use crate::region::Region;
 /// slice sizes, and layer layout.
 #[derive(Debug, Clone)]
 pub struct SizeInfo {
-    mip_offsets: Vec<i32>,
+    mip_offsets: Vec<u64>,
     levels: i32,
     depth: i32,
     is_3d: bool,
@@ -56,7 +56,7 @@ impl SizeInfo {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        mip_offsets: Vec<i32>,
+        mip_offsets: Vec<u64>,
         all_offsets: Vec<i32>,
         slice_sizes: Vec<i32>,
         level_sizes: Vec<i32>,
@@ -85,7 +85,7 @@ impl SizeInfo {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_u64(
-        mip_offsets: Vec<i32>,
+        mip_offsets: Vec<u64>,
         all_offsets: Vec<i32>,
         slice_sizes: Vec<i32>,
         level_sizes: Vec<i32>,
@@ -124,16 +124,16 @@ impl SizeInfo {
         u64::try_from(layer)
             .unwrap_or(0)
             .saturating_mul(self.layer_size_u64)
-            .saturating_add(u64::try_from(self.mip_offsets[level as usize]).unwrap_or(0))
+            .saturating_add(self.mip_offsets[level as usize])
     }
 
-    /// Get the byte offset of a mip level within a layer.
+    /// Get the byte offset of a mip level within a layer (saturated to `i32::MAX`).
     ///
     /// # Panics
     /// Panics if `level` is out of range.
     #[must_use]
     pub fn get_mip_offset(&self, level: i32) -> i32 {
-        self.mip_offsets[level as usize]
+        saturate_to_i32(self.mip_offsets[level as usize])
     }
 
     /// Find which layer and level an absolute byte offset belongs to.
@@ -171,8 +171,9 @@ impl SizeInfo {
         if self.is_3d {
             (0..self.mip_offsets.len())
                 .map(|i| {
-                    let max_size = self.total_size - self.mip_offsets[i];
-                    Region::new(self.mip_offsets[i], max_size.min(self.level_sizes[i]))
+                    let offset = saturate_to_i32(self.mip_offsets[i]);
+                    let max_size = self.total_size - offset;
+                    Region::new(offset, max_size.min(self.level_sizes[i]))
                 })
                 .collect()
         } else {
@@ -185,6 +186,15 @@ impl SizeInfo {
                 })
                 .collect()
         }
+    }
+}
+
+/// Converts a size or offset to `i32`, using `i32::MAX` if it is 2 GiB or more.
+pub(crate) const fn saturate_to_i32(value: u64) -> i32 {
+    if value > i32::MAX as u64 {
+        i32::MAX
+    } else {
+        value as i32
     }
 }
 

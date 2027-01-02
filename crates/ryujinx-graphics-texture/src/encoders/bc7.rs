@@ -310,10 +310,19 @@ fn quant7_with_p(v: u8, p: u8) -> u8 {
 /// Choose majority LSB parity bit for a 4-channel 8-bit endpoint (gives exact
 /// 8-bit reproduction whenever all 4 channels share LSB parity, and <=1 LSB
 /// error otherwise).
+///
+/// Fully transparent and opaque endpoints use the parity of their alpha instead,
+/// as alpha tests and blending make an error there visible.
 #[inline(always)]
 fn choose_pbit(c: [u8; 4]) -> u8 {
-    let ones = (c[0] & 1) + (c[1] & 1) + (c[2] & 1) + (c[3] & 1);
-    u8::from(ones >= 2)
+    match c[3] {
+        0 => 0,
+        255 => 1,
+        _ => {
+            let ones = (c[0] & 1) + (c[1] & 1) + (c[2] & 1) + (c[3] & 1);
+            u8::from(ones >= 2)
+        }
+    }
 }
 
 /// Fast-pack a BC7 Mode 6 block directly into `(low, high)` using shift/or
@@ -1010,6 +1019,45 @@ mod tests {
                 scalar_ns / single_ns,
                 scalar_ns / pool_ns
             );
+        }
+    }
+
+    /// Transparent and opaque texels must stay so for every parity of the colour.
+    #[test]
+    fn bc7_transparent_and_opaque_alpha_is_exact() {
+        let color = |base: [u8; 3], parity: u8, alpha: u8| {
+            let [r, g, b] = std::array::from_fn(|c| (base[c] & !1) | ((parity >> c) & 1));
+            [r, g, b, alpha]
+        };
+        let mut blocks: Vec<Block> = Vec::new();
+        for alpha in [0, 255] {
+            for parity in 0..8 {
+                for base in [[0, 0, 0], [254, 254, 254], [200, 100, 50]] {
+                    blocks.push([color(base, parity, alpha); 16]);
+                }
+            }
+            for parity in 0..64 {
+                let a = color([30, 90, 180], parity & 7, alpha);
+                for other_alpha in [0, 255] {
+                    let b = color([220, 10, 120], parity >> 3, other_alpha);
+                    blocks.push(std::array::from_fn(|t| if t % 3 == 0 { a } else { b }));
+                }
+            }
+            // Arbitrary colours, which are not at the endpoints.
+            let mut rng = Rng(3);
+            for i in 0..8 * BLOCK_KINDS {
+                let block = test_block(i % BLOCK_KINDS, &mut rng);
+                blocks.push(block.map(|[r, g, b, _]| [r, g, b, alpha]));
+            }
+        }
+
+        let (w, h) = (blocks.len() * 4, 4);
+        let rgba = tile_blocks(&blocks, blocks.len());
+        let scalar = encode_scalar(&rgba, w, h);
+        assert_eq!(encode_dispatched(&rgba, w, h), scalar);
+        let decoded = decode_bc7(&scalar, w, h, 1, 1, 1);
+        for (i, (texel, expected)) in decoded.iter().zip(&rgba).skip(3).step_by(4).enumerate() {
+            assert_eq!(texel, expected, "block {:?}", blocks[i % w / 4]);
         }
     }
 }

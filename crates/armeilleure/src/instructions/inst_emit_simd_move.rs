@@ -212,14 +212,20 @@ pub fn emit_ext_v(ctx: &mut ArmEmitterContext) {
 // FMOV (register to/from GP)
 // =========================================================================
 
+/// Element size (log2 of the bytes) moved by `FMOV` between a general-purpose
+/// register and a single (`ftype` 00), double (01) or half (11).
+const fn fmov_element_size(ftype: u32) -> u32 {
+    if ftype == 3 { 1 } else { ftype + 2 }
+}
+
 /// Emits the `FMOV` (FP to integer) instruction.
 ///
 /// # Panics
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_fmov_ftoi(ctx: &mut ArmEmitterContext) {
-    let (rd, rn, size) = read_simd_base_op(ctx);
-    let ne = emit_vector_extract_zx(ctx, rn, 0, size + 2);
+    let (rd, rn, ftype) = read_simd_base_op(ctx);
+    let ne = emit_vector_extract_zx(ctx, rn, 0, fmov_element_size(ftype));
     set_int_or_zr(ctx, rd as i32, ne);
 }
 
@@ -240,10 +246,10 @@ pub fn emit_fmov_ftoi1(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_fmov_itof(ctx: &mut ArmEmitterContext) {
-    let (rd, rn, size) = read_simd_base_op(ctx);
+    let (rd, rn, ftype) = read_simd_base_op(ctx);
     let n = get_int_or_zr(ctx, rn as i32);
     let zero = ctx.ctx.vector_zero();
-    let res = emit_vector_insert(ctx, zero, n, 0, size + 2);
+    let res = emit_vector_insert(ctx, zero, n, 0, fmov_element_size(ftype));
     let d = get_vec(ctx, rd as i32);
     ctx.ctx.copy_to(d, res);
 }

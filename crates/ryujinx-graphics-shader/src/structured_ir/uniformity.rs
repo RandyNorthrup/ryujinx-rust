@@ -3474,6 +3474,21 @@ impl BarrierUniformizer<'_> {
     }
 }
 
+/// Result of [`demote_divergent_barriers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum BarrierDemotion {
+    /// Every control barrier already executes under workgroup-uniform control
+    /// flow. The shader was not changed.
+    AlreadyUniform,
+    /// `main` was transformed so that all control barriers are uniform.
+    Rewritten,
+    /// Some control barriers can not be made uniform, so code generation only
+    /// emits memory barriers for them. Synchronization that relies on them is
+    /// lost, but a divergent control barrier could hang the GPU.
+    BailedOut,
+}
+
 /// Uniformizes divergent control flow around `Instruction::BARRIER` nodes in a
 /// compute shader's `main` function so that every barrier executes under
 /// provably workgroup-uniform control flow.
@@ -3486,23 +3501,42 @@ impl BarrierUniformizer<'_> {
 ///
 /// Fast path: runs [`analyze_uniform_barriers_with_functions`] first; if every
 /// `Instruction::BARRIER` in `main_block` is already proven workgroup-uniform,
-/// returns `false` without modifying `info`, `arena`, or `properties`.
+/// returns [`BarrierDemotion::AlreadyUniform`] without modifying `info`, `arena`,
+/// or `properties`.
 ///
-/// Returns `true` if the AST was transformed.
+/// Barriers in helper functions are never known to be uniform. If there are any,
+/// this returns [`BarrierDemotion::BailedOut`] even if `main` was transformed.
 pub fn demote_divergent_barriers(
     info: &mut StructuredProgramInfo,
     arena: &mut AstArena,
     properties: &mut ShaderProperties,
     local_size: [i32; 3],
-) -> bool {
+) -> BarrierDemotion {
+    let mut helpers = info.functions.iter().skip(1);
+    let has_helper_barriers = helpers.any(|func| node_contains_barrier(arena, func.main_block));
+    let demotion = demote_divergent_main_barriers(info, arena, properties, local_size);
+    if has_helper_barriers {
+        BarrierDemotion::BailedOut
+    } else {
+        demotion
+    }
+}
+
+/// Implements [`demote_divergent_barriers`] for the barriers in `main`.
+fn demote_divergent_main_barriers(
+    info: &mut StructuredProgramInfo,
+    arena: &mut AstArena,
+    properties: &mut ShaderProperties,
+    local_size: [i32; 3],
+) -> BarrierDemotion {
     let Some(main_block) = info.functions.first().map(|f| f.main_block) else {
-        return false;
+        return BarrierDemotion::AlreadyUniform;
     };
 
     let mut all_barriers = Vec::new();
     collect_barriers_in_node(arena, main_block, &mut all_barriers);
     if all_barriers.is_empty() {
-        return false;
+        return BarrierDemotion::AlreadyUniform;
     }
 
     // Zero-overhead fast path: already uniform shaders return untouched.
@@ -3511,29 +3545,29 @@ pub fn demote_divergent_barriers(
         .iter()
         .all(|b| analysis.uniform_barriers.contains(b))
     {
-        return false;
+        return BarrierDemotion::AlreadyUniform;
     }
 
     let Some(items) = group_block_children(arena, main_block) else {
-        return false;
+        return BarrierDemotion::BailedOut;
     };
     let Some(last_barrier_idx) = items
         .iter()
         .rposition(|it| item_contains_barrier(arena, it))
     else {
-        return false;
+        return BarrierDemotion::BailedOut;
     };
     let Some(first_idx) = items[..=last_barrier_idx].iter().position(|it| {
         item_contains_any_in_set(arena, it, &analysis.non_uniform_exits)
             || item_contains_non_uniform_barrier(arena, it, &analysis.uniform_barriers)
     }) else {
-        return false;
+        return BarrierDemotion::BailedOut;
     };
 
     // Pre-flight validation: ensure every construct in the barrier region is
     // cleanly supported before mutating any arena/properties state.
     if !preflight_items(arena, &items[first_idx..=last_barrier_idx], &analysis, 0) {
-        return false;
+        return BarrierDemotion::BailedOut;
     }
 
     let has_return_to_demote = items[first_idx..=last_barrier_idx]
@@ -3616,7 +3650,7 @@ pub fn demote_divergent_barriers(
         }
     }
 
-    true
+    BarrierDemotion::Rewritten
 }
 
 #[cfg(test)]
@@ -4801,8 +4835,12 @@ mod tests {
         let mut props = ShaderProperties::new();
         let locals_before = info.functions[0].locals.len();
 
-        let changed = demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]);
-        assert!(!changed, "already-uniform shader must take fast path");
+        let demotion = demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]);
+        assert_eq!(
+            demotion,
+            BarrierDemotion::AlreadyUniform,
+            "already-uniform shader must take fast path"
+        );
         assert_eq!(info.functions[0].locals.len(), locals_before);
         assert_eq!(props.native_shared_memory_bytes(), 0);
         assert!(props.shared_memories().is_empty());
@@ -4962,8 +5000,8 @@ mod tests {
             "both Family 1 barriers start non-uniform"
         );
 
-        let changed = demote_divergent_barriers(&mut info, &mut arena, &mut props, [8, 8, 4]);
-        assert!(changed);
+        let demotion = demote_divergent_barriers(&mut info, &mut arena, &mut props, [8, 8, 4]);
+        assert_eq!(demotion, BarrierDemotion::Rewritten);
         assert_eq!(props.native_shared_memory_bytes(), 4);
         assert!(!props.is_native_shared_memory(smem_id));
         assert!(info.io_definitions.contains(&IoDefinition::simple(
@@ -5064,8 +5102,8 @@ mod tests {
         let mut info = make_program_with_main(main, &[gid, out_v]);
 
         assert!(analyze_uniform_barriers_with_functions(&arena, main, &info.functions).is_empty());
-        let changed = demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]);
-        assert!(changed);
+        let demotion = demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]);
+        assert_eq!(demotion, BarrierDemotion::Rewritten);
         assert_eq!(
             props.native_shared_memory_bytes(),
             0,
@@ -5170,12 +5208,10 @@ mod tests {
 
             let mut info = make_program_with_main(main, &[tid_z, dim_z, z]);
             let mut props = ShaderProperties::new();
-            assert!(demote_divergent_barriers(
-                &mut info,
-                &mut arena,
-                &mut props,
-                [8, 8, 4]
-            ));
+            assert_eq!(
+                demote_divergent_barriers(&mut info, &mut arena, &mut props, [8, 8, 4]),
+                BarrierDemotion::Rewritten
+            );
             let all_b = all_barriers_in(&arena, main);
             let uni = analyze_uniform_barriers_with_functions(&arena, main, &info.functions);
             assert!(all_b.contains(&b));
@@ -5217,12 +5253,10 @@ mod tests {
 
             let mut info = make_program_with_main(main, &[x]);
             let mut props = ShaderProperties::new();
-            assert!(demote_divergent_barriers(
-                &mut info,
-                &mut arena,
-                &mut props,
-                [64, 1, 1]
-            ));
+            assert_eq!(
+                demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]),
+                BarrierDemotion::Rewritten
+            );
             let all_b = all_barriers_in(&arena, main);
             let uni = analyze_uniform_barriers_with_functions(&arena, main, &info.functions);
             assert!(all_b.contains(&b));
@@ -5283,12 +5317,10 @@ mod tests {
 
             let mut info = make_program_with_main(main, &[tid, i]);
             let mut props = ShaderProperties::new();
-            assert!(demote_divergent_barriers(
-                &mut info,
-                &mut arena,
-                &mut props,
-                [64, 1, 1]
-            ));
+            assert_eq!(
+                demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]),
+                BarrierDemotion::Rewritten
+            );
             assert_eq!(props.native_shared_memory_bytes(), 0);
             let uni = analyze_uniform_barriers_with_functions(&arena, main, &info.functions);
             assert!(uni.contains(&bar));
@@ -5323,9 +5355,10 @@ mod tests {
 
         let mut info = make_program_with_main(main, &[tid]);
         let mut props = ShaderProperties::new();
-        let changed = demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]);
-        assert!(
-            !changed,
+        let demotion = demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]);
+        assert_eq!(
+            demotion,
+            BarrierDemotion::BailedOut,
             "divergent if/else with barriers in both branches must fail safe"
         );
         assert_eq!(info.functions[0].locals.len(), 1);
@@ -5818,17 +5851,17 @@ mod tests {
                 let mut arena = shader.arena.clone();
                 let mut info = make_program_with_main(shader.main, &shader.locals);
                 let mut properties = ShaderProperties::new();
-                let is_changed =
+                let demotion =
                     demote_divergent_barriers(&mut info, &mut arena, &mut properties, [64, 1, 1]);
                 let mut description = String::new();
                 describe(&arena, shader.main, &mut description);
-                (is_changed, description, info.functions[0].locals.len())
+                (demotion, description, info.functions[0].locals.len())
             });
             assert_eq!(first, second, "seed {seed}");
 
             totals[0] += barriers.len();
             totals[1] += uniform.len();
-            totals[2] += usize::from(first.0);
+            totals[2] += usize::from(first.0 == BarrierDemotion::Rewritten);
         }
         // Barriers, uniform ones, and shaders where the others are demoted. Only
         // change these if the analysis is meant to have other results.
@@ -5886,12 +5919,50 @@ mod tests {
 
         let mut info = make_program_with_main(main, &[]);
         let mut props = ShaderProperties::new();
-        assert!(
+        assert_eq!(
             demote_divergent_barriers(&mut info, &mut arena, &mut props, [64, 1, 1]),
+            BarrierDemotion::Rewritten,
             "divergent SUBGROUP_BARRIER should be hoisted by demote_divergent_barriers"
         );
         let uniform_after = analyze_uniform_barriers_with_functions(&arena, main, &info.functions);
         assert!(uniform_after.contains(&sb_top));
         assert!(uniform_after.contains(&sb_div));
+    }
+
+    #[test]
+    fn barriers_in_helper_functions_are_reported() {
+        for has_main_barrier in [false, true] {
+            let mut arena = AstArena::new();
+            let main = arena.alloc_block(AstBlockType::Main, None);
+            if has_main_barrier {
+                let barrier = alloc_barrier(&mut arena);
+                arena.block_add(main, barrier);
+            }
+            let mut info = make_program_with_main(main, &[]);
+            let mut props = ShaderProperties::new();
+            let mut demote = |info: &mut StructuredProgramInfo, arena: &mut AstArena| {
+                demote_divergent_barriers(info, arena, &mut props, [64, 1, 1])
+            };
+            assert_eq!(
+                demote(&mut info, &mut arena),
+                BarrierDemotion::AlreadyUniform
+            );
+
+            // Also if it is not at the top level of the function.
+            let helper = arena.alloc_block(AstBlockType::Main, None);
+            let condition = arena.alloc_operand(OperandType::Constant, 1);
+            let if_block = arena.alloc_block(AstBlockType::If, Some(condition));
+            let barrier = alloc_barrier(&mut arena);
+            arena.block_add(if_block, barrier);
+            arena.block_add(helper, if_block);
+            info.functions.push(StructuredFunction::new(
+                helper,
+                "fun1".to_string(),
+                AggregateType::VOID,
+                vec![],
+                vec![],
+            ));
+            assert_eq!(demote(&mut info, &mut arena), BarrierDemotion::BailedOut);
+        }
     }
 }

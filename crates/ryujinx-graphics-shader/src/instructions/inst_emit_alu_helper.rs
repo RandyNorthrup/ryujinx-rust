@@ -9,10 +9,41 @@
 #![allow(clippy::cast_possible_wrap)]
 
 use crate::decoders::operand_enums::{BoolOp, IDstFmt, ISrcDstFmt, VectorSelect};
-use crate::ir::{Instruction, Operand};
+use crate::ir::{Instruction, Operand, OperandType};
 use crate::translation::emitter_context::{self, EmitterContext};
 
 use super::inst_emit_helper::{get_nf, get_zf, sign_extend_to_32, zero_extend_to_32};
+
+// ---------------------------------------------------------------------------
+// Multiply-zero mode
+// ---------------------------------------------------------------------------
+
+/// Applies `.FMZ` to `res`, which is the product of `a` and `b`, plus an addend if there is
+/// one.
+///
+/// The product of zero and any value is zero then, even for infinity and NaN, so the result
+/// is `zero_res`. Factors that are normal constants need no check, as the product of these
+/// and zero is zero anyway.
+#[must_use]
+pub fn fp_multiply_zero_cond(
+    context: &mut EmitterContext,
+    a: Operand,
+    b: Operand,
+    res: Operand,
+    zero_res: Operand,
+    fmz: bool,
+) -> Operand {
+    let is_normal_const =
+        |factor: Operand| factor.op_type == OperandType::Constant && factor.as_float().is_normal();
+    if !fmz || is_normal_const(a) || is_normal_const(b) {
+        return res;
+    }
+    let zero = emitter_context::const_f(0.0);
+    let a_zero = context.fp_compare_equal(a, zero, Instruction::FP32);
+    let b_zero = context.fp_compare_equal(b, zero, Instruction::FP32);
+    let any_zero = context.bitwise_or(a_zero, b_zero);
+    context.conditional_select(any_zero, zero_res, res)
+}
 
 // ---------------------------------------------------------------------------
 // Integer range helpers

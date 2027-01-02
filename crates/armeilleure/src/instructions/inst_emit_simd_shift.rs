@@ -29,9 +29,10 @@ use crate::decoders::RegisterSize;
 use crate::intermediate_repr::{
     BasicBlockFrequency, Comparison, Intrinsic, OperandId, OperandType,
 };
+use crate::state::FpState;
 use crate::translation::ArmEmitterContext;
 
-use super::inst_emit_helper::get_vec;
+use super::inst_emit_helper::{get_vec, set_fp_flag};
 use super::inst_emit_simd_helper::{
     EVEN_MASKS, X86_PADD_INSTRUCTION, X86_PMOVSXINSTRUCTION, X86_PMOVZX_INSTRUCTION,
     X86_PSLL_INSTRUCTION, X86_PSRA_INSTRUCTION, X86_PSRL_INSTRUCTION, emit_signed_sign_sat_q,
@@ -359,6 +360,15 @@ pub fn emit_sri_v(ctx: &mut ArmEmitterContext) {
 // SQRSHL (vector)
 // =========================================================================
 
+/// Emits the `SQRSHL` (scalar, register) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_sqrshl_s(ctx: &mut ArmEmitterContext) {
+    emit_shl_reg_op(ctx, SHL_SCALAR | SHL_SIGNED | SHL_ROUND | SHL_SATURATING);
+}
+
 /// Emits the `SQRSHL` (vector) instruction.
 ///
 /// # Panics
@@ -415,6 +425,15 @@ pub fn emit_sqrshrun_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 // SQSHL (vector / immediate)
 // =========================================================================
+
+/// Emits the `SQSHL` (scalar, register) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_sqshl_s(ctx: &mut ArmEmitterContext) {
+    emit_shl_reg_op(ctx, SHL_SCALAR | SHL_SIGNED | SHL_SATURATING);
+}
 
 /// Emits the `SQSHL` (vector, register) instruction.
 ///
@@ -490,6 +509,15 @@ pub fn emit_sqshrun_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 // SRSHL (vector)
 // =========================================================================
+
+/// Emits the `SRSHL` (scalar, register) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_srshl_s(ctx: &mut ArmEmitterContext) {
+    emit_shl_reg_op(ctx, SHL_SCALAR | SHL_SIGNED | SHL_ROUND);
+}
 
 /// Emits the `SRSHL` (vector) instruction.
 ///
@@ -777,6 +805,15 @@ pub fn emit_ssra_v(ctx: &mut ArmEmitterContext) {
 // UQRSHL (vector)
 // =========================================================================
 
+/// Emits the `UQRSHL` (scalar, register) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_uqrshl_s(ctx: &mut ArmEmitterContext) {
+    emit_shl_reg_op(ctx, SHL_SCALAR | SHL_ROUND | SHL_SATURATING);
+}
+
 /// Emits the `UQRSHL` (vector) instruction.
 ///
 /// # Panics
@@ -811,6 +848,15 @@ pub fn emit_uqrshrn_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 // UQSHL (vector)
 // =========================================================================
+
+/// Emits the `UQSHL` (scalar, register) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_uqshl_s(ctx: &mut ArmEmitterContext) {
+    emit_shl_reg_op(ctx, SHL_SCALAR | SHL_SATURATING);
+}
 
 /// Emits the `UQSHL` (vector, register) instruction.
 ///
@@ -882,6 +928,15 @@ pub fn emit_uqshrn_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 // URSHL (vector)
 // =========================================================================
+
+/// Emits the `URSHL` (scalar, register) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_urshl_s(ctx: &mut ArmEmitterContext) {
+    emit_shl_reg_op(ctx, SHL_SCALAR | SHL_ROUND);
+}
 
 /// Emits the `URSHL` (vector) instruction.
 ///
@@ -1203,7 +1258,7 @@ fn emit_shr_imm_op(ctx: &mut ArmEmitterContext, flags: u32) {
             };
         } else {
             // size == 3 (64-bit elements)
-            e = emit_shr_imm64(ctx, e, signed, if round { round_const } else { 0 }, shift);
+            e = emit_shr_imm64(ctx, e, signed, round, shift);
         }
 
         if accumulate {
@@ -1310,7 +1365,7 @@ fn emit_shr_imm_saturating_narrow_op(ctx: &mut ArmEmitterContext, flags: u32) {
             };
         } else {
             // size == 2 && round => 64-bit shift with rounding
-            e = emit_shr_imm64(ctx, e, signed_src, round_const, shift);
+            e = emit_shr_imm64(ctx, e, signed_src, round, shift);
         }
 
         e = if signed_src {
@@ -1328,41 +1383,48 @@ fn emit_shr_imm_saturating_narrow_op(ctx: &mut ArmEmitterContext, flags: u32) {
 
 // ----- 64-bit shift right with optional rounding (inlined SoftFallback) -----
 
+/// Shift a 64-bit element right by `1..=64`, optionally rounding.
+///
+/// Host shifts mask their count to six bits, so a shift by 64 is resolved here.
+/// The rounding bit is added *after* the shift: adding `1 << (shift - 1)` first
+/// would lose the carry out of bit 63.
 fn emit_shr_imm64(
     ctx: &mut ArmEmitterContext,
     value: OperandId,
     signed: bool,
-    round_const: i64,
+    round: bool,
     shift: u32,
 ) -> OperandId {
-    if round_const != 0 {
-        let rc = ctx.ctx.const_i64(round_const);
-        let added = ctx.ctx.add(value, rc);
-        let shift_c = ctx.ctx.const_i32(shift as i32);
+    debug_assert!((1..=64).contains(&shift));
 
-        if signed {
-            // Detect overflow: if (value and round_const have the same sign)
-            // but (value and sum have different sign), overflow happened.
-            let shr_added = ctx.ctx.shift_right_ui(added, shift_c);
-            let sar_added = ctx.ctx.shift_right_si(added, shift_c);
+    if round && signed && shift == 64 {
+        // The sign bit cancels against the rounding bit: always zero.
+        return ctx.ctx.const_i64(0);
+    }
 
-            let neg_val = ctx.ctx.negate(value);
-            let xor_val = ctx.ctx.bitwise_exclusive_or(value, added);
-            let overflow = ctx.ctx.bitwise_and(neg_val, xor_val);
-            let zero = ctx.ctx.const_i64(0);
-            let is_overflow = ctx.ctx.i_compare_less(overflow, zero);
-            ctx.ctx
-                .conditional_select(is_overflow, shr_added, sar_added)
-        } else {
-            ctx.ctx.shift_right_ui(added, shift_c)
-        }
+    let shifted = if signed {
+        let shift_c = ctx.ctx.const_i32(shift.min(63) as i32);
+        ctx.ctx.shift_right_si(value, shift_c)
+    } else if shift == 64 {
+        ctx.ctx.const_i64(0)
     } else {
         let shift_c = ctx.ctx.const_i32(shift as i32);
-        if signed {
-            ctx.ctx.shift_right_si(value, shift_c)
-        } else {
-            ctx.ctx.shift_right_ui(value, shift_c)
-        }
+        ctx.ctx.shift_right_ui(value, shift_c)
+    };
+
+    if !round {
+        return shifted;
+    }
+
+    let round_shift_c = ctx.ctx.const_i32((shift - 1) as i32);
+    let round_bit = ctx.ctx.shift_right_ui(value, round_shift_c);
+    let one = ctx.ctx.const_i64(1);
+    let round_bit = ctx.ctx.bitwise_and(round_bit, one);
+
+    if shift == 64 {
+        round_bit
+    } else {
+        ctx.ctx.add(shifted, round_bit)
     }
 }
 
@@ -1615,7 +1677,10 @@ fn emit_shl_imm_sat_q(
     let res = ctx.ctx.allocate_local(OperandType::I64);
     ctx.ctx.copy_to(res, op_val);
 
-    if shift_lsb >= e_size {
+    if e_size == 64 && signed_src && !signed_dst {
+        let sat = emit_shl_imm_sat_q_signed_to_unsigned64(ctx, op_val, shift_lsb);
+        ctx.ctx.copy_to(res, sat);
+    } else if shift_lsb >= e_size {
         let sat = if signed_src {
             emit_signed_sign_sat_q(ctx, op_val, size)
         } else {
@@ -1655,6 +1720,42 @@ fn emit_shl_imm_sat_q(
             ctx.ctx.copy_to(res, sat);
         }
     }
+
+    ctx.ctx.mark_label(lbl_end, BasicBlockFrequency::Default);
+
+    res
+}
+
+/// `SQSHLU` on 64-bit elements: negative inputs saturate to zero, overflowing
+/// ones to `u64::MAX`, and either sets `FPSR.QC`.
+fn emit_shl_imm_sat_q_signed_to_unsigned64(
+    ctx: &mut ArmEmitterContext,
+    op_val: OperandId,
+    shift_lsb: u32,
+) -> OperandId {
+    let lbl_end = ctx.ctx.label();
+
+    let zero_l = ctx.ctx.const_i64(0);
+    let max_l = ctx.ctx.const_i64(-1);
+    let shift_c = ctx.ctx.const_i32(shift_lsb as i32);
+
+    let res = ctx.ctx.allocate_local(OperandType::I64);
+    let shl = ctx.ctx.shift_left(op_val, shift_c);
+    ctx.ctx.copy_to(res, shl);
+
+    // A negative input keeps its sign bits out of the round trip only when
+    // `shift_lsb` is zero, so test the sign separately.
+    let round_trip = ctx.ctx.shift_right_ui(shl, shift_c);
+    let lost_bits = ctx.ctx.i_compare_not_equal(round_trip, op_val);
+    let is_negative = ctx.ctx.i_compare_less(op_val, zero_l);
+    let saturated = ctx.ctx.bitwise_or(lost_bits, is_negative);
+    ctx.ctx
+        .branch_if_false(lbl_end, saturated, BasicBlockFrequency::Default);
+
+    let one = ctx.ctx.const_i32(1);
+    set_fp_flag(ctx, FpState::QcFlag, one);
+    let sat = ctx.ctx.conditional_select(is_negative, zero_l, max_l);
+    ctx.ctx.copy_to(res, sat);
 
     ctx.ctx.mark_label(lbl_end, BasicBlockFrequency::Default);
 

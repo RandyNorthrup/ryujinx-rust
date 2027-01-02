@@ -8,7 +8,8 @@
 //! `<data_dir>/mods/contents/<title_id>/cheats/<build_id>.txt` and
 //! `<data_dir>/games/<title_id>/cheats/<build_id>.txt`, implementing all
 //! Atmosphère Cheat VM code types (`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`,
-//! `9`, `A`, `C0`, `C1`, `C2`, `C3`, `FF0`, `FF1`, `FFF`).
+//! `9`, `A`, `C0`, `C1`, `C2`, `C3`, `C4`, `FF0`, `FF1`, `FFF`). A cheat that
+//! uses any other code type does not run at all.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -132,13 +133,17 @@ impl CheatMemory for GuestMemoryView {
 
 /// Parses an Atmosphère `.txt` cheat file containing `[Name]` and `{Master}`
 /// sections with 8-hex-digit instruction words.
+///
+/// Cheats with an unknown code type are still listed, but [`CheatVm::execute`]
+/// skips them.
 #[must_use]
 pub fn parse_cheat_file(text: &str) -> Vec<CheatDefinition> {
     let mut cheats = Vec::new();
     let mut current: Option<CheatDefinition> = None;
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
+        // Editors may leave a UTF-8 byte order mark, which `trim` keeps.
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
             continue;
         }
@@ -185,6 +190,15 @@ pub fn parse_cheat_file(text: &str) -> Vec<CheatDefinition> {
     if let Some(done) = current {
         if !done.instructions.is_empty() {
             cheats.push(done);
+        }
+    }
+    for cheat in &cheats {
+        if let Some(word) = find_unknown_opcode(&cheat.instructions) {
+            tracing::warn!(
+                cheat = %cheat.name,
+                opcode = format_args!("{word:08x}"),
+                "cheat uses an unknown code type and will not run"
+            );
         }
     }
     cheats
@@ -396,6 +410,10 @@ pub struct CheatVm {
     static_regs: [u64; NUM_STATIC_REGS],
     loop_counts: [u32; NUM_REGS],
     loop_starts: [usize; NUM_REGS],
+    /// Keys held during the current tick.
+    held_keys: u64,
+    /// Keys held during the previous tick, for one-shot `C4` blocks.
+    prev_held_keys: u64,
     /// Whether the last executed opcode requested pausing the guest (`0xFF0`).
     pub pause_requested: bool,
     /// Whether the last executed opcode requested resuming the guest (`0xFF1`).
@@ -410,6 +428,8 @@ impl Default for CheatVm {
             static_regs: [0; NUM_STATIC_REGS],
             loop_counts: [0; NUM_REGS],
             loop_starts: [0; NUM_REGS],
+            held_keys: 0,
+            prev_held_keys: 0,
             pause_requested: false,
             resume_requested: false,
         }
@@ -423,12 +443,15 @@ impl CheatVm {
         Self::default()
     }
 
-    /// Resets per-tick working registers while preserving `static_regs`.
+    /// Resets per-tick working registers while preserving `static_regs`, and
+    /// remembers the keys held during the tick that ended.
     pub const fn reset_tick_state(&mut self) {
         self.regs = [0; NUM_REGS];
         self.saved_regs = [0; NUM_REGS];
         self.loop_counts = [0; NUM_REGS];
         self.loop_starts = [0; NUM_REGS];
+        self.prev_held_keys = self.held_keys;
+        self.held_keys = 0;
         self.pause_requested = false;
         self.resume_requested = false;
     }
@@ -440,6 +463,9 @@ impl CheatVm {
     }
 
     /// Executes one cheat's bytecode instructions against `mem`.
+    ///
+    /// Does nothing if any instruction has an unknown code type: its length is
+    /// unknown too, so its operands would run as instructions.
     #[allow(clippy::too_many_lines)]
     pub fn execute<M: CheatMemory>(
         &mut self,
@@ -448,6 +474,10 @@ impl CheatVm {
         keys_down: u64,
         mem: &mut M,
     ) {
+        self.held_keys = keys_down;
+        if find_unknown_opcode(instructions).is_some() {
+            return;
+        }
         let mut pc = 0usize;
         let mut cond_depth = 0usize;
         let mut skip_depth = 0usize;
@@ -456,24 +486,20 @@ impl CheatVm {
         while pc < instructions.len() && steps < MAX_VM_STEPS {
             steps += 1;
             let op0 = instructions[pc];
-            let mut opcode = (op0 >> 28) & 0xF;
-            if opcode >= 0xC {
-                opcode = (opcode << 4) | ((op0 >> 24) & 0xF);
-                if opcode == 0xFF {
-                    opcode = (opcode << 4) | ((op0 >> 20) & 0xF);
-                }
-            }
+            let opcode = decode_opcode(op0);
 
             // Compute full instruction length in 32-bit words so we can cleanly
             // advance or skip inside false conditional branches.
-            let len = instruction_word_len(op0, opcode);
+            let Some(len) = instruction_word_len(op0, opcode) else {
+                break;
+            };
             if pc + len > instructions.len() {
                 break;
             }
 
             if skip_depth > 0 {
                 match opcode {
-                    0x1 | 0x8 | 0xC0 => {
+                    0x1 | 0x8 | 0xC0 | 0xC4 => {
                         skip_depth += 1;
                     }
                     0x2 => {
@@ -781,6 +807,20 @@ impl CheatVm {
                         }
                     }
                 }
+                // C4r00000 kkkkkkkk kkkkkkkk : Begin extended keypad conditional.
+                // Without auto-repeat (`r`), it is taken once per key press.
+                0xC4 => {
+                    let auto_repeat = ((op0 >> 20) & 0xF) != 0;
+                    let hi = u64::from(instructions[pc + 1]);
+                    let lo = u64::from(instructions[pc + 2]);
+                    let mask = (hi << 32) | lo;
+                    let was_held = (self.prev_held_keys & mask) == mask;
+                    if (keys_down & mask) == mask && (auto_repeat || !was_held) {
+                        cond_depth += 1;
+                    } else {
+                        skip_depth = 1;
+                    }
+                }
                 // FF0 : Pause process.
                 0xFF0 => self.pause_requested = true,
                 // FF1 : Resume process.
@@ -800,8 +840,30 @@ impl CheatVm {
     }
 }
 
-const fn instruction_word_len(op0: u32, opcode: u32) -> usize {
-    match opcode {
+/// Extracts the 1-, 2- or 3-digit code type from an instruction's first word.
+const fn decode_opcode(op0: u32) -> u32 {
+    match op0 >> 24 {
+        0xFF => op0 >> 20,
+        0xC0..=0xFE => op0 >> 24,
+        _ => op0 >> 28,
+    }
+}
+
+/// First word of the first instruction whose code type is unknown.
+fn find_unknown_opcode(instructions: &[u32]) -> Option<u32> {
+    let mut pc = 0usize;
+    while let Some(&op0) = instructions.get(pc) {
+        let Some(len) = instruction_word_len(op0, decode_opcode(op0)) else {
+            return Some(op0);
+        };
+        pc += len;
+    }
+    None
+}
+
+/// Instruction length in 32-bit words, or `None` for an unknown code type.
+const fn instruction_word_len(op0: u32, opcode: u32) -> Option<usize> {
+    let len = match opcode {
         0x0 | 0x1 => {
             let width = (op0 >> 24) & 0xF;
             if width == 8 { 4 } else { 3 }
@@ -813,7 +875,7 @@ const fn instruction_word_len(op0: u32, opcode: u32) -> usize {
                 2
             }
         }
-        0x4 | 0x6 => 3,
+        0x4 | 0x6 | 0xC4 => 3,
         0x5 | 0x7 => 2,
         0x9 => {
             let use_imm = ((op0 >> 8) & 0xF) != 0;
@@ -848,30 +910,26 @@ const fn instruction_word_len(op0: u32, opcode: u32) -> usize {
                 _ => 1,
             }
         }
+        // FFFTIX## : width `T`, log ID `I`, operand type `X`.
         0xFFF => {
-            let log_type = (op0 >> 12) & 0xF;
-            if matches!(log_type, 0 | 2) { 2 } else { 1 }
+            let operand_type = (op0 >> 8) & 0xF;
+            if matches!(operand_type, 0 | 2) { 2 } else { 1 }
         }
-        _ => 1,
-    }
+        0x2 | 0x8 | 0xC1 | 0xC2 | 0xC3 | 0xFF0 | 0xFF1 => 1,
+        _ => return None,
+    };
+    Some(len)
 }
 
 fn find_loop_end(instructions: &[u32], mut pc: usize, target_reg: usize) -> Option<usize> {
     while pc < instructions.len() {
         let op0 = instructions[pc];
-        let mut opcode = (op0 >> 28) & 0xF;
-        if opcode >= 0xC {
-            opcode = (opcode << 4) | ((op0 >> 24) & 0xF);
-            if opcode == 0xFF {
-                opcode = (opcode << 4) | ((op0 >> 20) & 0xF);
-            }
-        }
+        let opcode = decode_opcode(op0);
         if opcode == 0x3 && ((op0 >> 24) & 0xF) != 0 && (((op0 >> 16) & 0xF) as usize) == target_reg
         {
             return Some(pc);
         }
-        let step = instruction_word_len(op0, opcode).max(1);
-        pc = pc.saturating_add(step);
+        pc = pc.saturating_add(instruction_word_len(op0, opcode)?);
     }
     None
 }
@@ -1605,6 +1663,148 @@ mod tests {
         let read_static = [0xC300_0003]; // read static[0] -> R3
         vm.execute(&read_static, regions, 0, &mut mem);
         assert_eq!(vm.reg(3), 42);
+    }
+
+    fn test_regions() -> CheatMemoryRegions {
+        CheatMemoryRegions {
+            main_base: 0x1000,
+            heap_base: 0x1000,
+            alias_base: 0x1000,
+            aslr_base: 0x1000,
+            code_start: 0x1000,
+            code_end: 0x2000,
+        }
+    }
+
+    #[test]
+    fn parses_cheat_files_with_a_byte_order_mark() {
+        let cheats = parse_cheat_file("\u{feff}[Coins]\r\n04000000 00000020 0000270F\r\n");
+        assert_eq!(cheats.len(), 1);
+        assert_eq!(cheats[0].name, "Coins");
+        assert_eq!(cheats[0].instructions, [0x0400_0000, 0x20, 0x270F]);
+    }
+
+    #[test]
+    fn unknown_opcode_disables_the_cheat_without_touching_memory() {
+        for unknown in [
+            0xB000_0000,
+            0xC500_0000,
+            0xD000_0000,
+            0xE000_0000,
+            0xF000_0000,
+            0xFF20_0000,
+            0xFFE0_0000,
+        ] {
+            // A valid store, then an unknown instruction whose operands would
+            // themselves decode as a store.
+            let prog = [
+                0x0400_0000,
+                0x20,
+                1,
+                unknown,
+                0x0400_0000,
+                0x24,
+                0xDEAD_BEEF,
+            ];
+            let mut mem = VecMemory::new(0x1000, 0x100);
+            let mut vm = CheatVm::new();
+            vm.execute(&prog, test_regions(), u64::MAX, &mut mem);
+            assert!(mem.data.iter().all(|&b| b == 0), "{unknown:08x}");
+
+            // The cheat stays listed, and its neighbours still run.
+            let words: Vec<String> = prog.iter().map(|w| format!("{w:08X}")).collect();
+            let cheats = parse_cheat_file(&format!(
+                "[Bad]\n{}\n[Good]\n04000000 00000028 00000007\n",
+                words.join(" ")
+            ));
+            assert_eq!(cheats.len(), 2);
+            for cheat in &cheats {
+                vm.execute(&cheat.instructions, test_regions(), 0, &mut mem);
+            }
+            assert_eq!(mem.read_u32(0x1020), 0);
+            assert_eq!(mem.read_u32(0x1024), 0);
+            assert_eq!(mem.read_u32(0x1028), 7);
+        }
+    }
+
+    #[test]
+    fn debug_log_length_follows_its_operand_type() {
+        // FFFTIX##: operand types 0 and 2 have an address word, whatever the log
+        // ID is. Here that word would decode as an unknown code type.
+        for (log, words) in [
+            (0xFFF4_1000u32, 2),
+            (0xFFF4_0200, 2),
+            (0xFFF4_0110, 1),
+            (0xFFF4_2310, 1),
+            (0xFFF4_0410, 1),
+        ] {
+            let mut prog = vec![log];
+            if words == 2 {
+                prog.push(0xB000_0000);
+            }
+            prog.extend_from_slice(&[0x0400_0000, 0x20, 42]);
+            let mut mem = VecMemory::new(0x1000, 0x100);
+            CheatVm::new().execute(&prog, test_regions(), 0, &mut mem);
+            assert_eq!(mem.read_u32(0x1020), 42, "{log:08x}");
+        }
+    }
+
+    #[test]
+    fn extended_keypad_conditional_checks_a_64_bit_mask() {
+        const KEYS: u64 = (1 << 40) | 2;
+        // Adds 1 to a counter while the block is taken.
+        let program = |auto_repeat: u32| {
+            [
+                0xC400_0000 | (auto_repeat << 20),
+                0x0000_0100,
+                0x0000_0002,
+                0x5400_0000, // R0 = [main + 0x20]
+                0x20,
+                0x7400_0000, // R0 += 1
+                1,
+                0x4001_0000, // R1 = 0x1020
+                0,
+                0x1020,
+                0xA401_0000, // [R1] = R0
+                0x2000_0000,
+                0x0402_0000, // always: [main + 0x24 + R2(0)] = 5
+                0x24,
+                5,
+            ]
+        };
+        let count = |auto_repeat: u32, ticks: &[u64]| {
+            let mut mem = VecMemory::new(0x1000, 0x100);
+            let mut vm = CheatVm::new();
+            for &keys in ticks {
+                vm.reset_tick_state();
+                vm.execute(&program(auto_repeat), test_regions(), keys, &mut mem);
+                assert_eq!(mem.read_u32(0x1024), 5);
+            }
+            mem.read_u32(0x1020)
+        };
+        // Only part of the mask held.
+        assert_eq!(count(1, &[0, 2, 1 << 40]), 0);
+        assert_eq!(count(0, &[0, 2, 1 << 40]), 0);
+        // Held for three ticks, released, pressed again with another key.
+        let ticks = [KEYS, KEYS, KEYS, 0, KEYS | 1];
+        assert_eq!(count(1, &ticks), 4);
+        assert_eq!(count(0, &ticks), 2);
+
+        // Nested inside a skipped block, its end marker must not end the skip.
+        let nested = [
+            0x8000_0001, // not held
+            0xC410_0000,
+            0,
+            2,
+            0x2000_0000,
+            0x0400_0000,
+            0x20,
+            9,
+            0x2000_0000,
+        ];
+        let mut mem = VecMemory::new(0x1000, 0x100);
+        CheatVm::new().execute(&nested, test_regions(), 2, &mut mem);
+        assert_eq!(mem.read_u32(0x1020), 0);
     }
 
     #[test]

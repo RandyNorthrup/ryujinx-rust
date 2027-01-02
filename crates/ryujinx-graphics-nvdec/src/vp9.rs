@@ -64,7 +64,8 @@ pub struct FfmpegVp9Decoder {
     lf_ref_deltas: [i8; 4],
     lf_mode_deltas: [i8; 2],
     /// Guest luma surface address currently stored in each of `libavcodec`'s 8
-    /// VP9 reference-frame slots (`0..8`).
+    /// VP9 reference-frame slots (`0..8`). Only a keyframe leaves an address in
+    /// more than one slot; those copies are dropped once it is written again.
     slot_luma_addr: [u64; 8],
     /// Monotonic frame stamp when each DPB slot was last written or referenced.
     slot_last_used: [u64; 8],
@@ -77,6 +78,8 @@ pub struct FfmpegVp9Decoder {
     /// Dimensions `(width, height)` of the most recently decoded frame.
     last_frame_dims: (u16, u16),
     frame_counter: u64,
+    /// References whose guest surface was in no DPB slot.
+    reference_misses: u64,
 }
 
 impl FfmpegVp9Decoder {
@@ -100,6 +103,7 @@ impl FfmpegVp9Decoder {
             last_frame_can_supply_mvs: false,
             last_frame_dims: (0, 0),
             frame_counter: 0,
+            reference_misses: 0,
         })
     }
 
@@ -198,11 +202,19 @@ impl FfmpegVp9Decoder {
                 .map_or(0u8, |i| u8::try_from(i).unwrap_or(0));
             for (r, slot_out) in refs.iter_mut().enumerate() {
                 let addr = luma_addrs[r];
-                let found = if addr != 0 {
-                    (0..8).find(|&s| self.slot_valid[s] && self.slot_luma_addr[s] == addr)
-                } else {
-                    None
-                };
+                let found = self.find_slot(addr);
+                if found.is_none() && addr != 0 {
+                    self.reference_misses += 1;
+                    if self.reference_misses.is_power_of_two() {
+                        tracing::warn!(
+                            reference = r,
+                            addr = format_args!("{addr:#x}"),
+                            fallback,
+                            misses = self.reference_misses,
+                            "NVDEC VP9: reference surface was never decoded"
+                        );
+                    }
+                }
                 let chosen = found.map_or(fallback, |s| u8::try_from(s).unwrap_or(fallback));
                 *slot_out = chosen;
                 self.slot_last_used[usize::from(chosen)] = stamp;
@@ -253,14 +265,30 @@ impl FfmpegVp9Decoder {
                 self.slot_last_used = [stamp; 8];
                 self.slot_valid = [true; 8];
             } else {
-                let w = usize::from(write_slot);
-                self.slot_luma_addr[w] = curr;
-                self.slot_last_used[w] = stamp;
-                self.slot_valid[w] = true;
+                self.record_refresh(usize::from(write_slot), curr, stamp);
             }
         }
 
         produced
+    }
+
+    /// The DPB slot holding the frame decoded into guest surface `addr`, if any.
+    fn find_slot(&self, addr: u64) -> Option<usize> {
+        (0..8).find(|&s| addr != 0 && self.slot_valid[s] && self.slot_luma_addr[s] == addr)
+    }
+
+    /// Records that DPB slot `slot` now holds the frame in guest surface `addr`.
+    /// Any other slot claiming that surface holds a frame it no longer contains.
+    fn record_refresh(&mut self, slot: usize, addr: u64, stamp: u64) {
+        for s in 0..8 {
+            if s != slot && addr != 0 && self.slot_luma_addr[s] == addr {
+                self.slot_luma_addr[s] = 0;
+                self.slot_valid[s] = false;
+            }
+        }
+        self.slot_luma_addr[slot] = addr;
+        self.slot_last_used[slot] = stamp;
+        self.slot_valid[slot] = true;
     }
 
     /// Selects a DPB slot (`0..8`) to refresh with the newly decoded frame,
@@ -803,6 +831,13 @@ pub fn reconstruct_vp9_frame(info: &Vp9PictureSetup, tile_bitstream: &[u8]) -> V
     )
 }
 
+/// Maps NVDEC's (libvpx's) interpolation filter enum to the `raw_interpolation_filter`
+/// literal (VP9 Spec Section 7.2.7), which has regular (`0`) and smooth (`1`) swapped.
+const fn interp_filter_literal(interp_filter: u8) -> u8 {
+    let filter = interp_filter & 3;
+    filter ^ (filter <= 1) as u8
+}
+
 /// Stateful VP9 frame reconstructor used by [`FfmpegVp9Decoder`].
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_vp9_frame_with_state(
@@ -872,7 +907,7 @@ fn reconstruct_vp9_frame_with_state(
                 bw.write_bit(true);
             } else {
                 bw.write_bit(false);
-                bw.write_bits(u32::from(info.interp_filter & 3), 2);
+                bw.write_bits(u32::from(interp_filter_literal(info.interp_filter)), 2);
             }
         }
     }
@@ -928,7 +963,7 @@ fn reconstruct_vp9_frame_with_state(
 
 #[cfg(test)]
 mod tests {
-    use super::FfmpegVp9Decoder;
+    use super::{FfmpegVp9Decoder, reconstruct_vp9_frame};
     use crate::vp9_picture_info::{Vp9EntropyProbs, Vp9PictureSetup, Vp9Segmentation, frame_flags};
     use ryujinx_graphics_video::surface::{FrameBuffer, Surface};
 
@@ -1037,6 +1072,110 @@ mod tests {
         assert_eq!(decoder.choose_write_slot(0x5000, [0, 1, 2]), 4);
         // New surface skips referenced slots [0, 1, 2] and picks oldest unreferenced slot (3).
         assert_eq!(decoder.choose_write_slot(0x9000, [0, 1, 2]), 3);
+    }
+
+    #[test]
+    fn rewriting_a_surface_drops_its_stale_keyframe_copies() {
+        let tiles = &RED_VP9[21..];
+        let info = Vp9PictureSetup {
+            bitstream_size: u32::try_from(tiles.len()).unwrap(),
+            ..inter_picture()
+        };
+        let key = Vp9PictureSetup {
+            flags: frame_flags::IS_KEY_FRAME,
+            ..info
+        };
+        let mut decoder = FfmpegVp9Decoder::new().expect("open VP9 decoder");
+        let mut out = FrameBuffer::new(64, 64);
+        assert!(decoder.decode_with_state(&key, None, [0, 0, 0, 0xA000], &mut out, tiles));
+        // The keyframe refreshes every slot.
+        assert_eq!(decoder.slot_luma_addr, [0xA000; 8]);
+        assert_eq!(decoder.find_slot(0xA000), Some(0));
+
+        // A later frame reuses the keyframe's surface while slot 0 is referenced.
+        let write = decoder.choose_write_slot(0xA000, [0, 0, 0]);
+        assert_ne!(write, 0);
+        decoder.record_refresh(usize::from(write), 0xA000, 2);
+        assert_eq!(
+            decoder.find_slot(0xA000),
+            Some(usize::from(write)),
+            "lookups must find the rewritten frame, not the keyframe"
+        );
+        assert_eq!(decoder.slot_valid.iter().filter(|&&v| v).count(), 1);
+    }
+
+    #[test]
+    fn unknown_references_are_counted() {
+        let tiles = &RED_VP9[21..];
+        let mut decoder = FfmpegVp9Decoder::new().expect("open VP9 decoder");
+        let mut out = FrameBuffer::new(64, 64);
+        let key = Vp9PictureSetup {
+            flags: frame_flags::IS_KEY_FRAME,
+            ..inter_picture()
+        };
+        assert!(decoder.decode_with_state(&key, None, [0, 0, 0, 0xA000], &mut out, tiles));
+        assert_eq!(decoder.reference_misses, 0);
+
+        // Last is known, golden was never decoded, and altref is unset.
+        let refs = [0xA000, 0xB000, 0, 0xC000];
+        decoder.decode_with_state(&inter_picture(), None, refs, &mut out, tiles);
+        assert_eq!(decoder.reference_misses, 1);
+    }
+
+    /// A 64x64 inter picture with every coding tool at its default.
+    fn inter_picture() -> Vp9PictureSetup {
+        Vp9PictureSetup {
+            bitstream_size: 16,
+            width: 64,
+            height: 64,
+            flags: 0,
+            ref_frame_sign_bias: [0; 4],
+            loop_filter_level: 0,
+            sharpness_level: 0,
+            base_q_index: 33,
+            y_dc_delta_q: 0,
+            uv_ac_delta_q: 0,
+            uv_dc_delta_q: 0,
+            lossless: false,
+            tx_mode: 3,
+            allow_high_precision_mv: false,
+            interp_filter: 0,
+            reference_mode: 0,
+            log2_tile_cols: 0,
+            log2_tile_rows: 0,
+            segmentation: Vp9Segmentation::default(),
+            mode_ref_delta_enabled: true,
+            ref_deltas: [1, 0, -1, -1],
+            mode_deltas: [0, 0],
+        }
+    }
+
+    #[test]
+    fn inter_header_codes_the_interp_filter_literal() {
+        // Inter header bits ahead of `is_filter_switchable`: 8 prefix, 2
+        // reset_frame_context, 8 refresh flags, 3x4 references, 3 found_ref,
+        // 2x16 dimensions, 1 render size, 1 high-precision MV.
+        const SWITCHABLE_BIT: usize = 8 + 2 + 8 + 12 + 3 + 32 + 1 + 1;
+        let bit = |frame: &[u8], pos: usize| (frame[pos / 8] >> (7 - pos % 8)) & 1;
+
+        // libvpx enum order is regular, smooth, sharp, bilinear.
+        for (interp_filter, literal) in [(0, 1), (1, 0), (2, 2), (3, 3)] {
+            let info = Vp9PictureSetup {
+                interp_filter,
+                ..inter_picture()
+            };
+            let frame = reconstruct_vp9_frame(&info, &[]);
+            assert_eq!(bit(&frame, SWITCHABLE_BIT), 0);
+            let coded = (bit(&frame, SWITCHABLE_BIT + 1) << 1) | bit(&frame, SWITCHABLE_BIT + 2);
+            assert_eq!(coded, literal, "interp_filter {interp_filter}");
+        }
+
+        let switchable = Vp9PictureSetup {
+            interp_filter: 4,
+            ..inter_picture()
+        };
+        let frame = reconstruct_vp9_frame(&switchable, &[]);
+        assert_eq!(bit(&frame, SWITCHABLE_BIT), 1);
     }
 
     #[test]

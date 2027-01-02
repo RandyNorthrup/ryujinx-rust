@@ -26,6 +26,10 @@ pub const MME2_DRAM_COUNT: usize = 0xC00;
 /// Maximum instructions executed in a single macro invocation (safety guard).
 pub(super) const MAX_MME2_STEPS: u32 = 1_000_000;
 
+/// Maximum words that a single DMA operation transfers (safety guard). This is far more
+/// than Data RAM and the load FIFO hold, so only malformed macros ask for more.
+const MAX_MME2_DMA_WORDS: u32 = 1 << 20;
+
 /// `MMEv2` DMA register byte offsets (`clc797.h`).
 mod dma_offsets {
     pub const SET_MME_MEM_ADDRESS_A: i32 = 0x0550;
@@ -38,6 +42,17 @@ mod dma_offsets {
     pub const MME_DMA_SYSMEMBAR: i32 = 0x056C;
     pub const MME_DMA_SYNC: i32 = 0x0570;
     pub const SET_MME_DATA_FIFO_CONFIG: i32 = 0x0574;
+}
+
+/// Limits the word count that a macro passed to the DMA `method`.
+fn clamp_dma_words(method: &str, count: u32) -> usize {
+    if count > MAX_MME2_DMA_WORDS {
+        tracing::warn!(
+            target: "gpu",
+            "{method} of {count:#x} words limited to {MAX_MME2_DMA_WORDS:#x}"
+        );
+    }
+    count.min(MAX_MME2_DMA_WORDS) as usize
 }
 
 /// Predicate lookup strings (4 lanes: `[alu0, alu1, out0, out1]`).
@@ -467,10 +482,11 @@ impl Mme2SharedState {
         memory: Option<&MemoryManager>,
         dma_front: &mut Vec<u32>,
     ) {
-        let count = std::mem::take(&mut self.dma_read_fifo_count) as usize;
+        let count = std::mem::take(&mut self.dma_read_fifo_count);
         if count == 0 {
             return;
         }
+        let count = clamp_dma_words("MME_DMA_READ_FIFOED", count);
         let base_va = self.mem_addr();
         target.sync_dma_read(base_va, (count as u64) * 4, self);
         if let Some(mm) = memory {
@@ -513,7 +529,7 @@ impl Mme2SharedState {
                 true
             }
             dma_offsets::MME_DMA_READ => {
-                let count = udata as usize;
+                let count = clamp_dma_words("MME_DMA_READ", udata);
                 let base_va = self.mem_addr();
                 if count > 0 {
                     target.sync_dma_read(base_va, (count as u64) * 4, self);
@@ -567,7 +583,6 @@ impl Mme2SharedState {
                 true
             }
             dma_offsets::MME_DMA_WRITE => {
-                let count = udata as usize;
                 let base_va = self.mem_addr();
                 if let Some(syncpt_id) = try_decode_syncpt_shim(base_va) {
                     if let Some(sync_mgr) = sync {
@@ -576,6 +591,7 @@ impl Mme2SharedState {
                     return true;
                 }
                 if let Some(mm) = memory {
+                    let count = clamp_dma_words("MME_DMA_WRITE", udata);
                     for i in 0..count {
                         let src = (self.dram_addr as usize).wrapping_add(i);
                         let word = self.dram.get(src).copied().unwrap_or(0);
@@ -939,7 +955,7 @@ pub fn execute_mme2<S: Mme2Target>(
     memory: Option<&MemoryManager>,
     sync: Option<&SynchronizationManager>,
 ) {
-    execute_mme2_limited(
+    let ended = execute_mme2_limited(
         code,
         start_inst,
         arg0,
@@ -949,6 +965,18 @@ pub fn execute_mme2<S: Mme2Target>(
         memory,
         sync,
         MAX_MME2_STEPS,
+    );
+    if !ended {
+        warn_endless(start_inst);
+    }
+}
+
+/// Logs that a macro was stopped by [`MAX_MME2_STEPS`].
+#[cold]
+fn warn_endless(start_inst: usize) {
+    tracing::warn!(
+        target: "gpu",
+        "MMEv2 macro at {start_inst:#x} stopped after {MAX_MME2_STEPS} instructions"
     );
 }
 
@@ -965,7 +993,7 @@ pub fn execute_mme2_slice<S: Mme2Target>(
     memory: Option<&MemoryManager>,
     sync: Option<&SynchronizationManager>,
 ) {
-    execute_mme2_core(
+    let ended = execute_mme2_core(
         code,
         start_inst,
         arg0,
@@ -979,6 +1007,9 @@ pub fn execute_mme2_slice<S: Mme2Target>(
         sync,
         MAX_MME2_STEPS,
     );
+    if !ended {
+        warn_endless(start_inst);
+    }
 }
 
 /// Like [`execute_mme2`], stopping after `max_steps` instructions. Returns whether
@@ -1536,6 +1567,113 @@ pub(super) mod tests {
         let mut fifo = VecDeque::new();
         execute_mme2(&code, 0, 0, &mut fifo, &mut shared, &mut state, None, None);
         assert_eq!(state.writes, vec![(0x0400, 0x1234_5678), (0x0404, 0x0481)]);
+    }
+
+    #[test]
+    fn loops_with_the_highest_count_end() {
+        use crate::engine::mme::macro_jit::tests::{encode, idle_inst};
+
+        // LOOP(LOAD0) { R1 += 1 }, and R1 is sent.
+        let mut start = idle_inst();
+        start.alu[0].op = alu_op::LOOP;
+        start.alu[0].src[0] = reg::LOAD0;
+        start.imm[0] = 2;
+        let mut body = idle_inst();
+        body.alu[0].dst = 1;
+        body.alu[0].src = [1, reg::IMM];
+        body.imm[0] = 1;
+        let mut send = idle_inst();
+        send.alu[0].src[0] = 1;
+        send.imm[0] = 0x100;
+        (send.out[0].mthd, send.out[0].emit) = (out_op::IMM0, out_op::ALU0);
+        send.end_next = true;
+        let code = encode(&[start, body, send, idle_inst()]);
+
+        let run = |code: &[i32], count: u32| {
+            let mut shared = Mme2SharedState::new();
+            let mut state = RecordingState::new();
+            let ended = execute_mme2_limited(
+                code,
+                0,
+                count as i32,
+                &mut VecDeque::new(),
+                &mut shared,
+                &mut state,
+                None,
+                None,
+                MAX_MME2_STEPS,
+            );
+            (ended, state.writes)
+        };
+        for (count, iterations) in [(0, 0), (3, 3), (0xFFFF, 0xFFFF), (u32::MAX, 0xFFFF)] {
+            assert_eq!(run(&code, count), (true, vec![(0x400, iterations)]));
+        }
+
+        // Starting the loop over and over is cut off.
+        let mut again = body;
+        again.alu[1].op = alu_op::JAL;
+        again.imm[1] = 0;
+        assert_eq!(run(&encode(&[start, again]), u32::MAX), (false, vec![]));
+    }
+
+    /// Engine that keeps track of the sizes of DMA reads and writes.
+    #[derive(Default)]
+    struct DmaTarget {
+        reads: Vec<u64>,
+        writes: Vec<u64>,
+    }
+
+    impl IDeviceState for DmaTarget {
+        fn read(&self, _offset: i32) -> i32 {
+            0
+        }
+        fn write(&mut self, _offset: i32, _data: i32) {}
+    }
+
+    impl Mme2Target for DmaTarget {
+        fn sync_dma_read(&mut self, _gpu_va: u64, byte_len: u64, _shared: &mut Mme2SharedState) {
+            self.reads.push(byte_len);
+        }
+        fn notify_dma_write(&mut self, _gpu_va: u64, byte_len: u64) {
+            self.writes.push(byte_len);
+        }
+    }
+
+    #[test]
+    fn dma_word_counts_are_limited() {
+        const MAX: usize = MAX_MME2_DMA_WORDS as usize;
+        const MAX_BYTES: u64 = MAX as u64 * 4;
+
+        let mm = fifoed_memory();
+        let mut shared = Mme2SharedState::new();
+        let mut target = DmaTarget::default();
+        let mut dma = |method: i32, count: u32| {
+            for (offset, data) in [
+                (dma_offsets::SET_MME_MEM_ADDRESS_B, FIFOED_VA as u32),
+                (method, count),
+            ] {
+                let data = data as i32;
+                assert!(shared.handle_dma_method(offset, data, &mut target, Some(&mm), None));
+            }
+            let mut front = Vec::new();
+            shared.run_dma_barrier(&mut target, Some(&mm), &mut front);
+            front
+        };
+
+        // The last words that were read are the first ones.
+        let front = dma(dma_offsets::MME_DMA_READ_FIFOED, u32::MAX);
+        assert_eq!(front.len(), MAX);
+        assert_eq!(front.last(), Some(&word_at(FIFOED_VA)));
+        assert_eq!(dma(dma_offsets::MME_DMA_READ_FIFOED, 2).len(), 2);
+
+        for count in [u32::MAX, MAX_MME2_DMA_WORDS, 3] {
+            assert_eq!(dma(dma_offsets::MME_DMA_READ, count), []);
+            assert_eq!(dma(dma_offsets::MME_DMA_WRITE, count), []);
+        }
+        assert_eq!(target.reads, [MAX_BYTES, 8, MAX_BYTES, MAX_BYTES, 12]);
+        assert_eq!(target.writes, [MAX_BYTES, MAX_BYTES, 12]);
+        // What was read into Data RAM came back.
+        assert_eq!(shared.dram_read(2), word_at(FIFOED_VA + 8));
     }
 
     /// Two pages at `FIFOED_VA` holding `word_at` in every word, followed by an

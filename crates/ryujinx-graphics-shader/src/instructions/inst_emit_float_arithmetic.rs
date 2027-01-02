@@ -25,7 +25,7 @@ use crate::decoders::operand_enums::{FmzMode, HalfSwizzle, MultiplyScale, OFmt};
 use crate::ir::{Instruction, Operand};
 use crate::translation::emitter_context::{self, EmitterContext};
 
-use super::inst_emit_alu_helper::set_fp_zn_flags;
+use super::inst_emit_alu_helper::{fp_multiply_zero_cond, set_fp_zn_flags};
 use super::inst_emit_helper::{
     get_dest, get_half_packed, get_half_packed_operands, get_half_packed_src_imm10,
     get_half_packed_src_imm32, get_half_packed_src_reg, get_half_src_cbuf, get_half_src_imm10,
@@ -119,6 +119,7 @@ pub fn dfma_r(context: &mut EmitterContext) {
         op.neg_c(),
         false,
         op.write_cc(),
+        false,
     );
 }
 
@@ -138,6 +139,7 @@ pub fn dfma_i(context: &mut EmitterContext) {
         op.neg_c(),
         false,
         op.write_cc(),
+        false,
     );
 }
 
@@ -162,6 +164,7 @@ pub fn dfma_c(context: &mut EmitterContext) {
         op.neg_c(),
         false,
         op.write_cc(),
+        false,
     );
 }
 
@@ -186,6 +189,7 @@ pub fn dfma_rc(context: &mut EmitterContext) {
         op.neg_c(),
         false,
         op.write_cc(),
+        false,
     );
 }
 
@@ -207,6 +211,7 @@ pub fn dmul_r(context: &mut EmitterContext) {
         op.neg_a(),
         false,
         op.write_cc(),
+        false,
     );
 }
 
@@ -224,6 +229,7 @@ pub fn dmul_i(context: &mut EmitterContext) {
         op.neg_a(),
         false,
         op.write_cc(),
+        false,
     );
 }
 
@@ -246,6 +252,7 @@ pub fn dmul_c(context: &mut EmitterContext) {
         op.neg_a(),
         false,
         op.write_cc(),
+        false,
     );
 }
 
@@ -354,6 +361,7 @@ pub fn ffma_r(context: &mut EmitterContext) {
         op.neg_c(),
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -373,6 +381,7 @@ pub fn ffma_i(context: &mut EmitterContext) {
         op.neg_c(),
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -397,6 +406,7 @@ pub fn ffma_c(context: &mut EmitterContext) {
         op.neg_c(),
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -421,6 +431,7 @@ pub fn ffma_rc(context: &mut EmitterContext) {
         op.neg_c(),
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -440,6 +451,7 @@ pub fn ffma_32i(context: &mut EmitterContext) {
         op.neg_c(),
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -461,6 +473,7 @@ pub fn fmul_r(context: &mut EmitterContext) {
         op.neg_a(),
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -478,6 +491,7 @@ pub fn fmul_i(context: &mut EmitterContext) {
         op.neg_a(),
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -500,6 +514,7 @@ pub fn fmul_c(context: &mut EmitterContext) {
         op.neg_a(),
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -517,6 +532,7 @@ pub fn fmul_32i(context: &mut EmitterContext) {
         false,
         op.sat(),
         op.write_cc(),
+        op.fmz() == FmzMode::Fmz,
     );
 }
 
@@ -1022,11 +1038,14 @@ fn emit_ffma(
     negate_c: bool,
     saturate: bool,
     write_cc: bool,
+    fmz: bool,
 ) {
     let is_fp64 = fp_type == Instruction::FP64;
+    let factors = (src_a, src_b);
     let src_b = context.fp_negate_cond(src_b, negate_b, fp_type);
     let src_c = context.fp_negate_cond(src_c, negate_c, fp_type);
     let fma = context.fp_fused_multiply_add(src_a, src_b, src_c, fp_type);
+    let fma = fp_multiply_zero_cond(context, factors.0, factors.1, fma, src_c, fmz);
     let res = context.fp_saturate_cond(fma, saturate, fp_type);
     set_dest(context, res, rd, is_fp64);
     set_fp_zn_flags(context, res, write_cc, fp_type);
@@ -1042,8 +1061,10 @@ fn emit_fmul(
     negate_b: bool,
     saturate: bool,
     write_cc: bool,
+    fmz: bool,
 ) {
     let is_fp64 = fp_type == Instruction::FP64;
+    let factors = (src_a, src_b);
     let src_b = context.fp_negate_cond(src_b, negate_b, fp_type);
 
     if scale != MultiplyScale::NoScale {
@@ -1069,6 +1090,8 @@ fn emit_fmul(
     }
 
     let mul = context.fp_multiply(src_a, src_b, fp_type);
+    let zero = emitter_context::const_f(0.0);
+    let mul = fp_multiply_zero_cond(context, factors.0, factors.1, mul, zero, fmz);
     let res = context.fp_saturate_cond(mul, saturate, fp_type);
     set_dest(context, res, rd, is_fp64);
     set_fp_zn_flags(context, res, write_cc, fp_type);
@@ -1130,9 +1153,10 @@ mod tests {
     use crate::enums::TargetLanguage;
     use crate::gpu_accessor::{GpuAccessor, NullGpuAccessor};
     use crate::instructions::inst_emit;
-    use crate::ir::Operation;
+    use crate::ir::interpreter::{self, Values};
+    use crate::ir::{IrNode, Operation, RegisterType};
     use crate::program::ShaderProgram;
-    use crate::translation::emitter_context::{Half2Flags, const_val};
+    use crate::translation::emitter_context::{Half2Flags, cbuf, const_val, register};
     use crate::translation::target::TranslationFlags;
     use crate::translation::translation_options::TranslationOptions;
     use crate::translation::translator;
@@ -2013,5 +2037,97 @@ mod tests {
         let halved = [0x0400_8400, 0x3800_3800, 0, 0];
         assert_eq!(compile(HMUL2_R, true).run(halved), 0x0200_8200);
         assert_eq!(compile(HMUL2_R | (1 << 39), true).run(halved), 0x0000_8000);
+    }
+
+    const FMUL_R: u64 = (0x5c68 << 48) | BASE | REG_B;
+    const FMUL_I: u64 = (0x3868 << 48) | BASE;
+    const FMUL_C: u64 = (0x4c68 << 48) | BASE | CBUF;
+    const FMUL_32I: u64 = (0x1e00 << 48) | BASE;
+    const FFMA_R: u64 = (0x5980 << 48) | BASE | REG_B | REG_C;
+    const FFMA_I: u64 = (0x3280 << 48) | BASE | REG_C;
+    const FFMA_C: u64 = (0x4980 << 48) | BASE | CBUF | REG_C;
+    const FFMA_RC: u64 = (0x5180 << 48) | BASE | CBUF | REG_C;
+    const FFMA_32I: u64 = (0x0c00 << 48) | BASE;
+
+    /// Runs the IR of an instruction and returns `R3`.
+    fn run_emitted(raw: u64, inputs: &[(Operand, f32)]) -> f32 {
+        let operations = emitted(raw, 0, false, TargetLanguage::Spirv);
+        let nodes: Vec<IrNode> = operations.into_iter().map(IrNode::Op).collect();
+        let inputs = inputs.iter();
+        let mut values: Values = inputs.map(|&(key, value)| (key, value.to_bits())).collect();
+        interpreter::run(&nodes, &mut values);
+        f32::from_bits(values[&get_dest(3)])
+    }
+
+    /// Checks that two values are equal, including the sign of zero, or both NaN.
+    fn assert_same(value: f32, expected: f32, case: &str) {
+        let is_same = value.to_bits() == expected.to_bits() || value.is_nan() && expected.is_nan();
+        assert!(is_same, "{value} instead of {expected} for {case}");
+    }
+
+    #[test]
+    fn fmz_makes_products_with_zero_zero() {
+        const VALUES: [f32; 7] = [
+            0.0,
+            -0.0,
+            1.5,
+            -2.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let [a, b, c] = [0, 1, 2].map(|index| register(index, RegisterType::Gpr));
+        let constant = cbuf(1, 1);
+        let unused = get_dest(3);
+        // The instruction, the lowest bit of `.FMZ`, the second factor and the addend.
+        for (raw, shift, factor, addend) in [
+            (FMUL_R, 44, b, None),
+            (FMUL_C, 44, constant, None),
+            (FFMA_R, 53, b, Some(c)),
+            (FFMA_C, 53, constant, Some(c)),
+            (FFMA_RC, 53, c, Some(constant)),
+        ] {
+            for (x, y) in VALUES.iter().flat_map(|&x| VALUES.map(|y| (x, y))) {
+                let inputs = [(a, x), (factor, y), (addend.unwrap_or(unused), 3.0)];
+                let case = format!("{x} * {y} with {raw:#x}");
+                let product = addend.map_or(x * y, |_| x.mul_add(y, 3.0));
+                for other_mode in [0, 1] {
+                    let res = run_emitted(raw | (other_mode << shift), &inputs);
+                    assert_same(res, product, &case);
+                }
+                let expected = match addend {
+                    _ if x != 0.0 && y != 0.0 => product,
+                    Some(_) => 3.0,
+                    None => 0.0,
+                };
+                assert_same(run_emitted(raw | (2 << shift), &inputs), expected, &case);
+            }
+        }
+    }
+
+    #[test]
+    fn fmz_needs_no_check_for_constant_factors() {
+        let [a, c, rd] = [0, 2, 3].map(|index| register(index, RegisterType::Gpr));
+        // The instruction, its immediate for `2.0`, the lowest bit of `.FMZ`, the addend.
+        for (raw, two, shift, addend) in [
+            (FMUL_I, 0x40000 << 20, 44, None),
+            (FMUL_32I, 0x4000_0000 << 20, 53, None),
+            (FFMA_I, 0x40000 << 20, 53, Some(c)),
+            (FFMA_32I, 0x4000_0000 << 20, 53, Some(rd)),
+        ] {
+            let fmz = 2 << shift;
+            let opcodes_of = |raw| opcodes(&emitted(raw, 0, false, TargetLanguage::Spirv));
+            assert_eq!(opcodes_of(raw | two | fmz), opcodes_of(raw | two));
+            for value in [0.0, 1.5, f32::INFINITY, f32::NAN] {
+                let inputs = [(a, value), (addend.unwrap_or(rd), 3.0)];
+                let sum = value.mul_add(2.0, addend.map_or(0.0, |_| 3.0));
+                let case = format!("{value} with {raw:#x}");
+                assert_same(run_emitted(raw | two | fmz, &inputs), sum, &case);
+
+                // Zero is still checked.
+                let sum = addend.map_or(0.0, |_| 3.0);
+                assert_same(run_emitted(raw | fmz, &inputs), sum, &case);
+            }
+        }
     }
 }
