@@ -1,6 +1,6 @@
 # Switch 1 & Switch 2 Save File Structure Reference (Cheat System Design Guide)
 
-Generated from live `ryujinx-rust --inspect-save` analysis of real Switch 1 and Switch 2 saves:
+Generated from live `switchemu --inspect-save` analysis of real Switch 1 and Switch 2 saves:
 
 | Title | Console | Save Type | Format / Magic | Notable Insight for Cheats |
 |---|---|---|---|---|

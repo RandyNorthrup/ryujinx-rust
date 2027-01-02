@@ -88,6 +88,26 @@ pub enum CliVSyncMode {
     Custom,
 }
 
+/// Update release channel override (`--update-channel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliUpdateChannel {
+    /// Official tagged stable releases (`vX.Y.Z`, default).
+    Stable,
+    /// Opt-in automated pre-release nightly builds from `main` (`nightly-YYYY-MM-DD-<shortsha>`).
+    Nightly,
+}
+
+impl CliUpdateChannel {
+    /// Converts this CLI channel flag into [`crate::updater::UpdateChannel`].
+    #[must_use]
+    pub const fn to_channel(self) -> crate::updater::UpdateChannel {
+        match self {
+            Self::Stable => crate::updater::UpdateChannel::Stable,
+            Self::Nightly => crate::updater::UpdateChannel::Nightly,
+        }
+    }
+}
+
 /// `SwitchEmu` — Open-Source Nintendo Switch & Switch 2 emulator written in Rust.
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -384,6 +404,11 @@ pub struct CliArgs {
     /// Download, SHA-256 verify, and apply the latest `SwitchEmu` release in-place, then exit.
     #[arg(long)]
     pub self_update: bool,
+
+    /// Override the update release channel (`stable` or `nightly`) for `--check-update`,
+    /// `--self-update`, or this GUI session without modifying `Config.json`.
+    #[arg(long, value_enum)]
+    pub update_channel: Option<CliUpdateChannel>,
 }
 
 #[cfg(test)]
@@ -503,6 +528,44 @@ mod tests {
             .expect("parse update flags");
         assert!(upd.check_update);
         assert!(upd.self_update);
+        assert_eq!(upd.update_channel, None);
+    }
+
+    #[test]
+    fn parses_update_channel_flag() {
+        let nightly =
+            CliArgs::try_parse_from(["switchemu", "--check-update", "--update-channel", "nightly"])
+                .expect("parse nightly channel");
+        assert!(nightly.check_update);
+        assert_eq!(
+            nightly.update_channel,
+            Some(super::CliUpdateChannel::Nightly)
+        );
+        assert_eq!(
+            nightly
+                .update_channel
+                .map(super::CliUpdateChannel::to_channel),
+            Some(crate::updater::UpdateChannel::Nightly)
+        );
+
+        let stable =
+            CliArgs::try_parse_from(["switchemu", "--self-update", "--update-channel", "stable"])
+                .expect("parse stable channel");
+        assert!(stable.self_update);
+        assert_eq!(stable.update_channel, Some(super::CliUpdateChannel::Stable));
+        assert_eq!(
+            stable
+                .update_channel
+                .map(super::CliUpdateChannel::to_channel),
+            Some(crate::updater::UpdateChannel::Stable)
+        );
+
+        let default_only =
+            CliArgs::try_parse_from(["switchemu", "--check-update"]).expect("parse default");
+        assert_eq!(default_only.update_channel, None);
+
+        let invalid = CliArgs::try_parse_from(["switchemu", "--update-channel", "beta"]);
+        assert!(invalid.is_err());
     }
 
     #[test]

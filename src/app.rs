@@ -17,7 +17,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-use crate::cli::{CliArgs, CliAspectRatio, CliAudioBackend, CliVramMode};
+use crate::cli::{CliArgs, CliAspectRatio, CliAudioBackend, CliUpdateChannel, CliVramMode};
 use crate::config::{
     EmulatorConfig, VramUsageModeConfig, install_cheat_archive_zip, install_firmware, install_keys,
 };
@@ -30,7 +30,7 @@ use crate::emulator::{
     CliOverrides, LaunchOptions, quick_rom_title_id, run_headless, scan_game_library,
     verify_rom_package,
 };
-use crate::gui::run_gui;
+use crate::gui::{GuiLaunchOptions, run_gui};
 use crate::save_manager::{
     backup_title_save_to_zip, import_title_save_from_path, inspect_title_save, list_installed_saves,
 };
@@ -41,8 +41,9 @@ use crate::shader_precompile::{
 };
 use crate::test_harness::{InputScript, TestHarnessConfig};
 use crate::updater::{
-    InstallWritability, UpdateCheckOutcome, check_for_updates,
-    cleanup_previous_update_artifacts_for_current_exe, download_and_apply_update,
+    InstallWritability, UpdateCheckOutcome, check_for_updates_for_channel,
+    cleanup_previous_update_artifacts_for_current_exe, current_build_info,
+    download_and_apply_update,
 };
 use crate::window::run_windowed;
 
@@ -84,6 +85,8 @@ pub fn run() -> Result<()> {
     configure_log_file(&data_dir);
     install_panic_hook(&data_dir);
     let mut config = EmulatorConfig::load_or_create(&data_dir, mode)?;
+    let update_channel_override = args.update_channel.map(CliUpdateChannel::to_channel);
+    let effective_update_channel = update_channel_override.unwrap_or(config.update_channel);
     if let Some(ref prof) = args.profile {
         if !prof.trim().is_empty() {
             prof.trim().clone_into(&mut config.active_profile);
@@ -279,15 +282,28 @@ pub fn run() -> Result<()> {
     }
 
     if args.check_update {
-        match check_for_updates()? {
-            UpdateCheckOutcome::UpToDate { current, latest } => {
-                println!("Current Version: v{current}");
-                println!("Latest Version:  v{latest}");
+        let running = current_build_info();
+        match check_for_updates_for_channel(effective_update_channel)? {
+            UpdateCheckOutcome::UpToDate {
+                latest,
+                channel,
+                latest_tag,
+                ..
+            } => {
+                let latest_label = latest_tag.unwrap_or_else(|| format!("v{latest}"));
+                println!("Update Channel:  {channel}");
+                println!("Current Build:   {}", running.display_label());
+                println!("Latest Build:    {latest_label}");
                 println!("Status:          Up to date");
             }
             UpdateCheckOutcome::UpdateAvailable(info) => {
-                println!("Current Version: v{}", info.current);
-                println!("Latest Version:  v{} ({})", info.latest, info.tag_name);
+                println!("Update Channel:  {}", info.channel);
+                println!("Current Build:   {}", info.current_label);
+                if info.is_nightly() {
+                    println!("Latest Nightly:  {} (Pre-Release)", info.target_label());
+                } else {
+                    println!("Latest Version:  v{} ({})", info.latest, info.tag_name);
+                }
                 println!("Source:          {}", info.source_label);
                 match info.asset {
                     Some(ref asset) => {
@@ -328,23 +344,36 @@ pub fn run() -> Result<()> {
     }
 
     if args.self_update {
-        match check_for_updates()? {
-            UpdateCheckOutcome::UpToDate { current, latest } => {
-                println!("SwitchEmu v{current} is already up to date (latest: v{latest}).");
+        let running = current_build_info();
+        match check_for_updates_for_channel(effective_update_channel)? {
+            UpdateCheckOutcome::UpToDate {
+                latest,
+                channel,
+                latest_tag,
+                ..
+            } => {
+                let latest_label = latest_tag.unwrap_or_else(|| format!("v{latest}"));
+                println!(
+                    "SwitchEmu {} is already up to date on {channel} (latest: {latest_label}).",
+                    running.display_label()
+                );
             }
             UpdateCheckOutcome::UpdateAvailable(info) => {
                 println!(
-                    "Update available: SwitchEmu v{} -> v{} (via {})",
-                    info.current, info.latest, info.source_label
+                    "Update available [{}]: SwitchEmu {} -> {} (via {})",
+                    info.channel,
+                    info.current_label,
+                    info.target_label(),
+                    info.source_label
                 );
                 let applied = download_and_apply_update(&info, |stage| {
                     println!("  {stage}");
                 })?;
                 println!("Verified SHA-256: {}", applied.verified_sha256);
                 println!(
-                    "Updated SwitchEmu v{} -> v{} successfully ({} file(s) installed). Restart SwitchEmu to launch the new version.",
-                    applied.previous_version,
-                    applied.new_version,
+                    "Updated SwitchEmu {} -> {} successfully ({} file(s) installed). Restart SwitchEmu to launch the new build.",
+                    info.current_label,
+                    applied.target_label(),
                     applied.files_installed.len()
                 );
             }
@@ -513,15 +542,16 @@ pub fn run() -> Result<()> {
         relaunch_args.push(custom_dir.display().to_string());
     }
 
-    run_gui(
+    run_gui(GuiLaunchOptions {
         data_dir,
         config,
-        args.rom_dirs,
-        args.keys,
-        args.firmware,
-        args.big_picture,
+        extra_rom_dirs: args.rom_dirs,
+        cli_keys: args.keys,
+        cli_firmware: args.firmware,
+        start_big_picture: args.big_picture,
         relaunch_args,
-    )
+        update_channel_override,
+    })
 }
 
 fn resolve_save_target_title_id(

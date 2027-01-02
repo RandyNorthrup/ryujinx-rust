@@ -33,7 +33,9 @@ VALUES (${sql(COMMUNITY_ID)}, 'Buy Cheap Pills', 'switch1', 'NSP', 'perfect', 1,
 INSERT OR REPLACE INTO games (title_id, nsuid, name, console, format, status, tested, updated_at)
 VALUES (${sql(FOLD_ID)}, '70010000099998', ${sql(FOLD_NAME)}, 'switch1', 'NSP', 'untested', 0, '2026-12-20 10:00:00');
 INSERT OR REPLACE INTO reports (id, title_id, title_name, console, status, emulator_version, os, gpu_vendor, gpu_model, notes, reporter_hash)
-VALUES ('123e4567-e89b-42d3-a456-426614174000', ${sql(XSS_ID)}, 'x', 'switch1', 'ingame', '0.4.0', 'Linux', 'AMD', 'RX <b>7800</b>', ${sql(HOSTILE_NOTES)}, 'test');
+VALUES ('123e4567-e89b-42d3-a456-426614174000', ${sql(XSS_ID)}, 'x', 'switch1', 'ingame', '0.5.0', 'Linux', 'AMD', 'RX <b>7800</b>', ${sql(HOSTILE_NOTES)}, 'test');
+INSERT OR REPLACE INTO reports (id, title_id, title_name, console, status, emulator_version, os, gpu_vendor, gpu_model, notes, reporter_hash)
+VALUES ('fixture-higher-tier-mkw', '0400c3f00006e000', 'Mario Kart World', 'switch2', 'perfect', '0.3.0', 'Linux', 'NVIDIA', 'Fixture GPU', 'Synthetic older run rated above the current tier for regression testing.', 'switchemu-qa-fixture');
 INSERT OR REPLACE INTO games (title_id, nsuid, name, publisher, console, format, status, tested, updated_at)
 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${FILLER_COUNT})
 SELECT 'nsuid-7002' || printf('%010d', i), '7002' || printf('%010d', i), 'Filler Game ' || (i / 2), 'Filler', 'switch1', 'NSP', 'untested', 0, '2026-12-20 10:00:00' FROM n;

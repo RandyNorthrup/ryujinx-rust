@@ -50,7 +50,7 @@ For the complete threat model, trust boundaries, and security assurance case, se
 ### Automated Security Scanning & Hardening
 - **Static Analysis**: GitHub CodeQL (`+security-extended,security-and-quality` across Rust, Python, and GitHub Actions), `cargo clippy --workspace --all-targets --locked` (`#![deny(warnings)]`), and OpenSSF Scorecard run automatically on pushes, pull requests, and weekly schedules.
 - **Dynamic Analysis**: Automated CI runs debug-assertion tests (with Rust integer overflow and bounds checks active), `proptest` property-based fuzzing, and AddressSanitizer (`-Zsanitizer=address`) on untrusted-input parser and memory crates.
-- **Supply Chain & Dependency Monitoring**: `cargo-deny` (`bans`, `licenses`, `sources`, `advisories`), Dependabot security updates (`cargo` + `github-actions`), GitHub Secret Scanning with Push Protection, SHA-pinned GitHub Actions, SSH-signed release tags (`v0.4.0+`), and Sigstore/GitHub Release provenance attestations + **SPDX 2.3** SBOMs.
+- **Supply Chain & Dependency Monitoring**: `cargo-deny` (`bans`, `licenses`, `sources`, `advisories`), Dependabot security updates (`cargo` + `github-actions`), GitHub Secret Scanning with Push Protection, SHA-pinned GitHub Actions, SSH-signed release tags (`v0.4.0+`) verified as `origin/main` ancestors matching `Cargo.toml`, Windows Authenticode signing via Azure Artifact Signing (`CN=Randy Northrup`), and Sigstore/GitHub Release provenance attestations + **SPDX 2.3** SBOMs.
 
 ## Secure Configuration Guidance for Users
 

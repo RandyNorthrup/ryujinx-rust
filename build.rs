@@ -3,6 +3,9 @@
 
 //! Build script for the `switchemu` binary.
 //!
+//! - Embeds compile-time release channel, nightly tag, and Git SHA identity
+//!   (`SWITCHEMU_BUILD_CHANNEL`, `SWITCHEMU_NIGHTLY_TAG`, `SWITCHEMU_GIT_SHA`)
+//!   without altering `CARGO_PKG_VERSION` / `--version` output.
 //! - Increases the Windows MSVC main-thread stack to 8 MiB (matching Linux).
 //! - Embeds the multi-resolution `SwitchEmu` application icon (`assets/branding/icon.ico`)
 //!   and `VS_VERSION_INFO` metadata into `switchemu.exe` on Windows targets so File
@@ -17,6 +20,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/branding/icon.ico");
+    emit_build_identity();
 
     // Match Linux's default 8 MiB main-thread stack on Windows MSVC (which
     // defaults to 1 MiB and overflows in unoptimized debug builds during
@@ -27,6 +31,58 @@ fn main() {
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_resources();
+    }
+}
+
+fn emit_build_identity() {
+    println!("cargo:rerun-if-env-changed=SWITCHEMU_BUILD_CHANNEL");
+    println!("cargo:rerun-if-env-changed=SWITCHEMU_NIGHTLY_TAG");
+    println!("cargo:rerun-if-env-changed=SWITCHEMU_GIT_SHA");
+
+    let nightly_tag = env::var("SWITCHEMU_NIGHTLY_TAG")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
+        .unwrap_or_default();
+
+    let channel_env = env::var("SWITCHEMU_BUILD_CHANNEL")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let build_channel = match channel_env.as_deref() {
+        Some("stable") => "stable",
+        Some("nightly") => "nightly",
+        _ if !nightly_tag.is_empty() => "nightly",
+        _ => "stable",
+    };
+
+    let git_sha = env::var("SWITCHEMU_GIT_SHA")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
+        .or_else(resolve_git_short_sha)
+        .unwrap_or_default();
+
+    println!("cargo:rustc-env=SWITCHEMU_BUILD_CHANNEL={build_channel}");
+    println!("cargo:rustc-env=SWITCHEMU_NIGHTLY_TAG={nightly_tag}");
+    println!("cargo:rustc-env=SWITCHEMU_GIT_SHA={git_sha}");
+}
+
+fn resolve_git_short_sha() -> Option<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--short=9", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(output.stdout)
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(sha)
+    } else {
+        None
     }
 }
 

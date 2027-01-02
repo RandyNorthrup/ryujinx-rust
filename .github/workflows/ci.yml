@@ -1,8 +1,8 @@
 name: CI
 
-# Quality gates for SwitchEmu. The weekly schedule exists because
-# rust-toolchain.toml tracks `stable`: it surfaces clippy/lint drift from new
-# toolchains promptly instead of letting it accumulate silently.
+# Quality gates for SwitchEmu. The pinned toolchain in rust-toolchain.toml keeps
+# builds deterministic across PRs, and the weekly schedule catches external
+# runner, system-library, or dependency-advisory regressions promptly.
 
 on:
   push:

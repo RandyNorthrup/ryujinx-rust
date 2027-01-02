@@ -5,7 +5,7 @@ interface __BaseEnv_Env {
 	DB: D1Database;
 	CF_VERSION_METADATA: WorkerVersionMetadata;
 	ASSETS: Fetcher;
-	PORTAL_VERSION: "0.4.0";
+	PORTAL_VERSION: "0.5.0";
 	INDEXNOW_KEY: "7894ae52f990d83aea377fa2a5c5bfe8";
 }
 declare namespace Cloudflare {
