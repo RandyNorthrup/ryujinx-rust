@@ -71,25 +71,6 @@ impl AtomicBackingTable {
         unsafe { (*l2)[va_page_idx & BACKING_L2_MASK].load(Ordering::Acquire) }
     }
 
-    /// Record `va_page_idx -> pa` (caller MUST hold `HostReservation::map_write_lock`).
-    #[inline]
-    fn set_page_locked(&self, va_page_idx: usize, pa: u64) {
-        let l1_idx = va_page_idx >> BACKING_L2_BITS;
-        let Some(slot) = self.l1.get(l1_idx) else {
-            return;
-        };
-        let mut l2 = slot.load(Ordering::Relaxed);
-        if l2.is_null() {
-            let leaf = Box::new([const { AtomicU64::new(UNMAPPED_PA) }; BACKING_L2_LEN]);
-            l2 = Box::into_raw(leaf);
-            slot.store(l2, Ordering::Release);
-        }
-        // SAFETY: `l2` is a live boxed L2 leaf and writers are serialized.
-        unsafe {
-            (*l2)[va_page_idx & BACKING_L2_MASK].store(pa, Ordering::Release);
-        }
-    }
-
     /// Records `pages` contiguous mappings
     /// `start_va_page + i -> start_pa + i * PAGE_SIZE`, hoisting the L1 leaf
     /// lookup/allocation once per `BACKING_L2_LEN` (4 MiB) leaf instead of per
@@ -154,20 +135,20 @@ impl AtomicBackingTable {
         true
     }
 
-    /// Clear `va_page_idx`, returning the previous `pa` if it was mapped
-    /// (caller MUST hold `HostReservation::map_write_lock`).
-    #[inline]
-    fn take_page_locked(&self, va_page_idx: usize) -> Option<u64> {
-        let l1_idx = va_page_idx >> BACKING_L2_BITS;
-        let slot = self.l1.get(l1_idx)?;
-        let l2 = slot.load(Ordering::Relaxed);
+    /// The entries of pages `start..end`, which must share a leaf, or `None` if
+    /// none of them was ever mapped. Only the holder of
+    /// `HostReservation::map_write_lock` may store to them.
+    fn leaf_entries(&self, start: usize, end: usize) -> Option<&[AtomicU64]> {
+        let l2 = self
+            .l1
+            .get(start >> BACKING_L2_BITS)?
+            .load(Ordering::Acquire);
         if l2.is_null() {
             return None;
         }
-        // SAFETY: `l2` is a live boxed L2 leaf and writers are serialized.
-        let prev =
-            unsafe { (*l2)[va_page_idx & BACKING_L2_MASK].swap(UNMAPPED_PA, Ordering::AcqRel) };
-        (prev != UNMAPPED_PA).then_some(prev)
+        let first = start & BACKING_L2_MASK;
+        // SAFETY: `l2` is a live boxed L2 leaf until `Drop`.
+        Some(unsafe { &(&*l2)[first..first + (end - start)] })
     }
 
     /// Returns `true` if any page in `[start_page, start_page + count)` is
@@ -205,7 +186,8 @@ impl Drop for AtomicBackingTable {
         for slot in &mut self.l1 {
             let l2 = *slot.get_mut();
             if !l2.is_null() {
-                // SAFETY: allocated with `Box::into_raw` in `set_page_locked`.
+                // SAFETY: allocated with `Box::into_raw` in
+                // `set_contiguous_run_locked`.
                 unsafe {
                     drop(Box::from_raw(l2));
                 }
@@ -226,6 +208,12 @@ type HostProt = u32;
 const HOST_PROT_RW: HostProt = libc::PROT_READ | libc::PROT_WRITE;
 #[cfg(windows)]
 const HOST_PROT_RW: HostProt = windows_sys::Win32::System::Memory::PAGE_READWRITE;
+
+/// The host protection of pages without any access.
+#[cfg(unix)]
+const HOST_PROT_NONE: HostProt = libc::PROT_NONE;
+#[cfg(windows)]
+const HOST_PROT_NONE: HostProt = windows_sys::Win32::System::Memory::PAGE_NOACCESS;
 
 /// Two-bit protection tags stored per page in [`AtomicProtTable`].
 const PROT_TAG_RW: u64 = 0b00;
@@ -650,6 +638,90 @@ struct WinSegment {
     is_chunk: bool,
 }
 
+#[cfg(windows)]
+impl WinSegment {
+    /// An unmapped placeholder ending at `end`.
+    const fn hole(end: u64) -> Self {
+        Self {
+            end,
+            backing_pa: None,
+            is_chunk: false,
+        }
+    }
+}
+
+/// A set of page indices below `WORDS * 64`.
+#[derive(Clone, Copy, Debug)]
+struct PageBits<const WORDS: usize>([u64; WORDS]);
+
+impl<const WORDS: usize> Default for PageBits<WORDS> {
+    fn default() -> Self {
+        Self([0; WORDS])
+    }
+}
+
+impl<const WORDS: usize> PageBits<WORDS> {
+    /// Index and bit mask of every word covering a part of `lo..hi`.
+    fn masks(lo: usize, hi: usize) -> impl Iterator<Item = (usize, u64)> {
+        (lo / 64..hi.div_ceil(64)).filter_map(move |word| {
+            let from = lo.saturating_sub(word * 64);
+            let to = (hi - word * 64).min(64);
+            (from < to).then(|| (word, (u64::MAX >> (64 - (to - from))) << from))
+        })
+    }
+
+    /// Adds `lo..hi` and returns how many of them are new.
+    fn insert(&mut self, lo: usize, hi: usize) -> u32 {
+        let mut added = 0;
+        for (word, mask) in Self::masks(lo, hi) {
+            added += (mask & !self.0[word]).count_ones();
+            self.0[word] |= mask;
+        }
+        added
+    }
+
+    /// Removes `lo..hi` and returns how many of them were present.
+    fn remove(&mut self, lo: usize, hi: usize) -> u32 {
+        let mut removed = 0;
+        for (word, mask) in Self::masks(lo, hi) {
+            removed += (mask & self.0[word]).count_ones();
+            self.0[word] &= !mask;
+        }
+        removed
+    }
+
+    /// The first index in `from..hi` that is present, or absent if `present` is
+    /// `false`; `hi` if there is none.
+    fn next(&self, from: usize, hi: usize, present: bool) -> usize {
+        let mut idx = from;
+        while idx < hi {
+            let word = self.0[idx / 64];
+            let wanted = (if present { word } else { !word }) >> (idx % 64);
+            if wanted != 0 {
+                return (idx + wanted.trailing_zeros() as usize).min(hi);
+            }
+            idx = (idx / 64 + 1) * 64;
+        }
+        hi
+    }
+
+    /// Whether any of `lo..hi` is present.
+    fn any(&self, lo: usize, hi: usize) -> bool {
+        self.next(lo, hi, true) < hi
+    }
+
+    /// Calls `f(start, end)` for every maximal run of present indices in
+    /// `lo..hi`.
+    fn for_each_run(&self, lo: usize, hi: usize, mut f: impl FnMut(usize, usize)) {
+        let mut start = self.next(lo, hi, true);
+        while start < hi {
+            let end = self.next(start, hi, false);
+            f(start, end);
+            start = self.next(end, hi, true);
+        }
+    }
+}
+
 /// Live-page ledger for one `64 KiB..=1 MiB` (`16..=256`-page) pre-mapped
 /// chunk view (`WinChunk` on Windows, `UnixChunk` on Linux).
 ///
@@ -661,16 +733,16 @@ struct WinSegment {
 struct PageChunk {
     host_pa_base: u64,
     size: u64,
-    live_mask: [u64; 4],
-    live_count: u16,
+    live: PageBits<4>,
+    live_count: u32,
 }
 
 impl PageChunk {
-    const fn new(host_pa_base: u64, size: u64) -> Self {
+    fn new(host_pa_base: u64, size: u64) -> Self {
         Self {
             host_pa_base,
             size,
-            live_mask: [0; 4],
+            live: PageBits::default(),
             live_count: 0,
         }
     }
@@ -680,63 +752,20 @@ impl PageChunk {
         (self.size / PAGE_SIZE) as usize
     }
 
-    #[inline]
-    const fn is_live(&self, idx: usize) -> bool {
-        (self.live_mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+    /// Marks every page index in `lo..hi` as live.
+    fn set_live_range(&mut self, lo: usize, hi: usize) {
+        self.live_count += self.live.insert(lo, hi);
     }
 
-    /// Marks every page index in `lo..hi` as live using word-granular masks.
-    #[inline]
-    const fn set_live_range(&mut self, lo: usize, hi: usize) {
-        let mut cur = lo;
-        while cur < hi {
-            let word_idx = cur >> 6;
-            let bit_lo = cur & 63;
-            let next_word = (word_idx + 1) << 6;
-            let word_end = if hi < next_word { hi } else { next_word };
-            let bits = word_end - cur;
-            let mask = if bits == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << bits) - 1) << bit_lo
-            };
-            let word = &mut self.live_mask[word_idx];
-            let newly_set = (mask & !*word).count_ones() as u16;
-            *word |= mask;
-            self.live_count += newly_set;
-            cur = word_end;
-        }
-    }
-
-    #[inline]
-    const fn clear_live(&mut self, idx: usize) -> bool {
-        let word = &mut self.live_mask[idx >> 6];
-        let bit = 1u64 << (idx & 63);
-        if (*word & bit) != 0 {
-            *word &= !bit;
-            self.live_count -= 1;
-            true
-        } else {
-            false
-        }
+    /// Marks every page index in `lo..hi` as unmapped.
+    fn clear_live_range(&mut self, lo: usize, hi: usize) {
+        self.live_count -= self.live.remove(lo, hi);
     }
 
     /// Invokes `f(run_start, run_end)` for every maximal contiguous run of live
     /// page indices inside `[lo, hi)` (`0 <= lo <= hi <= self.pages()`).
-    fn for_each_live_run(&self, lo: usize, hi: usize, mut f: impl FnMut(usize, usize)) {
-        let mut i = lo;
-        while i < hi {
-            if !self.is_live(i) {
-                i += 1;
-                continue;
-            }
-            let run_start = i;
-            i += 1;
-            while i < hi && self.is_live(i) {
-                i += 1;
-            }
-            f(run_start, i);
-        }
+    fn for_each_live_run(&self, lo: usize, hi: usize, f: impl FnMut(usize, usize)) {
+        self.live.for_each_run(lo, hi, f);
     }
 }
 
@@ -807,8 +836,6 @@ type FlatKpaL1 = Box<[(u64, u32); 1024]>;
 struct FlatKpaTable {
     l0: Box<[Option<FlatKpaL1>]>,
     overflow: HashMap<u64, (u64, u32)>,
-    #[cfg(any(unix, test))]
-    len: usize,
 }
 
 impl FlatKpaTable {
@@ -824,15 +851,19 @@ impl FlatKpaTable {
         Self {
             l0: slots.into_boxed_slice(),
             overflow: HashMap::new(),
-            #[cfg(any(unix, test))]
-            len: 0,
         }
     }
 
-    #[cfg(any(unix, test))]
-    #[inline]
-    const fn is_empty(&self) -> bool {
-        self.len == 0
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        let leaves = self.l0.iter().flatten();
+        let present = leaves.flat_map(|leaf| leaf.iter()).filter(|e| e.1 != 0);
+        present.count() + self.overflow.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     #[inline]
@@ -849,17 +880,16 @@ impl FlatKpaTable {
         Some((l0, l1))
     }
 
-    #[cfg(test)]
     #[inline]
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    fn contains_key(&self, kpa: &u64) -> bool {
-        if let Some((l0, l1)) = Self::flat_indices(*kpa) {
+    fn contains_key(&self, kpa: u64) -> bool {
+        if let Some((l0, l1)) = Self::flat_indices(kpa) {
             self.l0[l0].as_ref().is_some_and(|leaf| leaf[l1].1 != 0)
         } else {
-            self.overflow.contains_key(kpa)
+            self.overflow.contains_key(&kpa)
         }
     }
 
+    #[cfg(test)]
     #[inline]
     #[allow(clippy::trivially_copy_pass_by_ref)]
     fn get_mut(&mut self, kpa: &u64) -> Option<&mut (u64, u32)> {
@@ -881,19 +911,9 @@ impl FlatKpaTable {
         debug_assert!(value.1 > 0);
         if let Some((l0, l1)) = Self::flat_indices(kpa) {
             let leaf = self.l0[l0].get_or_insert_with(|| Box::new([(0, 0); Self::L1_LEN]));
-            #[cfg(any(unix, test))]
-            if leaf[l1].1 == 0 {
-                self.len += 1;
-            }
             leaf[l1] = value;
         } else {
-            let prev = self.overflow.insert(kpa, value);
-            #[cfg(any(unix, test))]
-            if prev.is_none() {
-                self.len += 1;
-            }
-            #[cfg(not(any(unix, test)))]
-            let _ = prev;
+            self.overflow.insert(kpa, value);
         }
     }
 
@@ -924,10 +944,6 @@ impl FlatKpaTable {
                     }
                     *slot = (host_pa + (i as u64) * PAGE_SIZE, 1);
                 }
-                #[cfg(any(unix, test))]
-                {
-                    self.len += run_in_leaf;
-                }
                 inserted += run_in_leaf as u64;
             } else {
                 if self.overflow.contains_key(&kpa) {
@@ -935,10 +951,6 @@ impl FlatKpaTable {
                     return false;
                 }
                 self.overflow.insert(kpa, (host_pa, 1));
-                #[cfg(any(unix, test))]
-                {
-                    self.len += 1;
-                }
                 inserted += 1;
             }
         }
@@ -955,52 +967,105 @@ impl FlatKpaTable {
                 let rem = (count - done) as usize;
                 let run_in_leaf = rem.min(Self::L1_LEN - l1_start);
                 if let Some(leaf) = self.l0[l0].as_mut() {
-                    let slice = &mut leaf[l1_start..l1_start + run_in_leaf];
-                    for slot in slice {
-                        if slot.1 != 0 {
-                            *slot = (0, 0);
-                            #[cfg(any(unix, test))]
-                            {
-                                self.len = self.len.saturating_sub(1);
-                            }
-                        }
-                    }
+                    leaf[l1_start..l1_start + run_in_leaf].fill((0, 0));
                 }
                 done += run_in_leaf as u64;
             } else {
-                let removed = self.overflow.remove(&kpa);
-                #[cfg(any(unix, test))]
-                if removed.is_some() {
-                    self.len = self.len.saturating_sub(1);
-                }
-                #[cfg(not(any(unix, test)))]
-                let _ = removed;
+                self.overflow.remove(&kpa);
                 done += 1;
             }
         }
     }
 
-    #[inline]
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    fn remove(&mut self, kpa: &u64) {
-        if let Some((l0, l1)) = Self::flat_indices(*kpa) {
-            if let Some(leaf) = self.l0[l0].as_mut() {
-                if leaf[l1].1 != 0 {
-                    leaf[l1] = (0, 0);
-                    #[cfg(any(unix, test))]
-                    {
-                        self.len = self.len.saturating_sub(1);
+    /// Calls `f(pages, entries)` for consecutive parts of the `count` pages from
+    /// `kpa_start`, one per leaf. `entries` is `None` if nothing was ever stored
+    /// there, and an entry without references is vacant.
+    fn for_each_part(
+        &mut self,
+        kpa_start: u64,
+        count: u64,
+        mut f: impl FnMut(u64, Option<&mut [(u64, u32)]>),
+    ) {
+        let mut done = 0u64;
+        while done < count {
+            let kpa = kpa_start + done * PAGE_SIZE;
+            let pages = if let Some((l0, l1)) = Self::flat_indices(kpa) {
+                let run_in_leaf = ((count - done) as usize).min(Self::L1_LEN - l1);
+                let leaf = self.l0[l0].as_mut();
+                f(
+                    run_in_leaf as u64,
+                    leaf.map(|leaf| &mut leaf[l1..l1 + run_in_leaf]),
+                );
+                run_in_leaf as u64
+            } else {
+                f(1, self.overflow.get_mut(&kpa).map(std::slice::from_mut));
+                1
+            };
+            done += pages;
+        }
+    }
+
+    /// Adds a reference to every present page among the `count` pages from
+    /// `kpa_start`, and calls `f(host_pa, pages)` for each contiguous run of
+    /// them, or with `None` for a run of absent ones.
+    fn acquire_runs(&mut self, kpa_start: u64, count: u64, mut f: impl FnMut(Option<u64>, u64)) {
+        let mut run = (None, 0u64);
+        let mut add = |host_pa: Option<u64>, pages: u64| {
+            if run.1 > 0 && host_pa == run.0.map(|first| first + run.1 * PAGE_SIZE) {
+                run.1 += pages;
+            } else {
+                if run.1 > 0 {
+                    f(run.0, run.1);
+                }
+                run = (host_pa, pages);
+            }
+        };
+        self.for_each_part(kpa_start, count, |pages, entries| match entries {
+            None => add(None, pages),
+            Some(entries) => {
+                for (host_pa, refcount) in entries {
+                    if *refcount == 0 {
+                        add(None, 1);
+                    } else {
+                        *refcount += 1;
+                        add(Some(*host_pa), 1);
                     }
                 }
             }
-        } else {
-            let removed = self.overflow.remove(kpa);
-            #[cfg(any(unix, test))]
-            if removed.is_some() {
-                self.len = self.len.saturating_sub(1);
+        });
+        if run.1 > 0 {
+            f(run.0, run.1);
+        }
+    }
+
+    /// Drops a reference from every present page among the `count` pages from
+    /// `kpa_start`. Removes those without any left, calling `freed(start, end)`
+    /// for each contiguous run of their host pages.
+    fn release_run(&mut self, kpa_start: u64, count: u64, mut freed: impl FnMut(u64, u64)) {
+        let mut run = (0u64, 0u64);
+        self.for_each_part(kpa_start, count, |_, entries| {
+            for entry in entries.into_iter().flatten() {
+                if entry.1 > 1 {
+                    entry.1 -= 1;
+                } else if entry.1 == 1 {
+                    let host_pa = entry.0;
+                    *entry = (0, 0);
+                    if run.0 != run.1 && run.1 == host_pa {
+                        run.1 += PAGE_SIZE;
+                    } else {
+                        if run.0 != run.1 {
+                            freed(run.0, run.1);
+                        }
+                        run = (host_pa, host_pa + PAGE_SIZE);
+                    }
+                }
             }
-            #[cfg(not(any(unix, test)))]
-            let _ = removed;
+        });
+        if run.0 != run.1 {
+            freed(run.0, run.1);
+        }
+        if !self.overflow.is_empty() {
+            self.overflow.retain(|_, entry| entry.1 != 0);
         }
     }
 }
@@ -1009,6 +1074,54 @@ impl FlatKpaTable {
 #[cfg(windows)]
 type SavedProtections = SpanList<(u64, u64, u32), 4>;
 
+/// Backing spans of chunks: `host_pa_base -> (size, ext_refs, retired)`.
+type ChunkHostAllocs = BTreeMap<u64, (u64, u32, bool)>;
+
+/// The chunk spans overlapping `[start, end)`, as `(base, pages, span)` with the
+/// number of pages they have in common.
+fn chunk_spans_in(
+    allocs: &mut ChunkHostAllocs,
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = (u64, u32, &mut (u64, u32, bool))> {
+    // Spans do not overlap, so only the last one from before `start` can reach
+    // into the range.
+    let first = allocs
+        .range(..=start)
+        .next_back()
+        .map_or(start, |(&base, _)| base);
+    allocs
+        .range_mut(first..end.max(first))
+        .filter_map(move |(&base, span)| {
+            let overlap = (base + span.0).min(end).saturating_sub(base.max(start));
+            (overlap > 0).then_some((base, (overlap / PAGE_SIZE) as u32, span))
+        })
+}
+
+/// Counts every page of `[start, end)` inside the chunk pool as mapped by a
+/// standalone view.
+fn add_chunk_ext_refs(allocs: &mut ChunkHostAllocs, start: u64, end: u64) {
+    for (_, pages, span) in chunk_spans_in(allocs, start, end) {
+        span.1 += pages;
+    }
+}
+
+/// Drops one external reference per page of `[start, end)`, removing and
+/// returning the retired spans that have none left as `(base, size)`.
+fn release_chunk_spans_in(allocs: &mut ChunkHostAllocs, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut unused = Vec::new();
+    for (base, pages, (size, refs, retired)) in chunk_spans_in(allocs, start, end) {
+        *refs = refs.saturating_sub(pages);
+        if *refs == 0 && *retired {
+            unused.push((base, *size));
+        }
+    }
+    for (base, _) in &unused {
+        allocs.remove(base);
+    }
+    unused
+}
+
 /// Linux `1 MiB` `mprotect` chunk pool state held under
 /// `HostReservation::unix_mappings`.
 #[cfg(unix)]
@@ -1016,7 +1129,7 @@ struct UnixMappingState {
     chunks: BTreeMap<u64, PageChunk>,
     chunk_pool_base: u64,
     free_chunk_spans: BTreeMap<u64, u64>,
-    chunk_host_allocs: BTreeMap<u64, (u64, u32, bool)>,
+    chunk_host_allocs: ChunkHostAllocs,
     kpa_to_host: FlatKpaTable,
 }
 
@@ -1092,37 +1205,11 @@ impl UnixMappingState {
             .map_or(0, |&(_, refs, _)| refs)
     }
 
-    fn inc_chunk_ext_ref(&mut self, host_pa: u64) {
-        if host_pa >= self.chunk_pool_base {
-            if let Some((&base, &mut (size, ref mut refs, _))) =
-                self.chunk_host_allocs.range_mut(..=host_pa).next_back()
-            {
-                if host_pa < base + size {
-                    *refs += 1;
-                }
-            }
-        }
-    }
-
-    fn dec_chunk_ext_ref(&mut self, host_pa: u64) {
-        if host_pa >= self.chunk_pool_base {
-            let release = self
-                .chunk_host_allocs
-                .range_mut(..=host_pa)
-                .next_back()
-                .and_then(|(&base, (size, refs, retired))| {
-                    if host_pa < base + *size {
-                        *refs = refs.saturating_sub(1);
-                        if *refs == 0 && *retired {
-                            return Some((base, *size));
-                        }
-                    }
-                    None
-                });
-            if let Some((base, size)) = release {
-                self.chunk_host_allocs.remove(&base);
-                self.release_chunk_span(base, size);
-            }
+    /// Takes back [`add_chunk_ext_refs`], freeing retired chunks without any
+    /// other reference.
+    fn drop_chunk_ext_refs(&mut self, start: u64, end: u64) {
+        for (base, size) in release_chunk_spans_in(&mut self.chunk_host_allocs, start, end) {
+            self.release_chunk_span(base, size);
         }
     }
 }
@@ -1139,8 +1226,8 @@ struct WinMappingState {
     /// Coalesced free `64 KiB`-aligned spans (`host_pa_start -> byte_len`)
     /// inside `[chunk_pool_base, chunk_pool_end)`.
     free_chunk_spans: BTreeMap<u64, u64>,
-    /// Active chunk backing spans (`host_pa_base -> (size, ext_refs, retired)`).
-    chunk_host_allocs: BTreeMap<u64, (u64, u32, bool)>,
+    /// Active chunk backing spans.
+    chunk_host_allocs: ChunkHostAllocs,
     /// Maps a kernel physical page (`kpa`) allocated into the chunk pool to
     /// `(host_section_offset, refcount)` so `svcMapMemory` aliasing maps the
     /// exact same host section page.
@@ -1235,39 +1322,221 @@ impl WinMappingState {
             .map_or(0, |&(_, refs, _)| refs)
     }
 
-    fn inc_chunk_ext_ref(&mut self, host_pa: u64) {
-        if host_pa >= self.chunk_pool_base {
-            if let Some((&base, &mut (size, ref mut refs, _))) =
-                self.chunk_host_allocs.range_mut(..=host_pa).next_back()
-            {
-                if host_pa < base + size {
-                    *refs += 1;
-                }
-            }
+    /// Takes back [`add_chunk_ext_refs`], freeing retired chunks without any
+    /// other reference.
+    fn drop_chunk_ext_refs(&mut self, start: u64, end: u64) {
+        for (base, size) in release_chunk_spans_in(&mut self.chunk_host_allocs, start, end) {
+            self.release_chunk_span(base, size);
+        }
+    }
+}
+
+#[cfg(unix)]
+type MappingState = UnixMappingState;
+#[cfg(windows)]
+type MappingState = WinMappingState;
+
+/// Bytes of the backing object tracked by one [`DramSlab`], the size in which
+/// the GPU backend imports it (`VK_EXT_external_memory_host`).
+const DRAM_SLAB_SIZE: u64 = 4 * 1024 * 1024;
+const DRAM_SLAB_PAGES: usize = (DRAM_SLAB_SIZE / PAGE_SIZE) as usize;
+
+/// Whether discarded backing pages are guaranteed to read as zero. Only a hole
+/// punched into the Linux `memfd` is; elsewhere the OS may keep the old contents.
+const DISCARD_ZEROES: bool = cfg!(target_os = "linux");
+
+type SlabPages = PageBits<{ DRAM_SLAB_PAGES / 64 }>;
+
+/// What the pages of one 4 MiB slab of the backing object hold.
+///
+/// A page is in at most one of the sets. One that is in none was never used, or
+/// its hole was punched: it reads as zero and takes up no memory.
+#[derive(Default)]
+struct DramSlab {
+    /// GPU imports of the slab. While there are any, its pages must stay where
+    /// they are: punching a hole would orphan the ones the GPU driver pinned
+    /// (`pin_user_pages(FOLL_WRITE)`), and the GPU would keep using those.
+    pins: u32,
+    /// Pages handed to the guest, which may hold its data.
+    touched: SlabPages,
+    /// Freed pages with undefined contents, to be zeroed before their reuse.
+    stale: SlabPages,
+    /// Unused pages that read as zero but may take up memory.
+    zeroed: SlabPages,
+}
+
+/// Every slab of a backing object of `backing_size` bytes, all unused.
+fn dram_slabs(backing_size: usize) -> Box<[parking_lot::Mutex<Option<Box<DramSlab>>>]> {
+    (0..backing_size.div_ceil(DRAM_SLAB_SIZE as usize))
+        .map(|_| parking_lot::Mutex::new(None))
+        .collect()
+}
+
+/// Work that a change of the mappings puts off until it has released the mapping
+/// lock.
+#[derive(Default)]
+struct Deferred {
+    /// Backing ranges `(start, end)` freed by the change.
+    freed: Vec<(u64, u64)>,
+    /// Guest ranges `(start, end)` outside the requested one that are no longer
+    /// mapped, because Windows refused to map what was left of their view.
+    #[cfg(windows)]
+    lost: Vec<(u64, u64)>,
+}
+
+/// Pages with contiguous guest, host and kernel physical addresses.
+#[derive(Clone, Copy)]
+struct MappedRun {
+    va: u64,
+    host_pa: u64,
+    kpa: u64,
+    pages: u64,
+}
+
+impl MappedRun {
+    const fn len(&self) -> u64 {
+        self.pages * PAGE_SIZE
+    }
+}
+
+/// Part of a new mapping with contiguous guest and host addresses.
+#[derive(Clone, Copy)]
+struct HostView {
+    va: u64,
+    host_pa: u64,
+    pages: u64,
+}
+
+impl HostView {
+    const fn len(&self) -> u64 {
+        self.pages * PAGE_SIZE
+    }
+}
+
+/// What a protection change did to the mapped pages of its span.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReprotectOutcome {
+    /// At least one page got another protection.
+    changed: bool,
+    /// The OS refused to change at least one page.
+    refused: bool,
+}
+
+/// Appends `[start, end)` to `ranges`, or extends the last one if it ends there.
+fn push_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    match ranges.last_mut() {
+        Some(last) if last.1 == start => last.1 = end,
+        _ => ranges.push((start, end)),
+    }
+}
+
+/// What to do about an OS refusing a memory operation with error `code`.
+const fn refusal_hint(code: Option<i32>) -> &'static str {
+    #[cfg(unix)]
+    match code {
+        Some(libc::ENOMEM) if cfg!(target_os = "linux") => {
+            "out of memory or mappings; raise the limit with `sysctl -w vm.max_map_count=1048576`"
+        }
+        Some(libc::ENOMEM) => "out of memory or address space; close other programs",
+        _ => "unexpected error",
+    }
+    #[cfg(windows)]
+    match code {
+        // ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_SYSTEM_RESOURCES,
+        // ERROR_COMMITMENT_LIMIT.
+        Some(8 | 1450 | 1455) => {
+            "out of memory or commit charge; close other programs or enlarge the page file"
+        }
+        _ => "unexpected error",
+    }
+}
+
+/// Logs that the OS refused `operation` on `len` bytes at `address` (a guest
+/// address, or an offset for operations on the backing object). Call it before
+/// anything else can overwrite the last OS error.
+///
+/// A refusal tends to repeat, so after the first few only every power of two is
+/// logged.
+#[cold]
+fn report_refusal(operation: &str, address: u64, len: u64) {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+    let error = std::io::Error::last_os_error();
+    let count = REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 16 || count.is_power_of_two() {
+        tracing::error!(
+            operation,
+            address = format_args!("{address:#x}"),
+            len = format_args!("{len:#x}"),
+            %error,
+            hint = refusal_hint(error.raw_os_error()),
+            count,
+            "the OS refused a guest memory operation"
+        );
+    }
+}
+
+/// How often a thread may handle the same fault in a row without any effect.
+const MAX_FAULT_RETRIES: u32 = 16;
+
+/// See [`HostReservation::fault_site`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FaultSite {
+    base: usize,
+    page: u64,
+    mappings: u64,
+    protections: u32,
+}
+
+/// What to do about a fault whose handling changed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultVerdict {
+    /// Let the guest try again: another thread may have resolved it.
+    Retry,
+    /// Apply the protection even though it is recorded already.
+    Force,
+    /// That did not help either.
+    GiveUp,
+}
+
+/// Counts how often the current thread handled the same fault in a row without
+/// any effect.
+///
+/// A thread that loses the race for a fault also changes nothing, but its next
+/// fault on that page needs a new protection or mapping, which starts over.
+#[derive(Clone, Copy, Debug, Default)]
+struct FaultRetries {
+    site: Option<FaultSite>,
+    attempts: u32,
+}
+
+impl FaultRetries {
+    fn record(&mut self, site: FaultSite) -> FaultVerdict {
+        if self.site != Some(site) {
+            self.site = Some(site);
+            self.attempts = 0;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        match self.attempts.cmp(&MAX_FAULT_RETRIES) {
+            std::cmp::Ordering::Less => FaultVerdict::Retry,
+            std::cmp::Ordering::Equal => FaultVerdict::Force,
+            std::cmp::Ordering::Greater => FaultVerdict::GiveUp,
         }
     }
 
-    fn dec_chunk_ext_ref(&mut self, host_pa: u64) {
-        if host_pa >= self.chunk_pool_base {
-            let release = self
-                .chunk_host_allocs
-                .range_mut(..=host_pa)
-                .next_back()
-                .and_then(|(&base, (size, refs, retired))| {
-                    if host_pa < base + *size {
-                        *refs = refs.saturating_sub(1);
-                        if *refs == 0 && *retired {
-                            return Some((base, *size));
-                        }
-                    }
-                    None
-                });
-            if let Some((base, size)) = release {
-                self.chunk_host_allocs.remove(&base);
-                self.release_chunk_span(base, size);
-            }
-        }
+    /// Whether handling the fault at `site` was given up.
+    fn exhausted(&self, site: FaultSite) -> bool {
+        self.attempts > MAX_FAULT_RETRIES && self.site == Some(site)
     }
+}
+
+thread_local! {
+    static FAULT_RETRIES: std::cell::Cell<FaultRetries> = const {
+        std::cell::Cell::new(FaultRetries {
+            site: None,
+            attempts: 0,
+        })
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1322,15 +1591,14 @@ struct HostReservation {
     /// (Linux `memfd` file offset is shared across threads).
     #[cfg(target_os = "linux")]
     backing_seek_lock: parking_lot::Mutex<()>,
-    /// Lock-free bitmap of 4 MiB host DRAM slabs imported by GPU zero-copy BDA
-    /// (`VK_EXT_external_memory_host`, signaled via `commit_backing_range`).
-    ///
-    /// `decommit_physical` MUST zero pages in-place rather than calling
-    /// `fallocate(FALLOC_FL_PUNCH_HOLE)` on pinned slabs because punching a hole
-    /// evicts `memfd` folios and permanently orphans the physical pages still
-    /// pinned in NVIDIA's GMMU via `pin_user_pages(FOLL_WRITE)`.
-    #[cfg(target_os = "linux")]
-    gpu_pinned_slabs: Box<[AtomicU64]>,
+    /// What every 4 MiB slab of the backing object holds and whether the GPU
+    /// imported it, each allocated once it is first used. The slab locks are
+    /// taken last, below every other lock here.
+    dram_slabs: Box<[parking_lot::Mutex<Option<Box<DramSlab>>>]>,
+    /// Bytes of freed guest memory handed back to the OS so far.
+    decommitted_bytes: AtomicU64,
+    /// Bytes of freed guest memory zeroed for their reuse so far.
+    scrubbed_bytes: AtomicU64,
     /// Current host protection of every page, readable without any lock.
     prot_table: AtomicProtTable,
     /// Serializes protection changes to the same `1 MiB` slot of guest VA, so
@@ -1338,6 +1606,9 @@ struct HostReservation {
     /// lock (`unix_mappings`/`win_segments`) held shared; an exclusive holder
     /// already excludes them all.
     prot_stripes: [parking_lot::Mutex<()>; PROT_STRIPE_COUNT],
+    /// Number of protection changes in the slots of each stripe, which tells a
+    /// fault caused by a new one from a fault that keeps coming back.
+    prot_changes: [AtomicU32; PROT_STRIPE_COUNT],
     /// Backing object size in bytes.
     backing_size: usize,
     /// Lock-free 2-level `va_page -> host_pa` table (authority for `is_mapped`
@@ -1462,13 +1733,12 @@ impl HostReservation {
             )),
             #[cfg(target_os = "linux")]
             backing_seek_lock: parking_lot::Mutex::new(()),
-            #[cfg(target_os = "linux")]
-            gpu_pinned_slabs: (0..total_backing.div_ceil(4 * 1024 * 1024).div_ceil(64).max(1))
-                .map(|_| AtomicU64::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+            dram_slabs: dram_slabs(total_backing),
+            decommitted_bytes: AtomicU64::new(0),
+            scrubbed_bytes: AtomicU64::new(0),
             prot_table: AtomicProtTable::new(size),
             prot_stripes: std::array::from_fn(|_| parking_lot::Mutex::new(())),
+            prot_changes: std::array::from_fn(|_| AtomicU32::new(0)),
             backing_size: total_backing,
             backing_table: AtomicBackingTable::new(size),
             kpa_table: AtomicBackingTable::new(size),
@@ -1478,59 +1748,6 @@ impl HostReservation {
             primary_mapping_observer: OnceLock::new(),
             mapping_observers: Mutex::new(Vec::new()),
             has_extra_mapping_observers: AtomicBool::new(false),
-        }
-    }
-
-    /// Decrements `kpa_to_host` refcounts for unmapped Unix pages, zeroing any
-    /// chunk-pool page whose last mapping disappears so recycled chunks observe
-    /// clean zeroed memory.
-    fn release_unix_kpa_refs_locked(
-        &self,
-        state: &mut UnixMappingState,
-        pages: &[(u64, u64, bool)],
-    ) {
-        #[cfg(target_os = "linux")]
-        let mut punch_pas: Vec<u64> = Vec::new();
-        for &(host_pa, kpa, in_chunk) in pages {
-            let zero_and_remove = state.kpa_to_host.get_mut(&kpa).is_some_and(|(_, refcnt)| {
-                *refcnt = refcnt.saturating_sub(1);
-                *refcnt == 0
-            });
-            if zero_and_remove {
-                state.kpa_to_host.remove(&kpa);
-                #[cfg(target_os = "linux")]
-                {
-                    punch_pas.push(host_pa);
-                }
-                #[cfg(not(target_os = "linux"))]
-                // SAFETY: `[backing_base + host_pa, +PAGE)` is a mapped RW page
-                // inside `backing_size`, now with zero remaining references.
-                unsafe {
-                    std::ptr::write_bytes(self.backing_base.add(host_pa as usize), 0, PAGE);
-                }
-            }
-            if !in_chunk {
-                state.dec_chunk_ext_ref(host_pa);
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if !punch_pas.is_empty() {
-            // Coalesce contiguous freed chunk-pool pages and punch holes in the
-            // `memfd` (`FALLOC_FL_PUNCH_HOLE`) so unmapped pages release `Shmem`
-            // RAM immediately instead of faulting/pinning zero pages.
-            punch_pas.sort_unstable();
-            let mut run_start = punch_pas[0];
-            let mut run_pages = 1u64;
-            for &pa in &punch_pas[1..] {
-                if pa == run_start + run_pages * PAGE_SIZE {
-                    run_pages += 1;
-                } else {
-                    self.decommit_physical(run_start, run_pages);
-                    run_start = pa;
-                    run_pages = 1;
-                }
-            }
-            self.decommit_physical(run_start, run_pages);
         }
     }
 
@@ -1561,9 +1778,11 @@ impl HostReservation {
                 continue;
             };
             chunk.for_each_live_run(0, chunk.pages(), |lo, hi| {
-                for idx in lo..hi {
-                    state.inc_chunk_ext_ref(chunk.host_pa_base + (idx as u64) * PAGE_SIZE);
-                }
+                add_chunk_ext_refs(
+                    &mut state.chunk_host_allocs,
+                    chunk.host_pa_base + (lo as u64) * PAGE_SIZE,
+                    chunk.host_pa_base + (hi as u64) * PAGE_SIZE,
+                );
             });
             state.retire_or_free_chunk_pa(chunk.host_pa_base);
         }
@@ -1572,125 +1791,65 @@ impl HostReservation {
     /// Maps the physical pages of `page_list` at virtual address `va`, with the
     /// given protection. The same physical pages may be mapped at more than one
     /// `va` (aliasing). Records each `va_page -> host_pa` and `va_page -> kpa`.
-    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
     fn map(
         &self,
         va: u64,
         page_list: &KPageList,
         permission: KMemoryPermission,
     ) -> Result<(), ryujinx_horizon_common::Result> {
-        let prot = prot_of(permission);
-        let total_pages = page_list.pages_count();
-        let mapped_len = total_pages.saturating_mul(PAGE_SIZE);
+        let mapped_len = page_list.pages_count().saturating_mul(PAGE_SIZE);
         if mapped_len == 0 {
             return Ok(());
         }
-        {
-            let mut state = self.unix_mappings.write();
-            Self::retire_unix_chunks_in_range_locked(&mut state, va, va + mapped_len);
-
-            // Release any pages overwritten by this mapping.
-            let base_page = (va / PAGE_SIZE) as usize;
-            if self
-                .backing_table
-                .has_any_mapped_in_pages(base_page, total_pages as usize)
-            {
-                let mut overwritten: Vec<(u64, u64, bool)> = Vec::new();
-                {
-                    let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-                    for i in 0..total_pages as usize {
-                        let old_host = self.backing_table.take_page_locked(base_page + i);
-                        let old_kpa = self.kpa_table.take_page_locked(base_page + i);
-                        if let (Some(h), Some(k)) = (old_host, old_kpa) {
-                            overwritten.push((h, k, false));
-                        }
-                    }
-                }
-                if !overwritten.is_empty() {
-                    self.release_unix_kpa_refs_locked(&mut state, &overwritten);
-                }
-            }
-
-            self.prot_table.invalidate_range_locked(va, va + mapped_len);
-
-            if state.kpa_to_host.is_empty() {
-                let mut current_va = va;
-                for node in page_list.nodes() {
-                    if let Err(error) =
-                        self.map_view_locked(current_va, node.address, node.pages_count, prot)
-                    {
-                        self.prot_table.invalidate_range_locked(va, current_va);
-                        return Err(error);
-                    }
-                    current_va += node.pages_count * PAGE_SIZE;
-                }
-                let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-                let mut cur_va = va;
-                for node in page_list.nodes() {
-                    for i in 0..node.pages_count {
-                        let pa = node.address + i * PAGE_SIZE;
-                        let va_page = (cur_va / PAGE_SIZE) as usize;
-                        self.backing_table.set_page_locked(va_page, pa);
-                        self.kpa_table.set_page_locked(va_page, pa);
-                        cur_va += PAGE_SIZE;
-                    }
-                }
-            } else {
-                // Translate each kernel PA through `kpa_to_host` so `svcMapMemory`
-                // aliases of chunk-backed pages share the exact same `memfd` page.
-                let mut entries: Vec<(u64, u64, u64)> = Vec::with_capacity(total_pages as usize);
-                let mut runs: Vec<(u64, u64, u64)> = Vec::new();
-                let mut bumped_kpas: Vec<(u64, u64)> = Vec::new();
-                let mut cur_va = va;
-                for node in page_list.nodes() {
-                    for i in 0..node.pages_count {
-                        let kpa = node.address + i * PAGE_SIZE;
-                        let host_pa = if let Some((hpa, refcnt)) = state.kpa_to_host.get_mut(&kpa) {
-                            *refcnt += 1;
-                            let hpa = *hpa;
-                            state.inc_chunk_ext_ref(hpa);
-                            bumped_kpas.push((kpa, hpa));
-                            hpa
-                        } else {
-                            kpa
-                        };
-                        entries.push((cur_va, host_pa, kpa));
-                        if let Some(last) = runs.last_mut() {
-                            if last.1 == cur_va && last.2 + (last.1 - last.0) == host_pa {
-                                last.1 = cur_va + PAGE_SIZE;
-                            } else {
-                                runs.push((cur_va, cur_va + PAGE_SIZE, host_pa));
-                            }
-                        } else {
-                            runs.push((cur_va, cur_va + PAGE_SIZE, host_pa));
-                        }
-                        cur_va += PAGE_SIZE;
-                    }
-                }
-                for &(run_va, run_end, run_host_pa) in &runs {
-                    let run_pages = (run_end - run_va) / PAGE_SIZE;
-                    if let Err(error) = self.map_view_locked(run_va, run_host_pa, run_pages, prot) {
-                        self.prot_table.invalidate_range_locked(va, run_va);
-                        for (kpa, hpa) in bumped_kpas {
-                            if let Some((_, refcnt)) = state.kpa_to_host.get_mut(&kpa) {
-                                *refcnt = refcnt.saturating_sub(1);
-                            }
-                            state.dec_chunk_ext_ref(hpa);
-                        }
-                        return Err(error);
-                    }
-                }
-                let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-                for (v, host_pa, kpa) in entries {
-                    let va_page = (v / PAGE_SIZE) as usize;
-                    self.backing_table.set_page_locked(va_page, host_pa);
-                    self.kpa_table.set_page_locked(va_page, kpa);
-                }
-            }
-            self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+        self.scrub_ahead(page_list);
+        let mut deferred = Deferred::default();
+        let result = self.map_locked(
+            &mut self.unix_mappings.write(),
+            (va, va + mapped_len),
+            page_list,
+            prot_of(permission),
+            &mut deferred,
+        );
+        if result.is_ok() {
+            self.notify_mapping(va, mapped_len, true);
         }
-        self.notify_mapping(va, mapped_len, true);
-        Ok(())
+        self.finish(deferred);
+        result
+    }
+
+    /// [`Self::map`] for the guest range `(va, end)`, with `unix_mappings` held
+    /// exclusively.
+    fn map_locked(
+        &self,
+        state: &mut UnixMappingState,
+        (va, end): (u64, u64),
+        page_list: &KPageList,
+        prot: HostProt,
+        deferred: &mut Deferred,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        Self::retire_unix_chunks_in_range_locked(state, va, end);
+
+        // The new references come first, in case a page is mapped over itself.
+        let views = Self::acquire_views_locked(state, va, page_list);
+        let overwritten = self.take_mapped_runs_locked(va, end);
+        self.prot_table.invalidate_range_locked(va, end);
+
+        let mut result = Ok(());
+        for view in &views {
+            result = self.map_view_locked(view.va, view.host_pa, view.pages, prot);
+            if result.is_err() {
+                // Neither the old mapping nor a part of the new one may remain.
+                self.restore_hole_locked(va, end);
+                self.release_views_locked(state, &views, page_list, deferred);
+                break;
+            }
+        }
+        self.release_runs_locked(state, &overwritten, false, &mut KPageList::new(), deferred);
+        if result.is_ok() {
+            self.publish_views_locked(va, &views, page_list);
+        }
+        self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+        result
     }
 
     /// Maps `pages_count` pages of the shared backing at physical offset `pa`
@@ -1719,6 +1878,7 @@ impl HostReservation {
             )
         };
         if mapped == libc::MAP_FAILED {
+            report_refusal("mmap (guest view)", va, pages_count * PAGE_SIZE);
             return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
         }
         self.prot_table
@@ -1777,7 +1937,7 @@ impl HostReservation {
                     }
                     let lo = ((sub_s - cva) / PAGE_SIZE) as usize;
                     let hi = ((sub_e - cva) / PAGE_SIZE) as usize;
-                    if (lo..hi).any(|idx| chunk.is_live(idx)) {
+                    if chunk.live.any(lo, hi) {
                         drop(state);
                         return self.map(va, page_list, permission);
                     }
@@ -1817,6 +1977,7 @@ impl HostReservation {
                         )
                     };
                     if mapped == libc::MAP_FAILED {
+                        report_refusal("mmap (chunk view)", c_start, c_size);
                         state.retire_or_free_chunk_pa(host_pa_base);
                         None
                     } else {
@@ -1885,10 +2046,27 @@ impl HostReservation {
             }
 
             // Flip protections on the newly mapped sub-range(s).
-            for (c_start, c_end, _) in covered_chunks.iter() {
-                let sub_s = va.max(c_start);
-                let sub_e = va_end.min(c_end);
-                let _ = self.protect_span_locked(sub_s, sub_e, prot);
+            let mut flipped_end = va;
+            let flipped = covered_chunks.iter().all(|(c_start, c_end, _)| {
+                flipped_end = va_end.min(c_end);
+                self.protect_span_locked(va.max(c_start), flipped_end, prot)
+            });
+            if !flipped {
+                for (c_start, c_end, _) in covered_chunks.iter() {
+                    if c_start < flipped_end {
+                        self.hide_chunk_pages_locked(va.max(c_start), va_end.min(c_end));
+                    }
+                }
+                for node in page_list.nodes() {
+                    state.kpa_to_host.remove_run(node.address, node.pages_count);
+                }
+                self.rollback_unix_chunks_locked(&mut state, &newly_created);
+                drop(state);
+                return self.map(va, page_list, permission);
+            }
+            for (c_start, c_end, host_pa_base) in covered_chunks.iter() {
+                let host_pa = |va: u64| host_pa_base + (va - c_start);
+                self.claim_backing(host_pa(va.max(c_start)), host_pa(va_end.min(c_end)));
             }
 
             // Record live bits once per chunk and publish `backing_table` /
@@ -1932,162 +2110,154 @@ impl HostReservation {
         newly_created: &SpanList<u64, 4>,
     ) {
         for cva in newly_created.iter() {
-            if let Some(c) = state.chunks.remove(&cva) {
-                // SAFETY: restores anonymous `PROT_NONE` hole over rolled-back chunk.
-                unsafe {
-                    libc::mmap(
-                        self.base.add(cva as usize).cast(),
-                        c.size as usize,
-                        libc::PROT_NONE,
-                        libc::MAP_ANONYMOUS
-                            | libc::MAP_PRIVATE
-                            | libc::MAP_FIXED
-                            | libc::MAP_NORESERVE,
-                        -1,
-                        0,
-                    );
-                }
-                state.retire_or_free_chunk_pa(c.host_pa_base);
+            let Some(&chunk) = state.chunks.get(&cva) else {
+                continue;
+            };
+            if self.restore_hole_locked(cva, cva + chunk.size) {
+                state.chunks.remove(&cva);
+                state.retire_or_free_chunk_pa(chunk.host_pa_base);
             }
         }
     }
 
-    /// Unmaps `pages_count` pages at `va`, restoring `PROT_NONE` holes (via
-    /// fast `mprotect` inside active `UnixChunk`s, tearing down empty chunks
-    /// cleanly) and returning the kernel physical page runs that backed the range.
-    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
-    fn unmap(&self, va: u64, pages_count: u64) -> KPageList {
-        let mut freed = KPageList::new();
-        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
-        if byte_len == 0 {
-            return freed;
+    /// Replaces whatever is mapped at `[start, end)` with an inaccessible
+    /// reserved hole. Returns whether the OS accepted it.
+    ///
+    /// The caller holds `unix_mappings` exclusively.
+    fn restore_hole_locked(&self, start: u64, end: u64) -> bool {
+        self.prot_table.invalidate_range_locked(start, end);
+        // SAFETY: atomically replaces a part of the reservation with an anonymous
+        // `PROT_NONE` mapping.
+        let mapped = unsafe {
+            libc::mmap(
+                self.base.add(start as usize).cast(),
+                (end - start) as usize,
+                libc::PROT_NONE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            report_refusal("mmap (reserved hole)", start, end - start);
+            return false;
         }
-        let end = va.saturating_add(byte_len);
-        {
-            let mut state = self.unix_mappings.write();
-            let mut to_release: Vec<(u64, u64, bool)> = Vec::new();
-            let base_page = (va / PAGE_SIZE) as usize;
-            {
-                let _guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-                for i in 0..pages_count as usize {
-                    let cur_va = va + (i as u64) * PAGE_SIZE;
-                    let old_host = self.backing_table.take_page_locked(base_page + i);
-                    let old_kpa = self.kpa_table.take_page_locked(base_page + i);
-                    if let Some(kpa) = old_kpa {
-                        freed.add_range(kpa, 1);
-                    }
-                    if let (Some(h), Some(k)) = (old_host, old_kpa) {
-                        let cva = cur_va & !(CHUNK_SIZE - 1);
-                        let in_chunk = state
-                            .chunks
-                            .get(&cva)
-                            .is_some_and(|c| cur_va < cva + c.size);
-                        to_release.push((h, k, in_chunk));
-                    }
-                }
-                self.cpu_remap_gen.fetch_add(1, Ordering::Release);
-            }
-            if !to_release.is_empty() {
-                self.release_unix_kpa_refs_locked(&mut state, &to_release);
-            }
+        true
+    }
 
-            let mut cursor = va;
-            while cursor < end {
-                let cva = cursor & !(CHUNK_SIZE - 1);
-                let chunk_info = state
-                    .chunks
-                    .get(&cva)
-                    .filter(|c| cursor < cva + c.size)
-                    .map(|c| (c.size, c.host_pa_base));
-                if let Some((c_size, host_pa_base)) = chunk_info {
-                    let c_end = cva + c_size;
-                    let sub_s = cursor;
-                    let sub_e = end.min(c_end);
-                    let lo = ((sub_s - cva) / PAGE_SIZE) as usize;
-                    let hi = ((sub_e - cva) / PAGE_SIZE) as usize;
-                    let empty = state.chunks.get_mut(&cva).is_some_and(|chunk| {
-                        for idx in lo..hi {
-                            chunk.clear_live(idx);
-                        }
-                        chunk.live_count == 0
-                    });
-                    if empty && state.chunk_ext_refs(host_pa_base) == 0 {
-                        state.chunks.remove(&cva);
-                        self.prot_table.invalidate_range_locked(cva, c_end);
-                        // SAFETY: restores an anonymous PROT_NONE hole over the
-                        // now-empty chunk so the pool span can be recycled.
-                        unsafe {
-                            libc::mmap(
-                                self.base.add(cva as usize).cast(),
-                                c_size as usize,
-                                libc::PROT_NONE,
-                                libc::MAP_ANONYMOUS
-                                    | libc::MAP_PRIVATE
-                                    | libc::MAP_FIXED
-                                    | libc::MAP_NORESERVE,
-                                -1,
-                                0,
-                            );
-                        }
-                        self.decommit_physical(host_pa_base, c_size / PAGE_SIZE);
-                        state.retire_or_free_chunk_pa(host_pa_base);
-                    } else {
-                        self.prot_table.invalidate_range_locked(sub_s, sub_e);
-                        // SAFETY: `[base + sub_s, base + sub_e)` lies within the
-                        // live `UnixChunk` view; resetting to `PROT_NONE` keeps
-                        // the chunk VMA intact while faulting stray accesses.
-                        unsafe {
-                            libc::mprotect(
-                                self.base.add(sub_s as usize).cast(),
-                                (sub_e - sub_s) as usize,
-                                libc::PROT_NONE,
-                            );
-                        }
-                    }
-                    cursor = sub_e;
-                } else {
-                    // Advance up to `end` or the start of the next `UnixChunk`.
-                    let next_chunk = state
-                        .chunks
-                        .range(cursor..end)
-                        .next()
-                        .map_or(end, |(&k, _)| k);
-                    let sub_e = end.min(next_chunk);
-                    self.prot_table.invalidate_range_locked(cursor, sub_e);
-                    // SAFETY: restores an anonymous PROT_NONE reserved hole over
-                    // the unmapped range.
-                    unsafe {
-                        libc::mmap(
-                            self.base.add(cursor as usize).cast(),
-                            (sub_e - cursor) as usize,
-                            libc::PROT_NONE,
-                            libc::MAP_ANONYMOUS
-                                | libc::MAP_PRIVATE
-                                | libc::MAP_FIXED
-                                | libc::MAP_NORESERVE,
-                            -1,
-                            0,
-                        );
-                    }
-                    cursor = sub_e;
-                }
-            }
+    /// Makes the pages `[start, end)` of a chunk view inaccessible, keeping the
+    /// view itself. Returns whether the OS accepted it.
+    ///
+    /// The caller holds `unix_mappings` exclusively.
+    fn hide_chunk_pages_locked(&self, start: u64, end: u64) -> bool {
+        let hidden = self.protect_span_locked(start, end, libc::PROT_NONE);
+        self.prot_table.invalidate_range_locked(start, end);
+        hidden
+    }
+
+    /// Unmaps the pages of `[start, end)`, restoring `PROT_NONE` holes (via fast
+    /// `mprotect` inside active `UnixChunk`s, tearing down empty chunks cleanly)
+    /// and adding their kernel pages to `unmapped`.
+    ///
+    /// Stops at the first part the OS refuses to unmap, which stays mapped
+    /// together with everything after it, and returns where that is.
+    ///
+    /// The caller holds `unix_mappings` exclusively.
+    fn unmap_range_locked(
+        &self,
+        state: &mut UnixMappingState,
+        start: u64,
+        end: u64,
+        unmapped: &mut KPageList,
+        deferred: &mut Deferred,
+    ) -> u64 {
+        let mut cursor = start;
+        while cursor < end {
+            let Some(next) = self.unmap_part_locked(state, cursor, end, unmapped, deferred) else {
+                break;
+            };
+            cursor = next;
         }
-        self.notify_mapping(va, byte_len, false);
-        freed
+        cursor
+    }
+
+    /// Unmaps the part of `[start, end)` up to the next chunk boundary, adding its
+    /// kernel pages to `unmapped`. Returns where it ends, or `None` if the OS
+    /// refused and the part is still mapped.
+    ///
+    /// The caller holds `unix_mappings` exclusively.
+    fn unmap_part_locked(
+        &self,
+        state: &mut UnixMappingState,
+        start: u64,
+        end: u64,
+        unmapped: &mut KPageList,
+        deferred: &mut Deferred,
+    ) -> Option<u64> {
+        let cva = start & !(CHUNK_SIZE - 1);
+        let chunk = state
+            .chunks
+            .get(&cva)
+            .copied()
+            .filter(|chunk| start < cva + chunk.size);
+        let part_end = if let Some(mut chunk) = chunk {
+            let part_end = end.min(cva + chunk.size);
+            chunk.clear_live_range(
+                ((start - cva) / PAGE_SIZE) as usize,
+                ((part_end - cva) / PAGE_SIZE) as usize,
+            );
+            // An empty chunk goes away as a whole, so its span can be recycled. If
+            // that is not possible, it waits for the next pages mapped here.
+            let removed = chunk.live_count == 0
+                && state.chunk_ext_refs(chunk.host_pa_base) == 0
+                && self.restore_hole_locked(cva, cva + chunk.size);
+            if !removed && !self.hide_chunk_pages_locked(start, part_end) {
+                return None;
+            }
+            let runs = self.take_mapped_runs_locked(start, part_end);
+            self.release_runs_locked(state, &runs, true, unmapped, deferred);
+            if removed {
+                state.chunks.remove(&cva);
+                state.retire_or_free_chunk_pa(chunk.host_pa_base);
+            } else {
+                state.chunks.insert(cva, chunk);
+            }
+            part_end
+        } else {
+            let next_chunk = state.chunks.range(start..end).next();
+            let part_end = next_chunk.map_or(end, |(&cva, _)| cva);
+            if !self.restore_hole_locked(start, part_end) {
+                return None;
+            }
+            let runs = self.take_mapped_runs_locked(start, part_end);
+            self.release_runs_locked(state, &runs, false, unmapped, deferred);
+            part_end
+        };
+        Some(part_end)
     }
 
     /// Changes the protection of `pages_count` mapped pages at `va`.
-    fn reprotect(&self, va: u64, pages_count: u64, permission: KMemoryPermission) {
+    fn reprotect(
+        &self,
+        va: u64,
+        pages_count: u64,
+        permission: KMemoryPermission,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
         let byte_len = pages_count.saturating_mul(PAGE_SIZE);
         if byte_len == 0 {
-            return;
+            return Ok(());
         }
-        {
+        let applied = {
             let _mappings = self.unix_mappings.write();
-            self.protect_span_locked(va, va.saturating_add(byte_len), prot_of(permission));
-        }
+            self.protect_span_locked(va, va.saturating_add(byte_len), prot_of(permission))
+        };
+        // A refused call may still have changed some of the pages.
         self.notify_mapping(va, byte_len, true);
+        if applied {
+            Ok(())
+        } else {
+            Err(ryujinx_horizon_common::kernel_result::OUT_OF_RESOURCE)
+        }
     }
 
     /// Changes the host protection of the mapped pages in the page-aligned span
@@ -2098,24 +2268,23 @@ impl HostReservation {
     ///
     /// Pages that already carry `prot` are skipped, as are unmapped ones:
     /// `mprotect` would succeed on the reserved hole and make it accessible.
-    /// Returns whether any protection was changed.
     ///
     /// Guest write faults and GPU reprotect batches both land here, so calls for
     /// different `1 MiB` slots run in parallel, and a call that would change
     /// nothing returns without taking a lock. A page only matches the table
     /// before a concurrent change to it starts or after it finished, so skipping
     /// it has the same effect on that page as running before or after the change.
-    fn reprotect_span(&self, va: u64, len: usize, prot: HostProt) -> bool {
+    fn reprotect_span(&self, va: u64, len: usize, prot: HostProt) -> ReprotectOutcome {
         let Some((start, end)) = self.page_span(va, len) else {
-            return false;
+            return ReprotectOutcome::default();
         };
         if self.prot_table.is_range_prot(start, end, prot) {
-            return false;
+            return ReprotectOutcome::default();
         }
 
         let _mappings = self.unix_mappings.read();
         let _stripes = self.lock_prot_stripes(start, end);
-        let mut changed = false;
+        let mut outcome = ReprotectOutcome::default();
         // Another thread may have finished the same change in the meantime, which
         // leaves no differing runs. Bridge intermediate already-matching gaps up
         // to `MAX_REPROTECT_BRIDGED_GAP_PAGES` (1 MiB) so coalesced
@@ -2129,11 +2298,13 @@ impl HostReservation {
             |run_start, run_end| {
                 self.for_each_mapped_run(run_start, run_end, |start, end| {
                     REPROTECT_SYSCALLS.fetch_add(1, Ordering::Relaxed);
-                    changed |= self.protect_span_locked(start, end, prot);
+                    let applied = self.protect_span_locked(start, end, prot);
+                    outcome.changed |= applied;
+                    outcome.refused |= !applied;
                 });
             },
         );
-        changed
+        outcome
     }
 
     /// Calls `f(run_start, run_end)` for every maximal run of mapped pages in the
@@ -2173,102 +2344,70 @@ impl HostReservation {
                 prot,
             )
         };
-        if rc == 0 {
-            self.prot_table.set_range_locked(start, end, prot);
+        if rc != 0 {
+            report_refusal("mprotect", start, end - start);
+            return false;
         }
-        rc == 0
+        self.prot_table.set_range_locked(start, end, prot);
+        self.count_protection_change(start, end);
+        true
     }
 
-    /// Releases physical backing pages in `[pa, pa + pages_count * PAGE_SIZE)`
-    /// back to the OS on Linux via `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
-    ///
-    /// Called only when the kernel physical page allocator's reference count for
-    /// those pages has dropped to zero, reclaiming `shmem-rss` immediately and
-    /// guaranteeing zero-filled pages on future allocation.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(clippy::unused_self, clippy::missing_const_for_fn)
-    )]
+    /// Takes the memory of the unused backing range `[start, end)` away. Returns
+    /// how many bytes the OS accepted; those read as zero from now on.
     #[cfg(target_os = "linux")]
-    fn mark_gpu_pinned_range(&self, backing_offset: usize, len: usize) {
-        const SLAB_BYTES: usize = 4 * 1024 * 1024;
+    fn discard_backing(&self, start: u64, end: u64) -> u64 {
+        let (Ok(offset), Ok(len)) = (
+            libc::off_t::try_from(start),
+            libc::off_t::try_from(end - start),
+        ) else {
+            return 0;
+        };
+        // SAFETY: punches a hole into `backing_fd` within `backing_size`, where
+        // nothing is mapped or imported by the GPU.
+        let rc = unsafe {
+            libc::fallocate(
+                self.backing_fd,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+            )
+        };
+        if rc != 0 {
+            report_refusal("fallocate(PUNCH_HOLE)", start, end - start);
+            return 0;
+        }
+        end - start
+    }
+
+    /// Lets the OS reclaim the memory of the unused backing range
+    /// `[start, end)`, whose contents are undefined from now on. Returns how many
+    /// bytes it accepted: only whole host pages, which have 16 KiB on Apple
+    /// Silicon.
+    #[cfg(not(target_os = "linux"))]
+    fn discard_backing(&self, start: u64, end: u64) -> u64 {
+        // SAFETY: `sysconf` has no preconditions.
+        let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let host_page = u64::try_from(host_page).unwrap_or(0).max(PAGE_SIZE);
+        let first = start.next_multiple_of(host_page);
+        let len = (end - end % host_page).saturating_sub(first);
         if len == 0 {
-            return;
+            return 0;
         }
-        let end = backing_offset.saturating_add(len).min(self.backing_size);
-        if end <= backing_offset {
-            return;
+        // SAFETY: the range lies within the linear view of the backing object,
+        // and nothing needs its contents anymore.
+        let rc = unsafe {
+            libc::madvise(
+                self.backing_base.add(first as usize).cast(),
+                len as usize,
+                libc::MADV_FREE,
+            )
+        };
+        if rc != 0 {
+            report_refusal("madvise(MADV_FREE)", first, len);
+            return 0;
         }
-        let first_slab = backing_offset / SLAB_BYTES;
-        let last_slab = (end - 1) / SLAB_BYTES;
-        for slab in first_slab..=last_slab {
-            let word = slab / 64;
-            let bit = 1u64 << (slab % 64);
-            if let Some(slot) = self.gpu_pinned_slabs.get(word) {
-                slot.fetch_or(bit, Ordering::Release);
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[inline]
-    fn is_gpu_pinned_slab(&self, slab_idx: usize) -> bool {
-        let word = slab_idx / 64;
-        let bit = 1u64 << (slab_idx % 64);
-        self.gpu_pinned_slabs
-            .get(word)
-            .is_some_and(|slot| (slot.load(Ordering::Acquire) & bit) != 0)
-    }
-
-    fn decommit_physical(&self, pa: u64, pages_count: u64) {
-        #[cfg(target_os = "linux")]
-        {
-            const SLAB_BYTES_U64: u64 = 4 * 1024 * 1024;
-            let Some(byte_len) = pages_count.checked_mul(PAGE_SIZE) else {
-                return;
-            };
-            let Some(end) = pa.checked_add(byte_len) else {
-                return;
-            };
-            if byte_len == 0 || end > self.backing_size as u64 {
-                return;
-            }
-            let mut cur = pa;
-            while cur < end {
-                let slab_idx = (cur / SLAB_BYTES_U64) as usize;
-                let next_slab_boundary = ((slab_idx as u64) + 1).saturating_mul(SLAB_BYTES_U64);
-                let sub_end = end.min(next_slab_boundary);
-                let sub_len = (sub_end - cur) as usize;
-                if self.is_gpu_pinned_slab(slab_idx) {
-                    // SAFETY: `[backing_base + cur, +sub_len)` lies inside the
-                    // mapped RW `memfd` alias and is unreferenced by guest VAs.
-                    // Zeroing in-place preserves the exact physical folios pinned
-                    // in NVIDIA's GMMU by `VK_EXT_external_memory_host`.
-                    unsafe {
-                        std::ptr::write_bytes(self.backing_base.add(cur as usize), 0, sub_len);
-                    }
-                } else if let (Ok(off), Ok(len)) =
-                    (libc::off_t::try_from(cur), libc::off_t::try_from(sub_len))
-                {
-                    // SAFETY: `self.backing_fd` is a valid anonymous `memfd` sized
-                    // to `self.backing_size`, `[off, off + len)` is within bounds,
-                    // unreferenced by any guest mapping, and never imported by GPU.
-                    unsafe {
-                        libc::fallocate(
-                            self.backing_fd,
-                            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                            off,
-                            len,
-                        );
-                    }
-                }
-                cur = sub_end;
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (pa, pages_count);
-        }
+        len
     }
 
     /// Reads `[pa, pa + dst.len())` directly from the Linux `memfd` via
@@ -2611,7 +2750,11 @@ impl HostReservation {
             )),
             prot_table: AtomicProtTable::new(size),
             prot_stripes: std::array::from_fn(|_| parking_lot::Mutex::new(())),
+            prot_changes: std::array::from_fn(|_| AtomicU32::new(0)),
             backing_size: total_backing,
+            dram_slabs: dram_slabs(total_backing),
+            decommitted_bytes: AtomicU64::new(0),
+            scrubbed_bytes: AtomicU64::new(0),
             backing_table: AtomicBackingTable::new(size),
             kpa_table: AtomicBackingTable::new(size),
             map_write_lock: Mutex::new(()),
@@ -2623,8 +2766,9 @@ impl HostReservation {
         }
     }
 
-    /// Maps `[start, end)` as `PAGE_READWRITE` into an already-unmapped
-    /// placeholder segment at physical section offset `pa`.
+    /// Maps `[start, end)`, which must lie inside one placeholder, to physical
+    /// section offset `pa` and commits it: as `PAGE_NOACCESS` for the view of a
+    /// chunk, otherwise as `PAGE_READWRITE`.
     ///
     /// Leaves the span invalidated in `prot_table`: the caller records the
     /// protection once it is final (see [`Self::settle_protection_locked`]).
@@ -2634,10 +2778,11 @@ impl HostReservation {
         start: u64,
         end: u64,
         pa: u64,
+        is_chunk: bool,
     ) -> Result<(), ryujinx_horizon_common::Result> {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-            MapViewOfFile3, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -2649,7 +2794,6 @@ impl HostReservation {
             return Err(ryujinx_horizon_common::kernel_result::INVALID_MEM_RANGE);
         }
         let ph_end = ph_seg.end;
-        segs.remove(&ph_start);
 
         let len = (end - start) as usize;
         // Split the covering placeholder so `[start, end)` becomes an exact
@@ -2664,29 +2808,14 @@ impl HostReservation {
                 )
             };
             if ok == 0 {
-                // Restore map invariant on failure.
-                segs.insert(ph_start, ph_seg);
+                report_refusal("VirtualFree (split placeholder)", start, end - start);
                 return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
             }
             if ph_start < start {
-                segs.insert(
-                    ph_start,
-                    WinSegment {
-                        end: start,
-                        backing_pa: None,
-                        is_chunk: false,
-                    },
-                );
+                segs.insert(ph_start, WinSegment::hole(start));
             }
             if ph_end > end {
-                segs.insert(
-                    end,
-                    WinSegment {
-                        end: ph_end,
-                        backing_pa: None,
-                        is_chunk: false,
-                    },
-                );
+                segs.insert(end, WinSegment::hole(ph_end));
             }
         }
 
@@ -2706,82 +2835,87 @@ impl HostReservation {
             )
         };
         if mapped.Value.is_null() {
-            segs.insert(
-                start,
-                WinSegment {
-                    end,
-                    backing_pa: None,
-                    is_chunk: false,
-                },
-            );
+            report_refusal("MapViewOfFile3", start, end - start);
+            segs.insert(start, WinSegment::hole(end));
             self.coalesce_around_locked(segs, start, end);
             return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
         }
-
-        // Commit the mapped pages in the `SEC_RESERVE` section.
-        // SAFETY: `[base + start, base + end)` is a live RW view of the section.
-        let committed = unsafe {
-            VirtualAlloc(
-                self.base.add(start as usize).cast(),
-                len,
-                MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        };
-        if committed.is_null() {
-            use windows_sys::Win32::System::Memory::UnmapViewOfFile2;
-            unsafe {
-                UnmapViewOfFile2(GetCurrentProcess(), mapped, MEM_PRESERVE_PLACEHOLDER);
-            }
-            segs.insert(
-                start,
-                WinSegment {
-                    end,
-                    backing_pa: None,
-                    is_chunk: false,
-                },
-            );
-            self.coalesce_around_locked(segs, start, end);
-            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
-        }
-        // Mirror the commit on the unprotected backing RW view (shares the
-        // exact same section pages with zero extra physical memory cost).
-        // SAFETY: `[backing_base + pa, backing_base + pa + len)` lies within
-        // the `backing_size`-byte view of `backing_handle`.
-        let backing_committed = unsafe {
-            VirtualAlloc(
-                self.backing_base.add(pa as usize).cast(),
-                len,
-                MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        };
-        if backing_committed.is_null() {
-            use windows_sys::Win32::System::Memory::UnmapViewOfFile2;
-            unsafe {
-                UnmapViewOfFile2(GetCurrentProcess(), mapped, MEM_PRESERVE_PLACEHOLDER);
-            }
-            segs.insert(
-                start,
-                WinSegment {
-                    end,
-                    backing_pa: None,
-                    is_chunk: false,
-                },
-            );
-            self.coalesce_around_locked(segs, start, end);
-            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
-        }
-
         segs.insert(
             start,
             WinSegment {
                 end,
                 backing_pa: Some(pa),
-                is_chunk: false,
+                is_chunk,
             },
         );
+
+        // Commit the mapped pages in the `SEC_RESERVE` section, and mirror that
+        // on the unprotected backing RW view (shares the exact same section
+        // pages with zero extra physical memory cost).
+        let prot = if is_chunk {
+            PAGE_NOACCESS
+        } else {
+            PAGE_READWRITE
+        };
+        // SAFETY: `[base + start, base + end)` is a live view of the section, and
+        // `[backing_base + pa, backing_base + pa + len)` lies within the
+        // `backing_size`-byte view of it.
+        let committed = unsafe {
+            !VirtualAlloc(self.base.add(start as usize).cast(), len, MEM_COMMIT, prot).is_null()
+                && !VirtualAlloc(
+                    self.backing_base.add(pa as usize).cast(),
+                    len,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+                .is_null()
+        };
+        if !committed {
+            report_refusal("VirtualAlloc(MEM_COMMIT)", start, end - start);
+            if self.unmap_view_locked(segs, start).is_some() {
+                self.coalesce_around_locked(segs, start, end);
+            }
+            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY);
+        }
         Ok(())
+    }
+
+    /// Turns the view at `va` back into a placeholder. Returns the protections
+    /// its pages had, or `None` if Windows refused, which leaves it in place.
+    ///
+    /// The caller holds `win_segments` exclusively.
+    fn unmap_view_locked(
+        &self,
+        segs: &mut BTreeMap<u64, WinSegment>,
+        va: u64,
+    ) -> Option<SavedProtections> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let seg = segs.get_mut(&va)?;
+        let saved = self.take_protections_locked(va, seg.end);
+        // SAFETY: `base + va` is the exact base of a mapped view;
+        // `MEM_PRESERVE_PLACEHOLDER` converts it back into a placeholder.
+        let ok = unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.base.add(va as usize).cast(),
+                },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        if ok == 0 {
+            report_refusal("UnmapViewOfFile2", va, seg.end - va);
+            for (start, end, prot) in saved.iter() {
+                self.prot_table.set_range_locked(start, end, prot);
+            }
+            return None;
+        }
+        *seg = WinSegment::hole(seg.end);
+        Some(saved)
     }
 
     /// Maps a fresh `64 KiB`-aligned `WinChunk` view at `[chunk_va, chunk_va + chunk_size)`
@@ -2796,13 +2930,6 @@ impl HostReservation {
         chunk_va: u64,
         chunk_size: u64,
     ) -> Option<u64> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-            MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile2, VirtualAlloc,
-            VirtualFree,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
         debug_assert_eq!(chunk_va & (WIN_ALLOC_GRANULARITY - 1), 0);
         debug_assert!(
             chunk_size > 0
@@ -2813,129 +2940,20 @@ impl HostReservation {
         if chunk_end > self.size as u64 {
             return None;
         }
-        let (&ph_start, &ph_seg) = state.segments.range(..=chunk_va).next_back()?;
-        if ph_seg.backing_pa.is_some() || ph_seg.end < chunk_end {
-            return None;
-        }
         let host_pa_base = state.alloc_chunk_pa(chunk_size)?;
-        let ph_end = ph_seg.end;
-        let len = chunk_size as usize;
-
-        state.segments.remove(&ph_start);
-        if ph_start < chunk_va || ph_end > chunk_end {
-            // SAFETY: `[chunk_va, chunk_end)` lies strictly inside placeholder `[ph_start, ph_end)`.
-            let ok = unsafe {
-                VirtualFree(
-                    self.base.add(chunk_va as usize).cast(),
-                    len,
-                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-                )
-            };
-            if ok == 0 {
-                state.segments.insert(ph_start, ph_seg);
-                state.retire_or_free_chunk_pa(host_pa_base);
-                return None;
-            }
-            if ph_start < chunk_va {
-                state.segments.insert(
-                    ph_start,
-                    WinSegment {
-                        end: chunk_va,
-                        backing_pa: None,
-                        is_chunk: false,
-                    },
-                );
-            }
-            if ph_end > chunk_end {
-                state.segments.insert(
-                    chunk_end,
-                    WinSegment {
-                        end: ph_end,
-                        backing_pa: None,
-                        is_chunk: false,
-                    },
-                );
-            }
-        }
-
-        // SAFETY: replaces exact placeholder `[chunk_va, chunk_end)` with a
-        // `chunk_size`-byte shared view at `host_pa_base`.
-        let mapped = unsafe {
-            MapViewOfFile3(
-                self.backing_handle,
-                GetCurrentProcess(),
-                self.base.add(chunk_va as usize).cast(),
+        if self
+            .map_into_placeholder_locked(
+                &mut state.segments,
+                chunk_va,
+                chunk_end,
                 host_pa_base,
-                len,
-                MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE,
-                std::ptr::null_mut(),
-                0,
+                true,
             )
-        };
-        if mapped.Value.is_null() {
-            state.segments.insert(
-                chunk_va,
-                WinSegment {
-                    end: chunk_end,
-                    backing_pa: None,
-                    is_chunk: false,
-                },
-            );
-            self.coalesce_around_locked(&mut state.segments, chunk_va, chunk_end);
+            .is_err()
+        {
             state.retire_or_free_chunk_pa(host_pa_base);
             return None;
         }
-
-        // Commit guest view as `PAGE_NOACCESS` (so unmapped pages fault) and
-        // backing RW alias as `PAGE_READWRITE`.
-        // SAFETY: `[base + chunk_va, +len)` and `[backing_base + host_pa_base, +len)`
-        // are valid live views of `backing_handle`.
-        let committed = unsafe {
-            VirtualAlloc(
-                self.base.add(chunk_va as usize).cast(),
-                len,
-                MEM_COMMIT,
-                PAGE_NOACCESS,
-            )
-        };
-        let backing_committed = if committed.is_null() {
-            std::ptr::null_mut()
-        } else {
-            unsafe {
-                VirtualAlloc(
-                    self.backing_base.add(host_pa_base as usize).cast(),
-                    len,
-                    MEM_COMMIT,
-                    PAGE_READWRITE,
-                )
-            }
-        };
-        if committed.is_null() || backing_committed.is_null() {
-            unsafe {
-                UnmapViewOfFile2(GetCurrentProcess(), mapped, MEM_PRESERVE_PLACEHOLDER);
-            }
-            state.segments.insert(
-                chunk_va,
-                WinSegment {
-                    end: chunk_end,
-                    backing_pa: None,
-                    is_chunk: false,
-                },
-            );
-            self.coalesce_around_locked(&mut state.segments, chunk_va, chunk_end);
-            state.retire_or_free_chunk_pa(host_pa_base);
-            return None;
-        }
-
-        state.segments.insert(
-            chunk_va,
-            WinSegment {
-                end: chunk_end,
-                backing_pa: Some(host_pa_base),
-                is_chunk: true,
-            },
-        );
         state
             .chunks
             .insert(chunk_va, PageChunk::new(host_pa_base, chunk_size));
@@ -2945,19 +2963,17 @@ impl HostReservation {
     /// Demotes any `WinChunk` overlapping `[req_start, req_end)` into normal
     /// standalone `WinSegment` views for its live runs so a non-chunk `map()`
     /// can replace arbitrary sub-ranges without colliding with the chunk view.
+    ///
+    /// Returns whether none is left.
     fn demote_chunks_in_range_locked(
         &self,
         state: &mut WinMappingState,
         req_start: u64,
         req_end: u64,
-    ) {
-        use windows_sys::Win32::System::Memory::{
-            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
+        deferred: &mut Deferred,
+    ) -> bool {
         if req_start >= req_end || state.chunks.is_empty() {
-            return;
+            return true;
         }
         let first_chunk = state
             .chunks
@@ -2970,53 +2986,53 @@ impl HostReservation {
             .filter_map(|(&cva, chunk)| (cva + chunk.size > req_start).then_some(cva))
             .collect();
         for chunk_va in chunk_vas {
+            let Some(saved) = self.unmap_view_locked(&mut state.segments, chunk_va) else {
+                return false;
+            };
             let Some(chunk) = state.chunks.remove(&chunk_va) else {
                 continue;
             };
-            let chunk_end = chunk_va + chunk.size;
-            state.segments.remove(&chunk_va);
-            let mut saved = SavedProtections::new();
-            self.take_protections_locked(chunk_va, chunk_end, &mut saved);
-            // SAFETY: `base + chunk_va` is the exact base of the chunk view.
-            unsafe {
-                UnmapViewOfFile2(
-                    GetCurrentProcess(),
-                    MEMORY_MAPPED_VIEW_ADDRESS {
-                        Value: self.base.add(chunk_va as usize).cast(),
-                    },
-                    MEM_PRESERVE_PLACEHOLDER,
-                );
-            }
-            state.segments.insert(
-                chunk_va,
-                WinSegment {
-                    end: chunk_end,
-                    backing_pa: None,
-                    is_chunk: false,
-                },
-            );
-            self.coalesce_around_locked(&mut state.segments, chunk_va, chunk_end);
-
-            let mut live_runs: Vec<(usize, usize)> = Vec::new();
-            chunk.for_each_live_run(0, chunk.pages(), |r_lo, r_hi| {
-                live_runs.push((r_lo, r_hi));
+            chunk.for_each_live_run(0, chunk.pages(), |lo, hi| {
+                let start = chunk_va + (lo as u64) * PAGE_SIZE;
+                let end = chunk_va + (hi as u64) * PAGE_SIZE;
+                let host_pa = chunk.host_pa_base + (lo as u64) * PAGE_SIZE;
+                if self.remap_locked(state, (start, end), host_pa, &saved, true, deferred) {
+                    let host_end = host_pa + (end - start);
+                    add_chunk_ext_refs(&mut state.chunk_host_allocs, host_pa, host_end);
+                }
             });
-            for (r_lo, r_hi) in live_runs {
-                let run_va = chunk_va + (r_lo as u64) * PAGE_SIZE;
-                let run_end = chunk_va + (r_hi as u64) * PAGE_SIZE;
-                let host_pa = chunk.host_pa_base + (r_lo as u64) * PAGE_SIZE;
-                if self
-                    .map_into_placeholder_locked(&mut state.segments, run_va, run_end, host_pa)
-                    .is_ok()
-                {
-                    self.restore_protections_locked(&saved, run_va, run_end);
-                }
-                for idx in r_lo..r_hi {
-                    state.inc_chunk_ext_ref(chunk.host_pa_base + (idx as u64) * PAGE_SIZE);
-                }
-            }
+            self.coalesce_around_locked(&mut state.segments, chunk_va, chunk_va + chunk.size);
             state.retire_or_free_chunk_pa(chunk.host_pa_base);
         }
+        true
+    }
+
+    /// Maps the pages `(start, end)` of a view that was just unmapped again, at
+    /// section offset `pa` and with their `saved` protections.
+    ///
+    /// Returns `false` if Windows refused. The guest has lost the pages then, so
+    /// they are unmapped for good and accesses to them fault, instead of being
+    /// retried forever. `in_chunk` is as for [`Self::release_runs_locked`].
+    fn remap_locked(
+        &self,
+        state: &mut WinMappingState,
+        (start, end): (u64, u64),
+        pa: u64,
+        saved: &SavedProtections,
+        in_chunk: bool,
+        deferred: &mut Deferred,
+    ) -> bool {
+        if self
+            .map_into_placeholder_locked(&mut state.segments, start, end, pa, false)
+            .is_ok()
+        {
+            self.restore_protections_locked(saved, start, end);
+            return true;
+        }
+        let runs = self.take_mapped_runs_locked(start, end);
+        self.release_runs_locked(state, &runs, in_chunk, &mut KPageList::new(), deferred);
+        deferred.lost.push((start, end));
+        false
     }
 
     /// Coalesces all maximal contiguous runs of unmapped (`backing_pa == None`)
@@ -3079,26 +3095,28 @@ impl HostReservation {
         }
 
         for (r_start, r_end, keys) in runs {
-            for k in keys {
-                segs.remove(&k);
-            }
             // SAFETY: `[r_start, r_end)` consists strictly of contiguous
             // adjacent unmapped placeholders within the reservation.
-            unsafe {
+            let ok = unsafe {
                 VirtualFree(
                     self.base.add(r_start as usize).cast(),
                     (r_end - r_start) as usize,
                     MEM_RELEASE | WIN_MEM_COALESCE_PLACEHOLDERS,
+                )
+            };
+            if ok == 0 {
+                // They stay separate until the next attempt.
+                report_refusal(
+                    "VirtualFree (coalesce placeholders)",
+                    r_start,
+                    r_end - r_start,
                 );
+                continue;
             }
-            segs.insert(
-                r_start,
-                WinSegment {
-                    end: r_end,
-                    backing_pa: None,
-                    is_chunk: false,
-                },
-            );
+            for k in keys {
+                segs.remove(&k);
+            }
+            segs.insert(r_start, WinSegment::hole(r_end));
         }
     }
 
@@ -3126,34 +3144,41 @@ impl HostReservation {
                 &raw mut old,
             )
         };
-        if ok != 0 {
-            self.prot_table.set_range_locked(start, end, prot);
+        if ok == 0 {
+            report_refusal("VirtualProtect", start, end - start);
+            return false;
         }
-        ok != 0
+        self.prot_table.set_range_locked(start, end, prot);
+        self.count_protection_change(start, end);
+        true
     }
 
     /// Gives `[start, end)` of a freshly mapped view its final protection
-    /// `prot`, where the OS currently has it at `current`.
+    /// `prot`, where the OS currently has it at `current`. Returns whether the OS
+    /// accepted it.
     ///
     /// `current` is never recorded when it differs from `prot`: a concurrent
     /// `reprotect_span` asking for `current` would skip its change, only for
     /// `prot` to be applied afterward and stick.
-    fn settle_protection_locked(&self, start: u64, end: u64, current: u32, prot: u32) {
+    fn settle_protection_locked(&self, start: u64, end: u64, current: u32, prot: u32) -> bool {
         if current == prot {
             self.prot_table.set_range_locked(start, end, prot);
+            true
         } else {
-            self.protect_span_locked(start, end, prot);
+            self.protect_span_locked(start, end, prot)
         }
     }
 
-    /// Appends the recorded protections of `[start, end)` to `saved` and
-    /// invalidates the span, ahead of unmapping the view it lies in.
-    fn take_protections_locked(&self, start: u64, end: u64, saved: &mut SavedProtections) {
+    /// Returns the recorded protections of `[start, end)` and invalidates the
+    /// span, ahead of unmapping the view it lies in.
+    fn take_protections_locked(&self, start: u64, end: u64) -> SavedProtections {
+        let mut saved = SavedProtections::new();
         self.prot_table
             .for_each_known_run(start, end, |run_s, run_e, prot| {
                 saved.push((run_s, run_e, prot));
             });
         self.prot_table.invalidate_range_locked(start, end);
+        saved
     }
 
     /// Reapplies `saved` protections across `[start, end)` after a surviving
@@ -3170,169 +3195,133 @@ impl HostReservation {
         }
     }
 
-    /// Unmaps all views overlapping `[req_start, req_end)`, preserving any
-    /// surviving prefix/suffix of partially overlapped views along with all
-    /// their per-page Win32 protections recorded in `prot_table`.
-    fn unmap_range_locked(&self, state: &mut WinMappingState, req_start: u64, req_end: u64) {
-        use windows_sys::Win32::System::Memory::{
-            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_NOACCESS, UnmapViewOfFile2,
-            VirtualProtect,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    /// Makes the pages `[start, end)` of a chunk view inaccessible, keeping the
+    /// view itself. Returns whether the OS accepted it.
+    ///
+    /// The caller holds `win_segments` exclusively.
+    fn hide_chunk_pages_locked(&self, start: u64, end: u64) -> bool {
+        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
 
-        self.prot_table.invalidate_range_locked(req_start, req_end);
-
-        let first_key = state
-            .segments
-            .range(..=req_start)
-            .next_back()
-            .map_or(req_start, |(&k, _)| k);
-        let overlapping: Vec<(u64, WinSegment)> = state
-            .segments
-            .range(first_key..req_end)
-            .filter(|&(_, seg)| seg.end > req_start)
-            .map(|(&s, &seg)| (s, seg))
-            .collect();
-
-        let mut survivors: Vec<(u64, u64, u64)> = Vec::new();
-        let mut saved = SavedProtections::new();
-        let mut min_touched = req_start;
-        let mut max_touched = req_end;
-        let mut unmapped_any = false;
-
-        for (s, seg) in overlapping {
-            let Some(pa) = seg.backing_pa else {
-                continue;
-            };
-            if seg.is_chunk {
-                let sub_s = s.max(req_start);
-                let sub_e = seg.end.min(req_end);
-                if sub_s < sub_e {
-                    let lo = ((sub_s - s) / PAGE_SIZE) as usize;
-                    let hi = ((sub_e - s) / PAGE_SIZE) as usize;
-                    let mut old: u32 = 0;
-                    // SAFETY: `[base + sub_s, base + sub_e)` lies inside the live 1 MiB chunk view.
-                    unsafe {
-                        VirtualProtect(
-                            self.base.add(sub_s as usize).cast(),
-                            (sub_e - sub_s) as usize,
-                            PAGE_NOACCESS,
-                            &raw mut old,
-                        );
-                    }
-                    let mut chunk_empty = false;
-                    let chunk_host_pa_base = if let Some(chunk) = state.chunks.get_mut(&s) {
-                        for idx in lo..hi {
-                            chunk.clear_live(idx);
-                        }
-                        chunk_empty = chunk.live_count == 0;
-                        chunk.host_pa_base
-                    } else {
-                        pa
-                    };
-                    if chunk_empty {
-                        state.chunks.remove(&s);
-                        state.segments.remove(&s);
-                        unmapped_any = true;
-                        min_touched = min_touched.min(s);
-                        max_touched = max_touched.max(seg.end);
-                        // SAFETY: `base + s` is the exact base of the 1 MiB chunk view.
-                        unsafe {
-                            UnmapViewOfFile2(
-                                GetCurrentProcess(),
-                                MEMORY_MAPPED_VIEW_ADDRESS {
-                                    Value: self.base.add(s as usize).cast(),
-                                },
-                                MEM_PRESERVE_PLACEHOLDER,
-                            );
-                        }
-                        state.segments.insert(
-                            s,
-                            WinSegment {
-                                end: seg.end,
-                                backing_pa: None,
-                                is_chunk: false,
-                            },
-                        );
-                        state.retire_or_free_chunk_pa(chunk_host_pa_base);
-                    }
-                }
-                continue;
-            }
-
-            unmapped_any = true;
-            min_touched = min_touched.min(s);
-            max_touched = max_touched.max(seg.end);
-            state.segments.remove(&s);
-
-            if s < req_start {
-                self.take_protections_locked(s, req_start, &mut saved);
-                survivors.push((s, req_start, pa));
-            }
-            if seg.end > req_end {
-                self.take_protections_locked(req_end, seg.end, &mut saved);
-                survivors.push((req_end, seg.end, pa + (req_end - s)));
-            }
-
-            // SAFETY: `base + s` is the exact base of a mapped view;
-            // `MEM_PRESERVE_PLACEHOLDER` converts it back into a placeholder.
-            unsafe {
-                UnmapViewOfFile2(
-                    GetCurrentProcess(),
-                    MEMORY_MAPPED_VIEW_ADDRESS {
-                        Value: self.base.add(s as usize).cast(),
-                    },
-                    MEM_PRESERVE_PLACEHOLDER,
-                );
-            }
-            state.segments.insert(
-                s,
-                WinSegment {
-                    end: seg.end,
-                    backing_pa: None,
-                    is_chunk: false,
-                },
-            );
-        }
-
-        if unmapped_any {
-            self.coalesce_around_locked(&mut state.segments, min_touched, max_touched);
-            for (s, e, pa) in survivors {
-                if self
-                    .map_into_placeholder_locked(&mut state.segments, s, e, pa)
-                    .is_ok()
-                {
-                    self.restore_protections_locked(&saved, s, e);
-                }
-            }
-        }
+        let hidden = self.protect_span_locked(start, end, PAGE_NOACCESS);
+        self.prot_table.invalidate_range_locked(start, end);
+        hidden
     }
 
-    /// Decrements `kpa_to_host` refcounts for unmapped pages, zeroing any
-    /// chunk-backed host page whose last reference dropped.
-    fn release_kpa_refs_locked(
+    /// Unmaps the pages of `[start, end)`, restoring placeholder holes (or
+    /// `PAGE_NOACCESS` holes inside a `1 MiB` `WinChunk`) and adding their kernel
+    /// pages to `unmapped`. The rest of a partially overlapped view keeps its
+    /// contents and its per-page Win32 protections recorded in `prot_table`.
+    ///
+    /// Stops at the first view Windows refuses to unmap, which stays mapped
+    /// together with everything after it, and returns where that is.
+    ///
+    /// The caller holds `win_segments` exclusively.
+    fn unmap_range_locked(
         &self,
         state: &mut WinMappingState,
-        removed: &[(u64, Option<u64>, bool)],
-    ) {
-        for &(host_pa, kpa_opt, _) in removed {
-            if let Some(kpa) = kpa_opt {
-                let zero_and_remove = if let Some((_, refcnt)) = state.kpa_to_host.get_mut(&kpa) {
-                    *refcnt = refcnt.saturating_sub(1);
-                    *refcnt == 0
+        start: u64,
+        end: u64,
+        unmapped: &mut KPageList,
+        deferred: &mut Deferred,
+    ) -> u64 {
+        let mut new_holes: Option<(u64, u64)> = None;
+        let mut cursor = start;
+        while cursor < end {
+            let Some((seg_start, seg)) = state
+                .segments
+                .range(..=cursor)
+                .next_back()
+                .map(|(&seg_start, &seg)| (seg_start, seg))
+                .filter(|(_, seg)| seg.end > cursor)
+            else {
+                // Past the end of the reservation.
+                cursor = end;
+                break;
+            };
+            let part_end = seg.end.min(end);
+            if let Some(pa) = seg.backing_pa {
+                let part = (cursor, part_end);
+                let done = if seg.is_chunk {
+                    self.unmap_chunk_pages_locked(state, seg_start, part, unmapped, deferred)
                 } else {
-                    false
+                    let view = (seg_start, seg.end, pa);
+                    self.unmap_view_pages_locked(state, view, part, unmapped, deferred)
                 };
-                if zero_and_remove {
-                    state.kpa_to_host.remove(&kpa);
-                    // SAFETY: `[backing_base + host_pa, +PAGE)` is a committed RW
-                    // page in the chunk pool, now with zero remaining references.
-                    unsafe {
-                        std::ptr::write_bytes(self.backing_base.add(host_pa as usize), 0, PAGE);
-                    }
+                if !done {
+                    break;
+                }
+                if !seg.is_chunk || !state.chunks.contains_key(&seg_start) {
+                    let first = new_holes.map_or(seg_start, |(first, _)| first);
+                    new_holes = Some((first, seg.end));
                 }
             }
+            cursor = part_end;
         }
+        if let Some((first, last)) = new_holes {
+            self.coalesce_around_locked(&mut state.segments, first, last);
+        }
+        cursor
+    }
+
+    /// [`Self::unmap_range_locked`] for the pages `(start, end)` of the chunk at
+    /// `cva`. Returns `false` if Windows refused and they are still mapped.
+    fn unmap_chunk_pages_locked(
+        &self,
+        state: &mut WinMappingState,
+        cva: u64,
+        (start, end): (u64, u64),
+        unmapped: &mut KPageList,
+        deferred: &mut Deferred,
+    ) -> bool {
+        let Some(mut chunk) = state.chunks.get(&cva).copied() else {
+            return false;
+        };
+        chunk.clear_live_range(
+            ((start - cva) / PAGE_SIZE) as usize,
+            ((end - cva) / PAGE_SIZE) as usize,
+        );
+        // An empty chunk goes away as a whole. If that is not possible, it waits
+        // for the next pages mapped here.
+        let removed =
+            chunk.live_count == 0 && self.unmap_view_locked(&mut state.segments, cva).is_some();
+        if !removed && !self.hide_chunk_pages_locked(start, end) {
+            return false;
+        }
+        let runs = self.take_mapped_runs_locked(start, end);
+        self.release_runs_locked(state, &runs, true, unmapped, deferred);
+        if removed {
+            state.chunks.remove(&cva);
+            state.retire_or_free_chunk_pa(chunk.host_pa_base);
+        } else {
+            state.chunks.insert(cva, chunk);
+        }
+        true
+    }
+
+    /// [`Self::unmap_range_locked`] for the pages `(start, end)` of the standalone
+    /// view `(view_start, view_end, pa)`. Returns `false` if Windows refused and
+    /// they are still mapped.
+    fn unmap_view_pages_locked(
+        &self,
+        state: &mut WinMappingState,
+        (view_start, view_end, pa): (u64, u64, u64),
+        (start, end): (u64, u64),
+        unmapped: &mut KPageList,
+        deferred: &mut Deferred,
+    ) -> bool {
+        let Some(saved) = self.unmap_view_locked(&mut state.segments, view_start) else {
+            return false;
+        };
+        let runs = self.take_mapped_runs_locked(start, end);
+        self.release_runs_locked(state, &runs, false, unmapped, deferred);
+        for (rest_start, rest_end) in [(view_start, start), (end, view_end)] {
+            if rest_start < rest_end {
+                let rest_pa = pa + (rest_start - view_start);
+                let rest = (rest_start, rest_end);
+                self.remap_locked(state, rest, rest_pa, &saved, false, deferred);
+            }
+        }
+        true
     }
 
     /// Maps freshly-allocated pages into coarsened `64 KiB..=1 MiB` `WinChunk`
@@ -3402,7 +3391,7 @@ impl HostReservation {
                     let sub_e = va_end.min(c_end);
                     let lo = ((sub_s - cva) / PAGE_SIZE) as usize;
                     let hi = ((sub_e - cva) / PAGE_SIZE) as usize;
-                    if (lo..hi).any(|idx| chunk.is_live(idx)) {
+                    if chunk.live.any(lo, hi) {
                         drop(state);
                         return self.map(va, page_list, permission);
                     }
@@ -3510,10 +3499,27 @@ impl HostReservation {
 
             // Flip protections on the live sub-range(s) inside the chunk(s),
             // leaving all unmapped VAs at `PAGE_NOACCESS`.
-            for (c_start, c_end, _) in covered_chunks.iter() {
-                let sub_s = va.max(c_start);
-                let sub_e = va_end.min(c_end);
-                self.settle_protection_locked(sub_s, sub_e, PAGE_NOACCESS, prot);
+            let mut flipped_end = va;
+            let flipped = covered_chunks.iter().all(|(c_start, c_end, _)| {
+                flipped_end = va_end.min(c_end);
+                self.settle_protection_locked(va.max(c_start), flipped_end, PAGE_NOACCESS, prot)
+            });
+            if !flipped {
+                for (c_start, c_end, _) in covered_chunks.iter() {
+                    if c_start < flipped_end {
+                        self.hide_chunk_pages_locked(va.max(c_start), va_end.min(c_end));
+                    }
+                }
+                for node in page_list.nodes() {
+                    state.kpa_to_host.remove_run(node.address, node.pages_count);
+                }
+                self.rollback_win_chunks_locked(&mut state, &newly_created);
+                drop(state);
+                return self.map(va, page_list, permission);
+            }
+            for (c_start, c_end, host_pa_base) in covered_chunks.iter() {
+                let host_pa = |va: u64| host_pa_base + (va - c_start);
+                self.claim_backing(host_pa(va.max(c_start)), host_pa(va_end.min(c_end)));
             }
 
             // Record live bits once per chunk (reusing `covered_chunks`, zero
@@ -3557,216 +3563,156 @@ impl HostReservation {
         state: &mut WinMappingState,
         newly_created: &SpanList<u64, 4>,
     ) {
-        use windows_sys::Win32::System::Memory::{
-            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
         for cva in newly_created.iter() {
-            if let Some(c) = state.chunks.remove(&cva) {
-                state.segments.remove(&cva);
-                // SAFETY: `base + cva` is the newly created chunk view.
-                unsafe {
-                    UnmapViewOfFile2(
-                        GetCurrentProcess(),
-                        MEMORY_MAPPED_VIEW_ADDRESS {
-                            Value: self.base.add(cva as usize).cast(),
-                        },
-                        MEM_PRESERVE_PLACEHOLDER,
-                    );
-                }
-                let c_end = cva + c.size;
-                state.segments.insert(
-                    cva,
-                    WinSegment {
-                        end: c_end,
-                        backing_pa: None,
-                        is_chunk: false,
-                    },
-                );
-                self.coalesce_around_locked(&mut state.segments, cva, c_end);
-                state.retire_or_free_chunk_pa(c.host_pa_base);
+            if self.unmap_view_locked(&mut state.segments, cva).is_none() {
+                continue;
+            }
+            if let Some(chunk) = state.chunks.remove(&cva) {
+                self.coalesce_around_locked(&mut state.segments, cva, cva + chunk.size);
+                state.retire_or_free_chunk_pa(chunk.host_pa_base);
             }
         }
     }
 
     /// Maps the physical pages of `page_list` at virtual address `va`, with the
     /// given protection.
-    #[allow(clippy::significant_drop_tightening)]
     fn map(
         &self,
         va: u64,
         page_list: &KPageList,
         permission: KMemoryPermission,
     ) -> Result<(), ryujinx_horizon_common::Result> {
-        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
-
-        let total_pages: u64 = page_list.nodes().iter().map(|n| n.pages_count).sum();
-        if total_pages == 0 {
+        let mapped_len = page_list.pages_count().saturating_mul(PAGE_SIZE);
+        if mapped_len == 0 {
             return Ok(());
         }
-        let total_len = total_pages.saturating_mul(PAGE_SIZE);
-        let prot = win_prot_of(permission);
-
-        {
-            let mut state = self.win_segments.write();
-
-            // Demote any chunk overlapping `[va, va + total_len)` into standalone
-            // views before replacing pages.
-            self.demote_chunks_in_range_locked(&mut state, va, va + total_len);
-
-            // Release any pre-existing mappings being overwritten in `[va, va + total_len)`.
-            let mut overwritten: Vec<(u64, Option<u64>, bool)> = Vec::new();
-            {
-                let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-                let base_page = (va / PAGE_SIZE) as usize;
-                for i in 0..total_pages as usize {
-                    let old_host = self.backing_table.take_page_locked(base_page + i);
-                    let old_kpa = self.kpa_table.take_page_locked(base_page + i);
-                    if let Some(host_pa) = old_host {
-                        overwritten.push((host_pa, old_kpa, false));
-                    }
-                }
-                if !overwritten.is_empty() {
-                    self.cpu_remap_gen.fetch_add(1, Ordering::Release);
-                }
-            }
-            if !overwritten.is_empty() {
-                self.release_kpa_refs_locked(&mut state, &overwritten);
-                self.unmap_range_locked(&mut state, va, va + total_len);
-                for &(host_pa, _, _) in &overwritten {
-                    state.dec_chunk_ext_ref(host_pa);
-                }
-            }
-
-            // Translate each kernel PA through `kpa_to_host` (so `svcMapMemory`
-            // aliases of chunk-backed pages share the exact same host section
-            // page) and coalesce contiguous `(va, host_pa)` runs.
-            let mut entries: Vec<(u64, u64, u64)> = Vec::with_capacity(total_pages as usize);
-            let mut runs: Vec<(u64, u64, u64)> = Vec::new();
-            let mut bumped_kpas: Vec<(u64, u64)> = Vec::new();
-            let mut cur_va = va;
-            for node in page_list.nodes() {
-                for i in 0..node.pages_count {
-                    let kpa = node.address + i * PAGE_SIZE;
-                    let host_pa = if let Some((hpa, refcnt)) = state.kpa_to_host.get_mut(&kpa) {
-                        *refcnt += 1;
-                        let hpa = *hpa;
-                        state.inc_chunk_ext_ref(hpa);
-                        bumped_kpas.push((kpa, hpa));
-                        hpa
-                    } else {
-                        kpa
-                    };
-                    entries.push((cur_va, host_pa, kpa));
-                    if let Some(last) = runs.last_mut() {
-                        if last.1 == cur_va && last.2 + (last.1 - last.0) == host_pa {
-                            last.1 = cur_va + PAGE_SIZE;
-                        } else {
-                            runs.push((cur_va, cur_va + PAGE_SIZE, host_pa));
-                        }
-                    } else {
-                        runs.push((cur_va, cur_va + PAGE_SIZE, host_pa));
-                    }
-                    cur_va += PAGE_SIZE;
-                }
-            }
-
-            for (mapped_runs, &(run_va, run_end, run_host_pa)) in runs.iter().enumerate() {
-                self.unmap_range_locked(&mut state, run_va, run_end);
-                if let Err(err) = self.map_into_placeholder_locked(
-                    &mut state.segments,
-                    run_va,
-                    run_end,
-                    run_host_pa,
-                ) {
-                    // Roll back partially installed views and refcount bumps.
-                    for &(prev_va, prev_end, _) in &runs[..mapped_runs] {
-                        self.unmap_range_locked(&mut state, prev_va, prev_end);
-                    }
-                    for (kpa, hpa) in bumped_kpas {
-                        if let Some((_, refcnt)) = state.kpa_to_host.get_mut(&kpa) {
-                            *refcnt = refcnt.saturating_sub(1);
-                        }
-                        state.dec_chunk_ext_ref(hpa);
-                    }
-                    return Err(err);
-                }
-                self.settle_protection_locked(run_va, run_end, PAGE_READWRITE, prot);
-            }
-
-            let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-            for (v, host_pa, kpa) in entries {
-                let va_page = (v / PAGE_SIZE) as usize;
-                self.backing_table.set_page_locked(va_page, host_pa);
-                self.kpa_table.set_page_locked(va_page, kpa);
-            }
-            self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+        self.scrub_ahead(page_list);
+        let mut deferred = Deferred::default();
+        let result = self.map_locked(
+            &mut self.win_segments.write(),
+            (va, va + mapped_len),
+            page_list,
+            win_prot_of(permission),
+            &mut deferred,
+        );
+        if result.is_ok() {
+            self.notify_mapping(va, mapped_len, true);
         }
-
-        self.notify_mapping(va, total_len, true);
-        Ok(())
+        self.finish(deferred);
+        result
     }
 
-    /// Unmaps `pages_count` pages at `va`, restoring placeholder holes (or
-    /// `PAGE_NOACCESS` holes inside a `1 MiB` `WinChunk`) and returning the
-    /// kernel physical page runs that backed the range.
-    fn unmap(&self, va: u64, pages_count: u64) -> KPageList {
-        if pages_count == 0 {
-            return KPageList::new();
-        }
-        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
-        let end = va + byte_len;
-        let mut freed = KPageList::new();
-        {
-            let mut state = self.win_segments.write();
-            let mut removed: Vec<(u64, Option<u64>, bool)> = Vec::new();
-            {
-                let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
-                let base_page = (va / PAGE_SIZE) as usize;
-                for i in 0..pages_count as usize {
-                    let old_host = self.backing_table.take_page_locked(base_page + i);
-                    let old_kpa = self.kpa_table.take_page_locked(base_page + i);
-                    if let Some(kpa) = old_kpa {
-                        freed.add_range(kpa, 1);
-                    }
-                    if let Some(host_pa) = old_host {
-                        let cur_va = va + (i as u64) * PAGE_SIZE;
-                        let in_chunk = state.find_chunk(cur_va).is_some_and(|(cva, c)| {
-                            c.is_live(((cur_va - cva) / PAGE_SIZE) as usize)
-                        });
-                        removed.push((host_pa, old_kpa, in_chunk));
-                    }
-                }
-                self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+    /// [`Self::map`] for the guest range `(va, end)`, with `win_segments` held
+    /// exclusively.
+    fn map_locked(
+        &self,
+        state: &mut WinMappingState,
+        (va, end): (u64, u64),
+        page_list: &KPageList,
+        prot: u32,
+        deferred: &mut Deferred,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        use ryujinx_horizon_common::kernel_result::OUT_OF_MEMORY;
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+
+        // Demote any chunk overlapping the range into standalone views before
+        // replacing pages.
+        let demoted = self.demote_chunks_in_range_locked(state, va, end, deferred);
+
+        // The new references come first, in case a page is mapped over itself.
+        let views = Self::acquire_views_locked(state, va, page_list);
+        let vacated = demoted
+            && self.unmap_range_locked(state, va, end, &mut KPageList::new(), deferred) == end;
+
+        let mut result = if vacated { Ok(()) } else { Err(OUT_OF_MEMORY) };
+        let mut mapped_end = va;
+        for view in &views {
+            if result.is_err() {
+                break;
             }
-            self.release_kpa_refs_locked(&mut state, &removed);
-            self.unmap_range_locked(&mut state, va, end);
-            for &(host_pa, _, in_chunk) in &removed {
-                if !in_chunk {
-                    state.dec_chunk_ext_ref(host_pa);
+            let view_end = view.va + view.len();
+            result = self.map_into_placeholder_locked(
+                &mut state.segments,
+                view.va,
+                view_end,
+                view.host_pa,
+                false,
+            );
+            if result.is_ok() {
+                mapped_end = view_end;
+                if !self.settle_protection_locked(view.va, view_end, PAGE_READWRITE, prot) {
+                    result = Err(OUT_OF_MEMORY);
                 }
             }
         }
-        self.notify_mapping(va, byte_len, false);
-        freed
+        if result.is_ok() {
+            self.publish_views_locked(va, &views, page_list);
+        } else {
+            self.unmap_range_locked(state, va, mapped_end, &mut KPageList::new(), deferred);
+            self.release_views_locked(state, &views, page_list, deferred);
+        }
+        self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+        result
     }
 
     /// Changes the protection of `pages_count` pages at `va`.
-    fn reprotect(&self, va: u64, pages_count: u64, permission: KMemoryPermission) {
-        self.reprotect_span(va, pages_count as usize * PAGE, win_prot_of(permission));
+    fn reprotect(
+        &self,
+        va: u64,
+        pages_count: u64,
+        permission: KMemoryPermission,
+    ) -> Result<(), ryujinx_horizon_common::Result> {
+        let outcome = self.reprotect_span(va, pages_count as usize * PAGE, win_prot_of(permission));
         let byte_len = pages_count.saturating_mul(PAGE_SIZE);
         if byte_len > 0 && permission.contains(KMemoryPermission::WRITE) {
             self.notify_mapping(va, byte_len, true);
         }
+        if outcome.refused {
+            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_RESOURCE);
+        }
+        Ok(())
+    }
+
+    /// Lets Windows reclaim the memory of the unused backing range
+    /// `[start, end)`, whose contents are undefined from now on. Returns how many
+    /// bytes it accepted.
+    ///
+    /// The pages keep their commit charge, which Windows cannot take back from a
+    /// part of a section, but neither occupy RAM nor get written to the page file.
+    fn discard_backing(&self, start: u64, end: u64) -> u64 {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RESET, PAGE_READWRITE, VirtualAlloc, VirtualUnlock,
+        };
+
+        let len = (end - start) as usize;
+        // SAFETY: the range lies within the linear view of the section, and
+        // nothing needs its contents anymore.
+        let reset = unsafe {
+            VirtualAlloc(
+                self.backing_base.add(start as usize).cast(),
+                len,
+                MEM_RESET,
+                PAGE_READWRITE,
+            )
+        };
+        if reset.is_null() {
+            report_refusal("VirtualAlloc(MEM_RESET)", start, end - start);
+            return 0;
+        }
+        // Unlocking pages that are not locked drops them from the working set. It
+        // also reports them as an error, which is expected.
+        // SAFETY: as above, and it leaves the pages mapped.
+        unsafe {
+            VirtualUnlock(self.backing_base.add(start as usize).cast(), len);
+        }
+        end - start
     }
 
     /// Changes the Win32 protection of all mapped views intersecting the
     /// page-aligned span covering `[va, va + len)`. Unmapped holes inside
     /// `1 MiB` `WinChunk` views always remain `PAGE_NOACCESS`.
     ///
-    /// Runs that already carry `prot` are skipped. Returns whether any
-    /// protection was changed.
+    /// Runs that already carry `prot` are skipped.
     ///
     /// Guest write faults and GPU reprotect batches both land here, so calls for
     /// different `1 MiB` slots run in parallel, and a call that would change
@@ -3774,17 +3720,25 @@ impl HostReservation {
     /// before a concurrent change to it starts or after it finished, so skipping
     /// it has the same effect on that page as running before or after the change.
     #[allow(clippy::significant_drop_tightening)]
-    fn reprotect_span(&self, va: u64, len: usize, prot: u32) -> bool {
+    fn reprotect_span(&self, va: u64, len: usize, prot: u32) -> ReprotectOutcome {
         let Some((req_start, req_end)) = self.page_span(va, len) else {
-            return false;
+            return ReprotectOutcome::default();
         };
         if self.prot_table.is_range_prot(req_start, req_end, prot) {
-            return false;
+            return ReprotectOutcome::default();
         }
 
         let state = self.win_segments.read();
         let _stripes = self.lock_prot_stripes(req_start, req_end);
-        let mut changed = false;
+        let mut outcome = ReprotectOutcome::default();
+        let mut protect = |start: u64, end: u64| {
+            if !self.prot_table.is_range_prot(start, end, prot) {
+                REPROTECT_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+                let applied = self.protect_span_locked(start, end, prot);
+                outcome.changed |= applied;
+                outcome.refused |= !applied;
+            }
+        };
         // Another thread may have finished the same change in the meantime, which
         // leaves no differing runs. Bridge intermediate already-matching gaps up
         // to `MAX_REPROTECT_BRIDGED_GAP_PAGES` (1 MiB) so coalesced
@@ -3808,26 +3762,18 @@ impl HostReservation {
                         continue;
                     }
                     if !seg.is_chunk {
-                        if !self.prot_table.is_range_prot(sub_s, sub_e, prot) {
-                            REPROTECT_SYSCALLS.fetch_add(1, Ordering::Relaxed);
-                            changed |= self.protect_span_locked(sub_s, sub_e, prot);
-                        }
+                        protect(sub_s, sub_e);
                     } else if let Some(chunk) = state.chunks.get(&s) {
                         let lo = ((sub_s - s) / PAGE_SIZE) as usize;
                         let hi = ((sub_e - s) / PAGE_SIZE) as usize;
                         chunk.for_each_live_run(lo, hi, |r_lo, r_hi| {
-                            let c_start = s + (r_lo as u64) * PAGE_SIZE;
-                            let c_end = s + (r_hi as u64) * PAGE_SIZE;
-                            if !self.prot_table.is_range_prot(c_start, c_end, prot) {
-                                REPROTECT_SYSCALLS.fetch_add(1, Ordering::Relaxed);
-                                changed |= self.protect_span_locked(c_start, c_end, prot);
-                            }
+                            protect(s + (r_lo as u64) * PAGE_SIZE, s + (r_hi as u64) * PAGE_SIZE);
                         });
                     }
                 }
             },
         );
-        changed
+        outcome
     }
 }
 
@@ -3858,6 +3804,516 @@ impl HostReservation {
     ) -> [Option<parking_lot::MutexGuard<'_, ()>>; PROT_STRIPE_COUNT] {
         let mask = prot_stripe_mask(start, end);
         std::array::from_fn(|i| ((mask >> i) & 1 != 0).then(|| self.prot_stripes[i].lock()))
+    }
+
+    /// Counts a finished protection change of the non-empty span `[start, end)`.
+    fn count_protection_change(&self, start: u64, end: u64) {
+        let mut stripes = prot_stripe_mask(start, end);
+        while stripes != 0 {
+            self.prot_changes[stripes.trailing_zeros() as usize].fetch_add(1, Ordering::Release);
+            stripes &= stripes - 1;
+        }
+    }
+
+    /// What a fault at `va` depends on. Another fault with an equal site means
+    /// that handling the first one did not help.
+    fn fault_site(&self, va: u64) -> FaultSite {
+        let stripe = (va >> PROT_STRIPE_SHIFT) as usize % PROT_STRIPE_COUNT;
+        FaultSite {
+            base: self.base as usize,
+            page: va / PAGE_SIZE,
+            mappings: self.cpu_remap_generation(),
+            protections: self.prot_changes[stripe].load(Ordering::Acquire),
+        }
+    }
+
+    /// Changes the protection of the span covering `[va, va + len)` on behalf of
+    /// [`GuestMemoryView::reprotect`], and keeps the calling thread from handling
+    /// the same fault forever (see [`FaultRetries`]).
+    fn reprotect_guarded(&self, va: u64, len: usize, prot: HostProt) -> bool {
+        let changed = self.reprotect_span(va, len, prot).changed;
+        // Taking access away is no attempt to resolve a fault.
+        if changed || prot == HOST_PROT_NONE {
+            if changed {
+                FAULT_RETRIES.set(FaultRetries::default());
+            }
+            return changed;
+        }
+
+        let mut retries = FAULT_RETRIES.get();
+        let verdict = retries.record(self.fault_site(va));
+        let mut reapplied = false;
+        match verdict {
+            FaultVerdict::Retry => {}
+            FaultVerdict::Force => {
+                reapplied = self.reapply_protection(va, len, prot);
+                // The call above is no reason to start over.
+                retries.site = Some(self.fault_site(va));
+            }
+            FaultVerdict::GiveUp => {
+                if retries.attempts == MAX_FAULT_RETRIES + 1 {
+                    tracing::warn!(
+                        address = format_args!("{va:#x}"),
+                        len = format_args!("{len:#x}"),
+                        mapped = self.is_mapped(va),
+                        attempts = retries.attempts,
+                        "changing the protection of a guest page does not resolve its faults"
+                    );
+                }
+            }
+        }
+        FAULT_RETRIES.set(retries);
+        reapplied
+    }
+
+    /// Applies `prot` to the span covering `[va, va + len)` even where it is
+    /// recorded already. Returns whether the OS accepted it for any page.
+    fn reapply_protection(&self, va: u64, len: usize, prot: HostProt) -> bool {
+        if let Some((start, end)) = self.page_span(va, len) {
+            let _mappings = self.mapping_lock().write();
+            self.prot_table.invalidate_range_locked(start, end);
+        }
+        self.reprotect_span(va, len, prot).changed
+    }
+
+    /// The lock that keeps the mapped views in place.
+    const fn mapping_lock(&self) -> &parking_lot::RwLock<MappingState> {
+        #[cfg(unix)]
+        {
+            &self.unix_mappings
+        }
+        #[cfg(windows)]
+        {
+            &self.win_segments
+        }
+    }
+
+    /// Unmaps `pages_count` pages at `va` and returns the kernel physical page
+    /// runs that backed the range.
+    ///
+    /// Stops at the first part the OS refuses to unmap, which stays mapped
+    /// together with everything after it.
+    #[allow(clippy::significant_drop_tightening)]
+    fn unmap(
+        &self,
+        va: u64,
+        pages_count: u64,
+    ) -> Result<KPageList, ryujinx_horizon_common::Result> {
+        let mut unmapped = KPageList::new();
+        let byte_len = pages_count.saturating_mul(PAGE_SIZE);
+        if byte_len == 0 {
+            return Ok(unmapped);
+        }
+        let end = va.saturating_add(byte_len);
+        let mut deferred = Deferred::default();
+        let reached = {
+            let mut state = self.mapping_lock().write();
+            let reached =
+                self.unmap_range_locked(&mut state, va, end, &mut unmapped, &mut deferred);
+            self.cpu_remap_gen.fetch_add(1, Ordering::Release);
+            reached
+        };
+        self.notify_mapping(va, reached - va, false);
+        self.finish(deferred);
+        if reached < end {
+            return Err(ryujinx_horizon_common::kernel_result::OUT_OF_RESOURCE);
+        }
+        Ok(unmapped)
+    }
+
+    /// Clears the table entries of `[start, end)` and returns them as maximal
+    /// runs.
+    ///
+    /// The caller holds the mapping lock exclusively.
+    fn take_mapped_runs_locked(&self, start: u64, end: u64) -> Vec<MappedRun> {
+        let mut runs: Vec<MappedRun> = Vec::new();
+        let end_page = (end / PAGE_SIZE) as usize;
+        let mut page = (start / PAGE_SIZE) as usize;
+        let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+        while page < end_page {
+            let leaf_end = ((page | BACKING_L2_MASK) + 1).min(end_page);
+            if let (Some(hosts), Some(kpas)) = (
+                self.backing_table.leaf_entries(page, leaf_end),
+                self.kpa_table.leaf_entries(page, leaf_end),
+            ) {
+                for (i, (host_entry, kpa_entry)) in hosts.iter().zip(kpas).enumerate() {
+                    let host_pa = host_entry.load(Ordering::Relaxed);
+                    if host_pa == UNMAPPED_PA {
+                        continue;
+                    }
+                    let kpa = kpa_entry.load(Ordering::Relaxed);
+                    host_entry.store(UNMAPPED_PA, Ordering::Release);
+                    kpa_entry.store(UNMAPPED_PA, Ordering::Release);
+
+                    let va = (page + i) as u64 * PAGE_SIZE;
+                    match runs.last_mut() {
+                        Some(run)
+                            if run.va + run.len() == va
+                                && run.host_pa + run.len() == host_pa
+                                && run.kpa + run.len() == kpa =>
+                        {
+                            run.pages += 1;
+                        }
+                        _ => runs.push(MappedRun {
+                            va,
+                            host_pa,
+                            kpa,
+                            pages: 1,
+                        }),
+                    }
+                }
+            }
+            page = leaf_end;
+        }
+        runs
+    }
+
+    /// Drops the references of `runs`, which are no longer mapped, and adds their
+    /// kernel pages to `unmapped`. `in_chunk` says that they were pages of an
+    /// active chunk, which hold no external reference to it.
+    ///
+    /// The caller holds the mapping lock exclusively.
+    fn release_runs_locked(
+        &self,
+        state: &mut MappingState,
+        runs: &[MappedRun],
+        in_chunk: bool,
+        unmapped: &mut KPageList,
+        deferred: &mut Deferred,
+    ) {
+        for run in runs {
+            unmapped.add_range(run.kpa, run.pages);
+            // Other pages keep their contents until the kernel frees them.
+            if run.host_pa < state.chunk_pool_base {
+                continue;
+            }
+            state
+                .kpa_to_host
+                .release_run(run.kpa, run.pages, |start, end| {
+                    self.mark_freed(start, end, &mut deferred.freed);
+                });
+            if !in_chunk {
+                state.drop_chunk_ext_refs(run.host_pa, run.host_pa + run.len());
+            }
+        }
+    }
+
+    /// Plans standalone views of the pages in `page_list` from `va` on, taking a
+    /// reference to those backed by a chunk so that `svcMapMemory` aliases share
+    /// the exact same host page.
+    ///
+    /// The caller holds the mapping lock exclusively.
+    fn acquire_views_locked(
+        state: &mut MappingState,
+        va: u64,
+        page_list: &KPageList,
+    ) -> Vec<HostView> {
+        let mut views: Vec<HostView> = Vec::new();
+        let mut va = va;
+        for node in page_list.nodes() {
+            let mut kpa = node.address;
+            state
+                .kpa_to_host
+                .acquire_runs(node.address, node.pages_count, |chunk_pa, pages| {
+                    let len = pages * PAGE_SIZE;
+                    if let Some(start) = chunk_pa {
+                        add_chunk_ext_refs(&mut state.chunk_host_allocs, start, start + len);
+                    }
+                    let host_pa = chunk_pa.unwrap_or(kpa);
+                    match views.last_mut() {
+                        Some(view) if view.host_pa + view.len() == host_pa => view.pages += pages,
+                        _ => views.push(HostView { va, host_pa, pages }),
+                    }
+                    kpa += len;
+                    va += len;
+                });
+        }
+        views
+    }
+
+    /// Takes back [`Self::acquire_views_locked`].
+    fn release_views_locked(
+        &self,
+        state: &mut MappingState,
+        views: &[HostView],
+        page_list: &KPageList,
+        deferred: &mut Deferred,
+    ) {
+        for node in page_list.nodes() {
+            state
+                .kpa_to_host
+                .release_run(node.address, node.pages_count, |start, end| {
+                    self.mark_freed(start, end, &mut deferred.freed);
+                });
+        }
+        for view in views {
+            state.drop_chunk_ext_refs(view.host_pa, view.host_pa + view.len());
+        }
+    }
+
+    /// Prepares the backing of `views`, which are mapped from `va` on, and records
+    /// them in the page tables.
+    ///
+    /// The caller holds the mapping lock exclusively.
+    fn publish_views_locked(&self, va: u64, views: &[HostView], page_list: &KPageList) {
+        for view in views {
+            self.claim_backing(view.host_pa, view.host_pa + view.len());
+        }
+        let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+        for view in views {
+            self.backing_table.set_contiguous_run_locked(
+                (view.va / PAGE_SIZE) as usize,
+                view.host_pa,
+                view.pages as usize,
+            );
+        }
+        let mut page = (va / PAGE_SIZE) as usize;
+        for node in page_list.nodes() {
+            let pages = node.pages_count as usize;
+            self.kpa_table
+                .set_contiguous_run_locked(page, node.address, pages);
+            page += pages;
+        }
+    }
+
+    /// Calls `f(slab, base, lo, hi)` for every slab that the backing range
+    /// `[start, end)` overlaps, with its lock held. `base` is where the slab
+    /// starts and `lo..hi` are its pages inside the range.
+    fn for_each_slab(
+        &self,
+        start: u64,
+        end: u64,
+        mut f: impl FnMut(&mut Option<Box<DramSlab>>, u64, usize, usize),
+    ) {
+        let end = end.min(self.backing_size as u64);
+        let mut cursor = start;
+        while cursor < end {
+            let base = cursor & !(DRAM_SLAB_SIZE - 1);
+            let part_end = end.min(base + DRAM_SLAB_SIZE);
+            f(
+                &mut self.dram_slabs[(base / DRAM_SLAB_SIZE) as usize].lock(),
+                base,
+                ((cursor - base) / PAGE_SIZE) as usize,
+                ((part_end - base) / PAGE_SIZE) as usize,
+            );
+            cursor = part_end;
+        }
+    }
+
+    /// Hands the backing range `[start, end)` to the guest: pages that were freed
+    /// before read as zero, and those already in use keep their contents.
+    ///
+    /// The range must be mapped and committed, but not yet published.
+    fn claim_backing(&self, start: u64, end: u64) {
+        self.for_each_slab(start, end, |slab, base, lo, hi| {
+            let slab = slab.get_or_insert_default();
+            self.scrub_pages(slab, base, lo, hi);
+            slab.zeroed.remove(lo, hi);
+            slab.touched.insert(lo, hi);
+        });
+    }
+
+    /// Zeroes the freed pages of `page_list` that [`Self::claim_backing`] would
+    /// otherwise have to zero with the mapping lock held.
+    fn scrub_ahead(&self, page_list: &KPageList) {
+        let mut reused = Vec::new();
+        for node in page_list.nodes() {
+            let end = node
+                .address
+                .saturating_add(node.pages_count.saturating_mul(PAGE_SIZE));
+            self.for_each_slab(node.address, end, |slab, base, lo, hi| {
+                if let Some(slab) = slab {
+                    slab.stale.for_each_run(lo, hi, |lo, hi| {
+                        push_range(
+                            &mut reused,
+                            base + lo as u64 * PAGE_SIZE,
+                            base + hi as u64 * PAGE_SIZE,
+                        );
+                    });
+                }
+            });
+        }
+        if reused.is_empty() {
+            return;
+        }
+
+        // Pages that live in a chunk do not use the ones at their own address.
+        let mut needed = Vec::with_capacity(reused.len());
+        {
+            let state = self.mapping_lock().read();
+            for (start, end) in reused {
+                for kpa in (start..end).step_by(PAGE) {
+                    if !state.kpa_to_host.contains_key(kpa) {
+                        push_range(&mut needed, kpa, kpa + PAGE_SIZE);
+                    }
+                }
+            }
+        }
+        for (start, end) in needed {
+            self.for_each_slab(start, end, |slab, base, lo, hi| {
+                if let Some(slab) = slab {
+                    self.scrub_pages(slab, base, lo, hi);
+                }
+            });
+        }
+    }
+
+    /// Zeroes the stale ones among the pages `lo..hi` of the slab at `base`.
+    fn scrub_pages(&self, slab: &mut DramSlab, base: u64, lo: usize, hi: usize) {
+        let stale = slab.stale;
+        stale.for_each_run(lo, hi, |lo, hi| {
+            let len = (hi - lo) * PAGE;
+            // SAFETY: the pages lie within the linear view of the backing object.
+            // They were in use before, so they are committed, and nothing else
+            // accesses them until they are claimed under the slab lock.
+            unsafe {
+                self.backing_base
+                    .add(base as usize + lo * PAGE)
+                    .write_bytes(0, len);
+            }
+            self.scrubbed_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            slab.stale.remove(lo, hi);
+            slab.zeroed.insert(lo, hi);
+        });
+    }
+
+    /// Gives the memory of the unused pages `lo..hi` of the slab at `base` back to
+    /// the OS.
+    fn discard_pages(&self, slab: &mut DramSlab, base: u64, lo: usize, hi: usize) {
+        let bytes =
+            self.discard_backing(base + lo as u64 * PAGE_SIZE, base + hi as u64 * PAGE_SIZE);
+        if bytes == 0 {
+            return;
+        }
+        self.decommitted_bytes.fetch_add(bytes, Ordering::Relaxed);
+        slab.zeroed.remove(lo, hi);
+        if DISCARD_ZEROES {
+            slab.stale.remove(lo, hi);
+        } else {
+            slab.stale.insert(lo, hi);
+        }
+    }
+
+    /// Marks the used pages of the backing range `[start, end)` as free, adding
+    /// them to `freed` for [`Self::finish`].
+    fn mark_freed(&self, start: u64, end: u64, freed: &mut Vec<(u64, u64)>) {
+        self.for_each_slab(start, end, |slab, base, lo, hi| {
+            let Some(slab) = slab else {
+                return;
+            };
+            let touched = slab.touched;
+            touched.for_each_run(lo, hi, |lo, hi| {
+                slab.touched.remove(lo, hi);
+                slab.stale.insert(lo, hi);
+                push_range(
+                    freed,
+                    base + lo as u64 * PAGE_SIZE,
+                    base + hi as u64 * PAGE_SIZE,
+                );
+            });
+        });
+    }
+
+    /// Completes a change of the mappings once the mapping lock is released:
+    /// reports the lost pages to the observers and hands the memory of the freed
+    /// ones that were not claimed again back to the OS.
+    ///
+    /// Pages the GPU imported stay in place and are zeroed right away instead.
+    fn finish(&self, deferred: Deferred) {
+        #[cfg(windows)]
+        for &(start, end) in &deferred.lost {
+            self.notify_mapping(start, end - start, false);
+        }
+
+        let mut freed = deferred.freed;
+        freed.sort_unstable();
+        let mut runs = Vec::with_capacity(freed.len());
+        for (start, end) in freed {
+            push_range(&mut runs, start, end);
+        }
+        for (start, end) in runs {
+            self.for_each_slab(start, end, |slab, base, lo, hi| {
+                let Some(slab) = slab else {
+                    return;
+                };
+                if slab.pins > 0 {
+                    self.scrub_pages(slab, base, lo, hi);
+                    return;
+                }
+                let stale = slab.stale;
+                stale.for_each_run(lo, hi, |lo, hi| self.discard_pages(slab, base, lo, hi));
+            });
+        }
+    }
+
+    /// Takes back the memory of `pages_count` pages at physical address `pa`,
+    /// which the kernel has freed. They read as zero once they are mapped again.
+    fn decommit_physical(&self, pa: u64, pages_count: u64) {
+        let Some(end) = pages_count
+            .checked_mul(PAGE_SIZE)
+            .and_then(|len| pa.checked_add(len))
+        else {
+            return;
+        };
+        let mut deferred = Deferred::default();
+        self.mark_freed(pa, end, &mut deferred.freed);
+        self.finish(deferred);
+    }
+
+    /// Records a GPU import of the backing range `[start, end)`, which keeps the
+    /// memory of every slab it overlaps in place.
+    fn pin_slabs(&self, start: u64, end: u64) {
+        self.for_each_slab(start, end, |slab, _, lo, hi| {
+            let slab = slab.get_or_insert_default();
+            slab.pins = slab.pins.saturating_add(1);
+            // The import brings in the pages that were not there yet.
+            let mut absent = SlabPages::default();
+            absent.insert(lo, hi);
+            for present in [slab.touched, slab.stale] {
+                present.for_each_run(lo, hi, |lo, hi| {
+                    absent.remove(lo, hi);
+                });
+            }
+            absent.for_each_run(lo, hi, |lo, hi| {
+                slab.zeroed.insert(lo, hi);
+            });
+        });
+    }
+
+    /// Takes back one [`Self::pin_slabs`] of the same range. A slab without any
+    /// other import gives up the memory of its unused pages.
+    ///
+    /// Returns `false` without doing anything if there was no such import.
+    fn unpin_slabs(&self, start: u64, end: u64) -> bool {
+        if start >= end || end > self.backing_size as u64 {
+            return false;
+        }
+        let first = (start / DRAM_SLAB_SIZE) as usize;
+        let last = ((end - 1) / DRAM_SLAB_SIZE) as usize;
+        // Nothing else holds more than one of these locks at a time.
+        let mut slabs: Vec<_> = self.dram_slabs[first..=last]
+            .iter()
+            .map(|slab| slab.lock())
+            .collect();
+        if slabs
+            .iter()
+            .any(|slab| slab.as_ref().is_none_or(|slab| slab.pins == 0))
+        {
+            return false;
+        }
+        for (index, slab) in (first..).zip(&mut slabs) {
+            let Some(slab) = slab.as_mut() else {
+                continue;
+            };
+            slab.pins -= 1;
+            if slab.pins == 0 {
+                let zeroed = slab.zeroed;
+                zeroed.for_each_run(0, DRAM_SLAB_PAGES, |lo, hi| {
+                    self.discard_pages(slab, index as u64 * DRAM_SLAB_SIZE, lo, hi);
+                });
+            }
+        }
+        true
     }
 
     /// Register an observer notified whenever guest virtual memory is mapped,
@@ -4592,9 +5048,13 @@ impl GuestMemoryView {
     }
 
     /// Ensures `[backing_offset, backing_offset + len)` inside the linear DRAM
-    /// backing view is OS-committed so it can be pinned by external GPU memory
-    /// imports (no-op on Unix `memfd`; idempotent `VirtualAlloc(MEM_COMMIT)` on
-    /// Windows `SEC_RESERVE` section views).
+    /// backing view is OS-committed (idempotent `VirtualAlloc(MEM_COMMIT)` on
+    /// Windows `SEC_RESERVE` section views, no-op on Unix) and keeps its memory
+    /// in place so it can be pinned by external GPU memory imports.
+    ///
+    /// Every successful call counts as one import, to be taken back with
+    /// [`Self::release_backing_range`] once the GPU no longer uses it. Until then
+    /// the memory of the 4 MiB slabs it overlaps is not returned to the OS.
     #[must_use]
     pub fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         let Some(end) = backing_offset.checked_add(len) else {
@@ -4610,17 +5070,47 @@ impl GuestMemoryView {
             // mapped `SEC_RESERVE` view owned by `self.reservation`.
             let ptr = unsafe { self.reservation.backing_base.add(backing_offset) };
             let committed = unsafe { VirtualAlloc(ptr.cast(), len, MEM_COMMIT, PAGE_READWRITE) };
-            !committed.is_null()
+            if committed.is_null() {
+                report_refusal(
+                    "VirtualAlloc(MEM_COMMIT) (GPU import)",
+                    backing_offset as u64,
+                    len as u64,
+                );
+                return false;
+            }
         }
-        #[cfg(target_os = "linux")]
-        {
-            self.reservation.mark_gpu_pinned_range(backing_offset, len);
-            true
-        }
-        #[cfg(all(not(windows), not(target_os = "linux")))]
-        {
-            true
-        }
+        self.reservation
+            .pin_slabs(backing_offset as u64, end as u64);
+        true
+    }
+
+    /// Takes back one successful [`Self::commit_backing_range`] of the same range
+    /// after its GPU import is gone. Once no import of a slab is left, freed guest
+    /// memory in it returns to the OS again.
+    ///
+    /// Returns `false` without doing anything if there was no such import.
+    #[must_use]
+    pub fn release_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+        backing_offset.checked_add(len).is_some_and(|end| {
+            self.reservation
+                .unpin_slabs(backing_offset as u64, end as u64)
+        })
+    }
+
+    /// Bytes of freed guest memory handed back to the OS so far (lock-free
+    /// diagnostic counter).
+    #[inline]
+    #[must_use]
+    pub fn decommitted_bytes(&self) -> u64 {
+        self.reservation.decommitted_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of freed guest memory zeroed for their reuse so far, because the OS
+    /// does not do it or the GPU had imported them (lock-free diagnostic counter).
+    #[inline]
+    #[must_use]
+    pub fn scrubbed_bytes(&self) -> u64 {
+        self.reservation.scrubbed_bytes.load(Ordering::Relaxed)
     }
 
     /// Read `buf.len()` bytes at guest `va`; unmapped pages read as zeros.
@@ -4797,6 +5287,12 @@ impl GuestMemoryView {
     ///
     /// Returns whether any protection was changed. Unmapped pages and pages that
     /// already carry `permission` are skipped.
+    ///
+    /// A fault handler that gets `false` may still retry the access, as another
+    /// thread may have resolved the fault first. If one thread asks for access to
+    /// the same page 16 times in a row without any effect, `permission` is applied
+    /// again unconditionally; if it still keeps asking after that,
+    /// [`Self::fault_retries_exhausted`] reports it.
     #[allow(clippy::must_use_candidate)]
     pub fn reprotect(
         &self,
@@ -4817,15 +5313,34 @@ impl GuestMemoryView {
             if prot == 0 {
                 prot = libc::PROT_NONE;
             }
-            self.reservation
-                .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot)
+            self.reservation.reprotect_guarded(
+                va,
+                usize::try_from(size).unwrap_or(usize::MAX),
+                prot,
+            )
         }
         #[cfg(windows)]
         {
             let prot = win_prot_of_mem_perm(permission);
-            self.reservation
-                .reprotect_span(va, usize::try_from(size).unwrap_or(usize::MAX), prot)
+            self.reservation.reprotect_guarded(
+                va,
+                usize::try_from(size).unwrap_or(usize::MAX),
+                prot,
+            )
         }
+    }
+
+    /// Whether the last calls of [`Self::reprotect`] on this thread all asked for
+    /// access to the page at `va` and none of them had any effect, so retrying the
+    /// faulting access once more would not help.
+    ///
+    /// Any change of the mappings or of the protections near `va` since then
+    /// clears it.
+    #[must_use]
+    pub fn fault_retries_exhausted(&self, va: u64) -> bool {
+        FAULT_RETRIES
+            .get()
+            .exhausted(self.reservation.fault_site(va))
     }
 }
 
@@ -4919,8 +5434,7 @@ impl PageTableBackend for HostPageTableBackend {
     }
 
     fn unmap(&mut self, va: u64, pages_count: u64) -> Result<(), ryujinx_horizon_common::Result> {
-        self.reservation.unmap(va, pages_count);
-        Ok(())
+        self.reservation.unmap(va, pages_count).map(|_| ())
     }
 
     fn reprotect(
@@ -4929,8 +5443,7 @@ impl PageTableBackend for HostPageTableBackend {
         pages_count: u64,
         permission: KMemoryPermission,
     ) -> Result<(), ryujinx_horizon_common::Result> {
-        self.reservation.reprotect(va, pages_count, permission);
-        Ok(())
+        self.reservation.reprotect(va, pages_count, permission)
     }
 
     fn get_physical_regions(&self, va: u64, pages_count: u64) -> KPageList {
@@ -5120,19 +5633,16 @@ impl HostMappedAddressSpace {
     }
 
     /// Returns a weak-referenced callback that releases freed physical guest
-    /// pages back to the OS (`fallocate(FALLOC_FL_PUNCH_HOLE)` on Linux `memfd`)
-    /// without extending the lifetime of the backing reservation.
+    /// pages back to the OS (`fallocate(FALLOC_FL_PUNCH_HOLE)` on Linux `memfd`,
+    /// `VirtualAlloc(MEM_RESET)` on Windows, `madvise(MADV_FREE)` elsewhere)
+    /// without extending the lifetime of the backing reservation. The pages read
+    /// as zero once they are mapped again.
     #[must_use]
     pub fn decommit_physical_callback(&self) -> Arc<dyn Fn(u64, u64) + Send + Sync> {
         let weak = Arc::downgrade(&self.reservation);
         Arc::new(move |pa, pages_count| {
-            #[cfg(unix)]
             if let Some(res) = weak.upgrade() {
                 res.decommit_physical(pa, pages_count);
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = (&weak, pa, pages_count);
             }
         })
     }
@@ -6633,7 +7143,7 @@ mod tests {
         check(&space, chunk + 8 * PAGE_SIZE, prot::RW);
 
         for (va, pages) in [(standalone, 0x100), (chunk, 0x10)] {
-            space.reservation.unmap(va, pages);
+            space.reservation.unmap(va, pages).expect("unmap");
             for page in 0..pages {
                 assert_eq!(table_protection(&space, va + page * PAGE_SIZE), None);
             }
@@ -6658,7 +7168,7 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for page in (1..0x100).rev() {
-                    reservation.unmap(va + page * PAGE_SIZE, 1);
+                    reservation.unmap(va + page * PAGE_SIZE, 1).expect("unmap");
                 }
                 done.store(true, Ordering::Release);
             });
@@ -6762,6 +7272,295 @@ mod tests {
         assert!(!view.reprotect(va, 0, MemoryPermission::READ));
     }
 
+    /// Changes the OS protection of `len` bytes at `va` without recording it.
+    fn set_os_protection(space: &HostMappedAddressSpace, va: u64, len: u64, prot: super::HostProt) {
+        // SAFETY: the range is mapped, and the test does not access it while it
+        // is protected.
+        unsafe {
+            let address = space.reservation.base.add(va as usize).cast();
+            #[cfg(unix)]
+            assert_eq!(libc::mprotect(address, len as usize, prot), 0);
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Memory::VirtualProtect;
+                let mut old = 0;
+                assert_ne!(VirtualProtect(address, len as usize, prot, &raw mut old), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn fault_retries_count_per_site() {
+        use super::{FaultRetries, FaultSite, FaultVerdict, MAX_FAULT_RETRIES};
+
+        let site = FaultSite {
+            base: 0x1000,
+            page: 7,
+            mappings: 3,
+            protections: 5,
+        };
+        let mut retries = FaultRetries::default();
+        assert!(!retries.exhausted(site));
+        for _ in 1..MAX_FAULT_RETRIES {
+            assert_eq!(retries.record(site), FaultVerdict::Retry);
+        }
+        assert_eq!(retries.record(site), FaultVerdict::Force);
+        assert!(!retries.exhausted(site));
+        for _ in 0..3 {
+            assert_eq!(retries.record(site), FaultVerdict::GiveUp);
+            assert!(retries.exhausted(site));
+        }
+
+        // Another reservation or page, a mapping change and a protection change
+        // each start over.
+        for other in [
+            FaultSite { base: 0, ..site },
+            FaultSite { page: 8, ..site },
+            FaultSite {
+                mappings: 4,
+                ..site
+            },
+            FaultSite {
+                protections: 6,
+                ..site
+            },
+        ] {
+            assert!(!retries.exhausted(other));
+            let mut retries = retries;
+            assert_eq!(retries.record(other), FaultVerdict::Retry);
+            assert!(!retries.exhausted(site));
+        }
+    }
+
+    #[test]
+    fn repeated_fault_reapplies_protection_and_then_gives_up() {
+        use super::MAX_FAULT_RETRIES;
+        use ryujinx_memory::MemoryPermission;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, 0x1_0000);
+        let view = space.memory_view();
+        let fault = || view.reprotect(va, 0x1_0000, MemoryPermission::READ_WRITE);
+
+        // The OS disagrees with the recorded protection, so the faults go on until
+        // it is applied again.
+        set_os_protection(&space, va, 0x1_0000, prot::NONE);
+        for attempt in 1..MAX_FAULT_RETRIES {
+            assert!(!fault(), "attempt {attempt}");
+            assert_eq!(os_protection(&space, va), prot::NONE);
+        }
+        assert!(fault());
+        assert_eq!(os_protection(&space, va), prot::RW);
+        assert!(!view.fault_retries_exhausted(va));
+
+        // If even that does not help, nothing will.
+        for _ in 0..3 {
+            assert!(!fault());
+            assert!(view.fault_retries_exhausted(va));
+        }
+        assert!(!view.fault_retries_exhausted(va + PAGE_SIZE));
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(!view.fault_retries_exhausted(va)));
+        });
+
+        // A protection that does change starts over, as does a new mapping.
+        assert!(view.reprotect(va, PAGE_SIZE, MemoryPermission::READ));
+        assert!(!view.fault_retries_exhausted(va));
+        assert!(fault());
+        for _ in 0..=MAX_FAULT_RETRIES {
+            fault();
+        }
+        assert!(view.fault_retries_exhausted(va));
+        map_fresh_range(&mut space, va + 0x20_0000, 0x8480_0000, 0x1_0000);
+        assert!(!view.fault_retries_exhausted(va));
+
+        // Nothing resolves a fault on an unmapped page.
+        let unmapped = va + 0x40_0000;
+        for _ in 0..=MAX_FAULT_RETRIES {
+            assert!(!view.fault_retries_exhausted(unmapped));
+            assert!(!view.reprotect(unmapped, PAGE_SIZE, MemoryPermission::READ_WRITE));
+        }
+        assert!(view.fault_retries_exhausted(unmapped));
+        #[cfg(unix)]
+        assert_eq!(os_protection(&space, unmapped), prot::NONE);
+    }
+
+    #[test]
+    fn faults_on_alternating_pages_are_never_given_up() {
+        use super::MAX_FAULT_RETRIES;
+        use ryujinx_memory::MemoryPermission;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, 0x1_0000);
+        let view = space.memory_view();
+
+        for attempt in 0..u64::from(MAX_FAULT_RETRIES) * 8 {
+            let page_va = va + attempt % 2 * PAGE_SIZE;
+            assert!(!view.reprotect(page_va, PAGE_SIZE, MemoryPermission::READ_WRITE));
+            assert!(!view.fault_retries_exhausted(page_va));
+        }
+        // Protecting pages again and again is no fault.
+        assert!(view.reprotect(va, PAGE_SIZE, MemoryPermission::NONE));
+        for _ in 0..MAX_FAULT_RETRIES * 2 {
+            assert!(!view.reprotect(va, PAGE_SIZE, MemoryPermission::NONE));
+            assert!(!view.fault_retries_exhausted(va));
+        }
+    }
+
+    /// Every round, all threads fault on the same page and one of them resolves it.
+    /// The others find nothing left to do, far more often in total than a single
+    /// fault may be retried.
+    #[test]
+    fn concurrent_faults_on_one_page_are_never_given_up() {
+        use super::MAX_FAULT_RETRIES;
+        use ryujinx_memory::MemoryPermission;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        const THREADS: usize = 6;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, 0x1_0000);
+        let view = space.memory_view();
+        let barrier = Barrier::new(THREADS);
+        let resolved = AtomicU32::new(0);
+        let rounds = MAX_FAULT_RETRIES * 8;
+
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for round in 1..=rounds {
+                        if barrier.wait().is_leader() {
+                            assert!(view.reprotect(va, PAGE_SIZE, MemoryPermission::READ));
+                        }
+                        barrier.wait();
+                        if view.reprotect(va, PAGE_SIZE, MemoryPermission::READ_WRITE) {
+                            resolved.fetch_add(1, Ordering::Relaxed);
+                        }
+                        assert!(!view.fault_retries_exhausted(va));
+                        barrier.wait();
+                        assert_eq!(resolved.load(Ordering::Relaxed), round);
+                    }
+                });
+            }
+        });
+        assert_eq!(os_protection(&space, va), prot::RW);
+    }
+
+    /// Puts something at `va` whose protection cannot become read-write, behind
+    /// the back of the reservation.
+    #[cfg(unix)]
+    fn sabotage_view(space: &HostMappedAddressSpace, va: u64, len: u64) {
+        use std::os::fd::AsRawFd;
+
+        let program = std::env::current_exe().expect("path of the test program");
+        let read_only = std::fs::File::open(program).expect("open the test program");
+        // SAFETY: replaces a mapped part of the reservation, which the test does
+        // not access anymore.
+        let mapped = unsafe {
+            libc::mmap(
+                space.reservation.base.add(va as usize).cast(),
+                len as usize,
+                libc::PROT_READ,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                read_only.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+    }
+
+    /// Unmaps the view at `va` behind the back of the reservation.
+    #[cfg(windows)]
+    fn sabotage_view(space: &HostMappedAddressSpace, va: u64, _len: u64) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        // SAFETY: `va` is the start of a view, which the test does not access
+        // anymore. Its placeholder keeps other allocations out.
+        let unmapped = unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: space.reservation.base.add(va as usize).cast(),
+                },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        assert_ne!(unmapped, 0);
+    }
+
+    #[test]
+    fn refused_operations_are_reported_to_the_caller() {
+        use super::{MAX_FAULT_RETRIES, ReprotectOutcome};
+        use ryujinx_horizon_common::kernel_result::OUT_OF_RESOURCE;
+        use ryujinx_memory::MemoryPermission;
+
+        // At least 1 MiB, which gets a view of its own everywhere.
+        const LEN: u64 = 0x10_0000;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, LEN);
+        let view = space.memory_view();
+        assert!(view.reprotect(va, LEN, MemoryPermission::READ));
+        sabotage_view(&space, va, LEN);
+
+        let reservation = &space.reservation;
+        assert_eq!(
+            reservation.reprotect(va, LEN / PAGE_SIZE, KMemoryPermission::READ_AND_WRITE),
+            Err(OUT_OF_RESOURCE)
+        );
+        assert_eq!(
+            reservation.reprotect_span(va, LEN as usize, prot::RW),
+            ReprotectOutcome {
+                changed: false,
+                refused: true
+            }
+        );
+        // The refused protection is not recorded, and the fault it was meant to
+        // resolve does not go on forever.
+        assert_eq!(table_protection(&space, va), None);
+        for _ in 0..=MAX_FAULT_RETRIES {
+            assert!(!view.fault_retries_exhausted(va));
+            assert!(!view.reprotect(va, LEN, MemoryPermission::READ_WRITE));
+        }
+        assert!(view.fault_retries_exhausted(va));
+
+        // A view that cannot be unmapped keeps its pages.
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                reservation.unmap(va, LEN / PAGE_SIZE).err(),
+                Some(OUT_OF_RESOURCE)
+            );
+            assert!(view.is_mapped(va));
+            assert_eq!(view.decommitted_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn refusal_hints_name_the_exhausted_resource() {
+        use super::refusal_hint;
+
+        #[cfg(target_os = "linux")]
+        assert!(refusal_hint(Some(libc::ENOMEM)).contains("vm.max_map_count"));
+        #[cfg(all(unix, not(target_os = "linux")))]
+        assert!(refusal_hint(Some(libc::ENOMEM)).contains("out of memory"));
+        #[cfg(windows)]
+        for code in [8, 1450, 1455] {
+            assert!(refusal_hint(Some(code)).contains("commit charge"));
+        }
+        for code in [None, Some(0), Some(5)] {
+            assert_eq!(refusal_hint(code), "unexpected error");
+        }
+    }
+
     /// `MemoryTracking` holds its own lock while calling `reprotect` and takes the
     /// same lock when notified, so a notification under a reservation lock would
     /// deadlock.
@@ -6790,8 +7589,9 @@ mod tests {
         map_fresh_range(&mut space, va, 0x8400_0000, 4 * PAGE_SIZE);
         space
             .reservation
-            .reprotect(va, 2, KMemoryPermission::READ_AND_WRITE);
-        space.reservation.unmap(va, 4);
+            .reprotect(va, 2, KMemoryPermission::READ_AND_WRITE)
+            .expect("reprotect");
+        space.reservation.unmap(va, 4).expect("unmap");
         assert_eq!(
             *calls.lock().expect("calls"),
             [
@@ -6817,7 +7617,10 @@ mod tests {
             (KMemoryPermission::READ_AND_WRITE, prot::RW),
             (KMemoryPermission::READ, prot::RO),
         ] {
-            space.reservation.reprotect(va + PAGE_SIZE, 2, permission);
+            space
+                .reservation
+                .reprotect(va + PAGE_SIZE, 2, permission)
+                .expect("reprotect");
             for (page, prot) in [prot::RW, expected, expected, prot::RW]
                 .into_iter()
                 .enumerate()
@@ -7142,6 +7945,471 @@ mod tests {
         }
     }
 
+    /// The `len` bytes at guest address `va`, as JIT code accesses them.
+    fn guest_bytes(space: &mut HostMappedAddressSpace, va: u64, len: u64) -> &mut [u8] {
+        assert!(space.is_mapped(va) && space.is_mapped(va + len - PAGE_SIZE));
+        // SAFETY: the range is mapped read-write, and stays that way for the
+        // lifetime of the exclusive borrow.
+        unsafe { std::slice::from_raw_parts_mut(space.reservation.host_ptr(va), len as usize) }
+    }
+
+    fn is_zero(bytes: &[u8]) -> bool {
+        bytes.iter().all(|&byte| byte == 0)
+    }
+
+    /// Number of pages in `len` bytes of the backing object at `start` that take
+    /// up memory.
+    #[cfg(target_os = "linux")]
+    fn resident_pages(space: &HostMappedAddressSpace, start: u64, len: u64) -> usize {
+        let mut pages = vec![0u8; (len / PAGE_SIZE) as usize];
+        // SAFETY: the range lies within the linear view, and `pages` has a byte for
+        // each of its pages.
+        let rc = unsafe {
+            libc::mincore(
+                space.reservation.backing_base.add(start as usize).cast(),
+                len as usize,
+                pages.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        pages.iter().filter(|&&page| page & 1 != 0).count()
+    }
+
+    /// Number of pages in `len` bytes of the backing object at `start` that are in
+    /// the working set through the linear view.
+    #[cfg(windows)]
+    fn resident_pages(space: &HostMappedAddressSpace, start: u64, len: u64) -> usize {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        /// `PSAPI_WORKING_SET_EX_INFORMATION`.
+        #[repr(C)]
+        struct PageInfo {
+            address: *const u8,
+            /// Bit 0 is set for a page in the working set.
+            attributes: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32QueryWorkingSetEx(process: HANDLE, pages: *mut PageInfo, size: u32) -> i32;
+        }
+
+        let mut pages: Vec<PageInfo> = (start..start + len)
+            .step_by(PAGE_SIZE as usize)
+            .map(|pa| PageInfo {
+                address: space.reservation.backing_base.wrapping_add(pa as usize),
+                attributes: 0,
+            })
+            .collect();
+        // SAFETY: `pages` is valid for reads and writes of its whole size.
+        let ok = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                pages.as_mut_ptr(),
+                std::mem::size_of_val(pages.as_slice()) as u32,
+            )
+        };
+        assert_ne!(ok, 0);
+        pages.iter().filter(|page| page.attributes & 1 != 0).count()
+    }
+
+    #[test]
+    fn freed_memory_is_decommitted_and_reads_zero_when_remapped() {
+        const CYCLES: u64 = 5;
+        // Small ranges share a chunk, except on macOS; large ones are mapped at
+        // their own physical address.
+        const SMALL: u64 = 0x4_0000;
+        const LARGE: u64 = 0x50_0000;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let small_va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let large_va = small_va + 0x20_0000;
+        let ranges = [
+            (small_va, 0x8400_0000, SMALL),
+            (large_va, 0x8450_0000, LARGE),
+        ];
+        let view = space.memory_view();
+        let free = space.decommit_physical_callback();
+
+        for cycle in 1..=CYCLES {
+            for (va, pa, len) in ranges {
+                map_fresh_range(&mut space, va, pa, len);
+                let bytes = guest_bytes(&mut space, va, len);
+                assert!(is_zero(bytes), "cycle {cycle}, {len:#x} bytes");
+                bytes.fill(0xA5);
+            }
+            // Mapping zeroes what was in use before, and nothing else.
+            let reused = if super::DISCARD_ZEROES { 0 } else { cycle - 1 };
+            assert_eq!(view.scrubbed_bytes(), reused * (SMALL + LARGE));
+
+            for (va, pa, len) in ranges {
+                space
+                    .page_table_mut()
+                    .unmap_physical_memory(va, len)
+                    .expect("unmap physical memory");
+                free(pa, len / PAGE_SIZE);
+                // A second time has no effect.
+                free(pa, len / PAGE_SIZE);
+            }
+            assert_eq!(view.decommitted_bytes(), cycle * (SMALL + LARGE));
+        }
+    }
+
+    /// Freed memory used to stay resident in the linear view, so the footprint grew
+    /// with every physical page the guest ever used.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn freed_memory_leaves_no_footprint_across_cycles() {
+        const SMALL: u64 = 0x4_0000;
+        const LARGE: u64 = 0x80_0000;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let small_va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let large_va = small_va + 0x20_0000;
+        let view = space.memory_view();
+        let free = space.decommit_physical_callback();
+        let mut small_backing = None;
+
+        for cycle in 0..6 {
+            let large_phys = 0x8400_0000 + cycle * LARGE;
+            let small_phys = 0x9000_0000 + cycle * SMALL;
+            map_fresh_range(&mut space, large_va, large_phys, LARGE);
+            map_fresh_range(&mut space, small_va, small_phys, SMALL);
+            // Every cycle takes the same pages of the chunk pool, so those cannot
+            // pile up either.
+            let backing = view.translate_to_backing_pa(small_va).expect("mapped");
+            assert_ne!(backing, small_phys);
+            assert_eq!(*small_backing.get_or_insert(backing), backing);
+
+            for (va, pa, len) in [(large_va, large_phys, LARGE), (small_va, backing, SMALL)] {
+                view.write_backing(va, &vec![0xA5; len as usize]);
+                assert!(resident_pages(&space, pa, len) > 0);
+                space
+                    .page_table_mut()
+                    .unmap_physical_memory(va, len)
+                    .expect("unmap physical memory");
+            }
+            free(large_phys, LARGE / PAGE_SIZE);
+            free(small_phys, SMALL / PAGE_SIZE);
+            assert_eq!(
+                resident_pages(&space, 0x8400_0000, (cycle + 1) * LARGE),
+                0,
+                "cycle {cycle}"
+            );
+            assert_eq!(resident_pages(&space, backing, SMALL), 0, "cycle {cycle}");
+        }
+    }
+
+    /// Pages of a chunk are freed together, in one piece per contiguous run, with
+    /// nothing left over for when the chunk itself goes away.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn unmapping_a_chunk_frees_contiguous_runs_once() {
+        use super::{Deferred, KPageList};
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        // Pages 0..32 and 64..96 of one chunk.
+        map_fresh_range(&mut space, va, 0x8400_0000, 32 * PAGE_SIZE);
+        map_fresh_range(&mut space, va + 64 * PAGE_SIZE, 0x8410_0000, 32 * PAGE_SIZE);
+        let view = space.memory_view();
+        let backing = view.translate_to_backing_pa(va).expect("mapped");
+        for page in (0..32).chain(64..96) {
+            view.write(va + page * PAGE_SIZE, &[0xA5; 16]);
+        }
+
+        let reservation = &space.reservation;
+        let unmap = |first: u64, last: u64| {
+            let mut unmapped = KPageList::new();
+            let mut deferred = Deferred::default();
+            let end = va + last * PAGE_SIZE;
+            let reached = reservation.unmap_range_locked(
+                &mut mapping_lock(reservation).write(),
+                va + first * PAGE_SIZE,
+                end,
+                &mut unmapped,
+                &mut deferred,
+            );
+            assert_eq!(reached, end);
+            let freed = deferred.freed.clone();
+            reservation.finish(deferred);
+            let unmapped: Vec<_> = unmapped
+                .nodes()
+                .iter()
+                .map(|node| (node.address, node.pages_count))
+                .collect();
+            (unmapped, freed)
+        };
+        let run = |first: u64, last: u64| (backing + first * PAGE_SIZE, backing + last * PAGE_SIZE);
+
+        // A part of a run, leaving its neighbours alone.
+        assert_eq!(unmap(8, 16), (vec![(0x8400_8000, 8)], vec![run(8, 16)]));
+        assert_eq!(view.decommitted_bytes(), 8 * PAGE_SIZE);
+        for page in [0, 7, 16, 31, 64, 95] {
+            assert_eq!(view.read_vec(va + page * PAGE_SIZE, 16), [0xA5; 16]);
+        }
+        assert!(!view.is_mapped(va + 8 * PAGE_SIZE));
+        // The hole that is left, and everything around it.
+        assert_eq!(unmap(8, 16), (vec![], vec![]));
+        assert_eq!(
+            unmap(0, 256),
+            (
+                vec![(0x8400_0000, 8), (0x8401_0000, 16), (0x8410_0000, 32)],
+                vec![run(0, 8), run(16, 32), run(64, 96)]
+            )
+        );
+        assert_eq!(view.decommitted_bytes(), 64 * PAGE_SIZE);
+
+        let state = mapping_lock(reservation).read();
+        assert!(state.chunks.is_empty());
+        assert!(state.kpa_to_host.is_empty());
+        assert_eq!(state.free_chunk_spans.len(), 1);
+        drop(state);
+    }
+
+    #[test]
+    fn partial_unmap_of_a_view_keeps_the_rest_and_zeroes_reused_pages() {
+        // 1 MiB in the middle of 4 MiB.
+        const LEN: u64 = 0x40_0000;
+        const HOLE: u64 = 0x10_0000;
+        const HOLE_LEN: u64 = 0x10_0000;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let pa = 0x8410_0000;
+        map_fresh_range(&mut space, va, pa, LEN);
+        guest_bytes(&mut space, va, LEN).fill(0xA5);
+
+        let unmapped = space
+            .reservation
+            .unmap(va + HOLE, HOLE_LEN / PAGE_SIZE)
+            .expect("unmap the middle");
+        assert_eq!(unmapped.nodes().len(), 1);
+        assert_eq!(unmapped.nodes()[0].address, pa + HOLE);
+        assert_eq!(unmapped.pages_count(), HOLE_LEN / PAGE_SIZE);
+        // These pages keep their contents until the kernel frees them.
+        let view = space.memory_view();
+        assert_eq!(view.decommitted_bytes(), 0);
+        space.decommit_physical_callback()(pa + HOLE, HOLE_LEN / PAGE_SIZE);
+        assert_eq!(view.decommitted_bytes(), HOLE_LEN);
+        assert!(!view.is_mapped(va + HOLE));
+        assert!(!view.is_mapped(va + HOLE + HOLE_LEN - PAGE_SIZE));
+
+        space
+            .reservation
+            .map(va + HOLE, &unmapped, KMemoryPermission::READ_AND_WRITE)
+            .expect("map the middle again");
+        let bytes = guest_bytes(&mut space, va, LEN);
+        let (before, rest) = bytes.split_at(HOLE as usize);
+        let (hole, after) = rest.split_at(HOLE_LEN as usize);
+        assert!(is_zero(hole));
+        assert!(before.iter().chain(after).all(|&byte| byte == 0xA5));
+    }
+
+    /// Mapping pages that are still in use somewhere else must not zero them.
+    #[test]
+    fn aliased_pages_are_freed_with_their_last_mapping() {
+        const LEN: u64 = 0x1_0000;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let alias_va = (space.page_table().layout().stack_region_start + 0x10_0000) & !0xF_FFFF;
+        map_fresh_range(&mut space, va, 0x8400_0000, LEN);
+        guest_bytes(&mut space, va, LEN).fill(0xA5);
+
+        let view = space.memory_view();
+        let reservation = &space.reservation;
+        let pages = reservation.get_physical_regions(va, LEN / PAGE_SIZE);
+        let permission = KMemoryPermission::READ_AND_WRITE;
+        reservation
+            .map(alias_va, &pages, permission)
+            .expect("map the alias");
+        reservation
+            .unmap(va, LEN / PAGE_SIZE)
+            .expect("unmap the original");
+        assert_eq!(view.decommitted_bytes(), 0);
+        assert_eq!(
+            view.read_vec(alias_va, LEN as usize),
+            vec![0xA5; LEN as usize]
+        );
+
+        // Mapping the pages over themselves keeps their contents as well.
+        reservation
+            .map(alias_va, &pages, permission)
+            .expect("map the alias over itself");
+        assert_eq!(
+            view.read_vec(alias_va, LEN as usize),
+            vec![0xA5; LEN as usize]
+        );
+        assert_eq!((view.decommitted_bytes(), view.scrubbed_bytes()), (0, 0));
+
+        reservation
+            .unmap(alias_va, LEN / PAGE_SIZE)
+            .expect("unmap the alias");
+        reservation.decommit_physical(0x8400_0000, LEN / PAGE_SIZE);
+        assert_eq!(view.decommitted_bytes(), LEN);
+    }
+
+    #[test]
+    fn released_gpu_import_enables_decommit_again() {
+        const LEN: u64 = 0x10_0000;
+
+        let mut space = HostMappedAddressSpace::new(4);
+        let va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let pa = 0x8400_0000u64;
+        let (offset, len) = (pa as usize, LEN as usize);
+        let view = space.memory_view();
+        let free = space.decommit_physical_callback();
+        let unmap_and_free = |space: &mut HostMappedAddressSpace| {
+            space
+                .page_table_mut()
+                .unmap_physical_memory(va, LEN)
+                .expect("unmap physical memory");
+            free(pa, LEN / PAGE_SIZE);
+        };
+
+        map_fresh_range(&mut space, va, pa, LEN);
+        guest_bytes(&mut space, va, LEN).fill(0xA5);
+        assert!(!view.release_backing_range(offset, len));
+        assert!(view.commit_backing_range(offset, len));
+        assert!(view.commit_backing_range(offset, len));
+
+        // The GPU may still use the memory, so it stays and is zeroed in place.
+        unmap_and_free(&mut space);
+        assert_eq!((view.decommitted_bytes(), view.scrubbed_bytes()), (0, LEN));
+        // SAFETY: the range lies within the linear view and is committed, and
+        // nothing writes to it.
+        let backing =
+            unsafe { std::slice::from_raw_parts(space.reservation.backing_base.add(offset), len) };
+        assert!(is_zero(backing));
+
+        // One of two imports goes away, then the other one.
+        assert!(view.release_backing_range(offset, len));
+        assert_eq!(view.decommitted_bytes(), 0);
+        assert!(view.release_backing_range(offset, len));
+        assert_eq!(view.decommitted_bytes(), LEN);
+        assert!(!view.release_backing_range(offset, len));
+
+        map_fresh_range(&mut space, va, pa, LEN);
+        let bytes = guest_bytes(&mut space, va, LEN);
+        assert!(is_zero(bytes));
+        bytes.fill(0x5A);
+        unmap_and_free(&mut space);
+        assert_eq!(view.decommitted_bytes(), 2 * LEN);
+    }
+
+    #[test]
+    fn releasing_a_range_that_was_not_imported_changes_nothing() {
+        use super::DRAM_SLAB_SIZE;
+
+        let space = HostMappedAddressSpace::new(4);
+        let view = space.memory_view();
+        let slab = DRAM_SLAB_SIZE as usize;
+        let two_pages = 2 * PAGE_SIZE as usize;
+        let pins = || {
+            [0, 1, 2].map(|index| {
+                space.reservation.dram_slabs[index]
+                    .lock()
+                    .as_ref()
+                    .map_or(0, |slab| slab.pins)
+            })
+        };
+
+        // The last page of slab 0 and the first one of slab 1.
+        let border = slab - two_pages / 2;
+        assert!(view.commit_backing_range(border, two_pages));
+        assert_eq!(pins(), [1, 1, 0]);
+
+        let (_, backing_size) = view.backing_host_info();
+        for (offset, len) in [
+            (0, 3 * slab),
+            (2 * slab, slab),
+            (slab, 0),
+            (backing_size - slab, 2 * slab),
+            (usize::MAX, 2),
+        ] {
+            assert!(!view.release_backing_range(offset, len));
+            assert_eq!(pins(), [1, 1, 0]);
+        }
+        assert!(!view.commit_backing_range(0, 0));
+        assert!(!view.commit_backing_range(backing_size, 1));
+        assert!(!view.commit_backing_range(usize::MAX, 2));
+        assert!(view.release_backing_range(border, two_pages));
+        assert_eq!(pins(), [0, 0, 0]);
+    }
+
+    /// Threads that share a slab map, dirty and free their pages while the GPU
+    /// imports the slab and lets go of it again.
+    #[test]
+    fn concurrent_reuse_of_a_slab_never_exposes_old_data() {
+        use super::KPageList;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const LEN: u64 = 0x1_0000;
+        const WORKERS: u64 = 4;
+        const ROUNDS: u32 = 200;
+
+        let space = HostMappedAddressSpace::new(4);
+        let reservation = &space.reservation;
+        let view = space.memory_view();
+        let base_va = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let base_phys = 0x8400_0000u64;
+        let running = AtomicBool::new(true);
+
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|worker| {
+                    scope.spawn(move || {
+                        let va = base_va + worker * 0x10_0000;
+                        let pa = base_phys + worker * LEN;
+                        let permission = KMemoryPermission::READ_AND_WRITE;
+                        let mut pages = KPageList::new();
+                        pages.add_range(pa, LEN / PAGE_SIZE);
+                        for round in 0..ROUNDS {
+                            // At their own address and in a chunk by turns.
+                            if round % 2 == 0 {
+                                reservation.map(va, &pages, permission)
+                            } else {
+                                reservation.map_fresh(va, &pages, permission)
+                            }
+                            .expect("map");
+                            // SAFETY: the range is mapped read-write until the
+                            // unmap below, and only this thread uses it.
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    reservation.host_ptr(va),
+                                    LEN as usize,
+                                )
+                            };
+                            assert!(is_zero(bytes), "worker {worker}, round {round}");
+                            bytes.fill(0xA5);
+                            reservation.unmap(va, LEN / PAGE_SIZE).expect("unmap");
+                            reservation.decommit_physical(pa, LEN / PAGE_SIZE);
+                        }
+                    })
+                })
+                .collect();
+            scope.spawn(|| {
+                let (offset, len) = (base_phys as usize, (WORKERS * LEN) as usize);
+                while running.load(Ordering::Relaxed) {
+                    assert!(view.commit_backing_range(offset, len));
+                    std::thread::yield_now();
+                    assert!(view.release_backing_range(offset, len));
+                }
+            });
+            // A worker that failed must not leave the importing thread running.
+            let mut joined = Ok(());
+            for worker in workers {
+                let result = worker.join();
+                joined = joined.and(result);
+            }
+            running.store(false, Ordering::Relaxed);
+            joined.expect("worker");
+        });
+        assert!(view.decommitted_bytes() > 0);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn decommit_physical_punches_memfd_hole_and_zeroes_reaccess() {
@@ -7418,7 +8686,7 @@ mod tests {
         let ref_try_insert_run =
             |tbl: &mut FlatKpaTable, kpa_start: u64, host_start: u64, count: u64| -> bool {
                 for i in 0..count {
-                    if tbl.contains_key(&(kpa_start + i * PAGE_SIZE)) {
+                    if tbl.contains_key(kpa_start + i * PAGE_SIZE) {
                         return false;
                     }
                 }
@@ -7443,8 +8711,8 @@ mod tests {
             run1_host_addr,
             8
         ));
-        assert_eq!(fast.len, reference.len);
-        assert_eq!(fast.len, 8);
+        assert_eq!(fast.len(), reference.len());
+        assert_eq!(fast.len(), 8);
         for i in 0..8u64 {
             let kpa = run1_kpa + i * PAGE_SIZE;
             assert_eq!(fast.get_mut(&kpa), reference.get_mut(&kpa));
@@ -7465,14 +8733,11 @@ mod tests {
             0x2000_0000,
             10
         ));
-        assert_eq!(fast.len, 8);
+        assert_eq!(fast.len(), 8);
         for i in 0..3u64 {
             let kpa = collide_kpa + i * PAGE_SIZE;
-            assert!(
-                !fast.contains_key(&kpa),
-                "rolled-back prefix must be vacant"
-            );
-            assert_eq!(fast.contains_key(&kpa), reference.contains_key(&kpa));
+            assert!(!fast.contains_key(kpa), "rolled-back prefix must be vacant");
+            assert_eq!(fast.contains_key(kpa), reference.contains_key(kpa));
         }
         for i in 0..8u64 {
             let kpa = run1_kpa + i * PAGE_SIZE;
@@ -7497,7 +8762,7 @@ mod tests {
             sentinel_host_addr,
             1
         ));
-        assert_eq!(fast.len, 9);
+        assert_eq!(fast.len(), 9);
 
         let cross_kpa = second_leaf_edge - 4 * PAGE_SIZE;
         assert!(!fast.try_insert_if_vacant_run(cross_kpa, 0x3000_0000, 8));
@@ -7507,7 +8772,7 @@ mod tests {
             0x3000_0000,
             8
         ));
-        assert_eq!(fast.len, 9);
+        assert_eq!(fast.len(), 9);
         for i in 0..8u64 {
             let kpa = cross_kpa + i * PAGE_SIZE;
             assert_eq!(fast.get_mut(&kpa), reference.get_mut(&kpa));
@@ -7528,7 +8793,7 @@ mod tests {
             0x7777_0000,
             1
         ));
-        assert_eq!(fast.len, 10);
+        assert_eq!(fast.len(), 10);
 
         let ovf_run_kpa = flat_limit - 2 * PAGE_SIZE;
         assert!(!fast.try_insert_if_vacant_run(ovf_run_kpa, 0x4000_0000, 5));
@@ -7538,15 +8803,15 @@ mod tests {
             0x4000_0000,
             5
         ));
-        assert_eq!(fast.len, 10);
+        assert_eq!(fast.len(), 10);
         for i in 0..5u64 {
             let kpa = ovf_run_kpa + i * PAGE_SIZE;
             assert_eq!(fast.get_mut(&kpa), reference.get_mut(&kpa));
         }
 
         // Now remove the sentinel and verify the 16 GiB boundary-crossing run succeeds.
-        fast.remove(&ovf_sentinel);
-        reference.remove(&ovf_sentinel);
+        fast.remove_run(ovf_sentinel, 1);
+        reference.remove_run(ovf_sentinel, 1);
         assert!(fast.try_insert_if_vacant_run(ovf_run_kpa, 0x4000_0000, 5));
         assert!(ref_try_insert_run(
             &mut reference,
@@ -7554,7 +8819,7 @@ mod tests {
             0x4000_0000,
             5
         ));
-        assert_eq!(fast.len, reference.len);
+        assert_eq!(fast.len(), reference.len());
         for i in 0..5u64 {
             let kpa = ovf_run_kpa + i * PAGE_SIZE;
             assert_eq!(fast.get_mut(&kpa), reference.get_mut(&kpa));
@@ -7565,7 +8830,109 @@ mod tests {
         fast.remove_run(sentinel_kpa, 1);
         fast.remove_run(ovf_run_kpa, 5);
         assert!(fast.is_empty());
-        assert_eq!(fast.len, 0);
+        assert_eq!(fast.len(), 0);
+    }
+
+    #[test]
+    fn page_bits_match_a_page_model() {
+        use super::PageBits;
+
+        const PAGES: usize = 256;
+
+        let mut bits = PageBits::<{ PAGES / 64 }>::default();
+        let mut model = [false; PAGES];
+        let mut seed = 0x9E37_79B9u32;
+        let mut random = |limit: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % limit
+        };
+        for step in 0..2000 {
+            let lo = random(PAGES + 1);
+            let hi = lo + random(PAGES + 1 - lo);
+            let present = step % 3 != 0;
+            let changed = model[lo..hi].iter().filter(|&&bit| bit != present).count();
+            model[lo..hi].fill(present);
+            let counted = if present {
+                bits.insert(lo, hi)
+            } else {
+                bits.remove(lo, hi)
+            };
+            assert_eq!(counted as usize, changed, "step {step}: {lo}..{hi}");
+
+            let lo = random(PAGES + 1);
+            let hi = lo + random(PAGES + 1 - lo);
+            assert_eq!(bits.any(lo, hi), model[lo..hi].contains(&true));
+            let mut covered = [false; PAGES];
+            let mut last_end = None;
+            bits.for_each_run(lo, hi, |start, end| {
+                assert!(lo <= start && start < end && end <= hi);
+                assert!(last_end.is_none_or(|last_end| last_end < start));
+                last_end = Some(end);
+                covered[start..end].fill(true);
+            });
+            assert_eq!(covered[lo..hi], model[lo..hi], "step {step}: {lo}..{hi}");
+        }
+    }
+
+    #[test]
+    fn flat_kpa_table_reports_contiguous_runs() {
+        use super::FlatKpaTable;
+
+        let mut table = FlatKpaTable::new();
+        let acquire = |table: &mut FlatKpaTable, kpa: u64, count: u64| {
+            let mut runs = Vec::new();
+            table.acquire_runs(kpa, count, |host_pa, pages| runs.push((host_pa, pages)));
+            runs
+        };
+        let release = |table: &mut FlatKpaTable, kpa: u64, count: u64| {
+            let mut runs = Vec::new();
+            table.release_run(kpa, count, |start, end| runs.push((start, end)));
+            runs
+        };
+
+        // Two host runs next to each other across a leaf boundary, a gap, and a
+        // third one.
+        let boundary = FlatKpaTable::L1_LEN as u64 * PAGE_SIZE;
+        let kpa = boundary - 4 * PAGE_SIZE;
+        assert!(table.try_insert_if_vacant_run(kpa, 0x1000_0000, 6));
+        assert!(table.try_insert_if_vacant_run(kpa + 6 * PAGE_SIZE, 0x2000_0000, 2));
+        assert!(table.try_insert_if_vacant_run(kpa + 10 * PAGE_SIZE, 0x3000_0000, 2));
+        assert_eq!(
+            acquire(&mut table, kpa, 14),
+            [
+                (Some(0x1000_0000), 6),
+                (Some(0x2000_0000), 2),
+                (None, 2),
+                (Some(0x3000_0000), 2),
+                (None, 2)
+            ]
+        );
+
+        // Only the last reference frees a page.
+        assert_eq!(release(&mut table, kpa + 4 * PAGE_SIZE, 10), []);
+        assert_eq!(
+            release(&mut table, kpa, 14),
+            [
+                (0x1000_4000, 0x1000_6000),
+                (0x2000_0000, 0x2000_2000),
+                (0x3000_0000, 0x3000_2000)
+            ]
+        );
+        assert_eq!(table.len(), 4);
+        assert_eq!(release(&mut table, kpa, 14), [(0x1000_0000, 0x1000_4000)]);
+        assert!(table.is_empty());
+        assert_eq!(release(&mut table, kpa, 14), []);
+
+        // The same across the end of the flat part.
+        let kpa = FlatKpaTable::L0_LEN as u64 * boundary - 2 * PAGE_SIZE;
+        assert!(table.try_insert_if_vacant_run(kpa, 0x1000_0000, 4));
+        assert_eq!(
+            acquire(&mut table, kpa, 5),
+            [(Some(0x1000_0000), 4), (None, 1)]
+        );
+        assert_eq!(release(&mut table, kpa, 5), []);
+        assert_eq!(release(&mut table, kpa, 5), [(0x1000_0000, 0x1000_4000)]);
+        assert!(table.is_empty() && table.overflow.is_empty());
     }
 
     #[test]
