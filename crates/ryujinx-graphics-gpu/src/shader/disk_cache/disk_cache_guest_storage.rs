@@ -189,6 +189,12 @@ impl DiskCacheGuestStorage {
 
         let entry: TocEntry = read_pod(toc_file)?;
 
+        if entry.cb1_data_size > super::MAX_GUEST_CB1_BYTES
+            || entry.code_size > super::MAX_GUEST_CODE_BYTES
+        {
+            return Err(DiskCacheLoadResult::FileCorruptedInvalidLength.into());
+        }
+
         let data_len = data_file.seek(SeekFrom::End(0)).map_err(|_| io_err())?;
         if u64::from(entry.offset) >= data_len {
             return Err(io_err());

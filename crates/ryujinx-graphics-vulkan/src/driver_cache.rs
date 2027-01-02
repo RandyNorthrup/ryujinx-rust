@@ -235,6 +235,45 @@ impl VramPressure {
     }
 }
 
+/// Parsed Vulkan 1.0 `VkPipelineCacheHeaderVersionOne` header (§10.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VkPipelineCacheHeader {
+    /// Byte length of the header reported by the driver (at least 32).
+    pub header_size: u32,
+    /// PCI vendor ID of the GPU that serialized this cache.
+    pub vendor_id: u32,
+    /// PCI device ID of the GPU that serialized this cache.
+    pub device_id: u32,
+    /// Driver-defined pipeline cache UUID (changes across GPU or driver updates).
+    pub pipeline_cache_uuid: [u8; 16],
+}
+
+/// Parses a Vulkan 1.0 `VkPipelineCacheHeaderVersionOne` header from raw file bytes.
+///
+/// Returns `None` if `bytes` is shorter than 32 bytes, reports a `header_size < 32`,
+/// or does not use `VK_PIPELINE_CACHE_HEADER_VERSION_ONE` (`1`).
+#[must_use]
+pub fn parse_vk_pipeline_cache_header(bytes: &[u8]) -> Option<VkPipelineCacheHeader> {
+    if bytes.len() < 32 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let header_version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if header_size < 32 || header_version != 1 {
+        return None;
+    }
+    let vendor_id = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let device_id = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let mut pipeline_cache_uuid = [0u8; 16];
+    pipeline_cache_uuid.copy_from_slice(&bytes[16..32]);
+    Some(VkPipelineCacheHeader {
+        header_size,
+        vendor_id,
+        device_id,
+        pipeline_cache_uuid,
+    })
+}
+
 /// Number of caches that the pipelines of programs are spread over. Kirby Air Riders has
 /// about 7,000 pipelines, so 220 in each.
 pub const SHARDS: usize = 32;
@@ -847,6 +886,82 @@ impl DriverPipelineCache {
     pub fn program_file(&self, program_id: u64) -> Option<PathBuf> {
         let path = self.path.lock().clone()?;
         Some(self.shard_path(&path, &self.shards[self.home(program_id).shard]))
+    }
+
+    /// Resets per-title state and replaces every program shard with a fresh empty
+    /// `VkPipelineCache` so this cache can be reused for another title in an offline
+    /// pre-compile batch without cross-title PSO bleed.
+    ///
+    /// Preserves the primary shard's `VkPipelineCache` handle because
+    /// `VulkanDevice::pipeline_cache` retains a copy of [`Self::primary`].
+    /// Callers must stop prewarmers before calling this method.
+    #[allow(clippy::significant_drop_tightening)] // Holds `path` to prevent concurrent open/save.
+    pub fn reset_for_next_title(&self) {
+        let mut path_guard = self.path.lock();
+        self.drain_pending_pipeline_destroys(true);
+        let pending = {
+            let mut guard = self.pending_merges.lock();
+            self.has_pending_merges.store(false, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        for (_, temp) in pending {
+            if temp != vk::PipelineCache::null() {
+                // SAFETY: prewarmers are stopped and `temp` is owned exclusively here.
+                unsafe { self.device.destroy_pipeline_cache(temp, None) };
+            }
+        }
+        let legacy = self.legacy.write().take();
+        if let Some(legacy) = legacy {
+            if legacy.cache != vk::PipelineCache::null() {
+                // SAFETY: prewarmers are stopped and no `CacheLease` holds `legacy`.
+                unsafe { self.device.destroy_pipeline_cache(legacy.cache, None) };
+            }
+        }
+        self.homes.write().clear();
+        self.startup_lookup.store(false, Ordering::Release);
+        self.can_look_up.store(false, Ordering::Release);
+        self.compiled.store(0, Ordering::Release);
+        self.saved.store(0, Ordering::Release);
+        *self.last_save.lock() = None;
+
+        let create_info = vk::PipelineCacheCreateInfo::default();
+        for shard in &self.shards[..self.program_shards()] {
+            let _idle = shard.in_use.write();
+            if self.can_create_temp_cache {
+                // SAFETY: valid default create info; swapped into `shard.cache` below.
+                if let Ok(fresh) = unsafe { self.device.create_pipeline_cache(&create_info, None) }
+                {
+                    if fresh != vk::PipelineCache::null() {
+                        let old = {
+                            let mut handle = shard.cache.write();
+                            std::mem::replace(&mut *handle, fresh)
+                        };
+                        if old != vk::PipelineCache::null() {
+                            // SAFETY: `_idle` guarantees no active `CacheLease` references `old`.
+                            unsafe { self.device.destroy_pipeline_cache(old, None) };
+                        }
+                    }
+                }
+            }
+            *shard.file.lock() = None;
+            shard.new_pipelines_since_save.store(0, Ordering::Release);
+            shard.stalled_merges.store(0, Ordering::Release);
+            shard.confirmed_compiles.store(0, Ordering::Release);
+        }
+
+        // Preserve the primary shard handle (`VulkanDevice::pipeline_cache` holds a copy).
+        let primary = &self.shards[self.program_shards()];
+        {
+            let _idle = primary.in_use.write();
+            *primary.file.lock() = None;
+            primary.new_pipelines_since_save.store(0, Ordering::Release);
+            primary.stalled_merges.store(0, Ordering::Release);
+            primary.confirmed_compiles.store(0, Ordering::Release);
+        }
+
+        *path_guard = None;
+        drop(path_guard);
+        trim_process_heap();
     }
 
     /// Destroy all caches, and the pipelines that are still to be destroyed.
@@ -3996,5 +4111,83 @@ mod tests {
         // SAFETY: nothing uses the caches anymore.
         unsafe { file.destroy() };
         assert_eq!(fake_driver::live_caches(DEVICE), 0);
+    }
+
+    #[test]
+    fn parse_vk_pipeline_cache_header_parses_valid_and_rejects_short_or_bad_version() {
+        assert!(super::parse_vk_pipeline_cache_header(&[]).is_none());
+        assert!(super::parse_vk_pipeline_cache_header(&[0u8; 31]).is_none());
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&32u32.to_le_bytes());
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&0x10de_u32.to_le_bytes());
+        hdr.extend_from_slice(&0x2684_u32.to_le_bytes());
+        let uuid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        hdr.extend_from_slice(&uuid);
+        hdr.extend_from_slice(&[0xAA; 8]); // trailing payload
+
+        let parsed = super::parse_vk_pipeline_cache_header(&hdr).expect("valid v1 header");
+        assert_eq!(parsed.header_size, 32);
+        assert_eq!(parsed.vendor_id, 0x10de);
+        assert_eq!(parsed.device_id, 0x2684);
+        assert_eq!(parsed.pipeline_cache_uuid, uuid);
+
+        // Header size < 32 is invalid.
+        let mut small = hdr.clone();
+        small[0..4].copy_from_slice(&16u32.to_le_bytes());
+        assert!(super::parse_vk_pipeline_cache_header(&small).is_none());
+
+        // Version != 1 is invalid.
+        let mut bad_ver = hdr;
+        bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(super::parse_vk_pipeline_cache_header(&bad_ver).is_none());
+    }
+
+    #[test]
+    fn reset_for_next_title_replaces_program_shards_and_preserves_primary_handle() {
+        const DEVICE: u64 = 0xdc15;
+        let dir = temp_dir("reset_next_title");
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = DriverPipelineCache::new_with_options(fake_driver::new(DEVICE), 2, false);
+        let primary_before = file.primary();
+        let shard0_before = file.shards[0].handle();
+        let shard1_before = file.shards[1].handle();
+
+        file.open(dir.join("vulkan_pso.bin"));
+        file.begin_startup_lookup();
+        file.add_program(1, &[(ShaderStage::Compute, vec![7; 16])]);
+        let shard_idx = file.home(1).shard;
+        fake_driver::grow(DEVICE, file.shards[shard_idx].handle(), 128);
+        file.record_program_compiled(1);
+        assert_eq!(file.compiled(), 1);
+        assert!(file.can_look_up());
+        assert!(file.is_startup_lookup());
+
+        file.reset_for_next_title();
+
+        assert_eq!(
+            file.primary(),
+            primary_before,
+            "primary handle must remain intact across title resets"
+        );
+        assert_ne!(file.shards[0].handle(), shard0_before);
+        assert_ne!(file.shards[1].handle(), shard1_before);
+        assert!(fake_driver::contents(DEVICE, shard0_before).is_none());
+        assert!(fake_driver::contents(DEVICE, shard1_before).is_none());
+        assert_eq!(
+            fake_driver::contents(DEVICE, file.shards[0].handle()),
+            Some(Vec::new())
+        );
+        assert_eq!(file.compiled(), 0);
+        assert!(!file.can_look_up());
+        assert!(!file.is_startup_lookup());
+        assert!(file.homes.read().is_empty());
+        assert!(file.path.lock().is_none());
+
+        // SAFETY: nothing uses the caches anymore.
+        unsafe { file.destroy() };
+        assert_eq!(fake_driver::live_caches(DEVICE), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -276,6 +276,10 @@ pub enum BigPictureCommand {
     OpenGitHubStar,
     /// Switch to Desktop Properties tab for library index `usize`.
     ManageTitleDesktop(usize),
+    /// Pre-compile Vulkan shaders offline for library index `usize`.
+    PrecompileTitleShaders(usize),
+    /// Pre-compile Vulkan shaders offline for the entire library.
+    PrecompileAllShaders,
     /// Toggle a named Atmosphère cheat for `(tid_hex, cheat_name)`.
     ToggleCheat(String, String),
     /// Import a Switch 2 / Switch 1 cheat `.zip` archive (optionally scoped to a title ID).
@@ -313,9 +317,9 @@ pub enum BigPictureCommand {
 }
 
 /// Number of selectable rows inside the Game Options overlay.
-const GAME_OPTIONS_COUNT: usize = 9;
+const GAME_OPTIONS_COUNT: usize = 10;
 /// Number of selectable rows inside the Quick Settings overlay.
-const QUICK_SETTINGS_COUNT: usize = 13;
+const QUICK_SETTINGS_COUNT: usize = 14;
 
 /// Live update status summary displayed inside Big Picture Mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,6 +690,10 @@ impl BigPictureState {
                         self.overlay = BigPictureOverlay::None;
                         Some(BigPictureCommand::ManageTitleDesktop(game_idx))
                     }
+                    8 => {
+                        self.overlay = BigPictureOverlay::None;
+                        Some(BigPictureCommand::PrecompileTitleShaders(game_idx))
+                    }
                     _ => {
                         self.overlay = BigPictureOverlay::None;
                         None
@@ -777,6 +785,10 @@ impl BigPictureState {
                 9 => Some(BigPictureCommand::ToggleAutoCheckUpdates),
                 10 => Some(BigPictureCommand::CycleUpdateChannel),
                 11 => Some(BigPictureCommand::RefreshLibrary),
+                12 => {
+                    self.overlay = BigPictureOverlay::None;
+                    Some(BigPictureCommand::PrecompileAllShaders)
+                }
                 _ => {
                     self.overlay = BigPictureOverlay::None;
                     None
@@ -1523,6 +1535,7 @@ fn render_game_options_overlay<'a, M: Clone + 'a>(
         "Export Privacy-Sanitized Report JSON".to_owned(),
         "Report Bug / Send Crash or App Dump".to_owned(),
         "Open Desktop Properties (Updates / DLC / Mods / Cheats)".to_owned(),
+        "Pre-compile Shaders for This Game".to_owned(),
         "Back to HOME".to_owned(),
     ];
 
@@ -1658,6 +1671,7 @@ fn render_quick_settings_overlay<'a, M: Clone + 'a>(
         ),
         format!("Update Channel: {}", props.update_info.channel),
         "Rescan Game Library".to_owned(),
+        "Pre-compile Library Shader Caches".to_owned(),
         "Close Quick Settings".to_owned(),
     ];
 

@@ -262,6 +262,8 @@ struct GraphicsPrewarmState {
     deleted: HashSet<u64>,
     /// Running worker threads.
     workers: usize,
+    /// Number of real GPL compiles (not cache-only lookups) that failed to build all libraries.
+    failed: u32,
     /// Set at teardown: nothing new is started or kept.
     stopped: bool,
     /// Programs whose unused libraries may stay alive; 0 keeps none.
@@ -787,6 +789,43 @@ impl GraphicsGplPrewarmer {
         }
     }
 
+    /// Returns `(compiled_count, pending_count, live_workers, failed_count)` for progress reporting.
+    #[must_use]
+    pub(crate) fn progress(&self) -> (usize, usize, usize, u32) {
+        let state = self.state.lock();
+        (
+            state.compiled.len(),
+            state.queue.len() + state.leftover.len() + state.compiling.len(),
+            state.workers,
+            state.failed,
+        )
+    }
+
+    /// Resets per-title state and clears `stopped` so the prewarmer can be reused
+    /// for another title in an offline batch. Call [`Self::stop`] first.
+    pub(crate) fn reset_for_next_title(&self) {
+        {
+            let mut state = self.state.lock();
+            state.queue.clear();
+            state.leftover.clear();
+            state.startup_lookup_finished = false;
+            state.eager_budget_remaining = 0;
+            state.to_look_up.clear();
+            state.found_at_startup = 0;
+            state.found_later = 0;
+            state.checkpoint = CheckpointTimer::default();
+            state.compiling.clear();
+            state.compiled.clear();
+            let unused = state.take_ready();
+            state.pending_destroy.extend(unused);
+            state.deleted.clear();
+            state.failed = 0;
+            state.stopped = false;
+            self.sync_live_handles(&state);
+        }
+        self.destroy_pending(true);
+    }
+
     /// Whether [`Self::trim_live_handles`] has anything to destroy. Takes no lock.
     #[must_use]
     pub(crate) fn has_live_handles(&self) -> bool {
@@ -1035,6 +1074,12 @@ impl GraphicsGplPrewarmer {
     ) {
         for _library in pre_pipe.iter().chain(&fs_pipe) {
             self.file.record_program_compiled(dedup_key.0);
+        }
+        if !has_all_libraries(pre_pipe, fs_key.as_ref(), fs_pipe)
+            && !state.stopped
+            && !state.deleted.contains(&dedup_key.0)
+        {
+            state.failed = state.failed.saturating_add(1);
         }
         self.finish_unrecorded(state, dedup_key, pre_key, pre_pipe, fs_key, fs_pipe);
         self.drain_pending(state);
@@ -2676,5 +2721,77 @@ mod tests {
         // Clean up simulated state so drop invariants stay consistent.
         prewarm.state.lock().workers = 0;
         prewarm.sleeping_workers.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn progress_reports_pending_and_compiled_counts() {
+        let prewarm = fake_prewarmer(0x6f10, &Arc::default(), 4, None);
+        assert_eq!(prewarm.progress(), (0, 0, 0, 0));
+
+        let j1 = dummy_job(1);
+        let j2 = dummy_job(2);
+        assert!(prewarm.state.lock().push(j1.clone()));
+        assert!(prewarm.state.lock().push(j2.clone()));
+        assert_eq!(prewarm.progress(), (0, 2, 0, 0));
+
+        let dedup = j1.dedup_key();
+        let pre_key = j1.pre_rast_key(prewarm.caps);
+        let fs_key = j1.frag_shader_key();
+        assert!(prewarm.state.lock().begin(dedup));
+        assert_eq!(prewarm.progress(), (0, 2, 0, 0));
+
+        prewarm.finish(
+            &mut prewarm.state.lock(),
+            dedup,
+            pre_key,
+            Some(vk::Pipeline::from_raw(10)),
+            fs_key,
+            Some(vk::Pipeline::from_raw(11)),
+        );
+        assert_eq!(prewarm.progress(), (1, 1, 0, 0));
+
+        // Partial/failed library build increments `failed` count.
+        let dedup2 = j2.dedup_key();
+        let pre_key2 = j2.pre_rast_key(prewarm.caps);
+        let fs_key2 = j2.frag_shader_key();
+        assert!(prewarm.state.lock().begin(dedup2));
+        prewarm.finish(
+            &mut prewarm.state.lock(),
+            dedup2,
+            pre_key2,
+            Some(vk::Pipeline::from_raw(12)),
+            fs_key2,
+            None,
+        );
+        assert_eq!(prewarm.progress(), (1, 0, 0, 1));
+    }
+
+    #[test]
+    fn reset_for_next_title_clears_stopped_flag_and_allows_subsequent_batch_title() {
+        let prewarm = fake_prewarmer(0x6f11, &Arc::default(), 4, None);
+        let j1 = dummy_job(1);
+        let dedup = j1.dedup_key();
+        let pre_key = j1.pre_rast_key(prewarm.caps);
+        let fs_key = j1.frag_shader_key();
+        assert!(prewarm.state.lock().begin(dedup));
+        prewarm.finish(
+            &mut prewarm.state.lock(),
+            dedup,
+            pre_key,
+            None,
+            fs_key,
+            None,
+        );
+        assert_eq!(prewarm.progress(), (0, 0, 0, 1));
+
+        assert!(prewarm.stop(Duration::from_secs(1)));
+        assert!(prewarm.state.lock().stopped);
+        assert!(!prewarm.state.lock().push(dummy_job(2)));
+
+        prewarm.reset_for_next_title();
+        assert!(!prewarm.state.lock().stopped);
+        assert_eq!(prewarm.progress(), (0, 0, 0, 0));
+        assert!(prewarm.state.lock().push(dummy_job(2)));
+        assert_eq!(prewarm.progress(), (0, 1, 0, 0));
     }
 }

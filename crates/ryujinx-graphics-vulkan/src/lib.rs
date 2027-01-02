@@ -44,8 +44,12 @@ pub mod swapchain;
 pub mod texture;
 
 pub use buffer::VulkanBuffer;
-pub use device::{VulkanDevice, VulkanError};
-pub use driver_cache::prune_stale_pipeline_caches;
+pub use device::{
+    PrewarmDrainOutcome, PrewarmProgress, VulkanDevice, VulkanDriverFingerprint, VulkanError,
+};
+pub use driver_cache::{
+    VkPipelineCacheHeader, parse_vk_pipeline_cache_header, prune_stale_pipeline_caches,
+};
 pub use hud::{HUD_HEIGHT, HUD_WIDTH, HudMetadata, HudOverlay};
 pub use loading_splash::{
     LoadingSplashConfig, LoadingSplashOverlay, PROBE_HEIGHT, PROBE_WIDTH, SPLASH_HEIGHT,

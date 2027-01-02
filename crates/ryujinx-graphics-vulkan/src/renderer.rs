@@ -162,6 +162,47 @@ impl VulkanRenderer {
         self.device.set_pipeline_cache_path(path);
     }
 
+    /// Returns the physical GPU and Vulkan driver fingerprint for stale-cache detection.
+    #[must_use]
+    pub fn driver_fingerprint(&self) -> crate::device::VulkanDriverFingerprint {
+        self.device.driver_fingerprint()
+    }
+
+    /// Returns a live snapshot of compute and graphics pipeline pre-warm progress.
+    #[must_use]
+    pub fn prewarm_progress(&self) -> crate::device::PrewarmProgress {
+        self.device.prewarm_progress()
+    }
+
+    /// Blocks until all queued compute and graphics pre-warm jobs complete or `cancel`
+    /// is triggered, invoking `on_progress` periodically.
+    pub fn drain_prewarm(
+        &self,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(crate::device::PrewarmProgress),
+    ) -> crate::device::PrewarmDrainOutcome {
+        self.device.drain_prewarm(cancel, on_progress)
+    }
+
+    /// Synchronously persists all pipeline cache shards to disk.
+    pub fn save_pipeline_cache_all(&self) {
+        self.device.save_pipeline_cache_all();
+    }
+
+    /// Saves all idle shards immediately and waits at most `timeout` for busy shards.
+    pub fn save_pipeline_cache_bounded(&self, timeout: std::time::Duration) {
+        self.device.save_pipeline_cache_bounded(timeout);
+    }
+
+    /// Stops background prewarmers and, if all workers exited cleanly, resets per-title
+    /// driver pipeline cache shards for the next title in an offline batch.
+    ///
+    /// Returns `false` if a worker remained stuck past the stop timeout.
+    #[must_use]
+    pub fn reset_for_next_title(&self) -> bool {
+        self.device.reset_for_next_title()
+    }
+
     /// Enables or disables async/GPL fast-link pipeline compilation.
     pub fn set_async_pipeline_compile(&self, enabled: bool) {
         self.device.set_async_pipeline_compile(enabled);
