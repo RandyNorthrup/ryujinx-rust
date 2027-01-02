@@ -32,8 +32,10 @@
 //! `softfloat_raises_fpsr_exception_flags`.
 
 use super::{
-    fp16_to_fp32, fp16_to_fp64, fp32_mul_x, fp32_recip_estimate, fp32_recpx, fp32_rsqrt_estimate,
-    fp32_to_fp16, fp64_mul_x, fp64_recip_estimate, fp64_recpx, fp64_rsqrt_estimate, fp64_to_fp16,
+    fp16_add, fp16_div, fp16_max, fp16_max_num, fp16_min, fp16_min_num, fp16_mul, fp16_mul_add,
+    fp16_sub, fp16_to_fp32, fp16_to_fp64, fp32_mul_x, fp32_recip_estimate, fp32_recpx,
+    fp32_rsqrt_estimate, fp32_to_fp16, fp64_mul_x, fp64_recip_estimate, fp64_recpx,
+    fp64_rsqrt_estimate, fp64_to_fp16,
 };
 use crate::state::{ExecutionContext, Fpcr, Fpsr, NativeContext, V128};
 
@@ -326,6 +328,86 @@ pub extern "C" fn fcvtn_f32x4_to_f16x4(value: V128, fpcr_bits: u32) -> V128 {
     V128::from_u64(halves, u64::from(raised))
 }
 
+/// `FCVTXN` of one double: the single, rounded to odd, and the cumulative FPSR
+/// exception bits raised. Of the FPCR, only `FZ` and `DN` matter.
+const fn f64_to_f32_round_to_odd(bits: u64, fpcr: Fpcr) -> (u32, u32) {
+    const INFINITY: u64 = 0x7FF0_0000_0000_0000;
+    const QUIET_BIT: u64 = 0x0008_0000_0000_0000;
+    const MIN_NORMAL: u64 = 0x0010_0000_0000_0000;
+    /// Fraction bits that a normal single has no room for.
+    const DROPPED: u32 = 52 - 23;
+
+    let sign = ((bits >> 32) as u32) & 0x8000_0000;
+    let magnitude = bits & !(1 << 63);
+    let flush_to_zero = fpcr.contains(Fpcr::FZ);
+
+    if magnitude > INFINITY {
+        let raised = if magnitude & QUIET_BIT == 0 {
+            Fpsr::IOC.bits()
+        } else {
+            0
+        };
+        let payload = (magnitude >> DROPPED) as u32 & 0x003F_FFFF;
+        let single = if fpcr.contains(Fpcr::DN) {
+            0x7FC0_0000
+        } else {
+            sign | 0x7FC0_0000 | payload
+        };
+        return (single, raised);
+    }
+    if magnitude == INFINITY {
+        return (sign | 0x7F80_0000, 0);
+    }
+    if magnitude == 0 {
+        return (sign, 0);
+    }
+    if magnitude < MIN_NORMAL && flush_to_zero {
+        return (sign, Fpsr::IDC.bits());
+    }
+
+    let exponent = (magnitude >> 52) as i32 - 1023 + 127;
+    if exponent >= 255 {
+        // Rounding to odd never reaches infinity.
+        return (sign | 0x7F7F_FFFF, Fpsr::OFC.bits() | Fpsr::IXC.bits());
+    }
+    // The single as `significand * 2^-shift` in units of its last place, with a
+    // normal exponent already in position above the fraction.
+    let (significand, shift, inexact) = if exponent > 0 {
+        let rebiased = magnitude - ((1023 - 127) << 52);
+        (rebiased, DROPPED, Fpsr::IXC.bits())
+    } else if flush_to_zero {
+        return (sign, Fpsr::UFC.bits());
+    } else {
+        let shift = (DROPPED as i32 + 1 - exponent) as u32;
+        let significand = (magnitude & (MIN_NORMAL - 1)) | MIN_NORMAL;
+        // Past the significand every shift leaves only discarded bits.
+        let shift = if shift > 63 { 63 } else { shift };
+        (significand, shift, Fpsr::UFC.bits() | Fpsr::IXC.bits())
+    };
+    let truncated = (significand >> shift) as u32;
+    if significand & ((1 << shift) - 1) == 0 {
+        (sign | truncated, 0)
+    } else {
+        (sign | truncated | 1, inexact)
+    }
+}
+
+/// `FCVTXN` 2 x double → 2 x single in one call.
+///
+/// Returns the singles in the low 64 bits and the cumulative FPSR exception bits
+/// in the high 64 bits. Uses only integer arithmetic, so the host's FP mode does
+/// not matter.
+#[must_use]
+pub extern "C" fn fcvtxn_f64x2_to_f32x2(value: V128, fpcr_bits: u32) -> V128 {
+    let fpcr = Fpcr::from_bits_retain(fpcr_bits);
+    let (low, low_raised) = f64_to_f32_round_to_odd(value.extract_u64(0), fpcr);
+    let (high, high_raised) = f64_to_f32_round_to_odd(value.extract_u64(1), fpcr);
+    V128::from_u64(
+        u64::from(low) | u64::from(high) << 32,
+        u64::from(low_raised | high_raised),
+    )
+}
+
 /// `FCVTL` 4 x half → 4 x single in one call, for the FPCR modes the inline
 /// conversion does not cover (`AHP` or `DN` set).
 ///
@@ -379,6 +461,56 @@ pub unsafe extern "C" fn fcvt_f16_to_f64(a: u32, fpcr_bits: u32, ctx_ptr: *mut u
     let res = fp16_to_fp64(a as u16, &mut ctx);
     unsafe { writeback_fpsr(ctx_ptr, &ctx) };
     res
+}
+
+/// Apply a half-precision operation to the low `lanes` lanes, zeroing the rest.
+fn map_f16_lanes(lanes: u32, op: impl Fn(usize) -> u16) -> V128 {
+    let mut res = V128::default();
+    for lane in 0..(lanes as usize).min(8) {
+        res.insert_u16(lane, op(lane));
+    }
+    res
+}
+
+/// Define the entry point of a two-operand half-precision instruction. Of the
+/// FPCR, only `RMode` and `DN` matter.
+macro_rules! f16_binary_thunk {
+    ($($(#[$doc:meta])* $name:ident => $op:path;)*) => {$(
+        $(#[$doc])*
+        #[must_use]
+        pub extern "C" fn $name(n: V128, m: V128, lanes: u32, fpcr_bits: u32) -> V128 {
+            let fpcr = Fpcr::from_bits_retain(fpcr_bits);
+            map_f16_lanes(lanes, |i| $op(n.extract_u16(i), m.extract_u16(i), fpcr))
+        }
+    )*};
+}
+
+f16_binary_thunk! {
+    /// Half-precision `FADD` of the low `lanes` lanes.
+    fadd_f16 => fp16_add;
+    /// Half-precision `FSUB` of the low `lanes` lanes.
+    fsub_f16 => fp16_sub;
+    /// Half-precision `FMUL` of the low `lanes` lanes.
+    fmul_f16 => fp16_mul;
+    /// Half-precision `FDIV` of the low `lanes` lanes.
+    fdiv_f16 => fp16_div;
+    /// Half-precision `FMAX` of the low `lanes` lanes.
+    fmax_f16 => fp16_max;
+    /// Half-precision `FMIN` of the low `lanes` lanes.
+    fmin_f16 => fp16_min;
+    /// Half-precision `FMAXNM` of the low `lanes` lanes.
+    fmaxnm_f16 => fp16_max_num;
+    /// Half-precision `FMINNM` of the low `lanes` lanes.
+    fminnm_f16 => fp16_min_num;
+}
+
+/// Half-precision `a + n * m` of the low `lanes` lanes, rounded once each.
+#[must_use]
+pub extern "C" fn fmadd_f16(a: V128, n: V128, m: V128, lanes: u32, fpcr_bits: u32) -> V128 {
+    let fpcr = Fpcr::from_bits_retain(fpcr_bits);
+    map_f16_lanes(lanes, |i| {
+        fp16_mul_add(a.extract_u16(i), n.extract_u16(i), m.extract_u16(i), fpcr)
+    })
 }
 
 #[cfg(test)]

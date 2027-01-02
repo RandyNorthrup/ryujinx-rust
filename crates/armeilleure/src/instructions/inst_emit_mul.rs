@@ -7,7 +7,8 @@
 //! This mirrors the C# `ARMeilleure.Instructions.InstEmit` (Mul portion).
 
 use crate::decoders::OpCode;
-use crate::intermediate_repr::OperandType;
+use crate::intermediate_repr::{OperandId, OperandType};
+use crate::state::RegisterConsts;
 use crate::translation::ArmEmitterContext;
 
 use super::inst_emit_helper::{get_int_or_zr, set_int_or_zr};
@@ -37,22 +38,41 @@ fn emit_mul_inner(ctx: &mut ArmEmitterContext, is_add: bool) {
     let ra = v.ra;
 
     #[allow(clippy::cast_possible_wrap)]
-    let a = get_int_or_zr(ctx, ra as i32);
-    #[allow(clippy::cast_possible_wrap)]
     let n = get_int_or_zr(ctx, rn as i32);
     #[allow(clippy::cast_possible_wrap)]
     let m = get_int_or_zr(ctx, rm as i32);
 
     let product = ctx.ctx.multiply(n, m);
 
-    let res = if is_add {
-        ctx.ctx.add(a, product)
-    } else {
-        ctx.ctx.subtract(a, product)
-    };
+    let res = emit_accumulate(ctx, ra, product, is_add);
 
     #[allow(clippy::cast_possible_wrap)]
     set_int_or_zr(ctx, rd as i32, res);
+}
+
+/// Compute `Ra + product` or `Ra - product`, without the add when `Ra` is the
+/// zero register (the `MUL` / `MNEG` / `SMULL` / `UMULL` aliases).
+fn emit_accumulate(
+    ctx: &mut ArmEmitterContext,
+    ra: u32,
+    product: OperandId,
+    is_add: bool,
+) -> OperandId {
+    if ra == RegisterConsts::ZERO_INDEX as u32 {
+        return if is_add {
+            product
+        } else {
+            ctx.ctx.negate(product)
+        };
+    }
+
+    #[allow(clippy::cast_possible_wrap)]
+    let a = get_int_or_zr(ctx, ra as i32);
+    if is_add {
+        ctx.ctx.add(a, product)
+    } else {
+        ctx.ctx.subtract(a, product)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -99,9 +119,6 @@ fn emit_mull_inner(ctx: &mut ArmEmitterContext, flags: &MullFlags) {
     let signed = flags.contains(MullFlags::SIGNED);
 
     #[allow(clippy::cast_possible_wrap)]
-    let a = get_int_or_zr(ctx, ra as i32);
-
-    #[allow(clippy::cast_possible_wrap)]
     let n_raw = get_int_or_zr(ctx, rn as i32);
     #[allow(clippy::cast_possible_wrap)]
     let m_raw = get_int_or_zr(ctx, rm as i32);
@@ -120,11 +137,7 @@ fn emit_mull_inner(ctx: &mut ArmEmitterContext, flags: &MullFlags) {
 
     let product = ctx.ctx.multiply(n, m);
 
-    let res = if flags.contains(MullFlags::ADD) {
-        ctx.ctx.add(a, product)
-    } else {
-        ctx.ctx.subtract(a, product)
-    };
+    let res = emit_accumulate(ctx, ra, product, flags.contains(MullFlags::ADD));
 
     #[allow(clippy::cast_possible_wrap)]
     set_int_or_zr(ctx, rd as i32, res);

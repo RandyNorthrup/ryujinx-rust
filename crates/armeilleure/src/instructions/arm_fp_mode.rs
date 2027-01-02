@@ -213,6 +213,7 @@ const fn is_fp_mode_independent(name: InstName) -> bool {
             | N::Mul_V
             | N::Orn_V
             | N::Orr_V
+            | N::Pmul_V
             | N::Pmull_V
             | N::Raddhn_V
             | N::Rsubhn_V
@@ -241,18 +242,28 @@ const fn is_fp_mode_independent(name: InstName) -> bool {
             | N::Smull_V
             | N::Sqadd_S
             | N::Sqadd_V
+            | N::Sqdmlal_S
             | N::Sqdmlal_V
+            | N::Sqdmlsl_S
             | N::Sqdmlsl_V
             | N::Sqdmulh_S
             | N::Sqdmulh_V
+            | N::Sqdmull_S
             | N::Sqdmull_V
+            | N::Sqrdmlah_S
+            | N::Sqrdmlah_V
+            | N::Sqrdmlsh_S
+            | N::Sqrdmlsh_V
             | N::Sqrdmulh_S
             | N::Sqrdmulh_V
+            | N::Sqrshl_S
             | N::Sqrshl_V
+            | N::Sqshl_S
             | N::Sqshl_V
             | N::Sqsub_S
             | N::Sqsub_V
             | N::Srhadd_V
+            | N::Srshl_S
             | N::Srshl_V
             | N::Sshl_S
             | N::Sshl_V
@@ -281,11 +292,14 @@ const fn is_fp_mode_independent(name: InstName) -> bool {
             | N::Umull_V
             | N::Uqadd_S
             | N::Uqadd_V
+            | N::Uqrshl_S
             | N::Uqrshl_V
+            | N::Uqshl_S
             | N::Uqshl_V
             | N::Uqsub_S
             | N::Uqsub_V
             | N::Urhadd_V
+            | N::Urshl_S
             | N::Urshl_V
             | N::Ushl_S
             | N::Ushl_V
@@ -306,10 +320,19 @@ const fn is_fp_mode_independent(name: InstName) -> bool {
             | N::Smlal_Ve
             | N::Smlsl_Ve
             | N::Smull_Ve
+            | N::Sqdmlal_Se
             | N::Sqdmlal_Ve
+            | N::Sqdmlsl_Se
             | N::Sqdmlsl_Ve
+            | N::Sqdmulh_Se
             | N::Sqdmulh_Ve
+            | N::Sqdmull_Se
             | N::Sqdmull_Ve
+            | N::Sqrdmlah_Se
+            | N::Sqrdmlah_Ve
+            | N::Sqrdmlsh_Se
+            | N::Sqrdmlsh_Ve
+            | N::Sqrdmulh_Se
             | N::Sqrdmulh_Ve
             | N::Udot_Ve
             | N::Umlal_Ve
@@ -367,6 +390,8 @@ const fn is_fp_mode_independent(name: InstName) -> bool {
             | N::Uminv_V
             | N::Uqxtn_S
             | N::Uqxtn_V
+            | N::Urecpe_V
+            | N::Ursqrte_V
             | N::Usqadd_S
             | N::Usqadd_V
             | N::Xtn_V
