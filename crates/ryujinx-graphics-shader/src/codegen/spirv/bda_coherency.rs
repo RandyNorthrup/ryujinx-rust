@@ -112,14 +112,19 @@ fn called_function(arena: &AstArena, node: NodeId) -> Option<usize> {
     }
 }
 
-/// Returns whether `node` is a statement that can end a loop around it.
+/// Returns whether `node` is a statement that can end or repeat a loop around it.
 fn is_loop_exit(arena: &AstArena, node: NodeId) -> bool {
     matches!(
         arena.get(node),
         AstNodeData::Operation { inst, .. }
-            if [Instruction::LOOP_BREAK, Instruction::RETURN, Instruction::DISCARD]
-                .iter()
-                .any(|exit| exit.opcode() == inst.opcode())
+            if [
+                Instruction::LOOP_BREAK,
+                Instruction::LOOP_CONTINUE,
+                Instruction::RETURN,
+                Instruction::DISCARD,
+            ]
+            .iter()
+            .any(|exit| exit.opcode() == inst.opcode())
     )
 }
 

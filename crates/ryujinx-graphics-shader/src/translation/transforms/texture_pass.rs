@@ -1273,7 +1273,48 @@ fn insert_texture_lod(
         Instruction::FP32 | Instruction::CLAMP,
         vec![lod, Operand::const_f(0.0), Operand::const_f(MAX_LOD)],
     );
-    let level = generate_f2i(block, cur, lod);
+    let mut level = generate_f2i(block, cur, lod);
+    if !sampler_type.is_multisample()
+        && sampler_type.base_type() != SamplerType::TEXTURE_BUFFER.bits()
+    {
+        // Clamp to the mip levels actually present in the bound image view
+        // (`OpImageQueryLevels - 1`) so an explicit LOD past the view's mip
+        // range (e.g. LOD 4 on a single-mip texture) computes offsets against
+        // the level Vulkan actually selects.
+        let levels_var = emitter_context::local();
+        let levels_sources = bindless_handle.map_or_else(
+            || vec![Operand::constant(0)],
+            |h| vec![h, Operand::constant(0)],
+        );
+        block.operations.insert(
+            *cur,
+            IrNode::TextureOp(Box::new(TextureOperation::new(
+                Instruction::TEXTURE_QUERY_SIZE,
+                sampler_type,
+                format,
+                flags,
+                set,
+                binding,
+                3,
+                vec![levels_var],
+                levels_sources,
+            ))),
+        );
+        *cur += 1;
+        let max_level = generate_op(
+            block,
+            cur,
+            Instruction::SUBTRACT,
+            vec![levels_var, Operand::constant(1)],
+        );
+        let max_level = generate_op(
+            block,
+            cur,
+            Instruction::MAXIMUM,
+            vec![max_level, Operand::constant(0)],
+        );
+        level = generate_op(block, cur, Instruction::MINIMUM, vec![level, max_level]);
+    }
     let level_size = |size| {
         let sources = vec![size, level];
         let size = generate_op(block, cur, Instruction::SHIFT_RIGHT_S32, sources);
@@ -1949,5 +1990,54 @@ mod tests {
         let operations = nodes.iter().filter_map(IrNode::as_operation);
         let mut shifts = operations.filter(|op| op.inst == Instruction::SHIFT_RIGHT_S32);
         assert!(shifts.next().is_none());
+    }
+
+    #[test]
+    fn explicit_lod_offsets_clamp_level_to_available_mip_levels() {
+        let level = Operand::const_f(4.0);
+        let [u, v, offset_u, offset_v] = locals();
+        let nodes = lower_offsets(
+            ShaderStage::Fragment,
+            SamplerType::TEXTURE_2D,
+            TextureFlags::LOD_LEVEL | TextureFlags::OFFSET,
+            &locals::<1>(),
+            &[u, v, level, offset_u, offset_v],
+        );
+        let level_queries: Vec<_> = find_texture_ops(&nodes, Instruction::TEXTURE_QUERY_SIZE)
+            .into_iter()
+            .filter(|q| q.op.index == 3)
+            .collect();
+        assert_eq!(level_queries.len(), 1);
+        let levels_dest = level_queries[0].op.dests[0];
+
+        // Verify `max_level = max(levels - 1, 0)` feeds `min(level, max_level)`
+        // and that clamped level is used by every `SHIFT_RIGHT_S32` mip-size calculation.
+        let sub_dest = nodes
+            .iter()
+            .filter_map(IrNode::as_operation)
+            .find(|op| op.inst == Instruction::SUBTRACT && op.sources.contains(&levels_dest))
+            .expect("SUBTRACT(levels, 1)")
+            .dests[0];
+        let max_dest = nodes
+            .iter()
+            .filter_map(IrNode::as_operation)
+            .find(|op| op.inst == Instruction::MAXIMUM && op.sources.contains(&sub_dest))
+            .expect("MAXIMUM(levels - 1, 0)")
+            .dests[0];
+        let clamped_level = nodes
+            .iter()
+            .filter_map(IrNode::as_operation)
+            .find(|op| op.inst == Instruction::MINIMUM && op.sources.contains(&max_dest))
+            .expect("MINIMUM(level, max_level)")
+            .dests[0];
+        let shifts: Vec<_> = nodes
+            .iter()
+            .filter_map(IrNode::as_operation)
+            .filter(|op| op.inst == Instruction::SHIFT_RIGHT_S32)
+            .collect();
+        assert_eq!(shifts.len(), 2);
+        for shift in shifts {
+            assert_eq!(shift.sources[1], clamped_level);
+        }
     }
 }

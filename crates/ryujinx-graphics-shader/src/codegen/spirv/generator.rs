@@ -5222,11 +5222,12 @@ mod tests {
         enum Exit {
             Condition,
             Break,
+            Continue,
             Counter,
         }
 
         for has_atomic in [true, false] {
-            for exit in [Exit::Condition, Exit::Break, Exit::Counter] {
+            for exit in [Exit::Condition, Exit::Break, Exit::Continue, Exit::Counter] {
                 let helpers = ["BdaGlobalLoad32", "BdaGlobalLoadU8", "BdaGlobalAtomicAdd"];
                 let helpers = &helpers[..2 + usize::from(has_atomic)];
                 let (mut arena, mut info) = new_bda_program(helpers);
@@ -5275,6 +5276,25 @@ mod tests {
                     let loop_break = alloc_op(&mut arena, inst, StorageKind::None, vec![]);
                     arena.block_add(if_block, loop_break);
                     condition = alloc_const(&mut arena, 1);
+                } else if exit == Exit::Continue {
+                    // `while (true) { flag = load(..); if (flag == 0) continue; break; }`
+                    let if_block = arena.alloc_block(AstBlockType::If, Some(condition));
+                    arena.block_add(loop_block, if_block);
+                    let loop_continue = alloc_op(
+                        &mut arena,
+                        Instruction::LOOP_CONTINUE,
+                        StorageKind::None,
+                        vec![],
+                    );
+                    arena.block_add(if_block, loop_continue);
+                    let loop_break = alloc_op(
+                        &mut arena,
+                        Instruction::LOOP_BREAK,
+                        StorageKind::None,
+                        vec![],
+                    );
+                    arena.block_add(loop_block, loop_break);
+                    condition = alloc_const(&mut arena, 1);
                 }
                 arena.set_block_condition(loop_block, Some(condition));
 
@@ -5291,7 +5311,7 @@ mod tests {
                     "BdaGlobalLoadU8",
                     load_data
                 ));
-                if exit != Exit::Break {
+                if !matches!(exit, Exit::Break | Exit::Continue) {
                     let coherency = bda_access_coherency(&arena, &mut info, spirv::Op::Load);
                     assert_eq!(coherency, [is_flag_coherent, false], "{exit:?}");
                 }
