@@ -30,7 +30,7 @@ use ryujinx_horizon::services::pl::{SHARED_FONT_COUNT, SharedFont};
 use ryujinx_horizon::services::set_sys::SystemVersion;
 use ryujinx_libhac::cnmt::{Cnmt, ContentMetaType, ContentType};
 use ryujinx_libhac::fs::PartitionFileSystem;
-use ryujinx_libhac::keys::KeySet;
+use ryujinx_libhac::keys::{KEY_GENERATION_MAX, KeyAreaKind, KeySet};
 use ryujinx_libhac::nca::{ContentType as NcaContentType, FsType, Nca};
 use ryujinx_libhac::romfs::RomFs;
 
@@ -121,42 +121,29 @@ struct TitleMeta {
     cnmt: Cnmt,
 }
 
+/// The titles a scan of a firmware directory found.
+struct TitleScan {
+    titles: Vec<TitleMeta>,
+    /// Number of NCAs left out because they could not be read, decrypted or
+    /// parsed.
+    skipped: usize,
+}
+
 impl Firmware {
     /// Load a firmware directory, recovering the installed [`SystemVersion`].
     ///
-    /// NCAs that fail to decrypt or parse are skipped (a firmware archive may
-    /// contain titles requiring keys we do not hold); the load only fails if no
-    /// readable `SystemVersion` title can be found.
+    /// NCAs that fail to decrypt or parse are skipped with a warning (a firmware
+    /// archive may contain titles requiring keys we do not hold); the load only
+    /// fails if no readable `SystemVersion` title can be found.
     ///
     /// # Errors
     ///
     /// Returns a [`FirmwareError`] if the directory cannot be read or the
     /// `SystemVersion` title is absent or undecodable.
     pub fn load(firmware_dir: &Path, key_set: &KeySet) -> Result<Self, FirmwareError> {
-        let titles = scan_titles(firmware_dir, key_set)?;
+        let titles = scan_titles(firmware_dir, key_set)?.titles;
         let title_count = titles.len();
-
-        let sysver = titles
-            .iter()
-            .find(|t| {
-                t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID
-                    || t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID_S2
-            })
-            .ok_or(FirmwareError::NoSystemVersion)?;
-
-        let entry = sysver
-            .cnmt
-            .content_of(ContentType::Data)
-            .ok_or_else(|| FirmwareError::BadVersion("no Data content in SystemVersion".into()))?;
-
-        let nca_path = firmware_dir.join(entry.nca_file_name());
-        let nca_data = read_nca_entry(&nca_path)?;
-        let nca = Nca::read(&nca_data, key_set)
-            .map_err(|e| FirmwareError::BadVersion(format!("version NCA: {e}")))?;
-
-        let version_bytes = read_version_file(&nca, &nca_data)?;
-        let version = SystemVersion::from_bytes(&version_bytes)
-            .ok_or_else(|| FirmwareError::BadVersion("version file too short".into()))?;
+        let (version, _) = read_system_version(firmware_dir, key_set, &titles)?;
 
         let mut system_programs: Vec<u64> = titles
             .iter()
@@ -245,7 +232,7 @@ pub fn load_program_image(
     title_id: u64,
     base: u64,
 ) -> Result<ProgramImage, FirmwareError> {
-    let titles = scan_titles(firmware_dir, key_set)?;
+    let titles = scan_titles(firmware_dir, key_set)?.titles;
     let title = titles
         .iter()
         .find(|t| t.cnmt.title_id == title_id)
@@ -277,7 +264,7 @@ pub fn load_program_romfs(
     key_set: &KeySet,
     title_id: u64,
 ) -> Result<Option<Vec<u8>>, FirmwareError> {
-    let titles = scan_titles(firmware_dir, key_set)?;
+    let titles = scan_titles(firmware_dir, key_set)?.titles;
     let title = titles
         .iter()
         .find(|t| t.cnmt.title_id == title_id)
@@ -346,6 +333,9 @@ const SHARED_FONTS: [(u64, &str, &str); SHARED_FONT_COUNT] = [
 /// Load one shared font archive from its system-data title `RomFS`, falling back
 /// from the exact filename to any prefix-matched `.bfttf`/`.ttf` entry so
 /// newer Switch 1 / Switch 2 firmware revisions never fail font loading.
+///
+/// `Ok(None)` means the firmware does not carry the font, `Err` that its archive
+/// is installed but unreadable.
 fn load_shared_font_entry(
     firmware_dir: &Path,
     key_set: &KeySet,
@@ -353,13 +343,17 @@ fn load_shared_font_entry(
     title_id: u64,
     exact_filename: &str,
     prefix: &str,
-) -> Option<Vec<u8>> {
-    let (romfs, romfs_bytes) = open_system_data_romfs(firmware_dir, key_set, titles, title_id)?;
+) -> Result<Option<Vec<u8>>, String> {
+    let Some((romfs, romfs_bytes)) =
+        open_system_data_romfs(firmware_dir, key_set, titles, title_id)?
+    else {
+        return Ok(None);
+    };
     if let Some(bytes) = romfs
         .open(&romfs_bytes, &format!("/{exact_filename}"))
         .or_else(|| romfs.open(&romfs_bytes, exact_filename))
     {
-        return Some(bytes.to_vec());
+        return Ok(Some(bytes.to_vec()));
     }
     for file in romfs.files() {
         let base = file.path.rsplit('/').next().unwrap_or(&file.path);
@@ -369,11 +363,11 @@ fn load_shared_font_entry(
             .is_some_and(|e| e.eq_ignore_ascii_case("bfttf") || e.eq_ignore_ascii_case("ttf"));
         if lower.starts_with(prefix) && has_font_ext {
             if let Some(bytes) = romfs.open(&romfs_bytes, &file.path) {
-                return Some(bytes.to_vec());
+                return Ok(Some(bytes.to_vec()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Load the shared system fonts from a firmware directory into the
@@ -390,13 +384,13 @@ pub fn load_shared_font(
     firmware_dir: &Path,
     key_set: &KeySet,
 ) -> Result<Option<SharedFont>, FirmwareError> {
-    let titles = scan_titles(firmware_dir, key_set)?;
+    let titles = scan_titles(firmware_dir, key_set)?.titles;
     let mut raws: Vec<Vec<u8>> = Vec::with_capacity(SHARED_FONT_COUNT);
     let mut any_loaded = false;
     for (title_id, filename, prefix) in SHARED_FONTS {
-        if let Some(raw) =
-            load_shared_font_entry(firmware_dir, key_set, &titles, title_id, filename, prefix)
-        {
+        let font =
+            load_shared_font_entry(firmware_dir, key_set, &titles, title_id, filename, prefix);
+        if let Some(raw) = warn_unreadable(title_id, font) {
             any_loaded = true;
             raws.push(raw);
         } else {
@@ -429,13 +423,16 @@ pub fn load_time_zone_binary(
     key_set: &KeySet,
     location: &str,
 ) -> Result<Option<Vec<u8>>, FirmwareError> {
-    let titles = scan_titles(firmware_dir, key_set)?;
-    Ok(load_system_data_file(
-        firmware_dir,
-        key_set,
-        &titles,
+    let titles = scan_titles(firmware_dir, key_set)?.titles;
+    Ok(warn_unreadable(
         TIME_ZONE_BINARY_TITLE_ID,
-        &format!("zoneinfo/{location}"),
+        load_system_data_file(
+            firmware_dir,
+            key_set,
+            &titles,
+            TIME_ZONE_BINARY_TITLE_ID,
+            &format!("zoneinfo/{location}"),
+        ),
     ))
 }
 
@@ -464,9 +461,21 @@ pub fn load_time_zone_database(
     firmware_dir: &Path,
     key_set: &KeySet,
 ) -> Result<Option<TimeZoneDatabase>, FirmwareError> {
-    let titles = scan_titles(firmware_dir, key_set)?;
+    let titles = scan_titles(firmware_dir, key_set)?.titles;
+    Ok(warn_unreadable(
+        TIME_ZONE_BINARY_TITLE_ID,
+        read_time_zone_database(firmware_dir, key_set, &titles),
+    ))
+}
+
+/// Read the `TimeZoneBinary` database out of already-scanned `titles`.
+fn read_time_zone_database(
+    firmware_dir: &Path,
+    key_set: &KeySet,
+    titles: &[TitleMeta],
+) -> Result<Option<TimeZoneDatabase>, String> {
     let Some((romfs, romfs_bytes)) =
-        open_system_data_romfs(firmware_dir, key_set, &titles, TIME_ZONE_BINARY_TITLE_ID)
+        open_system_data_romfs(firmware_dir, key_set, titles, TIME_ZONE_BINARY_TITLE_ID)?
     else {
         return Ok(None);
     };
@@ -535,6 +544,43 @@ fn compute_firmware_dir_fingerprint(firmware_dir: &Path) -> Result<u64, Firmware
     Ok(xxhash_rust::xxh3::xxh3_64(&buf))
 }
 
+/// Fingerprint over the keys that decide which firmware NCAs are readable.
+///
+/// Title keys are not part of it: an NCA lacking its title key counts as
+/// unreadable, and a load with unreadable NCAs is never cached.
+fn compute_key_set_fingerprint(key_set: &KeySet) -> u64 {
+    let mut buf = Vec::new();
+    let mut push = |key: Option<&[u8]>| {
+        buf.push(u8::from(key.is_some()));
+        buf.extend_from_slice(key.unwrap_or_default());
+    };
+    push(key_set.header_key().map(<[u8; 32]>::as_slice));
+    for generation in 0..KEY_GENERATION_MAX {
+        for kind in [
+            KeyAreaKind::Application,
+            KeyAreaKind::Ocean,
+            KeyAreaKind::System,
+        ] {
+            push(
+                key_set
+                    .key_area_key(kind, generation)
+                    .map(<[u8; 16]>::as_slice),
+            );
+        }
+        push(key_set.title_kek(generation).map(<[u8; 16]>::as_slice));
+    }
+    xxhash_rust::xxh3::xxh3_64(&buf)
+}
+
+/// The key a firmware boot cache is valid for: the firmware directory's content
+/// and the keys it was read with.
+fn compute_firmware_cache_key(firmware_dir: &Path, key_set: &KeySet) -> Result<u64, FirmwareError> {
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&compute_firmware_dir_fingerprint(firmware_dir)?.to_le_bytes());
+    buf[8..].copy_from_slice(&compute_key_set_fingerprint(key_set).to_le_bytes());
+    Ok(xxhash_rust::xxh3::xxh3_64(&buf))
+}
+
 fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     let end = pos.checked_add(4)?;
     let arr: [u8; 4] = bytes.get(*pos..end)?.try_into().ok()?;
@@ -565,7 +611,7 @@ fn write_bytes_prefixed(out: &mut Vec<u8>, data: &[u8]) {
 
 fn try_load_firmware_cache(
     cache_path: &Path,
-    expected_fp: u64,
+    expected_key: u64,
     firmware_dir: &Path,
     key_set: &KeySet,
 ) -> Option<FirmwareBootBundle> {
@@ -580,8 +626,8 @@ fn try_load_firmware_cache(
     }
     let payload = &bytes[..payload_end];
     let mut pos = 8usize;
-    let fp = read_u64_le(payload, &mut pos)?;
-    if fp != expected_fp {
+    let key = read_u64_le(payload, &mut pos)?;
+    if key != expected_key {
         return None;
     }
     let ver_bytes = read_bytes_prefixed(payload, &mut pos)?;
@@ -658,7 +704,7 @@ fn try_load_firmware_cache(
 
 fn save_firmware_cache(
     cache_path: &Path,
-    dir_fp: u64,
+    cache_key: u64,
     firmware: &Firmware,
     data_index_names: &[(u64, String)],
     font_raws: Option<&[Vec<u8>]>,
@@ -671,7 +717,7 @@ fn save_firmware_cache(
     }
     let mut out = Vec::with_capacity(4 * 1024 * 1024);
     out.extend_from_slice(FW_CACHE_MAGIC);
-    out.extend_from_slice(&dir_fp.to_le_bytes());
+    out.extend_from_slice(&cache_key.to_le_bytes());
     write_bytes_prefixed(&mut out, &firmware.version.to_bytes());
     out.extend_from_slice(
         &u32::try_from(firmware.title_count)
@@ -902,46 +948,29 @@ fn build_system_data_loader_from_index(
 /// storage loader in a single pass over `firmware_dir`.
 ///
 /// When `cache_path` is provided, a verified binary boot cache is consulted and
-/// updated so subsequent warm boots complete in milliseconds.
+/// updated so subsequent warm boots complete in milliseconds. A load that had to
+/// leave out unreadable NCAs is not cached, so it is retried on the next boot.
 ///
 /// # Errors
 ///
 /// Returns [`FirmwareError`] if `firmware_dir` cannot be read or `SystemVersion`
 /// is missing/unreadable.
-#[allow(clippy::too_many_lines)]
 pub fn load_firmware_assets(
     firmware_dir: &Path,
     key_set: &KeySet,
     cache_path: Option<&Path>,
 ) -> Result<FirmwareBootBundle, FirmwareError> {
-    let dir_fp = compute_firmware_dir_fingerprint(firmware_dir)?;
+    let cache_key = compute_firmware_cache_key(firmware_dir, key_set)?;
     if let Some(path) = cache_path {
-        if let Some(cached) = try_load_firmware_cache(path, dir_fp, firmware_dir, key_set) {
+        if let Some(cached) = try_load_firmware_cache(path, cache_key, firmware_dir, key_set) {
             return Ok(cached);
         }
     }
 
-    let titles = scan_titles(firmware_dir, key_set)?;
+    let TitleScan { titles, skipped } = scan_titles(firmware_dir, key_set)?;
     let title_count = titles.len();
-
-    let sysver = titles
-        .iter()
-        .find(|t| {
-            t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID
-                || t.cnmt.title_id == SYSTEM_VERSION_TITLE_ID_S2
-        })
-        .ok_or(FirmwareError::NoSystemVersion)?;
-    let entry = sysver
-        .cnmt
-        .content_of(ContentType::Data)
-        .ok_or_else(|| FirmwareError::BadVersion("no Data content in SystemVersion".into()))?;
-    let nca_path = firmware_dir.join(entry.nca_file_name());
-    let nca_data = read_nca_entry(&nca_path)?;
-    let nca = Nca::read(&nca_data, key_set)
-        .map_err(|e| FirmwareError::BadVersion(format!("version NCA: {e}")))?;
-    let version_bytes = read_version_file(&nca, &nca_data)?;
-    let version = SystemVersion::from_bytes(&version_bytes)
-        .ok_or_else(|| FirmwareError::BadVersion("version file too short".into()))?;
+    let (version, unreadable_versions) = read_system_version(firmware_dir, key_set, &titles)?;
+    let mut unreadable = skipped + unreadable_versions;
 
     let mut system_programs: Vec<u64> = titles
         .iter()
@@ -976,40 +1005,22 @@ pub fn load_firmware_assets(
                 })
             })
             .collect();
-        let tz_handle = s.spawn(|| {
-            let (romfs, romfs_bytes) =
-                open_system_data_romfs(firmware_dir, key_set, &titles, TIME_ZONE_BINARY_TITLE_ID)?;
-            let list = romfs.open(&romfs_bytes, "/binaryList.txt")?;
-            let location_names: Vec<String> = String::from_utf8_lossy(list)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect();
-            let mut blobs = Vec::new();
-            for file in romfs.files() {
-                if let Some(name) = file.path.strip_prefix("/zoneinfo/") {
-                    if let Some(bytes) = romfs.open(&romfs_bytes, &file.path) {
-                        blobs.push((name.to_owned(), bytes.to_vec()));
-                    }
-                }
-            }
-            Some(TimeZoneDatabase {
-                location_names,
-                blobs,
-            })
-        });
+        let tz_handle = s.spawn(|| read_time_zone_database(firmware_dir, key_set, &titles));
+        let panicked = |_| Err("the loader thread panicked".to_owned());
         let mut raws = Vec::with_capacity(SHARED_FONT_COUNT);
         let mut any_font_ok = false;
-        for h in font_handles {
-            if let Ok(Some(bytes)) = h.join() {
-                any_font_ok = true;
-                raws.push(bytes);
-            } else {
-                raws.push(Vec::new());
-            }
+        for (h, (title_id, ..)) in font_handles.into_iter().zip(SHARED_FONTS) {
+            let font = h.join().unwrap_or_else(panicked);
+            unreadable += usize::from(font.is_err());
+            let font = warn_unreadable(title_id, font);
+            any_font_ok |= font.is_some();
+            raws.push(font.unwrap_or_default());
         }
-        let tz = tz_handle.join().ok().flatten();
+        let tz = tz_handle
+            .join()
+            .unwrap_or_else(|_| Err("the loader thread panicked".to_owned()));
+        unreadable += usize::from(tz.is_err());
+        let tz = warn_unreadable(TIME_ZONE_BINARY_TITLE_ID, tz);
         (any_font_ok.then_some(raws), tz)
     });
 
@@ -1019,14 +1030,18 @@ pub fn load_firmware_assets(
         system_programs,
     };
     if let Some(path) = cache_path {
-        save_firmware_cache(
-            path,
-            dir_fp,
-            &firmware,
-            &data_index_names,
-            font_raws.as_deref(),
-            time_zone_db.as_ref(),
-        );
+        if unreadable == 0 {
+            save_firmware_cache(
+                path,
+                cache_key,
+                &firmware,
+                &data_index_names,
+                font_raws.as_deref(),
+                time_zone_db.as_ref(),
+            );
+        } else {
+            tracing::info!(unreadable, "firmware loaded incompletely, not caching it");
+        }
     }
     let shared_font = font_raws.map(|raws| {
         let refs: [&[u8]; SHARED_FONT_COUNT] = std::array::from_fn(|i| raws[i].as_slice());
@@ -1061,8 +1076,8 @@ pub fn build_system_data_loader(firmware_dir: &Path, key_set: &KeySet) -> System
         let storage = load_system_data_storage(
             index.lock().get_or_insert_with(|| {
                 let mut m = HashMap::new();
-                if let Ok(titles) = scan_titles(&fw_dir, &keys) {
-                    for t in titles {
+                if let Ok(scan) = scan_titles(&fw_dir, &keys) {
+                    for t in scan.titles {
                         if let Some(e) = t.cnmt.content_of(ContentType::Data) {
                             m.insert(t.cnmt.title_id, fw_dir.join(e.nca_file_name()));
                         }
@@ -1078,45 +1093,63 @@ pub fn build_system_data_loader(firmware_dir: &Path, key_set: &KeySet) -> System
     })
 }
 
+/// Logs a system archive that is installed but unreadable, and carries on as if
+/// it were absent.
+fn warn_unreadable<T>(title_id: u64, archive: Result<Option<T>, String>) -> Option<T> {
+    archive.unwrap_or_else(|reason| {
+        tracing::warn!("system archive {title_id:016x} is unreadable: {reason}");
+        None
+    })
+}
+
 /// Decrypt a system data title's `RomFS`, returning the parsed directory and
-/// the decrypted bytes it indexes. `None` if the title/NCA/section is absent.
+/// the decrypted bytes it indexes. `Ok(None)` if the title or its `RomFS` is
+/// absent, `Err` if it is installed but unreadable.
 fn open_system_data_romfs(
     firmware_dir: &Path,
     key_set: &KeySet,
     titles: &[TitleMeta],
     title_id: u64,
-) -> Option<(RomFs, Vec<u8>)> {
-    let title = titles
+) -> Result<Option<(RomFs, Vec<u8>)>, String> {
+    let Some(entry) = titles
         .iter()
         .find(|t| t.cnmt.title_id == title_id)
         .or_else(|| {
             alternate_console_title_id(title_id)
                 .and_then(|alt| titles.iter().find(|t| t.cnmt.title_id == alt))
-        })?;
-    let entry = title.cnmt.content_of(ContentType::Data)?;
-    let nca_data = read_nca_entry(&firmware_dir.join(entry.nca_file_name())).ok()?;
-    let nca = Nca::read(&nca_data, key_set).ok()?;
-    let section = nca.sections.iter().find(|s| s.fs_type == FsType::RomFs)?;
-    let romfs_bytes = nca.decrypt_section_fs(&nca_data, section.index).ok()?;
-    let romfs = RomFs::read(&romfs_bytes).ok()?;
-    Some((romfs, romfs_bytes))
+        })
+        .and_then(|title| title.cnmt.content_of(ContentType::Data))
+    else {
+        return Ok(None);
+    };
+    let (nca, nca_data) = read_firmware_nca(&firmware_dir.join(entry.nca_file_name()), key_set)?;
+    let Some(section) = nca.sections.iter().find(|s| s.fs_type == FsType::RomFs) else {
+        return Ok(None);
+    };
+    let romfs_bytes = nca
+        .decrypt_section_fs(&nca_data, section.index)
+        .map_err(|e| format!("RomFS: {e}"))?;
+    let romfs = RomFs::read(&romfs_bytes).map_err(|e| format!("RomFS parse: {e}"))?;
+    Ok(Some((romfs, romfs_bytes)))
 }
 
 /// Read one raw file from a system data title's `RomFS`: resolve the title's
-/// `Data` NCA, decrypt its `RomFS`, and open the named file. `None` if any step
-/// is absent.
+/// `Data` NCA, decrypt its `RomFS`, and open the named file. `Ok(None)` if any
+/// of them is absent, `Err` if the archive is unreadable.
 fn load_system_data_file(
     firmware_dir: &Path,
     key_set: &KeySet,
     titles: &[TitleMeta],
     title_id: u64,
     filename: &str,
-) -> Option<Vec<u8>> {
-    let (romfs, romfs_bytes) = open_system_data_romfs(firmware_dir, key_set, titles, title_id)?;
-    romfs
-        .open(&romfs_bytes, &format!("/{filename}"))
-        .or_else(|| romfs.open(&romfs_bytes, filename))
-        .map(<[u8]>::to_vec)
+) -> Result<Option<Vec<u8>>, String> {
+    let archive = open_system_data_romfs(firmware_dir, key_set, titles, title_id)?;
+    Ok(archive.and_then(|(romfs, romfs_bytes)| {
+        romfs
+            .open(&romfs_bytes, &format!("/{filename}"))
+            .or_else(|| romfs.open(&romfs_bytes, filename))
+            .map(<[u8]>::to_vec)
+    }))
 }
 
 /// Maximum byte size for a CNMT meta NCA when scanning Switch NAND `registered`
@@ -1142,13 +1175,40 @@ fn read_nca_entry(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Read one of the firmware's NCAs and decrypt its header.
+fn read_firmware_nca(path: &Path, key_set: &KeySet) -> Result<(Nca, Vec<u8>), String> {
+    let data = read_nca_entry(path).map_err(|e| e.to_string())?;
+    let nca = Nca::read(&data, key_set).map_err(|e| e.to_string())?;
+    Ok((nca, data))
+}
+
+/// Logs the NCAs a scan of `firmware_dir` had to leave out, in one line however
+/// many there are.
+fn warn_skipped_ncas(firmware_dir: &Path, skipped: &mut [String]) {
+    const EXAMPLES: usize = 4;
+    if skipped.is_empty() {
+        return;
+    }
+    skipped.sort_unstable();
+    tracing::warn!(
+        skipped = skipped.len(),
+        examples = ?&skipped[..skipped.len().min(EXAMPLES)],
+        "NCAs in {} could not be decrypted or parsed, so their titles are missing; \
+         check that the keys match the firmware",
+        firmware_dir.display()
+    );
+}
+
 /// Scan every meta NCA in `firmware_dir`, returning the parsed CNMT of each
-/// title that could be decrypted. Supports both flat firmware archives
-/// (`*.cnmt.nca`) and Switch NAND `bis/system/Contents/registered` directories
-/// (`<id>.nca/00` with `NcaContentType::Meta`).
-fn scan_titles(firmware_dir: &Path, key_set: &KeySet) -> Result<Vec<TitleMeta>, FirmwareError> {
+/// title that could be decrypted, and logging how many NCAs could not be.
+/// Supports both flat firmware archives (`*.cnmt.nca`) and Switch NAND
+/// `bis/system/Contents/registered` directories (`<id>.nca/00` with
+/// `NcaContentType::Meta`).
+fn scan_titles(firmware_dir: &Path, key_set: &KeySet) -> Result<TitleScan, FirmwareError> {
     let mut titles = Vec::new();
+    let mut skipped = Vec::new();
     let mut registered_candidates = Vec::new();
+    let no_cnmt = || "no readable CNMT".to_owned();
 
     for entry in fs::read_dir(firmware_dir)? {
         let path = entry?.path();
@@ -1156,11 +1216,12 @@ fn scan_titles(firmware_dir: &Path, key_set: &KeySet) -> Result<Vec<TitleMeta>, 
             continue;
         };
         if name.ends_with(".cnmt.nca") {
-            let Ok(data) = read_nca_entry(&path) else {
-                continue;
-            };
-            if let Some(cnmt) = parse_meta_nca(&data, key_set) {
-                titles.push(TitleMeta { cnmt });
+            let cnmt = read_firmware_nca(&path, key_set).and_then(|(nca, data)| {
+                parse_meta_nca_from_parsed(&nca, &data).ok_or_else(no_cnmt)
+            });
+            match cnmt {
+                Ok(cnmt) => titles.push(TitleMeta { cnmt }),
+                Err(reason) => skipped.push(format!("{name}: {reason}")),
             }
         } else if path
             .extension()
@@ -1177,28 +1238,32 @@ fn scan_titles(firmware_dir: &Path, key_set: &KeySet) -> Result<Vec<TitleMeta>, 
             } else {
                 path.clone()
             };
-            let Ok(meta) = fs::metadata(&payload) else {
-                continue;
+            // An NCA too large for a meta NCA is not one of ours to read, while a
+            // small one that cannot be read may well have been.
+            let cnmt = match fs::metadata(&payload) {
+                Ok(meta) if !meta.is_file() || meta.len() > MAX_META_NCA_BYTES => continue,
+                Ok(_) => match read_firmware_nca(&path, key_set) {
+                    Ok((nca, _)) if nca.content_type != NcaContentType::Meta => continue,
+                    Ok((nca, data)) => parse_meta_nca_from_parsed(&nca, &data).ok_or_else(no_cnmt),
+                    Err(reason) => Err(reason),
+                },
+                Err(e) => Err(e.to_string()),
             };
-            if !meta.is_file() || meta.len() > MAX_META_NCA_BYTES {
-                continue;
-            }
-            let Ok(data) = read_nca_entry(&path) else {
-                continue;
-            };
-            let Ok(nca) = Nca::read(&data, key_set) else {
-                continue;
-            };
-            if nca.content_type != NcaContentType::Meta {
-                continue;
-            }
-            if let Some(cnmt) = parse_meta_nca_from_parsed(&nca, &data) {
-                titles.push(TitleMeta { cnmt });
+            match cnmt {
+                Ok(cnmt) => titles.push(TitleMeta { cnmt }),
+                Err(reason) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    skipped.push(format!("{name}: {reason}"));
+                }
             }
         }
     }
 
-    Ok(titles)
+    warn_skipped_ncas(firmware_dir, &mut skipped);
+    Ok(TitleScan {
+        titles,
+        skipped: skipped.len(),
+    })
 }
 
 /// Decrypt an already-parsed meta NCA's PFS0 and parse its `.cnmt` file.
@@ -1231,6 +1296,82 @@ pub(crate) fn parse_meta_nca(data: &[u8], key_set: &KeySet) -> Option<Cnmt> {
     parse_meta_nca_from_parsed(&nca, data)
 }
 
+/// Read the version of the installed firmware, and the number of `SystemVersion`
+/// titles that could not be read.
+///
+/// A directory can hold several of them, e.g. after a second firmware was
+/// extracted over the first. Those of the console family the firmware belongs to
+/// come first, then the highest version wins; the directory order never matters.
+fn read_system_version(
+    firmware_dir: &Path,
+    key_set: &KeySet,
+    titles: &[TitleMeta],
+) -> Result<(SystemVersion, usize), FirmwareError> {
+    let family_size = |family: u64| {
+        titles
+            .iter()
+            .filter(|t| t.cnmt.title_id >> 48 == family)
+            .count()
+    };
+    let preferred = if family_size(0x0400) > family_size(0x0100) {
+        SYSTEM_VERSION_TITLE_ID_S2
+    } else {
+        SYSTEM_VERSION_TITLE_ID
+    };
+
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    for cnmt in titles.iter().map(|t| &t.cnmt).filter(|cnmt| {
+        cnmt.title_id == SYSTEM_VERSION_TITLE_ID || cnmt.title_id == SYSTEM_VERSION_TITLE_ID_S2
+    }) {
+        match read_system_version_title(firmware_dir, key_set, cnmt) {
+            Ok(version) => found.push((cnmt, version)),
+            Err(error) => errors.push((cnmt, error)),
+        }
+    }
+    let rank = |cnmt: &Cnmt| (cnmt.title_id == preferred, cnmt.version);
+
+    if errors.len() + found.len() > 1 {
+        for (cnmt, error) in &errors {
+            tracing::warn!(
+                "ignoring SystemVersion title {:016x} v{}: {error}",
+                cnmt.title_id,
+                cnmt.version
+            );
+        }
+    }
+    let unreadable = errors.len();
+    let best = found.into_iter().max_by_key(|(cnmt, version)| {
+        let (preferred, title_version) = rank(cnmt);
+        let number = (version.major, version.minor, version.micro);
+        (preferred, number, title_version)
+    });
+    if let Some((_, version)) = best {
+        return Ok((version, unreadable));
+    }
+    Err(errors
+        .into_iter()
+        .max_by_key(|(cnmt, _)| rank(cnmt))
+        .map_or(FirmwareError::NoSystemVersion, |(_, error)| error))
+}
+
+/// Read the version out of one `SystemVersion` title.
+fn read_system_version_title(
+    firmware_dir: &Path,
+    key_set: &KeySet,
+    cnmt: &Cnmt,
+) -> Result<SystemVersion, FirmwareError> {
+    let entry = cnmt
+        .content_of(ContentType::Data)
+        .ok_or_else(|| FirmwareError::BadVersion("no Data content in SystemVersion".into()))?;
+    let nca_data = read_nca_entry(&firmware_dir.join(entry.nca_file_name()))?;
+    let nca = Nca::read(&nca_data, key_set)
+        .map_err(|e| FirmwareError::BadVersion(format!("version NCA: {e}")))?;
+    let version_bytes = read_version_file(&nca, &nca_data)?;
+    SystemVersion::from_bytes(&version_bytes)
+        .ok_or_else(|| FirmwareError::BadVersion("version file too short".into()))
+}
+
 /// Decrypt the version NCA's `RomFS` and read its `/file` entry.
 fn read_version_file(nca: &Nca, data: &[u8]) -> Result<Vec<u8>, FirmwareError> {
     let section = nca
@@ -1253,8 +1394,310 @@ fn read_version_file(nca: &Nca, data: &[u8]) -> Result<Vec<u8>, FirmwareError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Firmware, SYSTEM_VERSION_TITLE_ID};
+    use super::{
+        Firmware, FirmwareError, SYSTEM_VERSION_TITLE_ID, SYSTEM_VERSION_TITLE_ID_S2,
+        compute_key_set_fingerprint, load_firmware_assets, scan_titles,
+    };
+    use ryujinx_horizon::services::set_sys::SystemVersion;
+    use ryujinx_libhac::keys::KeySet;
+    use ryujinx_libhac::romfs::RomFs;
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// The Switch 1 standard font archive.
+    const FONT_TITLE_ID: u64 = 0x0100_0000_0000_0811;
+
+    /// The synthetic keys [`TestFirmware`] is encrypted with, plus `extra`.
+    fn test_keys(extra: &str) -> KeySet {
+        let mut keys = KeySet::new();
+        let text = format!(
+            "header_key = {}{}\nkey_area_key_application_00 = {}\n{extra}",
+            "11".repeat(16),
+            "22".repeat(16),
+            "33".repeat(16)
+        );
+        keys.load_keys(&text).expect("test keys");
+        keys
+    }
+
+    /// An NCA3 with one plain section, its header encrypted for [`test_keys`].
+    fn build_nca(content_type: u8, fs_type: u8, section: &[u8]) -> Vec<u8> {
+        const HEADER: usize = 0xC00;
+        const SECTOR: usize = 0x200;
+        let mut nca = vec![0u8; HEADER];
+        nca.extend_from_slice(section);
+        nca.resize(nca.len().next_multiple_of(SECTOR), 0);
+        let end = u32::try_from(nca.len() / SECTOR).unwrap();
+        nca[0x200..0x204].copy_from_slice(b"NCA3");
+        nca[0x205] = content_type;
+        nca[0x240..0x244].copy_from_slice(&u32::try_from(HEADER / SECTOR).unwrap().to_le_bytes());
+        nca[0x244..0x248].copy_from_slice(&end.to_le_bytes());
+        nca[0x402] = fs_type;
+        nca[0x404] = 1; // No section encryption.
+        ryujinx_libhac::crypto::aes128_xts_encrypt_nintendo(
+            &[0x11; 16],
+            &[0x22; 16],
+            &mut nca[..HEADER],
+            0,
+            SECTOR,
+        )
+        .expect("encrypt header");
+        nca
+    }
+
+    /// A firmware directory of synthetic NCAs, deleted on drop.
+    struct TestFirmware {
+        root: PathBuf,
+        next_id: u8,
+    }
+
+    impl Drop for TestFirmware {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl TestFirmware {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "switchemu-firmware-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(root.join("registered")).expect("create firmware dir");
+            Self { root, next_id: 0 }
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.root.join("registered")
+        }
+
+        fn cache(&self) -> PathBuf {
+            self.root.join("cache.bin")
+        }
+
+        /// Installs a system data title whose `RomFS` holds `files`, returning
+        /// the path of its data NCA.
+        fn add(&mut self, title_id: u64, version: u32, files: &[(&str, &[u8])]) -> PathBuf {
+            self.next_id += 1;
+            let mut cnmt = vec![0u8; 0x20 + 0x38];
+            cnmt[..8].copy_from_slice(&title_id.to_le_bytes());
+            cnmt[8..12].copy_from_slice(&version.to_le_bytes());
+            cnmt[0x0C] = 2; // SystemData
+            cnmt[0x10] = 1; // One content: `self.next_id`, of type Data.
+            cnmt[0x40..0x50].fill(self.next_id);
+            cnmt[0x56] = 2;
+
+            let name = b"title.cnmt\0";
+            let mut pfs = b"PFS0".to_vec();
+            pfs.extend_from_slice(&1u32.to_le_bytes());
+            pfs.extend_from_slice(&u32::try_from(name.len()).unwrap().to_le_bytes());
+            pfs.extend_from_slice(&[0; 4 + 8]); // Reserved, then file offset 0.
+            pfs.extend_from_slice(&(cnmt.len() as u64).to_le_bytes());
+            pfs.extend_from_slice(&[0; 8]); // Name offset 0, reserved.
+            pfs.extend_from_slice(name);
+            pfs.extend_from_slice(&cnmt);
+
+            let id = format!("{:02x}", self.next_id).repeat(16);
+            let meta = self.dir().join(format!("{id}.cnmt.nca"));
+            fs::write(meta, build_nca(1, 1, &pfs)).expect("write meta NCA");
+            let data = self.dir().join(format!("{id}.nca"));
+            fs::write(&data, build_nca(4, 0, &RomFs::build_flat(files))).expect("write data NCA");
+            data
+        }
+
+        fn add_version(&mut self, title_id: u64, major: u8, minor: u8) -> PathBuf {
+            let version = SystemVersion {
+                major,
+                minor,
+                micro: 0,
+                display_version: format!("{major}.{minor}.0"),
+            };
+            let title_version = (u32::from(major) << 26) | (u32::from(minor) << 20);
+            self.add(title_id, title_version, &[("file", &version.to_bytes())])
+        }
+
+        fn add_font(&mut self) -> PathBuf {
+            let font = [0x5A; 64];
+            self.add(
+                FONT_TITLE_ID,
+                0,
+                &[("nintendo_udsg-r_std_003.bfttf", &font)],
+            )
+        }
+
+        /// The version the firmware reports, which both loaders must agree on.
+        fn version(&self) -> String {
+            let keys = test_keys("");
+            let firmware = Firmware::load(&self.dir(), &keys).expect("load");
+            let bundle = load_firmware_assets(&self.dir(), &keys, None).expect("load assets");
+            let version = firmware.version.display_version;
+            assert_eq!(version, bundle.firmware.version.display_version);
+            version
+        }
+    }
+
+    #[test]
+    fn the_cache_key_depends_on_every_kind_of_key() {
+        let base = compute_key_set_fingerprint(&test_keys(""));
+        assert_eq!(base, compute_key_set_fingerprint(&test_keys("")));
+        let value = "44".repeat(16);
+        let mut seen = vec![base, compute_key_set_fingerprint(&KeySet::new())];
+        for name in [
+            "key_area_key_application_01",
+            "key_area_key_ocean_01",
+            "key_area_key_system_01",
+            "key_area_key_system_1f",
+            "titlekek_01",
+        ] {
+            seen.push(compute_key_set_fingerprint(&test_keys(&format!(
+                "{name} = {value}"
+            ))));
+        }
+        let other_value = format!("titlekek_01 = {}", "45".repeat(16));
+        seen.push(compute_key_set_fingerprint(&test_keys(&other_value)));
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 8, "every key set has its own fingerprint");
+    }
+
+    /// Changing the keys must not serve what the old ones could read.
+    #[test]
+    fn a_cached_firmware_is_only_reused_with_the_same_keys() {
+        let mut fw = TestFirmware::new();
+        fw.add_version(SYSTEM_VERSION_TITLE_ID, 19, 0);
+        let font = fw.add_font();
+        let keys = test_keys("");
+        let load = |keys: &KeySet| load_firmware_assets(&fw.dir(), keys, Some(&fw.cache()));
+        assert!(load(&keys).expect("cold load").shared_font.is_some());
+        let cache = fs::read(fw.cache()).expect("a complete load is cached");
+
+        // Break the font without changing the directory's names and sizes, so
+        // that only a load from the cache still has it.
+        let len = fs::metadata(&font).expect("font NCA").len();
+        fs::write(&font, vec![0u8; usize::try_from(len).unwrap()]).expect("break font");
+        assert!(load(&keys).expect("warm load").shared_font.is_some());
+
+        let other = test_keys(&format!("titlekek_05 = {}", "66".repeat(16)));
+        assert!(load(&other).expect("other keys").shared_font.is_none());
+        // And that incomplete load left the good cache alone.
+        assert_eq!(fs::read(fw.cache()).expect("cache"), cache);
+        assert!(load(&keys).expect("warm load").shared_font.is_some());
+    }
+
+    #[test]
+    fn a_partially_loaded_firmware_is_not_cached() {
+        type Damage = fn(&mut TestFirmware);
+        const GARBAGE: [u8; 0x1000] = [0xA5; 0x1000];
+
+        let keys = test_keys("");
+        // (what to break, NCAs the scan skips)
+        let cases: [(&str, usize, Damage); 4] = [
+            ("meta NCA", 1, |fw| {
+                fs::write(fw.dir().join("ff.cnmt.nca"), GARBAGE).expect("write");
+            }),
+            ("font archive", 0, |fw| {
+                fs::write(fw.add_font(), GARBAGE).expect("write");
+            }),
+            ("missing time zone archive", 0, |fw| {
+                let path = fw.add(super::TIME_ZONE_BINARY_TITLE_ID, 0, &[]);
+                fs::remove_file(path).expect("remove");
+            }),
+            ("second version", 0, |fw| {
+                let path = fw.add_version(SYSTEM_VERSION_TITLE_ID, 21, 0);
+                fs::write(path, GARBAGE).expect("write");
+            }),
+        ];
+        for (what, skipped, damage) in cases {
+            let mut fw = TestFirmware::new();
+            fw.add_version(SYSTEM_VERSION_TITLE_ID, 19, 0);
+            damage(&mut fw);
+            assert_eq!(
+                scan_titles(&fw.dir(), &keys).expect("scan").skipped,
+                skipped,
+                "{what}"
+            );
+            let bundle = load_firmware_assets(&fw.dir(), &keys, Some(&fw.cache())).expect(what);
+            assert_eq!(bundle.firmware.version.major, 19, "{what}");
+            assert!(!fw.cache().exists(), "{what} must prevent caching");
+        }
+
+        // Archives the firmware simply does not have are no reason to skip it.
+        let mut fw = TestFirmware::new();
+        fw.add_version(SYSTEM_VERSION_TITLE_ID, 19, 0);
+        load_firmware_assets(&fw.dir(), &keys, Some(&fw.cache())).expect("load");
+        assert!(fw.cache().exists());
+
+        // A NAND dump has no `.cnmt.nca` names: small unreadable NCAs count.
+        let nand = TestFirmware::new();
+        fs::write(nand.dir().join("aa.nca"), GARBAGE).expect("write");
+        fs::create_dir(nand.dir().join("bb.nca")).expect("create");
+        fs::write(nand.dir().join("bb.nca").join("00"), GARBAGE).expect("write");
+        fs::create_dir(nand.dir().join("cc.nca")).expect("create");
+        fs::write(nand.dir().join("dd.nca"), build_nca(4, 0, &[])).expect("write");
+        let scan = scan_titles(&nand.dir(), &keys).expect("scan");
+        assert_eq!((scan.titles.len(), scan.skipped), (0, 3));
+    }
+
+    #[test]
+    fn the_highest_system_version_wins_in_any_directory_order() {
+        for order in [[19, 21, 20], [21, 20, 19], [20, 19, 21]] {
+            let mut fw = TestFirmware::new();
+            for major in order {
+                fw.add_version(SYSTEM_VERSION_TITLE_ID, major, 3);
+            }
+            assert_eq!(fw.version(), "21.3.0", "{order:?}");
+            // An unreadable newer version does not take the firmware down.
+            let newest = fw.add_version(SYSTEM_VERSION_TITLE_ID, 22, 0);
+            fs::write(newest, [0u8; 0x1000]).expect("break version");
+            assert_eq!(fw.version(), "21.3.0", "{order:?}");
+        }
+    }
+
+    #[test]
+    fn the_system_version_matches_the_console_family_of_the_firmware() {
+        for s2_first in [false, true] {
+            // A Switch 1 firmware next to a lone, newer Switch 2 version title.
+            let mut fw = TestFirmware::new();
+            if s2_first {
+                fw.add_version(SYSTEM_VERSION_TITLE_ID_S2, 22, 0);
+            }
+            fw.add_version(SYSTEM_VERSION_TITLE_ID, 19, 0);
+            fw.add_version(SYSTEM_VERSION_TITLE_ID, 18, 1);
+            if !s2_first {
+                fw.add_version(SYSTEM_VERSION_TITLE_ID_S2, 22, 0);
+            }
+            fw.add_font();
+            assert_eq!(fw.version(), "19.0.0");
+
+            // The other way around.
+            for id in 0..4 {
+                fw.add(0x0400_0000_0000_0900 + id, 0, &[]);
+            }
+            fw.add_version(SYSTEM_VERSION_TITLE_ID_S2, 20, 5);
+            assert_eq!(fw.version(), "22.0.0");
+        }
+    }
+
+    #[test]
+    fn a_firmware_without_a_readable_version_is_an_error() {
+        let keys = test_keys("");
+        let mut fw = TestFirmware::new();
+        fw.add_font();
+        assert!(matches!(
+            Firmware::load(&fw.dir(), &keys),
+            Err(FirmwareError::NoSystemVersion)
+        ));
+        let version = fw.add_version(SYSTEM_VERSION_TITLE_ID, 19, 0);
+        fs::write(version, [0u8; 0x1000]).expect("break version");
+        assert!(matches!(
+            load_firmware_assets(&fw.dir(), &keys, Some(&fw.cache())),
+            Err(FirmwareError::BadVersion(_))
+        ));
+        assert!(!fw.cache().exists());
+    }
 
     /// The firmware directory from `RYUJINX_FIRMWARE`, if set and present.
     fn firmware_dir() -> Option<PathBuf> {

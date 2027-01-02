@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -128,6 +128,7 @@ impl HardwareDeviceDriver for CpalHardwareDeviceDriver {
             played_frames: Arc::new(AtomicU64::new(0)),
             written_frames: AtomicU64::new(0),
             queued_buffers: Mutex::new(VecDeque::new()),
+            pacing: Arc::new(QueuePacing::default()),
             driver_volume_bits: Arc::clone(&self.volume_bits),
             session_volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             preferred_device: self.preferred_device.clone(),
@@ -188,16 +189,192 @@ struct StreamControl {
     stream_lost: bool,
 }
 
+/// How deep the guest keeps its queue.
+#[derive(Default)]
+struct QueuePacing {
+    /// The guest waits for a buffer to be released before it queues another.
+    by_release: AtomicBool,
+    /// The most buffers that were ever queued at once.
+    peak_buffers: AtomicUsize,
+    /// Frames such a guest keeps queued: its peak, less the buffer being played.
+    depth_frames: AtomicUsize,
+}
+
+impl QueuePacing {
+    /// Records that `buffers` buffers are queued, the last one `frames` long.
+    fn queued(&self, buffers: usize, frames: u64) {
+        let peak = self.peak_buffers.fetch_max(buffers, Ordering::Relaxed);
+        let frames = usize::try_from(frames).unwrap_or(usize::MAX);
+        let depth = peak.max(buffers).saturating_sub(1).saturating_mul(frames);
+        self.depth_frames.store(depth, Ordering::Relaxed);
+    }
+
+    /// Frames the guest can be relied on to keep queued, or `usize::MAX` when
+    /// nothing limits it.
+    fn reliable_frames(&self) -> usize {
+        if self.by_release.load(Ordering::Relaxed) {
+            self.depth_frames.load(Ordering::Relaxed)
+        } else {
+            usize::MAX
+        }
+    }
+}
+
 /// Shared handles handed to the cpal audio callback and owner thread.
 #[derive(Clone)]
 struct StreamShared {
     ring_buffer: Arc<DynamicRingBuffer>,
     played_frames: Arc<AtomicU64>,
+    pacing: Arc<QueuePacing>,
     driver_volume_bits: Arc<AtomicU32>,
     session_volume_bits: Arc<AtomicU32>,
     time_stretching: Arc<AtomicBool>,
     update_event: Arc<ResetEvent>,
     control: Arc<(Mutex<StreamControl>, Condvar)>,
+}
+
+/// Waits before each attempt to replace a lost stream; the last one repeats.
+const REOPEN_BACKOFF: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+];
+/// How long a stream has to run for its loss to start the backoff over, so one
+/// that fails as soon as it opens is not reopened in a tight loop.
+const STABLE_STREAM: Duration = Duration::from_secs(1);
+
+/// Paces the attempts to get a host output stream back.
+#[derive(Default)]
+struct ReopenBackoff {
+    attempts: usize,
+}
+
+impl ReopenBackoff {
+    /// Notes that a stream was lost after running for `ran_for`.
+    fn stream_lost(&mut self, ran_for: Duration) {
+        if ran_for >= STABLE_STREAM {
+            self.attempts = 0;
+        }
+    }
+
+    /// Notes that no stream could be opened; retrying at once would not help.
+    fn open_failed(&mut self) {
+        self.attempts = self.attempts.max(1);
+    }
+
+    /// How long to wait before the next attempt.
+    fn next_delay(&mut self) -> Duration {
+        let delay = REOPEN_BACKOFF[self.attempts.min(REOPEN_BACKOFF.len() - 1)];
+        self.attempts = self.attempts.saturating_add(1);
+        delay
+    }
+}
+
+/// Whether `err` means the stream has to be replaced. ALSA also reports every
+/// underrun, which it has already recovered from by then.
+const fn is_stream_loss(err: &cpal::StreamError) -> bool {
+    !matches!(err, cpal::StreamError::BufferUnderrun)
+}
+
+/// The stream's error callback: wakes the owner thread when the stream is gone.
+fn handle_stream_error(control: &(Mutex<StreamControl>, Condvar), err: &cpal::StreamError) {
+    if !is_stream_loss(err) {
+        tracing::debug!("cpal output stream underrun");
+        return;
+    }
+    let (lock, cvar) = control;
+    // A dead stream may keep reporting until it is dropped.
+    if !std::mem::replace(&mut lock.lock().stream_lost, true) {
+        tracing::warn!("cpal output stream error: {err}");
+        cvar.notify_all();
+    }
+}
+
+/// Keeps a stream from `open` running until the session stops, and paces the
+/// session in software while there is none so guest audio buffers never stall.
+fn run_stream_owner<S>(
+    shared: &StreamShared,
+    sample_rate: u32,
+    frame_bytes: usize,
+    mut open: impl FnMut() -> Result<S, String>,
+) {
+    let (lock, cvar) = &*shared.control;
+    let mut backoff = ReopenBackoff::default();
+    let mut warned = false;
+    while !lock.lock().stop {
+        match open() {
+            Ok(stream) => {
+                warned = false;
+                let opened_at = Instant::now();
+                let mut state = lock.lock();
+                while !state.stop && !state.stream_lost {
+                    cvar.wait(&mut state);
+                }
+                drop(state);
+                // Waits for the callback thread, which may need the lock to
+                // report another error. Only then is `stream_lost` free to
+                // describe the next stream.
+                drop(stream);
+                lock.lock().stream_lost = false;
+                backoff.stream_lost(opened_at.elapsed());
+            }
+            Err(err) => {
+                if !warned {
+                    warned = true;
+                    tracing::warn!(
+                        "cpal: host output unavailable ({err}); pacing in software until device returns"
+                    );
+                }
+                backoff.open_failed();
+            }
+        }
+        pace_in_software(shared, sample_rate, frame_bytes, backoff.next_delay());
+    }
+}
+
+/// Stands in for the host device for `duration`, or until the session stops:
+/// drains the ring buffer at 1x real-time `sample_rate`.
+fn pace_in_software(
+    shared: &StreamShared,
+    sample_rate: u32,
+    frame_bytes: usize,
+    duration: Duration,
+) {
+    let (lock, cvar) = &*shared.control;
+    let started = Instant::now();
+    let mut last_tick = started;
+    let mut frac_frames_ns: u128 = 0;
+    let mut scratch = Vec::new();
+    while started.elapsed() < duration {
+        {
+            let mut state = lock.lock();
+            if !state.stop {
+                let _ = cvar.wait_for(&mut state, Duration::from_millis(10));
+            }
+            if state.stop {
+                return;
+            }
+        }
+        let now = Instant::now();
+        let elapsed_ns = now.duration_since(last_tick).as_nanos();
+        last_tick = now;
+        frac_frames_ns =
+            frac_frames_ns.saturating_add(elapsed_ns.saturating_mul(u128::from(sample_rate)));
+        let frames_due = usize::try_from(frac_frames_ns / 1_000_000_000).unwrap_or(usize::MAX);
+        frac_frames_ns %= 1_000_000_000;
+        if frames_due > 0 {
+            let bytes_due = frames_due.saturating_mul(frame_bytes).min(1 << 20);
+            if scratch.len() < bytes_due {
+                scratch.resize(bytes_due, 0);
+            }
+            let read = shared.ring_buffer.read(&mut scratch[..bytes_due]);
+            shared
+                .played_frames
+                .fetch_add((read / frame_bytes) as u64, Ordering::AcqRel);
+            shared.update_event.set();
+        }
+    }
 }
 
 /// The owner thread of a running stream and the signal used to stop it.
@@ -219,6 +396,7 @@ struct CpalSession {
     written_frames: AtomicU64,
     /// Pending queued buffers as `(buffer_tag, end_frame)` pairs in FIFO order.
     queued_buffers: Mutex<VecDeque<(u64, u64)>>,
+    pacing: Arc<QueuePacing>,
     driver_volume_bits: Arc<AtomicU32>,
     session_volume_bits: Arc<AtomicU32>,
     preferred_device: Option<String>,
@@ -232,17 +410,8 @@ impl CpalSession {
     /// `AudioRenderer::Start`) never stall waiting on OS audio device bring-up
     /// (WASAPI initialization can take 100+ ms on Windows).
     fn spawn_stream(&self) -> Result<StreamOwner, AudioError> {
-        let control = Arc::new((Mutex::new(StreamControl::default()), Condvar::new()));
-
-        let shared = StreamShared {
-            ring_buffer: Arc::clone(&self.ring_buffer),
-            played_frames: Arc::clone(&self.played_frames),
-            driver_volume_bits: Arc::clone(&self.driver_volume_bits),
-            session_volume_bits: Arc::clone(&self.session_volume_bits),
-            time_stretching: Arc::clone(&self.time_stretching),
-            update_event: Arc::clone(&self.update_event),
-            control: Arc::clone(&control),
-        };
+        let shared = self.stream_shared();
+        let control = Arc::clone(&shared.control);
         let channel_count = self.channel_count;
         let sample_rate = self.sample_rate;
         let preferred_device = self.preferred_device.clone();
@@ -250,113 +419,57 @@ impl CpalSession {
         let handle = std::thread::Builder::new()
             .name("ryujinx-audio-cpal".to_owned())
             .spawn(move || {
-                let (lock, cvar) = &*shared.control;
                 let frame_bytes = (channel_count.max(1) as usize) * 4;
-
-                loop {
-                    if lock.lock().stop {
-                        return;
-                    }
-                    // All cpal objects (host/device/stream -- some not `Send`) live
-                    // entirely on this thread.
-                    let stream = match build_output_stream(
+                // All cpal objects (host/device/stream -- some not `Send`) live
+                // entirely on this thread.
+                run_stream_owner(&shared, sample_rate, frame_bytes, || {
+                    let stream = build_output_stream(
                         sample_rate,
                         channel_count,
                         preferred_device.as_deref(),
                         shared.clone(),
-                    ) {
-                        Ok(stream) => {
-                            if lock.lock().stop {
-                                drop(stream);
-                                return;
-                            }
-                            if let Err(err) = stream.play() {
-                                tracing::warn!("cpal stream play failed: {err}");
-                                drop(stream);
-                                None
-                            } else {
-                                Some(stream)
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "cpal: host output unavailable ({err}); pacing in software until device returns"
-                            );
-                            None
-                        }
-                    };
-
-                    if let Some(stream) = stream {
-                        let mut state = lock.lock();
-                        while !state.stop && !state.stream_lost {
-                            cvar.wait(&mut state);
-                        }
-                        let should_stop = state.stop;
-                        state.stream_lost = false;
-                        drop(state);
-                        drop(stream);
-                        if should_stop {
-                            return;
-                        }
-                        // Device disconnected/unplugged mid-playback: fall through to
-                        // software real-time pacing so guest audio buffers never stall.
-                    }
-
-                    // Drain `ring_buffer` at 1x real-time `sample_rate` while no host
-                    // output stream is active, and retry opening the host device every 1 s.
-                    let mut last_tick = Instant::now();
-                    let mut last_retry = Instant::now();
-                    let mut frac_frames_ns: u128 = 0;
-                    let mut scratch = Vec::new();
-                    loop {
-                        {
-                            let mut state = lock.lock();
-                            if state.stop {
-                                return;
-                            }
-                            let _ = cvar.wait_for(&mut state, Duration::from_millis(10));
-                            if state.stop {
-                                return;
-                            }
-                        }
-                        let now = Instant::now();
-                        let elapsed_ns = now.duration_since(last_tick).as_nanos();
-                        last_tick = now;
-                        frac_frames_ns = frac_frames_ns
-                            .saturating_add(elapsed_ns.saturating_mul(u128::from(sample_rate)));
-                        let frames_due =
-                            usize::try_from(frac_frames_ns / 1_000_000_000).unwrap_or(usize::MAX);
-                        frac_frames_ns %= 1_000_000_000;
-                        if frames_due > 0 {
-                            let bytes_due = frames_due.saturating_mul(frame_bytes).min(1 << 20);
-                            if scratch.len() < bytes_due {
-                                scratch.resize(bytes_due, 0);
-                            }
-                            let read = shared.ring_buffer.read(&mut scratch[..bytes_due]);
-                            let filled_frames = read / frame_bytes;
-                            if filled_frames > 0 {
-                                shared
-                                    .played_frames
-                                    .fetch_add(filled_frames as u64, Ordering::AcqRel);
-                            }
-                            shared.update_event.set();
-                        }
-                        if last_retry.elapsed() >= Duration::from_secs(1) {
-                            last_retry = Instant::now();
-                            if cpal::default_host().default_output_device().is_some() {
-                                break;
-                            }
-                        }
-                    }
-                }
+                    )?;
+                    stream.play().map_err(|e| e.to_string())?;
+                    Ok(stream)
+                });
             })
             .map_err(|e| AudioError::DeviceUnavailable(e.to_string()))?;
 
         Ok(StreamOwner { control, handle })
     }
 
+    /// The handles a new stream shares with this session.
+    fn stream_shared(&self) -> StreamShared {
+        StreamShared {
+            ring_buffer: Arc::clone(&self.ring_buffer),
+            played_frames: Arc::clone(&self.played_frames),
+            pacing: Arc::clone(&self.pacing),
+            driver_volume_bits: Arc::clone(&self.driver_volume_bits),
+            session_volume_bits: Arc::clone(&self.session_volume_bits),
+            time_stretching: Arc::clone(&self.time_stretching),
+            update_event: Arc::clone(&self.update_event),
+            control: Arc::default(),
+        }
+    }
+
     fn frame_count(&self, sample_count: usize) -> u64 {
         (sample_count / self.channel_count.max(1) as usize) as u64
+    }
+
+    /// Empties the ring buffer, counting its frames as played: a buffer is only
+    /// released once its last frame was, and these never will be.
+    fn discard_ring(&self) {
+        let frame_bytes = (self.channel_count.max(1) as usize) * 4;
+        let mut scratch = vec![0; frame_bytes * 1024];
+        loop {
+            let read = self.ring_buffer.read(&mut scratch);
+            if read == 0 {
+                break;
+            }
+            self.played_frames
+                .fetch_add((read / frame_bytes) as u64, Ordering::AcqRel);
+        }
+        self.update_event.set();
     }
 }
 
@@ -390,6 +503,7 @@ impl HardwareDeviceSession for CpalSession {
                 }
             }
             queued.push_back((buffer.buffer_tag, end_frame));
+            self.pacing.queued(queued.len(), frames);
         }
         let mut bytes = Vec::with_capacity(samples.len() * 4);
         for s in samples {
@@ -400,6 +514,7 @@ impl HardwareDeviceSession for CpalSession {
     }
 
     fn was_buffer_fully_consumed(&self, buffer: &AudioBuffer) -> bool {
+        self.pacing.by_release.store(true, Ordering::Relaxed);
         let played = self.played_frames.load(Ordering::Acquire);
         let mut queued = self.queued_buffers.lock();
         while let Some(&(_, end_frame)) = queued.front() {
@@ -452,11 +567,11 @@ impl HardwareDeviceSession for CpalSession {
             }
             let _ = handle.join();
         }
-        self.ring_buffer.clear();
+        self.discard_ring();
     }
 
     fn prepare_to_close(&self) {
-        self.ring_buffer.clear();
+        self.discard_ring();
     }
 }
 
@@ -490,6 +605,8 @@ fn remix_frame(src: &[f32], dst: &mut [f32], gain: f32) {
     } else if in_ch == 1 {
         let sample = src[0] * gain;
         dst.fill(sample);
+    } else if in_ch == 2 && out_ch == 1 {
+        dst[0] = f32::midpoint(src[0], src[1]) * gain;
     } else {
         for (i, d) in dst.iter_mut().enumerate() {
             *d = src.get(i).copied().unwrap_or(0.0) * gain;
@@ -497,52 +614,72 @@ fn remix_frame(src: &[f32], dst: &mut [f32], gain: f32) {
     }
 }
 
-/// Builds a cpal f32 stream targeting `out_config`, draining `ring_buffer`
-/// through a zero-allocation [`AdaptiveTimeStretcher`] and remixing into
-/// `out_config.channels` if needed.
-fn build_stream_with_config(
-    device: &cpal::Device,
-    out_config: &cpal::StreamConfig,
-    guest_sample_rate: u32,
-    guest_channels: usize,
+/// The data callback of one stream: drains the ring buffer through a
+/// zero-allocation [`AdaptiveTimeStretcher`] and remixes into the host's
+/// channel count if needed.
+struct StreamRenderer {
     shared: StreamShared,
-) -> Result<cpal::Stream, String> {
-    let out_channels = usize::from(out_config.channels).max(1);
-    let host_sample_rate = out_config.sample_rate;
-    let StreamShared {
-        ring_buffer,
-        played_frames,
-        driver_volume_bits,
-        session_volume_bits,
-        time_stretching,
-        update_event,
-        control,
-    } = shared;
-    let mut stretcher =
-        AdaptiveTimeStretcher::new(guest_sample_rate, host_sample_rate, guest_channels);
-    // Pre-allocated scratch buffers eliminate heap allocations on the real-time
-    // WASAPI/CoreAudio callback thread.
-    let mut scratch_bytes = vec![0u8; 4096 * guest_channels * 4];
-    let mut scratch_f32 = vec![0.0f32; 4096 * guest_channels];
-    let mut stretched_out = vec![0.0f32; 4096 * guest_channels];
+    guest_channels: usize,
+    out_channels: usize,
+    stretcher: AdaptiveTimeStretcher,
+    scratch_bytes: Vec<u8>,
+    scratch_f32: Vec<f32>,
+    stretched_out: Vec<f32>,
+}
 
-    let data_callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+impl StreamRenderer {
+    fn new(
+        guest_sample_rate: u32,
+        host_sample_rate: u32,
+        guest_channels: usize,
+        out_channels: usize,
+        shared: StreamShared,
+    ) -> Self {
+        // Pre-allocated scratch buffers eliminate heap allocations on the real-time
+        // WASAPI/CoreAudio callback thread.
+        Self {
+            shared,
+            guest_channels,
+            out_channels,
+            stretcher: AdaptiveTimeStretcher::new(
+                guest_sample_rate,
+                host_sample_rate,
+                guest_channels,
+            ),
+            scratch_bytes: vec![0u8; 4096 * guest_channels * 4],
+            scratch_f32: vec![0.0f32; 4096 * guest_channels],
+            stretched_out: vec![0.0f32; 4096 * guest_channels],
+        }
+    }
+
+    /// Fills `out`, one host callback's worth of interleaved frames.
+    fn render(&mut self, out: &mut [f32]) {
+        let Self {
+            shared,
+            stretcher,
+            scratch_bytes,
+            scratch_f32,
+            stretched_out,
+            ..
+        } = self;
+        let guest_channels = self.guest_channels;
+        let out_channels = self.out_channels;
         let frames_requested = out.len() / out_channels;
         if frames_requested == 0 {
             return;
         }
-        let stretch_on = time_stretching.load(Ordering::Relaxed);
+        let stretch_on = shared.time_stretching.load(Ordering::Relaxed);
         let frame_bytes = guest_channels * 4;
 
         // Pull all currently queued guest audio from the ring buffer into the
         // stretcher so its latency controller sees the true backlog.
-        let avail_bytes = ring_buffer.len();
+        let avail_bytes = shared.ring_buffer.len();
         if avail_bytes >= frame_bytes {
             let to_read = (avail_bytes / frame_bytes) * frame_bytes;
             if scratch_bytes.len() < to_read {
                 scratch_bytes.resize(to_read, 0);
             }
-            let read = ring_buffer.read(&mut scratch_bytes[..to_read]);
+            let read = shared.ring_buffer.read(&mut scratch_bytes[..to_read]);
             let sample_count = (read / frame_bytes) * guest_channels;
             scratch_f32.clear();
             scratch_f32.reserve(sample_count);
@@ -555,10 +692,11 @@ fn build_stream_with_config(
                     scratch_bytes[off + 3],
                 ]));
             }
-            stretcher.push_input(&scratch_f32);
+            stretcher.push_input(scratch_f32);
         }
 
         let dropped_frames = stretcher.trim_excess_backlog();
+        stretcher.set_queue_depth(shared.pacing.reliable_frames());
         stretcher.update_ratio(
             stretcher.total_buffered_frames(),
             frames_requested,
@@ -572,8 +710,8 @@ fn build_stream_with_config(
         let consumed_frames =
             stretcher.process(&mut stretched_out[..guest_out_samples], stretch_on);
 
-        let driver_gain = f32::from_bits(driver_volume_bits.load(Ordering::Relaxed));
-        let session_gain = f32::from_bits(session_volume_bits.load(Ordering::Relaxed));
+        let driver_gain = f32::from_bits(shared.driver_volume_bits.load(Ordering::Relaxed));
+        let session_gain = f32::from_bits(shared.session_volume_bits.load(Ordering::Relaxed));
         let gain = (driver_gain * session_gain).clamp(0.0, 2.0);
         if guest_channels == out_channels {
             for (dst, &src) in out
@@ -604,17 +742,45 @@ fn build_stream_with_config(
 
         let total_advanced = (consumed_frames + dropped_frames) as u64;
         if total_advanced > 0 {
-            played_frames.fetch_add(total_advanced, Ordering::AcqRel);
+            shared
+                .played_frames
+                .fetch_add(total_advanced, Ordering::AcqRel);
         }
         // Ask the renderer to provide more data.
-        update_event.set();
-    };
-    let error_callback = move |err| {
-        tracing::warn!("cpal output stream error: {err}");
-        let (lock, cvar) = &*control;
-        lock.lock().stream_lost = true;
-        cvar.notify_all();
-    };
+        shared.update_event.set();
+    }
+}
+
+impl Drop for StreamRenderer {
+    /// Counts the backlog that dies with the stream as played, or the buffers it
+    /// came from would never be released.
+    fn drop(&mut self) {
+        let lost = self.stretcher.buffered_input_frames() as u64;
+        if lost > 0 {
+            self.shared.played_frames.fetch_add(lost, Ordering::AcqRel);
+            self.shared.update_event.set();
+        }
+    }
+}
+
+/// Builds a cpal f32 stream targeting `out_config`, fed by a [`StreamRenderer`].
+fn build_stream_with_config(
+    device: &cpal::Device,
+    out_config: &cpal::StreamConfig,
+    guest_sample_rate: u32,
+    guest_channels: usize,
+    shared: StreamShared,
+) -> Result<cpal::Stream, String> {
+    let control = Arc::clone(&shared.control);
+    let mut renderer = StreamRenderer::new(
+        guest_sample_rate,
+        out_config.sample_rate,
+        guest_channels,
+        usize::from(out_config.channels).max(1),
+        shared,
+    );
+    let data_callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| renderer.render(out);
+    let error_callback = move |err| handle_stream_error(&control, &err);
 
     device
         .build_output_stream(out_config, data_callback, error_callback, None)
@@ -694,11 +860,19 @@ fn build_output_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::CpalHardwareDeviceDriver;
-    use crate::common::SampleFormat;
-    use crate::integration::{AudioMemoryManager, Direction, HardwareDeviceDriver};
+    use super::{
+        CpalHardwareDeviceDriver, CpalSession, QueuePacing, ReopenBackoff, StreamRenderer,
+        StreamShared, handle_stream_error, run_stream_owner,
+    };
+    use crate::common::{AudioBuffer, SampleFormat};
+    use crate::integration::{
+        AudioMemoryManager, Direction, HardwareDeviceDriver, HardwareDeviceSession, ResetEvent,
+    };
+    use crate::session::{AudioDeviceSession, SignalCounter};
     use parking_lot::Mutex;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     struct VecMemory(Mutex<Vec<u8>>);
     impl AudioMemoryManager for VecMemory {
@@ -774,23 +948,304 @@ mod tests {
     }
 
     #[test]
-    fn queue_buffer_prunes_already_played_entries() {
-        let session = super::CpalSession {
-            memory_manager: Arc::new(VecMemory(Mutex::new(vec![0u8; 4096]))),
+    fn remix_stereo_to_mono_keeps_both_channels() {
+        let mut dst = [0.0f32; 1];
+        super::remix_frame(&[0.5, 0.25], &mut dst, 1.0);
+        assert!((dst[0] - 0.375).abs() < 1e-6);
+        // A sound panned hard right used to vanish.
+        super::remix_frame(&[0.0, 0.8], &mut dst, 0.5);
+        assert!((dst[0] - 0.2).abs() < 1e-6);
+    }
+
+    /// A 48 kHz stereo PCM16 session without a stream.
+    fn session() -> CpalSession {
+        CpalSession {
+            memory_manager: Arc::new(VecMemory(Mutex::new(vec![0x10; 8192]))),
             sample_format: SampleFormat::PcmInt16,
             sample_rate: 48_000,
             channel_count: 2,
-            update_event: Arc::new(crate::integration::ResetEvent::new(false)),
+            update_event: Arc::new(ResetEvent::new(false)),
             ring_buffer: Arc::new(super::DynamicRingBuffer::default()),
             played_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             written_frames: std::sync::atomic::AtomicU64::new(0),
             queued_buffers: Mutex::new(std::collections::VecDeque::new()),
+            pacing: Arc::new(QueuePacing::default()),
             driver_volume_bits: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             session_volume_bits: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             preferred_device: None,
             time_stretching: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             owner: Mutex::new(None),
+        }
+    }
+
+    /// Queues `count` buffers of `frames` frames tagged from `first_tag` on.
+    fn queue(session: &CpalSession, first_tag: u64, count: u64, frames: u64) -> Vec<AudioBuffer> {
+        (first_tag..first_tag + count)
+            .map(|tag| {
+                let mut buffer = AudioBuffer::new(tag, 0x10, frames * 4);
+                assert!(session.register_buffer(&mut buffer));
+                session.queue_buffer(buffer.clone());
+                buffer
+            })
+            .collect()
+    }
+
+    fn backend_error() -> cpal::StreamError {
+        cpal::StreamError::BackendSpecific {
+            err: cpal::BackendSpecificError {
+                description: "test".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn only_a_dead_stream_counts_as_lost() {
+        let shared = session().stream_shared();
+        for _ in 0..3 {
+            handle_stream_error(&shared.control, &cpal::StreamError::BufferUnderrun);
+        }
+        assert!(!shared.control.0.lock().stream_lost);
+        for err in [
+            cpal::StreamError::DeviceNotAvailable,
+            cpal::StreamError::StreamInvalidated,
+            backend_error(),
+        ] {
+            shared.control.0.lock().stream_lost = false;
+            handle_stream_error(&shared.control, &err);
+            assert!(shared.control.0.lock().stream_lost, "{err}");
+        }
+    }
+
+    #[test]
+    fn reopening_backs_off_and_starts_over_after_a_stable_stream() {
+        let ms = Duration::from_millis;
+        let mut backoff = ReopenBackoff::default();
+        // A lost stream is replaced at once, then ever more slowly.
+        backoff.stream_lost(ms(5_000));
+        assert_eq!(backoff.next_delay(), ms(0));
+        for expected in [50, 250, 1000, 1000] {
+            backoff.open_failed();
+            assert_eq!(backoff.next_delay(), ms(expected));
+        }
+        // One that dies right away does not start a tight loop.
+        backoff.stream_lost(ms(20));
+        assert_eq!(backoff.next_delay(), ms(1000));
+        backoff.stream_lost(ms(1_000));
+        assert_eq!(backoff.next_delay(), ms(0));
+        // Without a device there is nothing to gain from retrying at once.
+        let mut backoff = ReopenBackoff::default();
+        backoff.open_failed();
+        assert_eq!(backoff.next_delay(), ms(50));
+    }
+
+    #[test]
+    fn a_lost_stream_is_reopened_at_once_and_an_underrun_is_not() {
+        /// Reports one more error while it is dropped, like a callback thread
+        /// that is still running.
+        struct FakeStream(StreamShared);
+        impl Drop for FakeStream {
+            fn drop(&mut self) {
+                handle_stream_error(&self.0.control, &cpal::StreamError::StreamInvalidated);
+            }
+        }
+
+        let shared = session().stream_shared();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let wait_for = |count: usize| {
+            let started = Instant::now();
+            while opened.load(Ordering::Acquire) < count {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "no stream {count}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            started.elapsed()
         };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                run_stream_owner(&shared, 48_000, 8, || {
+                    opened.fetch_add(1, Ordering::AcqRel);
+                    Ok(FakeStream(shared.clone()))
+                });
+            });
+            wait_for(1);
+            for _ in 0..5 {
+                handle_stream_error(&shared.control, &cpal::StreamError::BufferUnderrun);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(opened.load(Ordering::Acquire), 1);
+
+            handle_stream_error(&shared.control, &cpal::StreamError::DeviceNotAvailable);
+            let gap = wait_for(2);
+            assert!(gap < Duration::from_millis(900), "reopened after {gap:?}");
+            // The error reported during the drop was about the old stream.
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(opened.load(Ordering::Acquire), 2);
+
+            shared.control.0.lock().stop = true;
+            shared.control.1.notify_all();
+        });
+    }
+
+    #[test]
+    fn a_session_without_a_device_plays_in_real_time_until_one_returns() {
+        let session = session();
+        let buffers = queue(&session, 1, 2, 240);
+        let shared = session.stream_shared();
+        let mut attempts = 0;
+        run_stream_owner(&shared, 48_000, 8, || {
+            attempts += 1;
+            if attempts < 3 {
+                return Err("unplugged".to_owned());
+            }
+            shared.control.0.lock().stop = true;
+            Ok(())
+        });
+        assert_eq!(attempts, 3);
+        // 50 + 250 ms of software pacing covers the 10 ms that were queued.
+        assert!(buffers.iter().all(|b| session.was_buffer_fully_consumed(b)));
+    }
+
+    #[test]
+    fn a_dropped_stream_releases_the_buffers_it_had_taken() {
+        let session = session();
+        let buffers = queue(&session, 1, 4, 1024);
+        let mut renderer = StreamRenderer::new(48_000, 48_000, 2, 2, session.stream_shared());
+        renderer.render(&mut [0.0; 480 * 2]);
+        // The stretcher took everything and played some of the first buffer.
+        assert!(session.ring_buffer.is_empty());
+        assert!(renderer.stretcher.buffered_input_frames() > 3000);
+        assert!(!session.was_buffer_fully_consumed(&buffers[0]));
+
+        session.update_event.reset();
+        drop(renderer);
+        assert_eq!(session.get_played_sample_count(), 4 * 1024);
+        assert!(buffers.iter().all(|b| session.was_buffer_fully_consumed(b)));
+        assert!(session.update_event.is_set());
+
+        // The next stream carries on from there.
+        let buffers = queue(&session, 5, 1, 480);
+        assert!(!session.was_buffer_fully_consumed(&buffers[0]));
+        let mut renderer = StreamRenderer::new(48_000, 48_000, 2, 2, session.stream_shared());
+        renderer.render(&mut [0.0; 480 * 2]);
+        assert!(session.was_buffer_fully_consumed(&buffers[0]));
+    }
+
+    #[test]
+    fn stopping_releases_queued_buffers() {
+        for stop in [CpalSession::stop, CpalSession::prepare_to_close] {
+            let session = session();
+            let buffers = queue(&session, 1, 4, 1024);
+            stop(&session);
+            assert_eq!(session.get_played_sample_count(), 4 * 1024);
+            assert!(session.ring_buffer.is_empty());
+            assert!(buffers.iter().all(|b| session.was_buffer_fully_consumed(b)));
+            // Nothing is credited twice.
+            stop(&session);
+            assert_eq!(session.get_played_sample_count(), 4 * 1024);
+        }
+    }
+
+    /// A session whose callbacks the test makes, so starting it opens no device.
+    struct ManualSession(CpalSession);
+
+    impl HardwareDeviceSession for ManualSession {
+        fn register_buffer(&self, buffer: &mut AudioBuffer) -> bool {
+            self.0.register_buffer(buffer)
+        }
+        fn unregister_buffer(&self, buffer: &AudioBuffer) {
+            self.0.unregister_buffer(buffer);
+        }
+        fn queue_buffer(&self, buffer: AudioBuffer) {
+            self.0.queue_buffer(buffer);
+        }
+        fn was_buffer_fully_consumed(&self, buffer: &AudioBuffer) -> bool {
+            self.0.was_buffer_fully_consumed(buffer)
+        }
+        fn set_volume(&self, volume: f32) {
+            self.0.set_volume(volume);
+        }
+        fn get_volume(&self) -> f32 {
+            self.0.get_volume()
+        }
+        fn get_played_sample_count(&self) -> u64 {
+            self.0.get_played_sample_count()
+        }
+        fn start(&self) {}
+        fn stop(&self) {
+            self.0.stop();
+        }
+        fn prepare_to_close(&self) {
+            self.0.prepare_to_close();
+        }
+    }
+
+    /// Plays 10 s of `buffers` x `frames`-frame `audout` buffers, each appended
+    /// again once it is released, in callbacks of `callback` frames at
+    /// `host_rate`. Returns the speed after every callback.
+    fn play_audout(buffers: u64, frames: u64, callback: usize, host_rate: u32) -> Vec<f32> {
+        let hardware = Arc::new(ManualSession(session()));
+        let mut renderer = StreamRenderer::new(48_000, host_rate, 2, 2, hardware.0.stream_shared());
+        let mut guest = AudioDeviceSession::new(hardware, Arc::new(SignalCounter::default()));
+        for tag in 1..=buffers {
+            assert!(guest.append_buffer(AudioBuffer::new(tag, 0x10, frames * 4)));
+        }
+        guest.start().unwrap();
+        let mut out = vec![0.0; callback * 2];
+        let callbacks = host_rate as usize * 10 / callback;
+        (0..callbacks)
+            .map(|_| {
+                guest.update();
+                while let Some(buffer) = guest.try_pop_released_buffer() {
+                    let tag = buffer.buffer_tag;
+                    assert!(guest.append_buffer(AudioBuffer::new(tag, 0x10, frames * 4)));
+                }
+                renderer.render(&mut out);
+                renderer.stretcher.current_ratio()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn short_audout_buffers_play_at_normal_speed() {
+        for (buffers, frames, callback, host_rate) in [
+            (4, 240, 480, 48_000),
+            (4, 240, 448, 48_000),
+            (4, 240, 512, 48_000),
+            (4, 240, 441, 44_100),
+            (4, 240, 1024, 48_000),
+            (2, 480, 480, 48_000),
+            (4, 480, 480, 48_000),
+            (4, 1024, 480, 48_000),
+        ] {
+            let speeds = play_audout(buffers, frames, callback, host_rate);
+            // Settled for the whole second half, not just at the end.
+            for speed in &speeds[speeds.len() / 2..] {
+                assert!(
+                    (0.98..=1.02).contains(speed),
+                    "{buffers} x {frames}, {callback} @ {host_rate}: {speed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_guest_waiting_for_releases_has_a_limited_queue() {
+        let session = session();
+        let buffers = queue(&session, 1, 4, 240);
+        assert_eq!(session.pacing.reliable_frames(), usize::MAX);
+        session.was_buffer_fully_consumed(&buffers[0]);
+        assert_eq!(session.pacing.reliable_frames(), 3 * 240);
+        // A queue that ran low still was four buffers deep.
+        session.discard_ring();
+        queue(&session, 5, 1, 480);
+        assert_eq!(session.pacing.reliable_frames(), 3 * 480);
+    }
+
+    #[test]
+    fn queue_buffer_prunes_already_played_entries() {
+        let session = session();
         for tag in 1..=4u64 {
             let mut buf = crate::common::AudioBuffer::new(tag, 0x10, 1920);
             assert!(super::HardwareDeviceSession::register_buffer(

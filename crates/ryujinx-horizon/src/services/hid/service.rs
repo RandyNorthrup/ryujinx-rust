@@ -668,6 +668,9 @@ pub struct HidState {
     pub vibration_values: [VibrationValue; MAX_CONTROLLERS],
     /// Independent Left (`[0]`) and Right (`[1]`) LRA actuator vibration values per player.
     vibration_actuators: [[VibrationValue; 2]; MAX_CONTROLLERS],
+    /// When each of `vibration_actuators` stops unless the game refreshes it;
+    /// `None` while it is still.
+    vibration_expires_at: [[Option<std::time::Instant>; 2]; MAX_CONTROLLERS],
     /// Total vibration commands applied (telemetry for automated control tests).
     pub rumble_events_count: u64,
     npad_joy_hold_type: u64,
@@ -734,6 +737,7 @@ impl HidState {
             keymap: KeyboardProKeymap::default(),
             vibration_values: [VibrationValue::default(); MAX_CONTROLLERS],
             vibration_actuators: [[VibrationValue::default(); 2]; MAX_CONTROLLERS],
+            vibration_expires_at: [[None; 2]; MAX_CONTROLLERS],
             rumble_events_count: 0,
             npad_joy_hold_type: 0,
             npad_handheld_activation_mode: 0, // Dual
@@ -797,8 +801,7 @@ impl HidState {
     fn player_gamepad(&self, player: usize) -> Option<Arc<dyn ryujinx_input::Gamepad>> {
         let driver = self.gamepad_driver.as_ref()?;
         let ids = driver.gamepad_ids();
-        let pad_idx = if player == 8 { 0 } else { player };
-        let id = ids.get(pad_idx)?;
+        let id = ids.get(host_pad_index(player))?;
         driver.gamepad(id)
     }
 
@@ -846,15 +849,39 @@ impl HidState {
     /// `1` = Right) and forward combined L/R rumble to any mapped host gamepad
     /// when vibration is permitted.
     fn apply_vibration_pos(&mut self, player: usize, position: usize, value: VibrationValue) {
+        self.apply_vibration_at(player, position, value, std::time::Instant::now());
+    }
+
+    /// [`apply_vibration_pos`](Self::apply_vibration_pos) as of `now`.
+    fn apply_vibration_at(
+        &mut self,
+        player: usize,
+        position: usize,
+        value: VibrationValue,
+        now: std::time::Instant,
+    ) {
         if player >= MAX_CONTROLLERS {
             return;
         }
         let pos = position.min(1);
         self.vibration_actuators[player][pos] = value;
+        // Each side has its own timer: refreshing one must not keep the other going.
+        let vibrates = value.amplitude_low > 0.0 || value.amplitude_high > 0.0;
+        self.vibration_expires_at[player][pos] = vibrates.then(|| now + VIBRATION_TIMEOUT);
         self.rumble_events_count = self.rumble_events_count.saturating_add(1);
-        let left = self.vibration_actuators[player][0];
-        let right = self.vibration_actuators[player][1];
-        let combined = VibrationValue {
+        for other in 0..MAX_CONTROLLERS {
+            if host_pad_index(other) == host_pad_index(player) {
+                self.drop_expired_vibration(other, now);
+            }
+        }
+        self.combine_vibration(player);
+        self.forward_vibration(player, now);
+    }
+
+    /// Updates `player`'s combined vibration value from both actuators.
+    fn combine_vibration(&mut self, player: usize) {
+        let [left, right] = self.vibration_actuators[player];
+        self.vibration_values[player] = VibrationValue {
             amplitude_low: left.amplitude_low.max(right.amplitude_low),
             frequency_low: if left.amplitude_low >= right.amplitude_low {
                 left.frequency_low
@@ -868,32 +895,100 @@ impl HidState {
                 right.frequency_high
             },
         };
-        self.vibration_values[player] = combined;
-        let strength = if self.rumble_strength.is_finite() {
+    }
+
+    /// Sends what `player`'s host gamepad should be doing to it. Player 1 and
+    /// Handheld share one, so neither may silence the other.
+    fn forward_vibration(&self, player: usize, now: std::time::Instant) {
+        let Some(pad) = self.player_gamepad(player) else {
+            return;
+        };
+        let strength = if !self.flags.vibration_permitted {
+            0.0
+        } else if self.rumble_strength.is_finite() {
             self.rumble_strength.clamp(0.0, 1.0)
         } else {
             1.0
         };
-        if let Some(pad) = self.player_gamepad(player) {
-            if self.flags.vibration_permitted && strength > 0.0 {
-                pad.rumble(
-                    (combined.amplitude_low.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0),
-                    (combined.amplitude_high.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0),
-                    50,
-                );
-            } else {
-                pad.rumble(0.0, 0.0, 0);
+        let (mut low, mut high) = (0.0f32, 0.0f32);
+        let mut remaining = std::time::Duration::ZERO;
+        for other in 0..MAX_CONTROLLERS {
+            if host_pad_index(other) != host_pad_index(player) {
+                continue;
+            }
+            low = low.max(self.vibration_values[other].amplitude_low);
+            high = high.max(self.vibration_values[other].amplitude_high);
+            for expires_at in self.vibration_expires_at[other].iter().flatten() {
+                remaining = remaining.max(expires_at.saturating_duration_since(now));
             }
         }
+        let low = low.clamp(0.0, 1.0) * strength;
+        let high = high.clamp(0.0, 1.0) * strength;
+        if low > 0.0 || high > 0.0 {
+            // The host stops by itself, even if the game is paused and nothing
+            // ticks anymore.
+            let duration_ms = remaining.as_micros().div_ceil(1000);
+            pad.rumble(low, high, u32::try_from(duration_ms).unwrap_or(u32::MAX));
+        } else {
+            pad.rumble(0.0, 0.0, 0);
+        }
+    }
+
+    /// Silences `player`'s actuators whose timer ran out, without telling the
+    /// host gamepad. Returns whether there were any.
+    fn drop_expired_vibration(&mut self, player: usize, now: std::time::Instant) -> bool {
+        let mut any = false;
+        for pos in 0..2 {
+            if self.vibration_expires_at[player][pos].is_some_and(|at| at <= now) {
+                self.vibration_expires_at[player][pos] = None;
+                self.vibration_actuators[player][pos] = VibrationValue::default();
+                any = true;
+            }
+        }
+        if any {
+            self.combine_vibration(player);
+        }
+        any
+    }
+
+    /// Stops every actuator the game stopped refreshing.
+    fn expire_vibration(&mut self, now: std::time::Instant) {
+        for player in 0..MAX_CONTROLLERS {
+            if self.drop_expired_vibration(player, now) {
+                self.forward_vibration(player, now);
+            }
+        }
+    }
+
+    /// Forgets what `player`'s actuators were doing, without telling the host
+    /// gamepad. Returns whether any of them vibrated.
+    fn clear_vibration(&mut self, player: usize) -> bool {
+        let vibrated = self.vibration_expires_at[player] != [None; 2];
+        self.vibration_values[player] = VibrationValue::default();
+        self.vibration_actuators[player] = [VibrationValue::default(); 2];
+        self.vibration_expires_at[player] = [None; 2];
+        vibrated
     }
 
     /// Stops all active host gamepad vibration motors (e.g. `PermitVibration(false)`).
     fn stop_all_vibration(&mut self) {
         for player in 0..MAX_CONTROLLERS {
-            self.vibration_values[player] = VibrationValue::default();
-            self.vibration_actuators[player] = [VibrationValue::default(); 2];
+            self.clear_vibration(player);
             if let Some(pad) = self.player_gamepad(player) {
                 pad.rumble(0.0, 0.0, 0);
+            }
+        }
+    }
+
+    /// Runs `update` on the npads, then stops the vibration of every player whose
+    /// controller it connected, disconnected or changed the style of.
+    fn update_npads(&mut self, update: impl FnOnce(&NpadDevices, &mut HidSharedMemory)) {
+        let styles: [_; MAX_CONTROLLERS] =
+            std::array::from_fn(|player| self.shared_memory.npads[player].style_set);
+        update(&self.npads, &mut self.shared_memory);
+        for (player, style) in styles.into_iter().enumerate() {
+            if self.shared_memory.npads[player].style_set != style && self.clear_vibration(player) {
+                self.forward_vibration(player, std::time::Instant::now());
             }
         }
     }
@@ -1049,8 +1144,8 @@ impl HidState {
                 self.last_motion[p] = Some(m);
             }
         }
-        self.npads
-            .update_with_motion(&mut self.shared_memory, &inputs, &motions);
+        self.update_npads(|npads, shared| npads.update_with_motion(shared, &inputs, &motions));
+        self.expire_vibration(std::time::Instant::now());
         if self.touches.is_empty() {
             self.shared_memory.update_empty_touch();
         } else {
@@ -1111,6 +1206,14 @@ impl HidState {
         }
         self.shared_memory.update_debug_pad();
     }
+}
+
+/// How long an actuator keeps vibrating after the game last refreshed it.
+const VIBRATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Index of the host gamepad that drives `player`; Handheld shares Player 1's.
+const fn host_pad_index(player: usize) -> usize {
+    if player == 8 { 0 } else { player }
 }
 
 /// Replaces non-finite sensor readings (`NaN`/`Inf`) with `0.0` and clamps
@@ -1180,12 +1283,7 @@ impl HidServer {
         let mut state = self.state.lock();
         state.npads.active = true;
         for _ in 0..SHARED_MEM_ENTRY_COUNT {
-            let HidState {
-                shared_memory,
-                npads,
-                ..
-            } = &mut *state;
-            npads.update_all_players_empty(shared_memory);
+            state.update_npads(NpadDevices::update_all_players_empty);
         }
         drop(state);
         ServiceReply::ok(vec![])
@@ -2704,6 +2802,152 @@ mod tests {
             assert!(last.0.abs() < 1e-6);
             assert!(last.1.abs() < 1e-6);
         }
+    }
+
+    /// A docked state with a connected Player 1 Pro Controller on a mock pad.
+    fn vibrating_state() -> (HidState, Arc<MockPad>) {
+        use crate::services::hid::npad_devices::controller_type;
+
+        let pad = Arc::new(MockPad {
+            rumble_log: Mutex::new(Vec::new()),
+        });
+        let mut st = HidState::new();
+        st.set_gamepad_driver(Arc::new(MockDriver(Arc::clone(&pad))));
+        st.npads.configure(0, controller_type::PRO_CONTROLLER);
+        st.tick_input();
+        (st, pad)
+    }
+
+    fn vibration(amplitude: f32) -> super::VibrationValue {
+        super::VibrationValue {
+            amplitude_low: amplitude,
+            amplitude_high: amplitude,
+            ..super::VibrationValue::default()
+        }
+    }
+
+    /// The host gamepad's most recent rumble command.
+    fn last_rumble(pad: &MockPad) -> (f32, f32, u32) {
+        *pad.rumble_log.lock().last().unwrap()
+    }
+
+    /// So far ahead that nothing expires by itself while a test runs.
+    fn far_ahead() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(3600)
+    }
+
+    #[test]
+    fn refreshing_one_side_does_not_keep_the_other_vibrating() {
+        let (mut st, pad) = vibrating_state();
+        let start = std::time::Instant::now();
+        st.apply_vibration_at(0, 0, vibration(1.0), start);
+        for elapsed in (5u32..=1000).step_by(5) {
+            let now = start + std::time::Duration::from_millis(u64::from(elapsed));
+            st.apply_vibration_at(0, 1, vibration(0.0), now);
+            let expected = if elapsed < 50 {
+                // The rest of the left side's 50 ms, not another 50.
+                (1.0, 1.0, 50 - elapsed)
+            } else {
+                (0.0, 0.0, 0)
+            };
+            assert_eq!(last_rumble(&pad), expected, "at {elapsed} ms");
+        }
+        assert_eq!(st.vibration_values[0], super::VibrationValue::default());
+    }
+
+    #[test]
+    fn each_side_expires_on_its_own() {
+        let (mut st, pad) = vibrating_state();
+        let start = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        st.apply_vibration_at(0, 0, vibration(1.0), start);
+        st.apply_vibration_at(0, 1, vibration(0.5), start + ms(30));
+        st.expire_vibration(start + ms(49));
+        assert_eq!(pad.rumble_log.lock().len(), 2);
+        st.expire_vibration(start + ms(50));
+        assert_eq!(last_rumble(&pad), (0.5, 0.5, 30));
+        st.expire_vibration(start + ms(80));
+        assert_eq!(last_rumble(&pad), (0.0, 0.0, 0));
+        // A still motor is not told to stop again and again.
+        st.expire_vibration(start + ms(200));
+        assert_eq!(pad.rumble_log.lock().len(), 4);
+    }
+
+    #[test]
+    fn a_refreshed_vibration_never_pauses() {
+        let (mut st, pad) = vibrating_state();
+        let start = std::time::Instant::now();
+        // A 30 FPS game refreshing both sides, ticked at 200 Hz.
+        for elapsed in (0..1000).step_by(5) {
+            let now = start + std::time::Duration::from_millis(elapsed);
+            if elapsed % 35 == 0 {
+                st.apply_vibration_at(0, 0, vibration(1.0), now);
+                st.apply_vibration_at(0, 1, vibration(0.25), now);
+            }
+            st.expire_vibration(now);
+        }
+        assert!(pad.rumble_log.lock().iter().all(|r| r.0 > 0.99 && r.2 > 0));
+    }
+
+    #[test]
+    fn losing_or_changing_the_controller_stops_its_vibration() {
+        use crate::services::hid::npad_devices::controller_type;
+
+        let changes: [fn(&mut HidState); 3] = [
+            |st| st.npads.clear_supported_players(),
+            |st| st.npads.supported_style_sets = controller_type::JOYCON_PAIR,
+            |st| st.npads.configure(0, controller_type::JOYCON_LEFT),
+        ];
+        for change in changes {
+            let (mut st, pad) = vibrating_state();
+            let later = far_ahead();
+            st.apply_vibration_at(0, 0, vibration(1.0), later);
+            st.apply_vibration_at(0, 1, vibration(1.0), later);
+            st.tick_input();
+            assert_eq!(pad.rumble_log.lock().len(), 2);
+
+            change(&mut st);
+            st.tick_input();
+            assert_eq!(last_rumble(&pad), (0.0, 0.0, 0));
+            assert_eq!(st.vibration_values[0], super::VibrationValue::default());
+            // Zeroing one side later does not bring the other back.
+            st.apply_vibration_at(0, 1, vibration(0.0), later);
+            assert_eq!(last_rumble(&pad), (0.0, 0.0, 0));
+        }
+    }
+
+    #[test]
+    fn revoking_the_permission_forgets_running_vibrations() {
+        let (state, mut server, hid) = hid_server();
+        let (mut vibrating, pad) = vibrating_state();
+        let later = far_ahead();
+        vibrating.apply_vibration_at(0, 0, vibration(1.0), later);
+        *state.lock() = vibrating;
+        for permitted in [0u8, 1] {
+            let reply = server.process(hid, &req(204, &[permitted])).unwrap();
+            assert_eq!(out_result(&reply), 0);
+        }
+        assert_eq!(last_rumble(&pad), (0.0, 0.0, 0));
+        state.lock().apply_vibration_at(0, 1, vibration(0.0), later);
+        assert_eq!(last_rumble(&pad), (0.0, 0.0, 0));
+    }
+
+    #[test]
+    fn handheld_does_not_silence_player_one_on_the_shared_pad() {
+        let (mut st, pad) = vibrating_state();
+        let later = far_ahead();
+        st.set_docked(false);
+        st.tick_input();
+        st.apply_vibration_at(0, 0, vibration(0.75), later);
+        st.apply_vibration_at(8, 0, vibration(0.0), later);
+        assert_eq!(last_rumble(&pad), (0.75, 0.75, 50));
+        st.apply_vibration_at(8, 1, vibration(1.0), later);
+        assert_eq!(last_rumble(&pad), (1.0, 1.0, 50));
+        // Docking disconnects Handheld only.
+        st.set_docked(true);
+        st.tick_input();
+        let (low, high, _) = last_rumble(&pad);
+        assert_eq!((low, high), (0.75, 0.75));
     }
 
     #[test]
