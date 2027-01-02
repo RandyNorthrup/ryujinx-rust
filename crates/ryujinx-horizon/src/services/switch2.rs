@@ -461,7 +461,6 @@ impl AudioSystemMixerShared {
             let mut st = stream_arc.lock();
             if st.closed
                 || !st.opened
-                || st.disengaged
                 || !st.is_output
                 || st.buffer_va == 0
                 || st.buffer_size < 0x2000
@@ -476,10 +475,13 @@ impl AudioSystemMixerShared {
             if dt.is_zero() {
                 continue;
             }
-            // Until it is engaged a stream consumes nothing, so the audio the
-            // guest primes it with is still there when playback starts. The
-            // event below keeps firing, as the guest may prime in several steps.
-            let frames_due = if st.engaged {
+            // Streams opened via `OpenStream` drain immediately (matching titles
+            // that activate via `IExternalStreamSession` rather than calling
+            // `EngageStreams`). Once explicitly disengaged via `DisengageStreams`,
+            // consumption pauses so primed audio stays intact until re-engaged,
+            // while the data event continues signaling available free space.
+            let active = !st.disengaged;
+            let frames_due = if active {
                 let sample_rate = u128::from(st.sample_rate.max(8_000));
                 let cycles = dt
                     .as_nanos()
@@ -490,7 +492,7 @@ impl AudioSystemMixerShared {
             } else {
                 0
             };
-            if st.engaged && frames_due == 0 {
+            if active && frames_due == 0 {
                 continue;
             }
 
@@ -626,11 +628,22 @@ impl SysmixStreamState {
         };
         let frame_bytes = sample_bytes * self.channel_count.max(1) as usize;
         let region_size = usize::try_from(self.buffer_size.saturating_sub(0x2000)).unwrap_or(0);
+        let mapped_frames = region_size / frame_bytes;
+        let capacity = self.capacity as usize;
+        // `capacity` is `frame_count + 1` (one sentinel slot to distinguish full
+        // from empty). Titles that allocate an exact `frame_count`-frame PCM
+        // region (e.g., 2048 frames in 8 KiB) wrap their physical PCM ring at
+        // `mapped_frames`, whereas larger page-rounded regions wrap at `capacity`.
+        let slots = if mapped_frames > 0 && capacity == mapped_frames.saturating_add(1) {
+            mapped_frames
+        } else {
+            capacity
+        };
         PcmRing {
             base: self.buffer_va.wrapping_add(0x2000),
             frame_bytes,
-            slots: self.capacity as usize,
-            mapped_frames: region_size / frame_bytes,
+            slots,
+            mapped_frames,
         }
     }
 }
@@ -759,8 +772,8 @@ impl IpcService for AudioSystemMixerUserSession {
                     for s in &streams {
                         let mut st = s.lock();
                         if st.stream_id == id {
-                            if engage && !st.engaged {
-                                // Time spent waiting to be engaged owes no frames.
+                            if engage && st.disengaged {
+                                // Time spent disengaged owes no frames on resume.
                                 st.last_tick = Instant::now();
                                 st.frac_cycles = 0;
                             }
@@ -855,7 +868,7 @@ impl IpcService for AudioSystemMixerExternalStreamSession {
                 st.last_tick = Instant::now();
                 st.frac_cycles = 0;
                 let ring = st.ring();
-                if ring.slots > ring.mapped_frames {
+                if (frame_count as usize) > ring.mapped_frames {
                     tracing::warn!(
                         stream_id = st.stream_id,
                         frame_count,
@@ -1311,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn audsmx_keeps_primed_audio_until_the_stream_is_engaged() {
+    fn audsmx_drains_after_open_and_pauses_while_disengaged() {
         let mut stream = Stream::open(0x4000, 960);
         let ev = stream.data_event(240);
         for slot in 0..480 {
@@ -1321,39 +1334,36 @@ mod tests {
         let base_t = Instant::now();
         stream.shared.streams.lock()[0].lock().last_tick = base_t;
 
-        // Opened only: nothing drains, but the guest still hears about the room
-        // left in the ring, so it can go on priming.
-        for ms in 1..=100 {
+        // OpenStream starts active even before EngageStreams is called (matching
+        // titles that activate via IExternalStreamSession commands).
+        stream.shared.tick_at(base_t + Duration::from_millis(5));
+        assert_eq!(stream.read_index(), 240);
+        assert!(stream.played().into_iter().eq(1..=240));
+
+        // Disengaged: remaining primed audio stays intact, while the event still
+        // signals available free space so the guest can keep priming.
+        let ids = 1u32.to_le_bytes().to_vec();
+        send(stream.user.as_mut(), 3, &[], vec![ids]);
+        for ms in 6..=100 {
             ev.clear();
             stream.shared.tick_at(base_t + Duration::from_millis(ms));
             assert!(ev.is_signaled(), "tick {ms}");
         }
-        assert_eq!(stream.read_index(), 0);
-        assert_eq!(stream.played(), [] as [i16; 0]);
-        ev.clear();
-        stream.set_write_index(900);
-        stream.shared.tick_at(base_t + Duration::from_millis(101));
-        assert!(!ev.is_signaled(), "the ring is nearly full");
-        stream.set_write_index(480);
-
-        // Engaged: playback starts at the first primed frame, at the normal
-        // rate, without owing anything for the wait.
-        let engaged_t = base_t + Duration::from_millis(150);
-        stream.engage(engaged_t);
-        stream.shared.tick_at(engaged_t + Duration::from_millis(5));
         assert_eq!(stream.read_index(), 240);
-        assert!(stream.played().into_iter().eq(1..=240));
+        assert_eq!(stream.played().len(), 240);
 
-        // Disengaged again: the rest stays in the ring.
-        let ids = 1u32.to_le_bytes().to_vec();
-        send(stream.user.as_mut(), 3, &[], vec![ids]);
-        stream.shared.tick_at(engaged_t + Duration::from_millis(50));
-        assert_eq!(stream.read_index(), 240);
+        // Re-engaged: playback resumes from slot 240 at normal rate without
+        // burst-draining the disengaged interval.
+        let resumed_t = base_t + Duration::from_millis(150);
+        stream.engage(resumed_t);
+        stream.shared.tick_at(resumed_t + Duration::from_millis(5));
+        assert_eq!(stream.read_index(), 480);
+        assert!(stream.played().into_iter().eq(1..=480));
     }
 
-    /// Engaging restarts the clock; engaging again while playing does not.
+    /// Re-engaging from disengaged restarts the clock; engaging while active does not.
     #[test]
-    fn audsmx_resets_its_clock_only_when_it_becomes_engaged() {
+    fn audsmx_resets_its_clock_only_when_resuming_from_disengaged() {
         let stream = &mut Stream::open(0x4000, 960);
         let long_ago = Instant::now()
             .checked_sub(Duration::from_millis(50))
@@ -1371,15 +1381,35 @@ mod tests {
             (st.last_tick, st.frac_cycles) = (long_ago, 5);
         };
 
+        // Already active from OpenStream: EngageStreams leaves clock alone.
+        set_clock(stream);
+        send(stream.user.as_mut(), 2, &[], ids());
+        assert_eq!(clock(stream), (long_ago, 5));
+
+        // Disengage then re-engage: clock resets so idle pause owes no frames.
+        send(stream.user.as_mut(), 3, &[], ids());
         set_clock(stream);
         send(stream.user.as_mut(), 2, &[], ids());
         let (last_tick, frac_cycles) = clock(stream);
         assert!(last_tick > long_ago);
         assert_eq!(frac_cycles, 0);
 
+        // Engaging again while already engaged leaves clock alone.
         set_clock(stream);
         send(stream.user.as_mut(), 2, &[], ids());
         assert_eq!(clock(stream), (long_ago, 5));
+    }
+
+    /// Titles that size their PCM buffer to exactly `frame_count` frames (like
+    /// 2048 frames in 8 KiB) wrap cleanly at `mapped_frames` without silence gaps.
+    #[test]
+    fn audsmx_exact_frame_count_buffer_wraps_without_silence_gap() {
+        // 0x2000 header + 0x2000 PCM = 0x4000 bytes -> 2048 stereo PCM16 frames.
+        let stream = Stream::open(0x4000, 2048);
+        let state = Arc::clone(&stream.shared.streams.lock()[0]);
+        let ring = state.lock().ring();
+        assert_eq!(ring.mapped_frames, 2048);
+        assert_eq!(ring.slots, 2048);
     }
 
     #[test]
