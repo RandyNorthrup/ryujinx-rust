@@ -132,9 +132,27 @@ fn emit_raise_fpsr_flag(ctx: &mut ArmEmitterContext, flag: FpState, raised: Oper
     set_fp_flag(ctx, flag, merged);
 }
 
+/// Accumulate the exceptions of `raised`, laid out like the FPSR, that a narrowing
+/// conversion can cause.
+fn emit_raise_fpsr_flags(ctx: &mut ArmEmitterContext, raised: OperandId) {
+    let one = ctx.ctx.const_i32(1);
+    for flag in [
+        FpState::IocFlag,
+        FpState::OfcFlag,
+        FpState::UfcFlag,
+        FpState::IxcFlag,
+        FpState::IdcFlag,
+    ] {
+        let shift = ctx.ctx.const_i32(flag as i32);
+        let bit = ctx.ctx.shift_right_ui(raised, shift);
+        let bit = ctx.ctx.bitwise_and(bit, one);
+        emit_raise_fpsr_flag(ctx, flag, bit);
+    }
+}
+
 /// Pack only the named FPCR flags into a control word, so a conversion does not
 /// keep every other FPCR flag live.
-fn emit_pack_fpcr_flags(ctx: &mut ArmEmitterContext, flags: &[FpState]) -> OperandId {
+pub fn emit_pack_fpcr_flags(ctx: &mut ArmEmitterContext, flags: &[FpState]) -> OperandId {
     let mut fpcr = ctx.ctx.const_i32(0);
     for &flag in flags {
         let value = get_fp_flag(ctx, flag);
@@ -267,19 +285,7 @@ fn emit_single_to_half(ctx: &mut ArmEmitterContext, vector: OperandId) -> Operan
     ctx.ctx.mark_label(lbl_done, BasicBlockFrequency::Default);
 
     let raised = ctx.ctx.vector_extract(OperandType::I32, res, 2);
-    let one = ctx.ctx.const_i32(1);
-    for flag in [
-        FpState::IocFlag,
-        FpState::OfcFlag,
-        FpState::UfcFlag,
-        FpState::IxcFlag,
-        FpState::IdcFlag,
-    ] {
-        let shift = ctx.ctx.const_i32(flag as i32);
-        let bit = ctx.ctx.shift_right_ui(raised, shift);
-        let bit = ctx.ctx.bitwise_and(bit, one);
-        emit_raise_fpsr_flag(ctx, flag, bit);
-    }
+    emit_raise_fpsr_flags(ctx, raised);
 
     res
 }
@@ -546,6 +552,51 @@ pub fn emit_fcvtpu_v(ctx: &mut ArmEmitterContext) {
 }
 
 // =========================================================================
+// Fcvtxn -- FP Convert Narrow, Round to Odd
+// =========================================================================
+
+/// Convert the 2 doubles of `vector` to singles in the low 64 bits, rounding to
+/// odd and accumulating the FPSR exceptions raised. The high 64 bits are not part
+/// of the result.
+fn emit_double_to_single_odd(ctx: &mut ArmEmitterContext, vector: OperandId) -> OperandId {
+    // Rounding to odd ignores RMode.
+    let fpcr = emit_pack_fpcr_flags(ctx, &[FpState::FzFlag, FpState::DnFlag]);
+    let res = emit_native_call(
+        ctx,
+        soft_float::jit::fcvtxn_f64x2_to_f32x2 as *const (),
+        OperandType::V128,
+        &[vector, fpcr],
+    );
+    let raised = ctx.ctx.vector_extract(OperandType::I32, res, 2);
+    emit_raise_fpsr_flags(ctx, raised);
+    res
+}
+
+pub fn emit_fcvtxn_s(ctx: &mut ArmEmitterContext) {
+    let op = read_simd_op(ctx);
+    let n = get_vec(ctx, op.rn as i32);
+    // Zero converts to zero without exceptions.
+    let n = ctx.ctx.vector_zero_upper64(n);
+    let single = emit_double_to_single_odd(ctx, n);
+    let res = ctx.ctx.vector_zero_upper96(single);
+    let d = get_vec(ctx, op.rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
+
+pub fn emit_fcvtxn_v(ctx: &mut ArmEmitterContext) {
+    let op = read_simd_op(ctx);
+    let n = get_vec(ctx, op.rn as i32);
+    let singles = emit_double_to_single_odd(ctx, n);
+    let d = get_vec(ctx, op.rd as i32);
+    let res = if op.is_simd128 {
+        ctx.ctx.add_intrinsic(Intrinsic::X86_MOVLHPS, &[d, singles])
+    } else {
+        ctx.ctx.vector_zero_upper64(singles)
+    };
+    ctx.ctx.copy_to(d, res);
+}
+
+// =========================================================================
 // Fcvtzs -- FP to Signed Int, Round toward Zero
 // =========================================================================
 
@@ -558,6 +609,10 @@ pub fn emit_fcvtzs_gp_fixed(ctx: &mut ArmEmitterContext) {
 }
 
 pub fn emit_fcvtzs_s(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvts_op_f(ctx, fp_rounding_mode::TOWARDS_ZERO, true);
+}
+
+pub fn emit_fcvtzs_s_fixed(ctx: &mut ArmEmitterContext) {
     emit_sse41_fcvts_op_f(ctx, fp_rounding_mode::TOWARDS_ZERO, true);
 }
 
@@ -582,6 +637,10 @@ pub fn emit_fcvtzu_gp_fixed(ctx: &mut ArmEmitterContext) {
 }
 
 pub fn emit_fcvtzu_s(ctx: &mut ArmEmitterContext) {
+    emit_sse41_fcvtu_op_f(ctx, fp_rounding_mode::TOWARDS_ZERO, true);
+}
+
+pub fn emit_fcvtzu_s_fixed(ctx: &mut ArmEmitterContext) {
     emit_sse41_fcvtu_op_f(ctx, fp_rounding_mode::TOWARDS_ZERO, true);
 }
 

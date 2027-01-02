@@ -622,7 +622,7 @@
 0f05f555 Fmov_Vi
 0f0e22fe Smlal_Ve
 0f114d4d Und
-0f1512d5 Und
+0f1512d5 Fmla_Ve
 0f157555 Sqshl_Vi
 0f2026f1 Srshr_V
 0f20e400 Scvtf_V_Fixed
@@ -638,7 +638,7 @@
 0f2a96aa Sqshrn_V
 0f2a9eaa Sqrshrn_V
 0f2aa6aa Sshll_V
-0f325278 Und
+0f325278 Fmls_Ve
 0f34ac20 Und
 0f35e555 Scvtf_V_Fixed
 0f35fd55 Fcvtzs_V_Fixed
@@ -1247,11 +1247,11 @@
 1faa8af7 Und
 1fac428d Und
 1fbb7dcc Und
-1fc98c67 Und
-1fdeb1e3 Und
-1fe0aab4 Und
-1ff4c6ca Und
-1ff509e0 Und
+1fc98c67 Fmsub_S
+1fdeb1e3 Fmsub_S
+1fe0aab4 Fnmsub_S
+1ff4c6ca Fnmsub_S
+1ff509e0 Fnmadd_S
 2010e0c2 Und
 201bfd89 Und
 2021cb85 Und
@@ -1694,7 +1694,7 @@
 2e751d55 Bsl_V
 2e75b555 Sqrdmulh_V
 2e81324e Und
-2e848475 Und
+2e848475 Sqrdmlah_V
 2e85080d Und
 2ea01c00 Bit_V
 2ea02aaa Uaddlp_V
@@ -1824,7 +1824,7 @@
 2f35439f Mls_Ve
 2f35e555 Ucvtf_V_Fixed
 2f35fd55 Fcvtzu_V_Fixed
-2f43db58 Und
+2f43db58 Sqrdmlah_Ve
 2f5ccc88 Und
 2f5ce9f4 Und
 2f809000 Fmulx_Ve
@@ -2752,11 +2752,11 @@
 4f07b7ff Orr_Vi
 4f07d7ff Movi_V
 4f07f7ff Fmov_Vi
-4f0b1182 Und
+4f0b1182 Fmla_Ve
 4f196500 Und
 4f1d2c9e Und
 4f230139 Und
-4f28105d Und
+4f28105d Fmla_Ve
 4f297259 Und
 4f2a76aa Sqshl_Vi
 4f3f07ff Sshr_V
@@ -3231,7 +3231,7 @@
 5e282bff Sha256su0_V
 5e2e6fa0 Und
 5e2ea75e Und
-5e2f4c8c Und
+5e2f4c8c Sqshl_S
 5e35dd55 Fmulx_S
 5e35e555 Fcmeq_S
 5e35fd55 Frecps_S
@@ -3893,7 +3893,7 @@
 6f55e555 Ucvtf_V_Fixed
 6f55fd55 Fcvtzu_V_Fixed
 6f5d969d Und
-6f64d975 Und
+6f64d975 Sqrdmlah_Ve
 6f69f550 Und
 6f6a3391 Und
 6f7f07ff Ushr_V
@@ -4366,7 +4366,7 @@
 7e7fe7ff Fcmge_S
 7e7fefff Facge_S
 7e85455d Und
-7e8c8ee0 Und
+7e8c8ee0 Sqrdmlsh_S
 7e9347df Und
 7e9eef04 Und
 7ea0b400 Sqrdmulh_S
@@ -7572,7 +7572,7 @@ f83968d2 Str
 f83ffbff Str
 f85fffff Ldr
 f874c1f6 Und
-f879dc46 Und
+f879dc46 Ldr
 f87ffbff Ldr
 f8800000 Prfm
 f883b0d5 Prfm
@@ -7588,10 +7588,10 @@ f8ae117f Ldclr
 f8aea691 Ldr
 f8bc54fd Ldr
 f8bffbff Prfm
-f8e24419 Und
+f8e24419 Ldr
 f8e7e02e Und
-f8ef1cc4 Und
-f8f63eb3 Und
+f8ef1cc4 Ldr
+f8f63eb3 Ldr
 f90d08db Str
 f93fe285 Str
 f93fffff Str

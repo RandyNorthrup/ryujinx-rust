@@ -260,7 +260,9 @@ pub fn get_alu_n(ctx: &mut ArmEmitterContext) -> OperandId {
                 }
                 crate::decoders::OpCode::AluRs(v) => (v.alu.rn as i32, true),
                 crate::decoders::OpCode::AluRx(v) => (v.alu.rn as i32, false),
-                crate::decoders::OpCode::AluBinary(v) => (v.alu.rn as i32, false),
+                // Two-source data processing (LSLV/LSRV/ASRV/RORV, ...) has no
+                // SP-using form: `Rn == 31` is the zero register.
+                crate::decoders::OpCode::AluBinary(v) => (v.alu.rn as i32, true),
                 // CCMP/CCMN mirror C# `GetAluN`'s `DataOp == Logical || IOpCodeAluRs`
                 // rule: `OpCodeCcmp`/`OpCodeCcmpImm` carry `DataOp::Logical` (encoding
                 // bits 24-25 == 2) and `OpCodeCcmpReg` is the `IOpCodeAluRs` analogue,
@@ -437,6 +439,9 @@ fn get_alu_m_a64(ctx: &mut ArmEmitterContext, op: &crate::decoders::OpCode) -> O
         }
         crate::decoders::OpCode::AluRs(v) => {
             let mut value = get_int_or_zr(ctx, v.rm as i32);
+            if v.shift == 0 {
+                return value;
+            }
             let shift_amount = ctx.ctx.const_i32(v.shift as i32);
             match v.shift_type {
                 ShiftType::Lsl => value = ctx.ctx.shift_left(value, shift_amount),

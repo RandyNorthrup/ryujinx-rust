@@ -22,7 +22,7 @@ use super::inst_emit_helper::{get_int_or_sp, get_int_or_zr, get_vec, set_int_or_
 // (`memory_base + guest_va`); the element-wise structure emitters share the exact
 // primitives the scalar `LDR`/`STR` SIMD path uses.
 use super::inst_emit_memory_helper::{emit_host_mapped_pointer, emit_load_simd, emit_store_simd};
-use super::inst_emit_simd_helper::x86_get_elements;
+use super::inst_emit_simd_helper::{emit_splat_element, x86_get_elements};
 
 // =========================================================================
 // Public entry points
@@ -72,62 +72,21 @@ fn emit_simd_mem_ms(ctx: &mut ArmEmitterContext, is_load: bool) {
         _ => panic!("emit_simd_mem_ms: expected SimdMemMs"),
     };
 
-    // `LD1`/`ST1` and `LD2`/`ST2` move whole registers. Every register is fully
-    // overwritten (or read) by the same contiguous bytes as element by element.
-    if s_elems <= 2 {
-        let is_q = register_size == RegisterSize::Simd128;
-        let regs = if s_elems == 1 {
-            emit_mem_ms_whole_registers(ctx, is_load, rn, rt, reps, is_q);
-            reps
-        } else {
-            if is_load {
-                emit_ld2_ms(ctx, rn, rt, size, is_q);
-            } else {
-                emit_st2_ms(ctx, rn, rt, size, is_q);
-            }
-            2
-        };
-        if wback {
-            emit_simd_mem_wback(ctx, i64::from(regs * bytes_count));
-        }
-        return;
-    }
-
-    let elems = bytes_count >> size;
-
-    let n = get_int_or_sp(ctx, rn as i32);
-
-    let mut offset: i64 = 0;
-
-    for rep in 0..reps {
-        for elem in 0..elems {
-            for s_elem in 0..s_elems {
-                let rtt = ((rt + rep + s_elem) & 0x1f) as i32;
-
-                let tt = get_vec(ctx, rtt);
-
-                let off_const = ctx.ctx.const_i64(offset);
-                let address = ctx.ctx.add(n, off_const);
-
-                if is_load {
-                    emit_load_simd(ctx, address, tt, rtt, elem as i32, size as i32);
-
-                    if register_size == RegisterSize::Simd64 && elem == elems - 1 {
-                        let tt = get_vec(ctx, rtt);
-                        let zeroed = ctx.ctx.vector_zero_upper64(tt);
-                        ctx.ctx.copy_to(tt, zeroed);
-                    }
-                } else {
-                    emit_store_simd(ctx, address, rtt, elem as i32, size as i32);
-                }
-
-                offset += 1 << size;
-            }
-        }
+    // All of these move whole registers. Every register is fully overwritten (or
+    // read) by the same contiguous bytes as element by element.
+    let is_q = register_size == RegisterSize::Simd128;
+    match (s_elems, is_load) {
+        (1, _) => emit_mem_ms_whole_registers(ctx, is_load, rn, rt, reps, is_q),
+        (2, true) => emit_ld2_ms(ctx, rn, rt, size, is_q),
+        (2, false) => emit_st2_ms(ctx, rn, rt, size, is_q),
+        (3, true) => emit_ld3_ms(ctx, rn, rt, size, is_q),
+        (3, false) => emit_st3_ms(ctx, rn, rt, size, is_q),
+        (_, true) => emit_ld4_ms(ctx, rn, rt, size, is_q),
+        (_, false) => emit_st4_ms(ctx, rn, rt, size, is_q),
     }
 
     if wback {
-        emit_simd_mem_wback(ctx, offset);
+        emit_simd_mem_wback(ctx, i64::from(reps * s_elems * bytes_count));
     }
 }
 
@@ -247,14 +206,19 @@ fn emit_ld2_ms(ctx: &mut ArmEmitterContext, rn: u32, rt: u32, size: u32, is_q: b
     ctx.ctx.copy_to(t2, odd);
 }
 
-/// `ST2` (multiple structures): interleave both registers, then store the bytes.
-fn emit_st2_ms(ctx: &mut ArmEmitterContext, rn: u32, rt: u32, size: u32, is_q: bool) {
-    let (unpack_low, unpack_high) = match size {
+/// Instructions that interleave the low and the high halves of two vectors.
+const fn unpack_instructions(size: u32) -> (Intrinsic, Intrinsic) {
+    match size {
         0 => (Intrinsic::X86_PUNPCKLBW, Intrinsic::X86_PUNPCKHBW),
         1 => (Intrinsic::X86_PUNPCKLWD, Intrinsic::X86_PUNPCKHWD),
         2 => (Intrinsic::X86_PUNPCKLDQ, Intrinsic::X86_PUNPCKHDQ),
         _ => (Intrinsic::X86_PUNPCKLQDQ, Intrinsic::X86_PUNPCKHQDQ),
-    };
+    }
+}
+
+/// `ST2` (multiple structures): interleave both registers, then store the bytes.
+fn emit_st2_ms(ctx: &mut ArmEmitterContext, rn: u32, rt: u32, size: u32, is_q: bool) {
+    let (unpack_low, unpack_high) = unpack_instructions(size);
     let t = get_vec(ctx, rt as i32);
     let t2 = get_vec(ctx, ((rt + 1) & 0x1f) as i32);
 
@@ -270,6 +234,263 @@ fn emit_st2_ms(ctx: &mut ArmEmitterContext, rn: u32, rt: u32, size: u32, is_q: b
     }
 }
 
+/// The bytes of a vector constant as the `(high, low)` pair `x86_get_elements`
+/// takes.
+const fn vector_constant(bytes: [u8; 16]) -> (i64, i64) {
+    let value = u128::from_le_bytes(bytes);
+    ((value >> 64) as i64, value as i64)
+}
+
+/// `PSHUFB` control that moves element `i * step` (modulo the element count) to
+/// element `i`, and the mask of the elements `i` with `i % 3 == class`.
+const fn ld3_st3_constants(size: u32, step: usize, class: usize) -> ([u8; 16], [u8; 16]) {
+    let elem_bytes = 1usize << size;
+    let mut control = [0; 16];
+    let mut mask = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        let elem = i / elem_bytes;
+        control[i] = ((elem * step * elem_bytes) % 16 + i % elem_bytes) as u8;
+        if elem % 3 == class {
+            mask[i] = 0xFF;
+        }
+        i += 1;
+    }
+    (control, mask)
+}
+
+/// Combine three vectors, the elements `i` coming from `sources[i % 3]`. A
+/// missing source leaves those elements unspecified.
+fn emit_select_every_third(
+    ctx: &mut ArmEmitterContext,
+    size: u32,
+    sources: [Option<OperandId>; 3],
+) -> OperandId {
+    let mut res = None;
+    for (class, source) in sources.into_iter().enumerate() {
+        let Some(source) = source else { continue };
+        res = Some(match res {
+            None => source,
+            Some(others) => {
+                let (high, low) = vector_constant(ld3_st3_constants(size, 1, class).1);
+                let mask = x86_get_elements(ctx, high, low);
+                let source = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[mask, source]);
+                let others = ctx.ctx.add_intrinsic(Intrinsic::X86_PANDN, &[mask, others]);
+                ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[source, others])
+            }
+        });
+    }
+    res.expect("at least one source")
+}
+
+/// Rotate `vector` right by `bytes`, so that byte `bytes` becomes byte 0.
+fn emit_rotate_bytes(ctx: &mut ArmEmitterContext, vector: OperandId, bytes: u32) -> OperandId {
+    if bytes == 0 {
+        return vector;
+    }
+    let count = ctx.ctx.const_i32(bytes as i32);
+    ctx.ctx
+        .add_intrinsic(Intrinsic::X86_PALIGNR, &[vector, vector, count])
+}
+
+/// `SHUFPD`: lane `low` of `a`, then lane `high` of `b`.
+fn emit_select_doublewords(
+    ctx: &mut ArmEmitterContext,
+    (a, low): (OperandId, i32),
+    (b, high): (OperandId, i32),
+) -> OperandId {
+    let lanes = ctx.ctx.const_i32(low | high << 1);
+    ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPD, &[a, b, lanes])
+}
+
+/// `LD3` (multiple structures).
+///
+/// Element `i` of register `r` is element `3 * i + r` in memory. Three and the
+/// number of elements in a vector are coprime, so the elements of one register
+/// have distinct positions in the vectors they are loaded in. That allows
+/// merging those vectors first and putting the elements in order with a single
+/// shuffle.
+fn emit_ld3_ms(ctx: &mut ArmEmitterContext, rn: u32, rt: u32, size: u32, is_q: bool) {
+    let pointer = emit_offset_pointer(ctx, rn, 0);
+    let first = ctx.ctx.load(OperandType::V128, pointer);
+    let pointer = emit_offset_pointer(ctx, rn, 16);
+    let (second, third) = if is_q {
+        let second = ctx.ctx.load(OperandType::V128, pointer);
+        let pointer = emit_offset_pointer(ctx, rn, 32);
+        (second, Some(ctx.ctx.load(OperandType::V128, pointer)))
+    } else {
+        let second = ctx.ctx.load(OperandType::I64, pointer);
+        (ctx.ctx.vector_create_scalar(second), None)
+    };
+
+    let res = if let (3, Some(third)) = (size, third) {
+        [
+            emit_select_doublewords(ctx, (first, 0), (second, 1)),
+            emit_select_doublewords(ctx, (first, 1), (third, 0)),
+            emit_select_doublewords(ctx, (second, 0), (third, 1)),
+        ]
+    } else {
+        let loads = [Some(first), Some(second), third];
+        let (high, low) = vector_constant(ld3_st3_constants(size, 3, 0).0);
+        let control = x86_get_elements(ctx, high, low);
+        let elems = 16 >> size;
+        [0, 1, 2].map(|r: u32| {
+            // Position `p` of load `j` is for register `(j * elems + p) % 3`.
+            // (`elems` is its own inverse modulo 3.)
+            let sources = [0, 1, 2].map(|class| loads[((r + 3 - class) * elems % 3) as usize]);
+            let merged = emit_select_every_third(ctx, size, sources);
+            let merged = emit_rotate_bytes(ctx, merged, r << size);
+            let res = ctx
+                .ctx
+                .add_intrinsic(Intrinsic::X86_PSHUFB, &[merged, control]);
+            if is_q {
+                res
+            } else {
+                ctx.ctx.vector_zero_upper64(res)
+            }
+        })
+    };
+
+    for (r, res) in (0..).zip(res) {
+        let t = get_vec(ctx, ((rt + r) & 0x1f) as i32);
+        ctx.ctx.copy_to(t, res);
+    }
+}
+
+/// `ST3` (multiple structures): the steps of [`emit_ld3_ms`] in reverse.
+fn emit_st3_ms(ctx: &mut ArmEmitterContext, rn: u32, rt: u32, size: u32, is_q: bool) {
+    let t = [0, 1, 2].map(|r| get_vec(ctx, ((rt + r) & 0x1f) as i32));
+
+    let stores = if size == 3 {
+        [
+            emit_select_doublewords(ctx, (t[0], 0), (t[1], 0)),
+            emit_select_doublewords(ctx, (t[2], 0), (t[0], 1)),
+            emit_select_doublewords(ctx, (t[1], 1), (t[2], 1)),
+        ]
+    } else {
+        // Eleven is the inverse of three modulo 16, 8 and 4.
+        let (high, low) = vector_constant(ld3_st3_constants(size, 11, 0).0);
+        let control = x86_get_elements(ctx, high, low);
+        let spread = [0, 1, 2].map(|r: u32| {
+            let spread = ctx
+                .ctx
+                .add_intrinsic(Intrinsic::X86_PSHUFB, &[t[r as usize], control]);
+            emit_rotate_bytes(ctx, spread, (16 - (r << size)) % 16)
+        });
+        let elems = 16 >> size;
+        [0, 1, 2].map(|j| {
+            let sources = [0, 1, 2].map(|class| Some(spread[(j * elems + class) % 3]));
+            emit_select_every_third(ctx, size, sources)
+        })
+    };
+
+    let pointer = emit_offset_pointer(ctx, rn, 0);
+    ctx.ctx.store(pointer, stores[0]);
+    let pointer = emit_offset_pointer(ctx, rn, 16);
+    if is_q {
+        ctx.ctx.store(pointer, stores[1]);
+        let pointer = emit_offset_pointer(ctx, rn, 32);
+        ctx.ctx.store(pointer, stores[2]);
+    } else {
+        let value = ctx.ctx.vector_extract(OperandType::FP64, stores[1], 0);
+        ctx.ctx.store(pointer, value);
+    }
+}
+
+/// `LD4` (multiple structures): load all registers' bytes, then transpose.
+fn emit_ld4_ms(ctx: &mut ArmEmitterContext, rn: u32, rt: u32, size: u32, is_q: bool) {
+    // Within each load, gather the elements of each register in one 32-bit lane.
+    let gather = match size {
+        0 => Some((0x0F0B_0703_0E0A_0602, 0x0D09_0501_0C08_0400)),
+        1 => Some((0x0F0E_0706_0D0C_0504, 0x0B0A_0302_0908_0100)),
+        _ => None,
+    };
+    let gather = gather.map(|(high, low)| x86_get_elements(ctx, high, low));
+    let load = |ctx: &mut ArmEmitterContext, offset| {
+        let pointer = emit_offset_pointer(ctx, rn, offset);
+        let value = ctx.ctx.load(OperandType::V128, pointer);
+        match gather {
+            Some(control) => ctx
+                .ctx
+                .add_intrinsic(Intrinsic::X86_PSHUFB, &[value, control]),
+            None => value,
+        }
+    };
+
+    let first = load(ctx, 0);
+    let second = load(ctx, 16);
+    let res = if is_q {
+        let third = load(ctx, 32);
+        let fourth = load(ctx, 48);
+        // `size == 3`: the loads hold registers 0 and 1, or 2 and 3.
+        // Otherwise the first unpacking gives halves of registers 0 and 1 (low)
+        // or 2 and 3 (high).
+        let (low, high) = if size == 3 {
+            ([first, third], [second, fourth])
+        } else {
+            let (unpack_low, unpack_high) = unpack_instructions(2);
+            let mut unpack = |inst| {
+                [
+                    ctx.ctx.add_intrinsic(inst, &[first, second]),
+                    ctx.ctx.add_intrinsic(inst, &[third, fourth]),
+                ]
+            };
+            (unpack(unpack_low), unpack(unpack_high))
+        };
+        let (unpack_low, unpack_high) = unpack_instructions(3);
+        [
+            ctx.ctx.add_intrinsic(unpack_low, &low),
+            ctx.ctx.add_intrinsic(unpack_high, &low),
+            ctx.ctx.add_intrinsic(unpack_low, &high),
+            ctx.ctx.add_intrinsic(unpack_high, &high),
+        ]
+    } else {
+        let (unpack_low, unpack_high) = unpack_instructions(2);
+        let low = ctx.ctx.add_intrinsic(unpack_low, &[first, second]);
+        let high = ctx.ctx.add_intrinsic(unpack_high, &[first, second]);
+        let half_bytes = ctx.ctx.const_i32(8);
+        let mut upper = |vector| {
+            ctx.ctx
+                .add_intrinsic(Intrinsic::X86_PSRLDQ, &[vector, half_bytes])
+        };
+        let (second, fourth) = (upper(low), upper(high));
+        [
+            ctx.ctx.vector_zero_upper64(low),
+            second,
+            ctx.ctx.vector_zero_upper64(high),
+            fourth,
+        ]
+    };
+
+    for (r, res) in (0..).zip(res) {
+        let t = get_vec(ctx, ((rt + r) & 0x1f) as i32);
+        ctx.ctx.copy_to(t, res);
+    }
+}
+
+/// `ST4` (multiple structures): interleave registers 0 and 2, and 1 and 3, then
+/// the results with each other.
+fn emit_st4_ms(ctx: &mut ArmEmitterContext, rn: u32, rt: u32, size: u32, is_q: bool) {
+    let (unpack_low, unpack_high) = unpack_instructions(size);
+    let t = [0, 1, 2, 3].map(|r| get_vec(ctx, ((rt + r) & 0x1f) as i32));
+
+    let mut offset = 0;
+    for unpack in [unpack_low, unpack_high] {
+        let even = ctx.ctx.add_intrinsic(unpack, &[t[0], t[2]]);
+        let odd = ctx.ctx.add_intrinsic(unpack, &[t[1], t[3]]);
+        for unpack in [unpack_low, unpack_high] {
+            let value = ctx.ctx.add_intrinsic(unpack, &[even, odd]);
+            let pointer = emit_offset_pointer(ctx, rn, offset);
+            ctx.ctx.store(pointer, value);
+            offset += 16;
+        }
+        // The low halves are all there is of four 64-bit registers.
+        if !is_q {
+            break;
+        }
+    }
+}
+
 // =========================================================================
 // Single-structure (LD1..4 / ST1..4 single element)
 // =========================================================================
@@ -278,7 +499,7 @@ fn emit_simd_mem_ss(ctx: &mut ArmEmitterContext, is_load: bool) {
     let curr = ctx.curr_op.expect("no current opcode");
     let op = curr.as_a64();
 
-    let (rn, rt, size, s_elems, wback, replicate, register_size, bytes_count, index) = match op {
+    let (rn, rt, size, s_elems, wback, replicate, register_size, index) = match op {
         OpCode::SimdMemSs(v) => (
             v.simd.rn,
             v.simd.rd,
@@ -287,7 +508,6 @@ fn emit_simd_mem_ss(ctx: &mut ArmEmitterContext, is_load: bool) {
             v.wback,
             v.replicate,
             op.register_size(),
-            op.get_bytes_count(),
             v.index,
         ),
         _ => panic!("emit_simd_mem_ss: expected SimdMemSs"),
@@ -301,25 +521,13 @@ fn emit_simd_mem_ss(ctx: &mut ArmEmitterContext, is_load: bool) {
         // Only loads use the replicate mode.
         debug_assert!(is_load, "Replicate mode is not valid for stores.");
 
-        let elems = bytes_count >> size;
+        let is_q = register_size == RegisterSize::Simd128;
 
         for s_elem in 0..s_elems {
-            let r = ((rt + s_elem) & 0x1f) as i32;
-
-            let t = get_vec(ctx, r);
-
-            let off_const = ctx.ctx.const_i64(offset);
-            let address = ctx.ctx.add(n, off_const);
-
-            for idx in 0..elems {
-                emit_load_simd(ctx, address, t, r, idx as i32, size as i32);
-            }
-
-            if register_size == RegisterSize::Simd64 {
-                let t = get_vec(ctx, r);
-                let zeroed = ctx.ctx.vector_zero_upper64(t);
-                ctx.ctx.copy_to(t, zeroed);
-            }
+            let pointer = emit_offset_pointer(ctx, rn, offset);
+            let value = emit_load_replicated(ctx, pointer, size, is_q);
+            let t = get_vec(ctx, ((rt + s_elem) & 0x1f) as i32);
+            ctx.ctx.copy_to(t, value);
 
             offset += 1 << size;
         }
@@ -344,6 +552,40 @@ fn emit_simd_mem_ss(ctx: &mut ArmEmitterContext, is_load: bool) {
 
     if wback {
         emit_simd_mem_wback(ctx, offset);
+    }
+}
+
+/// Load one element and copy it to every lane of a vector.
+fn emit_load_replicated(
+    ctx: &mut ArmEmitterContext,
+    pointer: OperandId,
+    size: u32,
+    is_q: bool,
+) -> OperandId {
+    let value = match size {
+        0 => ctx.ctx.load8(pointer),
+        1 => ctx.ctx.load16(pointer),
+        2 => ctx.ctx.load(OperandType::I32, pointer),
+        _ => ctx.ctx.load(OperandType::I64, pointer),
+    };
+    let value = ctx.ctx.vector_create_scalar(value);
+    let value = match size {
+        0 => {
+            let control = ctx.ctx.vector_zero();
+            ctx.ctx
+                .add_intrinsic(Intrinsic::X86_PSHUFB, &[value, control])
+        }
+        1 | 2 => emit_splat_element(ctx, value, 0, size),
+        // The upper half is zero already, as `.1D` needs it.
+        _ if !is_q => return value,
+        _ => ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PUNPCKLQDQ, &[value, value]),
+    };
+    if is_q {
+        value
+    } else {
+        ctx.ctx.vector_zero_upper64(value)
     }
 }
 
