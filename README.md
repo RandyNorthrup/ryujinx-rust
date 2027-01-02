@@ -43,7 +43,7 @@
 
 ---
 
-## Screenshots (`v0.5.0` — Native 4K `3840×2160`, `120/144 Hz` Refresh Benchmarks & Auto-Tune)
+## Screenshots (`v0.6.0` — Native 4K `3840×2160`, `120/144 Hz` Refresh Benchmarks & Auto-Tune)
 
 ### Switch 2 Big Picture Mode (`--big-picture`), Desktop Shell & Live Compatibility Portal
 
@@ -175,7 +175,7 @@ All screenshots below are captured directly inside active live 3D in-game gamepl
 
 ---
 
-## Certified Benchmarks (`v0.5.0-nightly` — Multi-GPU Native 4K & Cross-Platform Live 3D Under Stress)
+## Certified Benchmarks (`v0.6.0` — Multi-GPU Native 4K & Cross-Platform Live 3D Under Stress)
 
 > **How These Were Measured**: Every benchmark figure below is measured **strictly inside live 3D in-game gameplay under active scripted movement, combat, racing, and camera stress** (`--bench-start-ms` / `--frametime-csv` / `tools/stress_scripts/`), excluding all boot, title screens, menus, loading screens, pause screens, cutscenes, and post-race summaries. Every measurement window is backed by **visually inspected in-window PNG screenshots** confirming live 3D rendering.
 
@@ -199,15 +199,15 @@ All screenshots below are captured directly inside active live 3D in-game gamepl
 | **Switch 2 Welcome Tour** (`1.1.1`) | **Playable** | **`58.92 FPS`** (`16.29 ms` p50, `43.78` 1% low, `2,533 MiB`) | **`61.10 FPS`** (`14.93 ms` p50, `41.95` 1% low) | P0 `LightEvent` CAS fix; Joy-Con 2 Optical Mouse (`F12`) verified |
 | **Hyrule Warriors: AoI** (`1.0.3`) | **Playable** | **`58.56 FPS`** (`16.66 ms` p50, `48.53` 1% low, `2,717 MiB`) | **`48.96 FPS`** (`19.79 ms` p50, `2,258 MiB`) | Spotless volumetric sunbeams & foliage (`33.99 FPS` 4K on Iris Xe) |
 | **Pokémon Pokopia** (`2.0.1`) | **Playable** | **`58.14 FPS`** (`16.72 ms` p50, `39.79` 1% low, `2,239 MiB`) | **`43.66 FPS`** (`22.30 ms` p50, `1,587 MiB`) | Smooth native 4K cave/open-world rendering (`56.50` 1080p Iris Xe) |
-| **Switch Sports Resort** (`1.1.0`) | **Playable** | **`54.58 FPS`** (`18.26 ms` p50, **`43.09` 1% low**, `1.65 ms` jit) | `29.25 FPS` (`27.94` 1% low, **`1.27 ms` jit**) | FFmpeg VP9 fix (`0` errors); `3,136 MiB` VRAM, `0` OOMs on 4 GiB |
+| **Switch Sports Resort** (`1.1.0`) | **Playable** | **`54.58 FPS`** (`18.26 ms` p50, **`43.09` 1% low**, `1.65 ms` jit) | `28.62–29.25 FPS` (`1,606 MB` RAM, `3,145 MiB`) | FFmpeg VP9 fix (`0` errors); `-313 MB` RAM & `0` OOMs on 4 GiB |
 | **Mario Tennis Fever** (`1.1.1`) | **Playable** | **`51.52 FPS`** (`17.53 ms` p50, `2,841 MiB` VRAM) | **`36.43 FPS`** (`25.73 ms` p50) | Zero shadow boxes or white bloom (`36.12 FPS` 720p spotless Iris Xe) |
 | **Kirby Air Riders** (`1.3.3`) | **Playable** | **`48.70 FPS`** (`17.16 ms` p50, `23.82` 1% low, `3,426 MiB`) | `20.92 FPS` (`18.00 ms` p50, warming cache) | Live Lap 2/3 Floria Fields racing; first run warms ~7,500 shaders |
-| **Zelda: Tears of the Kingdom S2** (`1.4.3`) | **Playable** | **`32.77 FPS`** (`29.17 ms` p50, `3,690 MiB` VRAM) | `26.37 FPS` (`34.12 ms` p50, **`1,987 MiB`**) | Clears 30 FPS floor on 1080 Ti; `0` OOMs on 4 GiB GTX 1650 |
+| **Zelda: Tears of the Kingdom S2** (`1.4.3`) | **Playable** | **`32.77 FPS`** (`29.17 ms` p50, `3,690 MiB` VRAM) | `27.03 FPS` (**`33.06 ms` p50**, **`1,975 MiB`**) | Clears 30 FPS floor on 1080 Ti; `30.2 FPS` median & `0` OOMs on 4 GiB |
 | **Donkey Kong Bananza** (`3.2.0`) | **Playable** | **`30.57 FPS`** (cold PPTC, `29.15 ms` p50, `3,170 MiB`) | **`34.38 FPS`** (warm, `25.55 ms` p50, `1,357 MiB`) | Wave 21.66 sync deferral clears 30 FPS floor at native 4K on both |
 | **Star Fox (Switch 2)** (`1.2.0`) | **Playable** | **`30.15 FPS`** (`31.61 ms` p50, `5,601 MiB` VRAM) | `29.83 FPS` (`31.52 ms` p50, `3,254 MiB`) | P0 `LightEvent` + P1 `cb_pool` fixes eliminate Mission 1 crashes |
-| **Zelda: Ocarina of Time S2** (`1.2.0`) | **Playable** | `26.72 FPS` outdoor Kokiri warm (`34.78 ms` p50, `6,616 MiB`) | `48.73 FPS` indoor / early area (`780 MiB`) | Spotless outdoor Kokiri Forest (zero shadow boxes); Phase 1 tracked (`#17`) |
-| **Orbitals** (`1.0.5`) | **Playable** | `22.27 FPS` warm / `25.88 FPS` P1 (`6,226 MiB` VRAM) | `29.88 FPS` (1080p Iris Xe) | Spotless dual split-screen co-op; Phase 1 `>= 30 FPS` push tracked (`#17`) |
-| **Mario Kart World** (`1.8.0`) | **Playable** | **`31.50 FPS`** canyon / `21.43 FPS` dense city (`7.56 ms` jit) | `19.27 FPS` (`3,589 MiB`, **`0` OOMs**) | Spotless 4K render on NVIDIA; dense city CPU-bound (`#17`); Iris Xe exposure bug |
+| **Zelda: Ocarina of Time S2** (`1.2.0`) | **Playable** | `26.72 FPS` outdoor Kokiri warm (`-2.15 GiB` VRAM fix) | `48.73 FPS` indoor / early area (`780 MiB`) | Spotless Kokiri Forest (foliage bloom & shadow boxes fixed); Phase 1 (`#17`) |
+| **Orbitals** (`1.0.5`) | **Playable** | `21.19–25.88 FPS` (`-37%` JIT time, `6,101 MiB` VRAM) | `29.88 FPS` (1080p Iris Xe) | Spotless dual split-screen co-op; Phase 1 `>= 30 FPS` push tracked (`#17`) |
+| **Mario Kart World** (`1.8.0`) | **Playable** | **`31.50 FPS`** canyon / `21.99 FPS` dense (`gpu_busy=7.47 ms`) | `21.13 FPS` (`-1.47 GiB` RAM, `3,495 MiB`, **`0` OOMs**) | Spotless 4K render on NVIDIA (`-43%` GPU `vk_bset`); dense city CPU-bound (`#17`) |
 
 ### Switch 1 Flagship Live 3D In-Game Certification (1080p Docked + Native 4K on Intel Iris Xe, plus macOS MoltenVK & Linux Intel UHD)
 
@@ -239,7 +239,7 @@ Measured sequentially during the `v0.2.2` cycle on the identical i9-12900HK + In
 | **Super Mario Bros. Wonder** *(Unbounded, Flower Kingdom)* | **74.29 FPS** • **`0.33` desc/f** • **`2.08 ms` jit** • **3,953 MB** | 80.23 FPS • `2.70 ms` jit • 6,633 MB | **115× fewer desc allocs, 1.30× lower jitter, -2.7 GB RAM** |
 | **Mario Kart 8 Deluxe v3.0.1** *(Unbounded, 12-kart race)* | **69.70 FPS** • **Spotless 12-kart PBR** • **`3.00 ms` jit** | **CRASH** (`0xE0434352`: invalid mem `0x3000`, 2/2 runs) | **100% stable + 1.16× HW vs 2/2 crash** |
 | **Zelda: Breath of the Wild** *(Switch / Unb, Shrine stress)* | **26.31 / 25.64 FPS** • **`4,574 MB`** • **`rc = 0`** | **CRASH** (`0xE0434352`: `RequestDeferredByUser` warm; cold 7,873 MB / `24.67 ms` jit) | **100% stable, -3.2 GB RAM, 2.5×+ tighter pacing** |
-| **Switch 2 (`Ounce` `.nup` Library)** | **17 / 17 Playable in Native 4K** (`v0.5.0-nightly`: `14 / 17` ≥ 30 FPS steady) | **Unsupported** | **Full Ampere T239 + Ounce + 120 Hz stack** |
+| **Switch 2 (`Ounce` `.nup` Library)** | **17 / 17 Playable in Native 4K** (`v0.6.0`: `14 / 17` ≥ 30 FPS steady) | **Unsupported** | **Full Ampere T239 + Ounce + 120 Hz stack** |
 
 - **Retail Shader Corpus**: **47,793 Switch 1 & Switch 2 retail shaders** (`37,347` Switch 1 + `10,446` Switch 2 Ampere) verified via `shader_translator_corpus` integration tests (`2/2` pass, `0` failed).
 - **Workspace Unit Tests**: **6,107 `#[test]` functions** across 31 crates (`5,376` non-`armeilleure` + `731` `armeilleure` JIT tests; 100% green across Linux, Windows, and macOS CI).

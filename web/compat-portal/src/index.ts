@@ -10,6 +10,7 @@ import {
     loadGamePage,
     loadHub,
     loadRecentlyUpdated,
+    loadRecentTestedForFeed,
     loadSitemapRows,
     loadStats,
     loadSwitch2FpsRange,
@@ -21,6 +22,7 @@ import {
     buildApiCatalog,
     buildOpenApi,
     catalogShardCount,
+    renderCompatRss,
     renderCoreSitemap,
     renderGameSitemap,
     renderLlms,
@@ -28,6 +30,7 @@ import {
     renderRobots,
     renderSitemapIndex,
 } from "./feeds.ts";
+import { notifyDiscordDump, notifyDiscordReport } from "./discord.ts";
 import { pingIndexNow } from "./indexnow.ts";
 import {
     corsPreflight,
@@ -39,6 +42,7 @@ import {
     redirect,
     respond,
     respondCached,
+    RSS_TYPE,
     SITEMAP_CACHE,
     TEXT_TYPE,
     XML_TYPE,
@@ -50,6 +54,8 @@ import { DISCOVERY_LINK, gameApiUrl, gameMdUrl, gameUrl, HOST, ORIGIN } from "./
 export interface AppEnv extends Omit<Env, "INDEXNOW_KEY"> {
     REPORT_SALT?: string;
     INDEXNOW_KEY?: string;
+    DISCORD_COMPAT_WEBHOOK_URL?: string;
+    DISCORD_CRASH_DUMPS_WEBHOOK_URL?: string;
 }
 
 const VALID_CONSOLES = new Set(["switch1", "switch2"]);
@@ -606,7 +612,7 @@ async function handleSubmitReport(request: Request, env: AppEnv, ctx: ExecutionC
     const titleName = sanitizeUserText(String(payload.title_name ?? ""), 120);
     const consoleFamily = String(payload.console ?? "").trim().toLowerCase();
     const status = String(payload.status ?? "").trim().toLowerCase();
-    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.5.0"), 32);
+    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.6.0"), 32);
     const gameVersion = sanitizeUserText(String(payload.game_version ?? "1.0.0"), 32);
     const os = sanitizeUserText(String(payload.os ?? "Unknown"), 48);
     const gpuModel = sanitizeUserText(String(payload.gpu_model ?? "Unknown GPU"), 96);
@@ -735,6 +741,27 @@ async function handleSubmitReport(request: Request, env: AppEnv, ctx: ExecutionC
             .then((g) => (g && isCatalogTitle(g) ? pingIndexNow(env, [gameUrl(titleId)]) : undefined))
     );
 
+    ctx.waitUntil(
+        notifyDiscordReport(env, {
+            id,
+            titleId,
+            titleName,
+            console: consoleFamily,
+            status,
+            emulatorVersion: emuVersion,
+            gameVersion,
+            os,
+            gpuModel,
+            graphicsBackend: backend,
+            docked: docked === 1,
+            resolutionScale: resScale,
+            vsyncMode: vsync,
+            avgFps,
+            notes,
+            hasLog: sanitizedLog !== null,
+        })
+    );
+
     return jsonResponse(
         {
             ok: true,
@@ -759,7 +786,7 @@ function generateDumpId(): string {
     return `DUMP-${ymd}-${suffix}`;
 }
 
-async function handleSubmitDump(request: Request, env: AppEnv): Promise<Response> {
+async function handleSubmitDump(request: Request, env: AppEnv, ctx: ExecutionContext): Promise<Response> {
     const contentLength = Number(request.headers.get("content-length") ?? "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_DUMP_BODY_BYTES) {
         return jsonResponse({ error: "Diagnostic dump exceeds 256 KiB limit" }, 413);
@@ -779,7 +806,7 @@ async function handleSubmitDump(request: Request, env: AppEnv): Promise<Response
 
     const kindRaw = String(payload.kind ?? "bug_report").trim().toLowerCase();
     const kind = VALID_DUMP_KINDS.has(kindRaw) ? kindRaw : "bug_report";
-    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.5.0"), 32);
+    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.6.0"), 32);
     const consoleRaw = String(payload.console ?? "unknown").trim().toLowerCase();
     const consoleFamily = VALID_CONSOLES.has(consoleRaw) ? consoleRaw : "unknown";
     const titleIdRaw = String(payload.title_id ?? "").trim().toLowerCase();
@@ -866,6 +893,26 @@ async function handleSubmitDump(request: Request, env: AppEnv): Promise<Response
             title_id: titleId,
             has_panic: panicInfo !== null,
             has_log: sanitizedLog !== null,
+        })
+    );
+
+    ctx.waitUntil(
+        notifyDiscordDump(env, {
+            dumpId,
+            kind,
+            emulatorVersion: emuVersion,
+            console: consoleFamily,
+            titleId,
+            titleName,
+            os,
+            cpuArch,
+            gpuModel,
+            graphicsBackend,
+            summary,
+            hasPanic: panicInfo !== null,
+            hasLog: sanitizedLog !== null,
+            viewUrl,
+            expiresAt,
         })
     );
 
@@ -1114,7 +1161,7 @@ async function recentlyChangedUrls(env: AppEnv): Promise<string[]> {
     return ids.length > 0 ? [`${ORIGIN}/`, `${ORIGIN}/games/tested`, ...ids.map(gameUrl)] : [];
 }
 
-const PUBLIC_API_RE = /^\/(api\/(stats|games(\/[^/]+)?)|llms(-full)?\.txt|openapi\.json|game\/.+|sitemap\.xml|sitemaps\/.+)$/;
+const PUBLIC_API_RE = /^\/(api\/(stats|games(\/[^/]+)?)|llms(-full)?\.txt|openapi\.json|feed\.xml|rss\.xml|game\/.+|sitemap\.xml|sitemaps\/.+)$/;
 
 /** Everything readable without a key. Returns null when the path belongs to another handler. */
 async function routeDiscovery(
@@ -1144,6 +1191,14 @@ async function routeDiscovery(
                 body: JSON.stringify(buildOpenApi(env.PORTAL_VERSION), null, 2),
                 headers: { Link: DISCOVERY_LINK },
             });
+        case "/feed.xml":
+            return respondCached(request, ctx, id, "feed.xml", async () => ({
+                type: RSS_TYPE,
+                body: renderCompatRss(await loadRecentTestedForFeed(env, 30)),
+                headers: { Link: DISCOVERY_LINK },
+            }));
+        case "/rss.xml":
+            return redirect(`${ORIGIN}/feed.xml`);
         case "/.well-known/llms.txt":
             return redirect(`${ORIGIN}/llms.txt`);
         case "/.well-known/llms-full.txt":
@@ -1202,7 +1257,7 @@ export default {
                 return jsonResponse({
                     ok: true,
                     service: "switchemu-compat-portal",
-                    version: env.PORTAL_VERSION ?? "0.5.0",
+                    version: env.PORTAL_VERSION ?? "0.6.0",
                 });
             }
             if (path === "/api/reports/recent" && request.method === "GET") {
@@ -1215,7 +1270,7 @@ export default {
                 return await handleRecentDumps(env);
             }
             if (path === "/api/dumps" && request.method === "POST") {
-                return await handleSubmitDump(request, env);
+                return await handleSubmitDump(request, env, ctx);
             }
             if (path.startsWith("/api/dumps/") && request.method === "GET") {
                 const dumpId = safeDecode(path.slice("/api/dumps/".length));

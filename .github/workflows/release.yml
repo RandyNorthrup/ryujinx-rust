@@ -538,6 +538,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Sparse checkout CHANGELOG.md for release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Download Linux artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -565,16 +572,78 @@ jobs:
             | tr -d '\r' | sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          changelog = Path("CHANGELOG.md")
+          section = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8").replace("\r\n", "\n")
+              pattern = re.compile(
+                  rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              m = pattern.search(text)
+              if m:
+                  section = m.group(1).strip()
+
+          out_path = Path("/tmp/release-notes.md")
+          summary_path = Path("/tmp/discord-summary.md")
+          if section:
+              footer = (
+                  "\n\n---\n\n"
+                  "### Downloads & Verification\n"
+                  "- **Windows (`x86_64`)**: `switchemu-windows-x86_64.zip` (Authenticode-signed by `CN=Randy Northrup` via Azure Artifact Signing, bundled FFmpeg 8.1 LGPL & Opus/Zstd DLLs)\n"
+                  "- **Linux (`x86_64`)**: `switchemu-linux-x86_64.tar.gz` (includes `.desktop`, MIME associations, hicolor icons, and `./install-desktop.sh`)\n"
+                  "- **macOS (`arm64` & `x86_64`, MoltenVK)**: `switchemu-macos-arm64.tar.gz`, `switchemu-macos-x86_64.tar.gz` (`SwitchEmu.app` bundle)\n"
+                  "- **Supply-Chain Integrity**: `switchemu.spdx.json` (SPDX 2.3 SBOM), `SHA256SUMS.txt`, and Sigstore Build Provenance Attestations\n\n"
+                  "```bash\n"
+                  "sha256sum -c SHA256SUMS.txt\n"
+                  "gh attestation verify switchemu-windows-x86_64.zip --owner RandyNorthrup\n"
+                  "```\n\n"
+                  f"Mirror: [Forgejo Releases](https://git.switchemu.dev/{repo}/releases/tag/{tag}) · "
+                  "[Compatibility DB](https://compat.switchemu.dev/) · "
+                  "[RSS Feed](https://switchemu.dev/feed.xml)\n"
+              )
+              out_path.write_text(section + footer, encoding="utf-8")
+              summary_path.write_text(section, encoding="utf-8")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("has_notes=true\n")
+              print(f"Extracted CHANGELOG.md section for {ver} ({len(section)} chars).")
+          else:
+              summary_path.write_text(
+                  f"SwitchEmu {tag} is now available for Windows (Azure-signed), Linux, and macOS (Apple Silicon & Intel via MoltenVK).",
+                  encoding="utf-8",
+              )
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("has_notes=false\n")
+              print(f"No CHANGELOG.md section found for {ver}; falling back to --generate-notes.")
+          PY
       - name: Publish immutable GitHub Release (draft -> upload -> publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
         run: |
           set -euo pipefail
+          NOTES_ARGS=(--generate-notes)
+          if [ "$HAS_NOTES" = "true" ] && [ -s /tmp/release-notes.md ]; then
+            NOTES_ARGS=(--notes-file /tmp/release-notes.md)
+          fi
           gh release create "$TAG" \
             --draft \
-            --generate-notes \
+            "${NOTES_ARGS[@]}" \
             --title "SwitchEmu $TAG" \
             dist/switchemu-linux-x86_64.tar.gz \
             dist/switchemu-windows-x86_64.zip \
@@ -583,3 +652,82 @@ jobs:
             dist/switchemu.spdx.json \
             dist/SHA256SUMS.txt
           gh release edit "$TAG" --draft=false --latest
+      - name: Announce release in Discord (#announcements)
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, urllib.request
+          from pathlib import Path
+
+          webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+          if not webhook:
+              print("DISCORD_RELEASE_WEBHOOK_URL secret is not configured; skipping announcement.")
+              raise SystemExit(0)
+          if not webhook.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+              raise SystemExit("DISCORD_RELEASE_WEBHOOK_URL must be a Discord webhook URL")
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          summary_path = Path("/tmp/discord-summary.md")
+          summary = summary_path.read_text(encoding="utf-8").strip() if summary_path.is_file() else ""
+          if not summary:
+              summary = f"SwitchEmu **{tag}** is live across Windows, Linux, and macOS (MoltenVK)!"
+          if len(summary) > 3200:
+              summary = summary[:3160].rsplit("\n", 1)[0].rstrip() + f"\n\n…[Read full changelog on GitHub](https://github.com/{repo}/releases/tag/{tag})"
+
+          payload = {
+              "username": "SwitchEmu Releases",
+              "avatar_url": "https://switchemu.dev/logo.png",
+              "allowed_mentions": {"parse": []},
+              "embeds": [
+                  {
+                      "title": f"SwitchEmu {tag} Released",
+                      "url": f"https://github.com/{repo}/releases/tag/{tag}",
+                      "description": summary,
+                      "color": 0xE60012,
+                      "thumbnail": {"url": "https://switchemu.dev/logo.png"},
+                      "fields": [
+                          {
+                              "name": "Platforms & Verification",
+                              "value": (
+                                  "• **Windows x86_64** (Azure Authenticode-signed)\n"
+                                  "• **Linux x86_64** (`.desktop` + hicolor icons)\n"
+                                  "• **macOS arm64 & x86_64** (`SwitchEmu.app`, MoltenVK)\n"
+                                  "• **SPDX 2.3 SBOM**, `SHA256SUMS.txt` & Sigstore attestations"
+                              ),
+                              "inline": False,
+                          },
+                          {
+                              "name": "Links",
+                              "value": (
+                                  f"[GitHub Release](https://github.com/{repo}/releases/tag/{tag}) · "
+                                  f"[Forgejo Mirror](https://git.switchemu.dev/{repo}/releases/tag/{tag}) · "
+                                  "[Website](https://switchemu.dev/) · "
+                                  "[Compatibility DB](https://compat.switchemu.dev/) · "
+                                  "[RSS Feed](https://switchemu.dev/feed.xml)"
+                              ),
+                              "inline": False,
+                          },
+                      ],
+                      "footer": {"text": "SwitchEmu Stable Release • switchemu.dev/feed.xml"},
+                      "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  }
+              ],
+          }
+
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "SwitchEmu-Release-Notifier/1.0",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print(f"Posted SwitchEmu {tag} release announcement to Discord (HTTP {resp.status}).")
+          PY

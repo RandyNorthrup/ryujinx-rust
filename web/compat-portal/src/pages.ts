@@ -164,6 +164,8 @@ function shell(s: Shell): string {
     <link rel="stylesheet" href="/styles.css?v=${v}" />
     <script src="/page.js?v=${v}"></script>
     <link rel="alternate" type="text/markdown" href="${ORIGIN}/llms.txt" title="llms.txt" />
+    <link rel="alternate" type="application/rss+xml" href="${ORIGIN}/feed.xml" title="SwitchEmu Compatibility Updates (RSS)" />
+    <link rel="alternate" type="application/rss+xml" href="${LINKS.site}feed.xml" title="SwitchEmu Releases (RSS)" />
     ${s.headExtra ?? ""}${s.jsonLd ? jsonLdScript(s.jsonLd) : ""}
 </head>
 <body>
@@ -196,6 +198,7 @@ ${s.body}
                 <a href="${LINKS.wiki}">Wiki</a> ·
                 <a href="${LINKS.discord}">Discord</a> ·
                 <a href="${LINKS.forgejo}">Forgejo mirror</a> ·
+                <a href="/feed.xml">RSS</a> ·
                 <a href="/llms.txt">llms.txt</a> ·
                 <a href="/openapi.json">API</a>
             </div>

@@ -97,7 +97,7 @@ fn embed_windows_resources() {
         panic!("missing Windows application icon: {}", icon_path.display());
     }
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.0".to_owned());
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.6.0".to_owned());
     let (major, minor, patch) = parse_version_triplet(&version);
     let icon_rc_path = icon_path.to_string_lossy().replace('\\', "\\\\");
 

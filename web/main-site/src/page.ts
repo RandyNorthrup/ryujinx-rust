@@ -122,7 +122,7 @@ const HEADER = `<a class="skip" href="#main">Skip to content</a>
 const FOOTER = `<footer><div class="wrap">
     <p>${h(LEGAL_NOTE)}</p>
     <p>${h(NOT_NINTENDO)}</p>
-    <p>MIT license. For AI agents: <a href="/llms.txt">llms.txt</a> and the <a href="${COMPAT}/openapi.json">compatibility API</a>.</p>
+    <p>MIT license. Subscribe via RSS: <a href="/feed.xml">Stable releases</a>, <a href="/nightly.xml">Nightly builds</a>, <a href="${COMPAT}/feed.xml">Compatibility updates</a>. For AI agents: <a href="/llms.txt">llms.txt</a> and the <a href="${COMPAT}/openapi.json">compatibility API</a>.</p>
 </div></footer>`;
 
 function statusLine(live: LiveData | null): string {
@@ -236,6 +236,9 @@ export async function renderHome(live: LiveData | null): Promise<Page> {
 <meta name="twitter:image" content="${SOCIAL_IMAGE.url}" />
 <link rel="icon" type="image/png" href="/favicon.png" />
 <link rel="alternate" type="text/markdown" href="${SITE_ORIGIN}/llms.txt" title="llms.txt" />
+<link rel="alternate" type="application/rss+xml" href="${LINKS.rssStable}" title="SwitchEmu Stable Releases (RSS)" />
+<link rel="alternate" type="application/rss+xml" href="${LINKS.rssNightly}" title="SwitchEmu Nightly Pre-Releases (RSS)" />
+<link rel="alternate" type="application/rss+xml" href="${LINKS.rssAll}" title="SwitchEmu All Releases (RSS)" />
 <style>${CSS}</style>
 ${jsonLdScript(structuredData(live, faq))}
 </head>
@@ -313,6 +316,7 @@ gh attestation verify switchemu-windows-x86_64.zip --owner RandyNorthrup</code><
         <li><a href="${LINKS.forgejo}">Forgejo mirror</a><span>A self-hosted copy of the repository and wiki</span></li>
         <li><a href="${LINKS.wiki}">Wiki</a><span>Setup, <a href="${LINKS.controls}">controls</a>, and <a href="${LINKS.troubleshooting}">troubleshooting</a></span></li>
         <li><a href="${LINKS.discord}">Discord</a><span>Setup help and testing</span></li>
+        <li><a href="${LINKS.rssStable}">RSS feeds</a><span><a href="${LINKS.rssStable}">Stable releases</a>, <a href="${LINKS.rssNightly}">nightly builds</a>, <a href="${LINKS.rssAll}">all releases</a>, and <a href="${LINKS.rssCompat}">compatibility updates</a></span></li>
         <li><a href="${LINKS.security}">Security policy</a><span>Private reporting, plus the <a href="${LINKS.openssf}">OpenSSF Best Practices</a> entry</span></li>
     </ul>
 </div></section>
@@ -424,6 +428,7 @@ ${REQUIREMENTS.map(([k, min, rec]) => `- ${m(k)}: ${m(min)} (recommended: ${m(re
 - [GitHub repository](${LINKS.github}): source code and issues
 - [Forgejo mirror](${LINKS.forgejo}): self-hosted copy
 - [Discord](${LINKS.discord}): community support
+- [RSS feeds](${LINKS.rssStable}): stable releases (${LINKS.rssStable}), nightly builds (${LINKS.rssNightly}), all releases (${LINKS.rssAll}), and compatibility updates (${LINKS.rssCompat})
 - [Security policy](${LINKS.security}): private vulnerability reporting
 `;
 }

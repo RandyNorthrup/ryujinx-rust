@@ -36,6 +36,7 @@ export const HTML_TYPE = "text/html; charset=utf-8";
 export const MD_TYPE = "text/markdown; charset=utf-8";
 export const TEXT_TYPE = "text/plain; charset=utf-8";
 export const XML_TYPE = "application/xml; charset=utf-8";
+export const RSS_TYPE = "application/rss+xml; charset=utf-8";
 export const JSON_TYPE = "application/json; charset=utf-8";
 
 async function etagFor(body: string): Promise<string> {

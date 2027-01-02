@@ -92,7 +92,7 @@ export async function loadStats(env: AppEnv): Promise<PortalStats> {
         verified_media_count: 0,
         box_art_count: 0,
         updated_at: "",
-        portal_version: env.PORTAL_VERSION ?? "0.5.0",
+        portal_version: env.PORTAL_VERSION ?? "0.6.0",
     };
     stats.lab_reports = stats.total_reports - stats.community_reports;
 
@@ -291,6 +291,19 @@ export async function loadRecentlyUpdated(env: AppEnv, hours: number): Promise<s
         .bind(`-${hours} hours`)
         .all<{ title_id: string }>();
     return res.results.map((r) => r.title_id);
+}
+
+/** Most recently updated tested catalog titles, for the RSS 2.0 compatibility feed. */
+export async function loadRecentTestedForFeed(env: AppEnv, limit = 30): Promise<GameRow[]> {
+    const res = await env.DB.prepare(
+        `SELECT * FROM games
+         WHERE tested = 1 AND ${CATALOG_SQL}
+         ORDER BY updated_at DESC, (verified_fps_unbounded IS NOT NULL) DESC, name COLLATE NOCASE ASC
+         LIMIT ?1`
+    )
+        .bind(limit)
+        .all<GameRow>();
+    return res.results;
 }
 
 // ---------------------------------------------------------------------------------------------

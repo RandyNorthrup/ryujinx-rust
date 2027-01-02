@@ -9,6 +9,7 @@ import {
     redirect,
     respond,
     respondCached,
+    RSS_TYPE,
     SITEMAP_CACHE,
     TEXT_TYPE,
     XML_TYPE,
@@ -17,10 +18,14 @@ import type { Payload } from "../../compat-portal/src/lib/http.ts";
 import { DISCOVERY_LINK, LINKS, SITE_ORIGIN } from "./facts.ts";
 import { loadLive } from "./live.ts";
 import { renderHome, renderLlms, renderNotFound, renderRobots, renderSitemap } from "./page.ts";
+import { loadReleases, renderReleasesRss } from "./rss.ts";
+import type { RssFeedKind } from "./rss.ts";
 
 const HOST = new URL(SITE_ORIGIN).host;
-/** Used while the portal cannot be reached, so the page recovers as soon as the portal does. */
+/** Used while the portal or release API cannot be reached, so the page recovers immediately. */
 const DEGRADED_CACHE = "no-store";
+/** Release RSS feeds refresh every 5 minutes at the edge so new releases appear promptly. */
+const RSS_CACHE = "public, max-age=300, s-maxage=300";
 
 const SHORTCUTS: Record<string, string> = {
     "/download": LINKS.releases,
@@ -47,6 +52,17 @@ async function route(request: Request, env: MainEnv, ctx: ExecutionContext): Pro
         serve("llms", async () => {
             const live = await loadLive(env.COMPAT);
             return { body: renderLlms(live), type: MD_TYPE, headers: link, ...(live ? {} : { cache: DEGRADED_CACHE }) };
+        });
+
+    const serveRss = (key: string, kind: RssFeedKind): Promise<Response> =>
+        serve(key, async () => {
+            const { releases, degraded } = await loadReleases(kind);
+            return {
+                body: renderReleasesRss(kind, releases),
+                type: RSS_TYPE,
+                headers: link,
+                cache: degraded ? DEGRADED_CACHE : RSS_CACHE,
+            };
         });
 
     switch (url.pathname) {
@@ -76,6 +92,14 @@ async function route(request: Request, env: MainEnv, ctx: ExecutionContext): Pro
             return redirect("https://compat.switchemu.dev/llms-full.txt", 302);
         case "/robots.txt":
             return respond(request, { body: renderRobots(), type: TEXT_TYPE, cache: SITEMAP_CACHE });
+        case "/feed.xml":
+            return serveRss("rss-stable", "stable");
+        case "/nightly.xml":
+            return serveRss("rss-nightly", "nightly");
+        case "/releases.xml":
+            return serveRss("rss-all", "all");
+        case "/rss.xml":
+            return redirect(`${SITE_ORIGIN}/feed.xml`);
         case "/sitemap.xml":
             return serve("sitemap", async () => {
                 const live = await loadLive(env.COMPAT);
