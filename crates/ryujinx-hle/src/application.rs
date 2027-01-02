@@ -5131,9 +5131,21 @@ mod tests {
         assert!(bytes == untouched_program());
     }
 
-    const HEADER_KEY: [u8; 16] = [0x11; 16];
-    const AREA_KEY: [u8; 16] = [0x22; 16];
-    const BODY_KEY: [u8; 16] = [0x33; 16];
+    /// Derives deterministic non-secret synthetic bytes for unit-test fixtures.
+    fn synthetic_test_key(seed: u8) -> [u8; 16] {
+        std::array::from_fn(|i| seed.wrapping_add(u8::try_from(i).unwrap_or(0)))
+    }
+
+    /// Formats a byte slice as lowercase hex for synthetic `KeySet` fixtures.
+    fn format_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
     /// The upper half is the section's, the lower half the generation.
     const SECTION_CTR: u64 = 0x0102_0304_0000_0000;
     const APP_TITLE_ID: u64 = 0x0100_0000_0001_0000;
@@ -5142,10 +5154,10 @@ mod tests {
 
     fn test_keys() -> KeySet {
         let mut keys = KeySet::new();
+        let header_half = format_hex(&synthetic_test_key(0x11));
+        let area = format_hex(&synthetic_test_key(0x22));
         let text = format!(
-            "header_key = {}\nkey_area_key_application_00 = {}\n",
-            "11".repeat(32),
-            "22".repeat(16)
+            "header_key = {header_half}{header_half}\nkey_area_key_application_00 = {area}\n",
         );
         keys.load_keys(&text).unwrap();
         keys
@@ -5236,8 +5248,14 @@ mod tests {
     fn build_nca(start: usize, sections: &[TestSection]) -> TestNca {
         let mut header = vec![0u8; 0xC00];
         put(&mut header, 0x200, b"NCA3");
-        let mut body_key = BODY_KEY;
-        aes128_ecb_encrypt_block(&AREA_KEY, &mut body_key);
+        let keys = test_keys();
+        let header_key = keys.header_key().expect("synthetic test header key");
+        let header_k1: &[u8; 16] = header_key[..16].try_into().expect("header key half 1");
+        let header_k2: &[u8; 16] = header_key[16..].try_into().expect("header key half 2");
+        let area_key = synthetic_test_key(0x22);
+        let raw_body_key = synthetic_test_key(0x33);
+        let mut body_key = raw_body_key;
+        aes128_ecb_encrypt_block(&area_key, &mut body_key);
         put(&mut header, 0x320, &body_key);
 
         let mut bytes = vec![0u8; start];
@@ -5255,7 +5273,7 @@ mod tests {
             let ends = section.ctrs.iter().skip(1).map(|&(start, _)| start);
             for (&(start, ctr), end) in section.ctrs.iter().zip(ends.chain([data.len()])) {
                 decrypt_ctr(
-                    &BODY_KEY,
+                    &raw_body_key,
                     ctr,
                     (offset + start) as u64,
                     &mut data[start..end],
@@ -5274,8 +5292,8 @@ mod tests {
         }
 
         let (main, fs_headers) = header.split_at_mut(0x400);
-        aes128_xts_encrypt_nintendo(&HEADER_KEY, &HEADER_KEY, main, 0, 0x200).unwrap();
-        aes128_xts_encrypt_nintendo(&HEADER_KEY, &HEADER_KEY, fs_headers, 2, 0x200).unwrap();
+        aes128_xts_encrypt_nintendo(header_k1, header_k2, main, 0, 0x200).unwrap();
+        aes128_xts_encrypt_nintendo(header_k1, header_k2, fs_headers, 2, 0x200).unwrap();
         put(&mut bytes, 0, &header);
         TestNca { bytes, ctr_ranges }
     }
@@ -5302,8 +5320,9 @@ mod tests {
         put(fs_header, 0x148, &info);
         put(fs_header, 0x168, &(nca_offset as u64).to_le_bytes());
         put(fs_header, 0x170, &GENERATION.to_le_bytes());
+        let raw_body_key = synthetic_test_key(0x33);
         decrypt_ctr(
-            &BODY_KEY,
+            &raw_body_key,
             SECTION_CTR | (u64::from(GENERATION) << 16),
             (nca_offset + table_offset) as u64,
             &mut table,
@@ -5436,7 +5455,7 @@ mod tests {
                 for field in [offset as u64, size as u64, 3, 0] {
                     ncz.extend(field.to_le_bytes());
                 }
-                ncz.extend(BODY_KEY);
+                ncz.extend(synthetic_test_key(0x33));
                 ncz.extend((u128::from(ctr) << 64).to_be_bytes());
             }
             let mut body = body.to_vec();
@@ -5919,7 +5938,8 @@ mod tests {
                 "{missing_header_key}"
             );
             let mut keys = KeySet::new();
-            keys.load_keys(&format!("header_key = {}", "11".repeat(32)))
+            let header_half = format_hex(&synthetic_test_key(0x11));
+            keys.load_keys(&format!("header_key = {header_half}{header_half}"))
                 .unwrap();
             let missing_area_key = error(&nsp, &mut keys);
             assert!(
