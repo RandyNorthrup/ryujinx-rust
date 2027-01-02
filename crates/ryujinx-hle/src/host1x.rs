@@ -324,13 +324,16 @@ impl Host1xWorker {
             Host1xWork::Submit { words, context_id } => {
                 self.guard(|device| device.bind_context(context_id));
                 // A panic costs the command that caused it, but not the syncpoint
-                // increments behind it, which the guest waits for.
+                // increments behind it, which the guest waits for. Step word-by-word
+                // within the buffer and drop any truncated tail only after the whole
+                // submission finishes.
                 let mut words = words.iter();
                 while !self.guard(|device| {
-                    for word in words.by_ref() {
-                        device.submit(std::slice::from_ref(word));
+                    for &word in words.by_ref() {
+                        device.step_word(word);
                     }
                 }) {}
+                self.device.finish_buffer();
             }
             Host1xWork::DestroyContext(id) => {
                 self.guard(|device| device.destroy_context(id));
