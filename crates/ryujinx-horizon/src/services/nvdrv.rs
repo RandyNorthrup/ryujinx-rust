@@ -133,7 +133,6 @@ pub struct NvDrv {
     /// fd -> Host1x/NVDEC decoder context id (C# `NvHostChannelDeviceFile._contextId`).
     host1x_contexts: HashMap<u32, i64>,
     next_fd: u32,
-    next_syncpoint: u32,
     /// Shared `nvmap` handle table (C# per-process `NvMapDeviceFile.Maps`),
     /// shared across `nvdrv` sessions and with the display compositor.
     nvmap: Arc<parking_lot::Mutex<NvMap>>,
@@ -202,6 +201,9 @@ const CTRL_EVENTS_COUNT: usize = 64;
 
 /// `NvHostChannelDeviceFile.MaxModuleSyncpoint`: the device syncpoint table size.
 const MAX_MODULE_SYNCPOINT: usize = 16;
+
+/// The size of a Host1x `Submit`'s command buffer descriptor.
+const HOST1X_CMD_BUF_SIZE: usize = 12;
 
 /// [`CtrlEvent`] states, the C# `NvHostEventState` machine (`Cancelling` /
 /// `Signaling` are transient inside C# locks and collapse here).
@@ -400,6 +402,20 @@ impl Default for NvDrv {
     }
 }
 
+impl Drop for NvDrv {
+    /// Releases what the guest left open. None of it waits for the GPU: the
+    /// backend only drops its references or queues the teardown.
+    fn drop(&mut self) {
+        let fds: Vec<u32> = self.fds.keys().copied().collect();
+        for fd in fds {
+            self.close(fd);
+        }
+        for id in std::mem::take(&mut self.device_syncpoints) {
+            self.release_syncpoint(id);
+        }
+    }
+}
+
 impl NvDrv {
     /// Create a fresh `nvdrv` session.
     #[must_use]
@@ -412,7 +428,6 @@ impl NvDrv {
             last_submit_channel: None,
             host1x_contexts: HashMap::new(),
             next_fd: 0,
-            next_syncpoint: 1,
             nvmap: Arc::new(parking_lot::Mutex::new(NvMap::new())),
             ctrl_events: HashMap::new(),
             as_spaces: HashMap::new(),
@@ -470,8 +485,29 @@ impl NvDrv {
         self
     }
 
-    /// Open a device node, returning its fd. Returns `None` for an unknown node.
-    /// Mirrors `Open`.
+    /// Allocate a syncpoint whose max matches its current value, whatever its
+    /// previous owner left in flight. Returns `None` if they are all taken.
+    fn allocate_syncpoint(&self) -> Option<u32> {
+        let id = self.host_syncpt.allocate_syncpoint(false);
+        if id == 0 {
+            return None;
+        }
+        let value = self.syncpoints.read(id as usize).unwrap_or(0);
+        self.host_syncpt
+            .set_syncpoint_min_equal_syncpoint_max(id, value);
+        Some(id)
+    }
+
+    /// Release a syncpoint of [`allocate_syncpoint`](Self::allocate_syncpoint).
+    fn release_syncpoint(&self, id: u32) {
+        if self.host_syncpt.is_syncpoint_allocated(id) {
+            let value = self.syncpoints.read(id as usize).unwrap_or(0);
+            self.host_syncpt.release_syncpoint(id, value);
+        }
+    }
+
+    /// Open a device node, returning its fd. Returns `None` for an unknown node,
+    /// or a channel that no syncpoint is left for. Mirrors `Open`.
     pub fn open(&mut self, path: &str) -> Option<u32> {
         let device = match path {
             "/dev/nvmap" => NvDevice::Map,
@@ -485,17 +521,22 @@ impl NvDrv {
             "/dev/nvhost-vic" => NvDevice::HostVic,
             _ => return None,
         };
-        self.next_fd += 1;
-        let fd = self.next_fd;
-        self.fds.insert(fd, device);
-        if matches!(
+        // C# NvHostChannelDeviceFile's constructor: allocate the channel's
+        // syncpoint (`HostSyncpoint.AllocateSyncpoint(false)`) and create the GPU
+        // channel. In this order, since only the allocation can fail.
+        let channel = if matches!(
             device,
             NvDevice::HostGpu | NvDevice::HostNvdec | NvDevice::HostVic
         ) {
-            // C# NvHostChannelDeviceFile's constructor: create the GPU channel
-            // and allocate its syncpoint (`HostSyncpoint.AllocateSyncpoint
-            // (false)`). The legacy path keeps its private counter.
-            let syncpoint = if let Some(gpu) = &self.gpu {
+            Some(GpuChannel::new(self.allocate_syncpoint()?))
+        } else {
+            None
+        };
+        self.next_fd += 1;
+        let fd = self.next_fd;
+        self.fds.insert(fd, device);
+        if let Some(channel) = channel {
+            if let Some(gpu) = &self.gpu {
                 self.backend_channels.insert(fd, gpu.create_channel());
                 if device == NvDevice::HostNvdec {
                     let ctx_id = gpu.create_host1x_context();
@@ -503,13 +544,8 @@ impl NvDrv {
                         self.host1x_contexts.insert(fd, ctx_id);
                     }
                 }
-                self.host_syncpt.allocate_syncpoint(false)
-            } else {
-                let syncpoint = self.next_syncpoint;
-                self.next_syncpoint += 1;
-                syncpoint
-            };
-            self.channels.insert(fd, GpuChannel::new(syncpoint));
+            }
+            self.channels.insert(fd, channel);
         }
         if device == NvDevice::HostCtrl {
             self.ctrl_events
@@ -571,10 +607,8 @@ impl NvDrv {
                 if let Some(gpu) = &self.gpu {
                     gpu.destroy_channel(backend_id);
                 }
-                let id = channel.syncpoint_id();
-                let value = self.syncpoints.read(id as usize).unwrap_or(0);
-                self.host_syncpt.release_syncpoint(id, value);
             }
+            self.release_syncpoint(channel.syncpoint_id());
         }
     }
 
@@ -1034,20 +1068,21 @@ impl NvDrv {
                     let Some((nvmap_handle, base)) = as_file.space.translate(offset) else {
                         return nv_result::INVALID_INPUT;
                     };
+                    let (Some(base), Some(va)) = (
+                        base.checked_add(buffer_offset),
+                        offset.checked_add(buffer_offset),
+                    ) else {
+                        return nv_result::INVALID_INPUT;
+                    };
                     let mapping = GpuMapping {
                         nvmap_handle,
-                        buffer_offset: base + buffer_offset,
+                        buffer_offset: base,
                         size: read_u64(data, 24),
                     };
                     let backend_id = as_file.backend_id;
-                    return match as_file.space.map_fixed(offset + buffer_offset, mapping) {
+                    return match as_file.space.map_fixed(va, mapping) {
                         Ok(()) => {
-                            self.mirror_map_to_gpu(
-                                backend_id,
-                                offset + buffer_offset,
-                                &mapping,
-                                data,
-                            );
+                            self.mirror_map_to_gpu(backend_id, va, &mapping, data);
                             nv_result::SUCCESS
                         }
                         Err(_) => nv_result::INVALID_INPUT,
@@ -1055,11 +1090,14 @@ impl NvDrv {
                 }
 
                 let mut size = read_u64(data, 24);
-                let (handle_size, handle_align) = self
+                let Some((handle_size, handle_align)) = self
                     .nvmap
                     .lock()
                     .get(handle)
-                    .map_or((0, 0), |h| (u64::from(h.size), u64::from(h.align)));
+                    .map(|h| (u64::from(h.size), u64::from(h.align)))
+                else {
+                    return nv_result::INVALID_INPUT;
+                };
                 if size == 0 {
                     size = handle_size;
                 }
@@ -2186,7 +2224,7 @@ impl NvDrv {
                         return nv_result::INVALID_INPUT;
                     }
                     if self.device_syncpoints[param] == 0 {
-                        self.device_syncpoints[param] = self.host_syncpt.allocate_syncpoint(false);
+                        self.device_syncpoints[param] = self.allocate_syncpoint().unwrap_or(0);
                     }
                     let id = self.device_syncpoints[param];
                     write_u32(data, 4, id);
@@ -2269,13 +2307,40 @@ impl NvDrv {
         nv_result::SUCCESS
     }
 
+    /// Resolve `Submit`'s `{ u32 mem, offset, words }` command buffers to the guest
+    /// address and word count of each. Returns `None` if one does not lie within an
+    /// allocated `nvmap` handle, or if they are too long altogether.
+    fn host1x_command_buffers(&self, cmd_bufs: &[u8]) -> Option<Vec<(u64, usize)>> {
+        /// 4 MiB of commands, where a frame takes a few KiB.
+        const MAX_SUBMIT_WORDS: u64 = 1 << 20;
+
+        let mut total_words = 0;
+        cmd_bufs
+            .chunks_exact(HOST1X_CMD_BUF_SIZE)
+            .map(|cmd_buf| {
+                let offset = u64::from(read_u32(cmd_buf, 4));
+                let words = read_u32(cmd_buf, 8);
+                let (address, size) = self
+                    .nvmap
+                    .lock()
+                    .get(read_u32(cmd_buf, 0))
+                    .filter(|map| map.allocated)
+                    .map(|map| (map.address, u64::from(map.size)))?;
+                total_words += u64::from(words);
+                if total_words > MAX_SUBMIT_WORDS || offset + u64::from(words) * 4 > size {
+                    return None;
+                }
+                Some((address.checked_add(offset)?, words as usize))
+            })
+            .collect()
+    }
+
     /// `Submit` (`NV_HOST_CUSTOM_MAGIC`, `0x01`): increments syncpoint max
     /// thresholds and dispatches each Host1x command buffer to the Host1x
     /// engines (`NVDEC`, `VIC`, `Host1xClass`). Mirrors C#
     /// `NvHostChannelDeviceFile.Submit`.
     fn host1x_submit(&self, fd: u32, data: &mut [u8], memory: Option<&dyn RequestMemory>) -> u32 {
         const HEADER_SIZE: usize = 16;
-        const CMD_BUF_SIZE: usize = 12;
         const RELOC_SIZE: usize = 16;
         const RELOC_SHIFT_SIZE: usize = 4;
         const SYNCPT_INCR_SIZE: usize = 20;
@@ -2290,7 +2355,8 @@ impl NvDrv {
         let fences_count = read_u32(data, 12) as usize;
 
         let cmd_bufs_off = HEADER_SIZE;
-        let relocs_off = cmd_bufs_off.saturating_add(cmd_bufs_count.saturating_mul(CMD_BUF_SIZE));
+        let relocs_off =
+            cmd_bufs_off.saturating_add(cmd_bufs_count.saturating_mul(HOST1X_CMD_BUF_SIZE));
         let shifts_off = relocs_off.saturating_add(relocs_count.saturating_mul(RELOC_SIZE));
         let incrs_off = shifts_off.saturating_add(relocs_count.saturating_mul(RELOC_SHIFT_SIZE));
         let fences_off =
@@ -2300,35 +2366,33 @@ impl NvDrv {
             return nv_result::INVALID_INPUT;
         }
 
+        // Validate everything before touching a syncpoint: raising its max promises
+        // increments that a rejected submission never makes, which hangs the waiters.
+        let has_valid_syncpoints = data[incrs_off..fences_off]
+            .chunks_exact(SYNCPT_INCR_SIZE)
+            .all(|incr| (read_u32(incr, 0) as usize) < crate::services::syncpoints::MAX_SYNCPOINTS);
+        if !has_valid_syncpoints {
+            return nv_result::INVALID_INPUT;
+        }
+        let Some(buffers) = self.host1x_command_buffers(&data[cmd_bufs_off..relocs_off]) else {
+            return nv_result::INVALID_INPUT;
+        };
+
         // Advance host_syncpt max for each syncpoint increment and record the
         // resulting fence thresholds in `fence_thresholds`.
         let fence_pairs = syncpt_incrs_count.min(fences_count);
         for i in 0..fence_pairs {
             let id = read_u32(data, incrs_off + i * SYNCPT_INCR_SIZE);
             let incrs = read_u32(data, incrs_off + i * SYNCPT_INCR_SIZE + 4);
-            let thresh = self
-                .host_syncpt
-                .increment_syncpoint_max_ext(id, i32::try_from(incrs).unwrap_or(i32::MAX));
+            let thresh = self.host_syncpt.increment_syncpoint_max(id, incrs);
             write_u32(data, fences_off + i * FENCE_SIZE, thresh);
         }
 
-        // Resolve each command buffer's guest address via `nvmap` and submit
-        // its 32-bit Host1x words to the backend Host1x processor.
+        // Submit each command buffer's 32-bit Host1x words to the backend Host1x
+        // processor.
         let Some(gpu) = &self.gpu else {
             return nv_result::SUCCESS;
         };
-        let mut buffers = Vec::with_capacity(cmd_bufs_count);
-        for i in 0..cmd_bufs_count {
-            let off = cmd_bufs_off + i * CMD_BUF_SIZE;
-            let mem_handle = read_u32(data, off);
-            let buf_offset = u64::from(read_u32(data, off + 4));
-            let words_count = read_u32(data, off + 8) as usize;
-            let Some(address) = self.nvmap.lock().get(mem_handle).map(|m| m.address) else {
-                return nv_result::INVALID_INPUT;
-            };
-            buffers.push((address.saturating_add(buf_offset), words_count));
-        }
-
         let context_id = self.host1x_contexts.get(&fd).copied().unwrap_or(-1);
         for (cpu_va, words_count) in buffers {
             if words_count == 0 {
@@ -2727,7 +2791,7 @@ fn submit_gpfifo_with(
         if flags & INCREMENT_WITH_VALUE != 0 {
             count = count.wrapping_add(in_fence_value);
         }
-        host_syncpt.increment_syncpoint_max_ext(fence_id, i32::try_from(count).unwrap_or(i32::MAX))
+        host_syncpt.increment_syncpoint_max(fence_id, count)
     } else {
         host_syncpt.read_syncpoint_max_value(fence_id)
     };
@@ -3402,10 +3466,13 @@ mod tests {
         GuestMemReader, NvDrv, NvDrvService, nv_result, read_u32, read_u64, wait_command_buffer,
         write_u32, write_u64,
     };
+    use crate::services::gpu_backend::GpuChannelBackend;
     use crate::services::guest_memory::{GuestMemory, SparseGuestMemory};
+    use crate::services::nvhost_syncpt::NvHostSyncpt;
     use crate::sf::hipc::{HipcBufferDescriptor, HipcMessage};
     use crate::sf::service::{IpcService, ServiceContext};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// nvmap ioctl numbers.
     const CREATE: u32 = 0x01;
@@ -3413,6 +3480,82 @@ mod tests {
     const FREE: u32 = 0x05;
     const GET_ID: u32 = 0x0E;
     const FROM_ID: u32 = 0x03;
+
+    /// Creates an `nvmap` handle of `size` bytes backed by guest memory at `address`.
+    fn allocated_handle(nv: &NvDrv, size: u32, address: u64) -> u32 {
+        let handle = nv.nvmap().create(size).expect("create");
+        assert!(nv.nvmap().alloc(handle, 0x1000, 0, address));
+        handle
+    }
+
+    /// Counts what is open on the GPU, and records what the Host1x is given.
+    #[derive(Debug, Default)]
+    struct TrackingGpu {
+        channels: AtomicUsize,
+        host1x_contexts: AtomicUsize,
+        address_spaces: AtomicUsize,
+        host1x_buffers: parking_lot::Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl TrackingGpu {
+        fn open_objects(&self) -> [usize; 3] {
+            [
+                self.channels.load(Ordering::Relaxed),
+                self.host1x_contexts.load(Ordering::Relaxed),
+                self.address_spaces.load(Ordering::Relaxed),
+            ]
+        }
+    }
+
+    impl GpuChannelBackend for TrackingGpu {
+        fn create_channel(&self) -> u64 {
+            self.channels.fetch_add(1, Ordering::Relaxed) as u64
+        }
+        fn destroy_channel(&self, _: u64) {
+            self.channels.fetch_sub(1, Ordering::Relaxed);
+        }
+        fn create_address_space(&self) -> u64 {
+            self.address_spaces.fetch_add(1, Ordering::Relaxed) as u64
+        }
+        fn destroy_address_space(&self, _: u64) {
+            self.address_spaces.fetch_sub(1, Ordering::Relaxed);
+        }
+        fn as_map(&self, _: u64, _: u64, _: u64, _: u64, _: u8) {}
+        fn as_unmap(&self, _: u64, _: u64, _: u64) {}
+        fn bind_channel(&self, _: u64, _: u64) {}
+        fn push_entries(&self, _: u64, _: &[u64]) {}
+        fn push_host_command_buffer(&self, _: u64, _: &[u32]) {}
+        fn signal_new_entries(&self) {}
+        fn interrupt(&self) {}
+        fn create_host1x_context(&self) -> i64 {
+            self.host1x_contexts.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        fn destroy_host1x_context(&self, _: i64) {
+            self.host1x_contexts.fetch_sub(1, Ordering::Relaxed);
+        }
+        fn submit_host1x_guest_buffer(&self, cpu_va: u64, words_count: usize) {
+            self.host1x_buffers.lock().push((cpu_va, words_count));
+        }
+    }
+
+    /// A Host1x `Submit` of `{ mem, offset, words }` command buffers and
+    /// `(syncpoint, increments)` pairs, with a fence for each of the latter.
+    fn host1x_submission(cmd_bufs: &[[u32; 3]], incrs: &[(u32, u32)]) -> Vec<u8> {
+        let count = |len: usize| u32::try_from(len).unwrap();
+        let mut words = vec![
+            count(cmd_bufs.len()),
+            0,
+            count(incrs.len()),
+            count(incrs.len()),
+        ];
+        words.extend(cmd_bufs.iter().flatten());
+        for &(id, incrs) in incrs {
+            words.extend([id, incrs, 0, 0, 0]);
+        }
+        words.extend(incrs.iter().map(|_| 0));
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
 
     #[test]
     fn nvdrv_ipc_service_routes_open_then_ioctl() {
@@ -3898,11 +4041,12 @@ mod tests {
     fn as_gpu_map_buffer_ex_fixed_offset_maps_at_the_requested_va() {
         let mut nv = NvDrv::new();
         let fd = nv.open("/dev/nvhost-as-gpu").expect("open as-gpu");
+        let handle = allocated_handle(&nv, 0x2000, 0x4000_0000);
         // MapBufferEx with the FixedOffset flag (0x1): map at the guest-provided
         // GPU VA (offset @0x20), not an auto-allocated one.
         let mut buf = [0u8; 40];
         write_u32(&mut buf, 0, 0x1); // flags = FixedOffset
-        write_u32(&mut buf, 8, 7); // handle
+        write_u32(&mut buf, 8, handle);
         write_u64(&mut buf, 24, 0x2000); // mapping_size
         write_u64(&mut buf, 32, 0x1_2000_0000); // requested GPU VA
         assert_eq!(nv.ioctl(fd, 0x06, &mut buf), nv_result::SUCCESS);
@@ -3937,9 +4081,10 @@ mod tests {
         let mut nv = NvDrv::new();
         let fd = nv.open("/dev/nvhost-as-gpu").expect("open as-gpu");
         // Establish a base mapping at a fixed VA.
+        let handle = allocated_handle(&nv, 0x4000, 0x4000_0000);
         let mut buf = [0u8; 40];
         write_u32(&mut buf, 0, 0x1); // FixedOffset
-        write_u32(&mut buf, 8, 7);
+        write_u32(&mut buf, 8, handle);
         write_u64(&mut buf, 24, 0x4000);
         write_u64(&mut buf, 32, 0x1_0000_0000);
         assert_eq!(nv.ioctl(fd, 0x06, &mut buf), nv_result::SUCCESS);
@@ -3957,6 +4102,41 @@ mod tests {
         write_u32(&mut buf, 0, 0x100);
         write_u64(&mut buf, 32, 0x5_0000_0000);
         assert_eq!(nv.ioctl(fd, 0x06, &mut buf), nv_result::INVALID_INPUT);
+
+        // So is an offset that overflows.
+        write_u64(&mut buf, 16, u64::MAX);
+        write_u64(&mut buf, 32, 0x1_0000_0000);
+        assert_eq!(nv.ioctl(fd, 0x06, &mut buf), nv_result::INVALID_INPUT);
+    }
+
+    #[test]
+    fn as_gpu_map_buffer_ex_rejects_unknown_and_freed_handles() {
+        let mut nv = NvDrv::new();
+        let map_fd = nv.open("/dev/nvmap").expect("open nvmap");
+        let as_fd = nv.open("/dev/nvhost-as-gpu").expect("open as-gpu");
+        let map_buffer = |nv: &mut NvDrv, handle: u32| {
+            let mut buf = [0u8; 40];
+            write_u32(&mut buf, 0, 0x1); // flags = FixedOffset
+            write_u32(&mut buf, 8, handle);
+            write_u64(&mut buf, 24, 0x1000);
+            write_u64(&mut buf, 32, 0x1_2000_0000);
+            nv.ioctl(as_fd, 0x06, &mut buf)
+        };
+
+        let handle = allocated_handle(&nv, 0x1000, 0x4000_0000);
+        assert_eq!(map_buffer(&mut nv, handle + 1), nv_result::INVALID_INPUT);
+        let mut buf = [0u8; 24];
+        write_u32(&mut buf, 0, handle);
+        assert_eq!(nv.ioctl(map_fd, FREE, &mut buf), nv_result::SUCCESS);
+        assert_eq!(map_buffer(&mut nv, handle), nv_result::INVALID_INPUT);
+        assert_eq!(nv.translate_gpu_for(as_fd, 0x1_2000_0000), None);
+
+        let handle = allocated_handle(&nv, 0x1000, 0x4000_0000);
+        assert_eq!(map_buffer(&mut nv, handle), nv_result::SUCCESS);
+        assert_eq!(
+            nv.translate_gpu_for(as_fd, 0x1_2000_0000),
+            Some(0x4000_0000)
+        );
     }
 
     #[test]
@@ -3971,9 +4151,10 @@ mod tests {
         assert_eq!(nv.ioctl(fd, 0x02, &mut buf), nv_result::SUCCESS);
         assert_eq!(read_u64(&buf, 16), 0x1_0000_0000, "first VA region");
 
-        // MapBufferEx(handle = 9, mapping_size = 0x4000).
+        // MapBufferEx(mapping_size = 0x4000).
+        let handle = allocated_handle(&nv, 0x4000, 0x4000_0000);
         let mut buf = [0u8; 48];
-        write_u32(&mut buf, 8, 9);
+        write_u32(&mut buf, 8, handle);
         write_u64(&mut buf, 24, 0x4000);
         assert_eq!(nv.ioctl(fd, 0x06, &mut buf), nv_result::SUCCESS);
         assert_ne!(read_u64(&buf, 32), 0, "mapped VA returned");
@@ -4984,6 +5165,140 @@ mod tests {
         assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0050_0000), None);
         assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0051_0000), None);
         assert_eq!(nv.translate_gpu_for(as_fd, 0x1_0052_0000), None);
+    }
+
+    #[test]
+    fn host1x_submit_validates_before_raising_syncpoint_maxes() {
+        type Submission<'a> = (&'a [[u32; 3]], &'a [(u32, u32)]);
+
+        const SUBMIT: u32 = 0x0001;
+        let gpu = Arc::new(TrackingGpu::default());
+        let mut nv = NvDrv::new().with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
+        let fd = nv.open("/dev/nvhost-nvdec").unwrap();
+        let id = nv.channels[&fd].syncpoint_id();
+        let handle = allocated_handle(&nv, 0x1000, 0x4000_0000);
+        let large = allocated_handle(&nv, 0x80_0000, 0x5000_0000);
+        let unallocated = nv.nvmap().create(0x1000).unwrap();
+
+        let valid = [handle, 0xF00, 0x40];
+        let rejected: [Submission<'_>; 8] = [
+            (&[valid], &[(id, 1), (192, 1)]),
+            (&[valid], &[(id, 1), (u32::MAX, 1)]),
+            (&[valid, [0xDEAD, 0, 1]], &[(id, 1)]),
+            (&[valid, [unallocated, 0, 1]], &[(id, 1)]),
+            (&[valid, [handle, 0xF00, 0x41]], &[(id, 1)]),
+            (&[valid, [handle, u32::MAX, u32::MAX]], &[(id, 1)]),
+            (&[valid, [large, 0, 1 << 20]], &[(id, 1)]),
+            (&[[large, 0, 1 << 19]; 3], &[(id, 1)]),
+        ];
+        for (case, (cmd_bufs, incrs)) in rejected.into_iter().enumerate() {
+            let mut data = host1x_submission(cmd_bufs, incrs);
+            let result = nv.ioctl(fd, SUBMIT, &mut data);
+            assert_eq!(result, nv_result::INVALID_INPUT, "case {case}");
+            assert_eq!(nv.host_syncpt.read_syncpoint_max_value(id), 0);
+        }
+        assert_eq!(*gpu.host1x_buffers.lock(), []);
+
+        let mut data = host1x_submission(&[valid, [large, 0, 0]], &[(id, 3), (id, 2)]);
+        assert_eq!(nv.ioctl(fd, SUBMIT, &mut data), nv_result::SUCCESS);
+        let fences = data.len() - 8;
+        assert_eq!(read_u32(&data, fences), 3);
+        assert_eq!(read_u32(&data, fences + 4), 5);
+        assert_eq!(*gpu.host1x_buffers.lock(), [(0x4000_0F00, 0x40)]);
+    }
+
+    #[test]
+    fn huge_syncpoint_increments_are_booked_at_once() {
+        let gpu = Arc::new(TrackingGpu::default());
+        let mut nv = NvDrv::new().with_gpu(gpu);
+        let fd = nv.open("/dev/nvhost-vic").unwrap();
+        let id = nv.channels[&fd].syncpoint_id();
+
+        // One by one, each of these would take seconds.
+        let mut data = host1x_submission(&[], &[(id, u32::MAX); 50]);
+        assert_eq!(nv.ioctl(fd, 0x0001, &mut data), nv_result::SUCCESS);
+        assert_eq!(read_u32(&data, data.len() - 4), 50u32.wrapping_neg());
+
+        let mut data = [0u8; 24];
+        write_u32(&mut data, 12, 1 << 8); // flags: IncrementWithValue
+        write_u32(&mut data, 20, 1 << 31);
+        assert_eq!(nv.ioctl(fd, 0x4808, &mut data), nv_result::SUCCESS);
+        assert_eq!(read_u32(&data, 20), (1u32 << 31) - 50);
+    }
+
+    #[test]
+    fn open_fails_without_a_free_syncpoint() {
+        let gpu = Arc::new(TrackingGpu::default());
+        let host_syncpt = Arc::new(NvHostSyncpt::new());
+        let sessions = [
+            NvDrv::new().with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>),
+            NvDrv::new(),
+        ];
+        for nv in sessions {
+            let mut nv = nv.with_shared_host_syncpt(Arc::clone(&host_syncpt));
+            let fds: Vec<u32> = std::iter::from_fn(|| nv.open("/dev/nvhost-nvdec")).collect();
+            // All but the invalid syncpoint 0 and the two VBlank ones.
+            assert_eq!(fds.len(), 189);
+            assert!(
+                nv.channels
+                    .values()
+                    .all(|channel| channel.syncpoint_id() != 0)
+            );
+            assert_eq!(nv.fds.len(), fds.len());
+            let open_objects = gpu.open_objects();
+            assert!(nv.open("/dev/nvhost-gpu").is_none());
+            assert_eq!(gpu.open_objects(), open_objects);
+            // Nodes without a syncpoint still open, and closing a channel frees one.
+            assert!(nv.open("/dev/nvmap").is_some());
+            nv.close(fds[7]);
+            assert!(nv.open("/dev/nvhost-gpu").is_some());
+        }
+        assert_eq!(gpu.open_objects(), [0; 3]);
+    }
+
+    #[test]
+    fn a_reused_syncpoint_starts_from_its_current_value() {
+        let gpu = Arc::new(TrackingGpu::default());
+        let mut nv = NvDrv::new().with_gpu(gpu);
+        let fd = nv.open("/dev/nvhost-gpu").unwrap();
+        let id = nv.channels[&fd].syncpoint_id();
+        nv.close(fd);
+        // The GPU completes the closed channel's work.
+        let _ = nv.syncpoints.increment(id as usize);
+
+        let fd = nv.open("/dev/nvhost-gpu").unwrap();
+        assert_eq!(nv.channels[&fd].syncpoint_id(), id);
+        assert_eq!(nv.host_syncpt.read_syncpoint_min_value(id), 1);
+        assert_eq!(nv.host_syncpt.read_syncpoint_max_value(id), 1);
+    }
+
+    #[test]
+    fn dropping_a_session_releases_what_it_left_open() {
+        let gpu = Arc::new(TrackingGpu::default());
+        let host_syncpt = Arc::new(NvHostSyncpt::new());
+        let mut nv = NvDrv::new()
+            .with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>)
+            .with_shared_host_syncpt(Arc::clone(&host_syncpt));
+        for path in [
+            "/dev/nvhost-gpu",
+            "/dev/nvhost-nvdec",
+            "/dev/nvhost-vic",
+            "/dev/nvhost-as-gpu",
+            "/dev/nvhost-ctrl",
+            "/dev/nvmap",
+        ] {
+            assert!(nv.open(path).is_some(), "{path}");
+        }
+        // A device-scoped module syncpoint, which belongs to no fd.
+        let mut data = [0u8; 8];
+        assert_eq!(nv.ioctl(1, 0x0002, &mut data), nv_result::SUCCESS);
+        assert_eq!(read_u32(&data, 4), 4);
+        assert_eq!(gpu.open_objects(), [3, 1, 1]);
+        assert!((1..=4).all(|id| host_syncpt.is_syncpoint_allocated(id)));
+
+        drop(nv);
+        assert_eq!(gpu.open_objects(), [0; 3]);
+        assert!((1..=4).all(|id| !host_syncpt.is_syncpoint_allocated(id)));
     }
 
     #[test]

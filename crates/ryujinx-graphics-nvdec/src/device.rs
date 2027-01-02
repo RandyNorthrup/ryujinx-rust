@@ -18,9 +18,11 @@
 use std::collections::HashMap;
 
 use crate::application_id::ApplicationId;
+use crate::ffmpeg_decoder::FfmpegError;
 use crate::h264::FfmpegH264Decoder;
 use crate::memory::DeviceMemory;
 use crate::picture_info::{PICTURE_INFO_SIZE, PictureInfo};
+use crate::sps_pps;
 use crate::surface_writer;
 use crate::vp8::FfmpegVp8Decoder;
 use crate::vp8_picture_info::{self, PictureInfo as Vp8PictureSetup};
@@ -35,6 +37,14 @@ use ryujinx_graphics_video::vp8::Vp8Decoder;
 const VP8_SURFACE_SLOT: usize = 3;
 /// The output-surface slot VP9 decodes into (`SetPictureLumaOffset[3]`).
 const VP9_SURFACE_SLOT: usize = 3;
+
+/// Largest bitstream accepted for one picture. An uncompressed 4096x4096 4:2:0
+/// frame, NVDEC's maximum, is 24 MiB.
+const MAX_BITSTREAM_SIZE: usize = 64 << 20;
+/// Largest picture width or height accepted, in pixels.
+const MAX_PICTURE_DIMENSION: usize = 8192;
+/// Consecutive failed pictures after which a codec's decoder is reopened.
+const MAX_CONSECUTIVE_FAILURES: u32 = 8;
 
 /// Number of 32-bit registers the NVDEC register file holds.
 pub const REGISTER_WORDS: usize = 0x500;
@@ -156,14 +166,87 @@ impl NvdecRegisters {
     }
 }
 
+/// A lazily opened decoder and its failure history.
+struct CodecState<D> {
+    decoder: Option<D>,
+    consecutive_failures: u32,
+    total_failures: u64,
+}
+
+impl<D> Default for CodecState<D> {
+    fn default() -> Self {
+        Self {
+            decoder: None,
+            consecutive_failures: 0,
+            total_failures: 0,
+        }
+    }
+}
+
+impl<D> CodecState<D> {
+    /// The decoder, opened with `open` if it is not already.
+    fn get_or_open(
+        &mut self,
+        codec: ApplicationId,
+        open: impl FnOnce() -> Result<D, FfmpegError>,
+    ) -> Option<&mut D> {
+        if self.decoder.is_none() {
+            match open() {
+                Ok(decoder) => self.decoder = Some(decoder),
+                Err(error) => {
+                    self.total_failures += 1;
+                    if self.total_failures.is_power_of_two() {
+                        tracing::warn!(
+                            ?codec,
+                            %error,
+                            failures = self.total_failures,
+                            "NVDEC: decoder unavailable"
+                        );
+                    }
+                }
+            }
+        }
+        self.decoder.as_mut()
+    }
+
+    /// Records whether a picture `produced` a frame. Failures are logged at
+    /// exponentially growing intervals, and a long enough run of them discards the
+    /// decoder so the next picture starts from a clean one. `may_be_pending`
+    /// marks a field picture, the first of which yields nothing until its pair
+    /// arrives.
+    fn record(&mut self, codec: ApplicationId, produced: bool, may_be_pending: bool) {
+        if produced {
+            self.consecutive_failures = 0;
+            return;
+        }
+        self.consecutive_failures += 1;
+        if may_be_pending && self.consecutive_failures == 1 {
+            return;
+        }
+        self.total_failures += 1;
+        if self.total_failures.is_power_of_two() {
+            tracing::warn!(
+                ?codec,
+                consecutive = self.consecutive_failures,
+                failures = self.total_failures,
+                "NVDEC: picture failed to decode"
+            );
+        }
+        if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+            self.decoder = None;
+            self.consecutive_failures = 0;
+        }
+    }
+}
+
 /// Per-channel NVDEC decoder context holding independent codec state (H.264 /
 /// VP8 / VP9) so concurrent `/dev/nvhost-nvdec` channels never collide on DPB
 /// reference pictures. Port of C# `Ryujinx.Graphics.Nvdec.NvdecDecoderContext`.
 #[derive(Default)]
 struct NvdecDecoderContext {
-    h264: Option<FfmpegH264Decoder>,
-    vp8: Option<FfmpegVp8Decoder>,
-    vp9: Option<FfmpegVp9Decoder>,
+    h264: CodecState<FfmpegH264Decoder>,
+    vp8: CodecState<FfmpegVp8Decoder>,
+    vp9: CodecState<FfmpegVp9Decoder>,
 }
 
 /// The NVDEC engine. Holds the register file, the guest-memory accessor, and
@@ -174,6 +257,8 @@ pub struct NvdecDevice<M: DeviceMemory> {
     contexts: HashMap<i64, NvdecDecoderContext>,
     current_context: i64,
     next_context_id: i64,
+    /// Pictures skipped because their guest-supplied sizes were not sane.
+    rejected_pictures: u64,
 }
 
 impl<M: DeviceMemory> NvdecDevice<M> {
@@ -187,6 +272,7 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             contexts,
             current_context: 0,
             next_context_id: 1,
+            rejected_pictures: 0,
         }
     }
 
@@ -247,6 +333,43 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         Some(application_id)
     }
 
+    /// Whether a picture's guest-supplied sizes are worth allocating for. Empty
+    /// pictures are skipped silently, oversized ones are rejected.
+    fn accepts_picture(
+        &mut self,
+        codec: ApplicationId,
+        bitstream_size: usize,
+        width: usize,
+        height: usize,
+    ) -> bool {
+        if bitstream_size == 0 || width == 0 || height == 0 {
+            return false;
+        }
+        let is_sane = bitstream_size <= MAX_BITSTREAM_SIZE
+            && width <= MAX_PICTURE_DIMENSION
+            && height <= MAX_PICTURE_DIMENSION;
+        if !is_sane {
+            self.reject_picture(
+                codec,
+                format_args!("{width}x{height} with a {bitstream_size} byte bitstream"),
+            );
+        }
+        is_sane
+    }
+
+    /// Counts a skipped malformed picture, with a rate-limited warning.
+    fn reject_picture(&mut self, codec: ApplicationId, reason: std::fmt::Arguments<'_>) {
+        self.rejected_pictures += 1;
+        if self.rejected_pictures.is_power_of_two() {
+            tracing::warn!(
+                ?codec,
+                %reason,
+                rejected = self.rejected_pictures,
+                "NVDEC: malformed picture skipped"
+            );
+        }
+    }
+
     /// Reads the picture-setup and slice bitstream from guest memory, decodes the
     /// H.264 frame, and writes it back to the output surface in block-linear
     /// layout. Returns whether a frame was decoded and written. Port of
@@ -259,10 +382,19 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             return false;
         };
 
+        let codec = ApplicationId::H264;
         let bitstream_size = pic.bitstream_size() as usize;
+        let info = pic.convert();
+        // Checked first: the coded size of garbage macroblock counts overflows.
+        if !sps_pps::is_valid(&info) {
+            if bitstream_size != 0 {
+                self.reject_picture(codec, format_args!("parameters out of range"));
+            }
+            return false;
+        }
         let width = pic.coded_width() as usize;
         let height = pic.coded_height() as usize;
-        if bitstream_size == 0 || width == 0 || height == 0 {
+        if !self.accepts_picture(codec, bitstream_size, width, height) {
             return false;
         }
 
@@ -271,22 +403,16 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             .read(self.registers.bitstream_address(), &mut bitstream);
 
         // Lazily open the libavcodec decoder on the active channel context.
-        let ctx = self.active_context_mut();
-        if ctx.h264.is_none() {
-            match FfmpegH264Decoder::new() {
-                Ok(decoder) => ctx.h264 = Some(decoder),
-                Err(_) => return false,
-            }
-        }
-
-        let info = pic.convert();
-        let mut frame = FrameBuffer::new(width, height);
-        let produced = {
-            let decoder = ctx.h264.as_mut().expect("decoder opened above");
-            // Decode-order synchronous delivery preserves reference pictures
-            // across multi-frame B-frame streams within this channel context.
-            decoder.decode(&info, &mut frame, &bitstream)
+        let state = &mut self.active_context_mut().h264;
+        let Some(decoder) = state.get_or_open(codec, FfmpegH264Decoder::new) else {
+            return false;
         };
+
+        let mut frame = FrameBuffer::new(width, height);
+        // Decode-order synchronous delivery preserves reference pictures
+        // across multi-frame B-frame streams within this channel context.
+        let produced = decoder.decode(&info, &mut frame, &bitstream);
+        state.record(codec, produced, pic.is_field_pic());
         if !produced {
             return false;
         }
@@ -335,7 +461,7 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         let bitstream_size = pic.bitstream_size() as usize;
         let width = usize::from(pic.frame_width());
         let height = usize::from(pic.frame_height());
-        if bitstream_size == 0 || width == 0 || height == 0 {
+        if !self.accepts_picture(ApplicationId::Vp8, bitstream_size, width, height) {
             return false;
         }
 
@@ -343,20 +469,16 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         self.memory
             .read(self.registers.bitstream_address(), &mut bitstream);
 
-        let ctx = self.active_context_mut();
-        if ctx.vp8.is_none() {
-            match FfmpegVp8Decoder::new() {
-                Ok(decoder) => ctx.vp8 = Some(decoder),
-                Err(_) => return false,
-            }
-        }
+        let codec = ApplicationId::Vp8;
+        let state = &mut self.active_context_mut().vp8;
+        let Some(decoder) = state.get_or_open(codec, FfmpegVp8Decoder::new) else {
+            return false;
+        };
 
         let info = pic.convert();
         let mut frame = FrameBuffer::new(width, height);
-        let produced = {
-            let decoder = ctx.vp8.as_mut().expect("decoder opened above");
-            decoder.decode(&info, &mut frame, &bitstream)
-        };
+        let produced = decoder.decode(&info, &mut frame, &bitstream);
+        state.record(codec, produced, false);
         if !produced || frame.field() != FrameField::Progressive {
             return false;
         }
@@ -382,7 +504,7 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         let bitstream_size = pic.bitstream_size as usize;
         let width = usize::from(pic.width);
         let height = usize::from(pic.height);
-        if bitstream_size == 0 || width == 0 || height == 0 {
+        if !self.accepts_picture(ApplicationId::Vp9, bitstream_size, width, height) {
             return false;
         }
 
@@ -407,20 +529,16 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             self.registers.picture_luma_address(VP9_SURFACE_SLOT),
         ];
 
-        let ctx = self.active_context_mut();
-        if ctx.vp9.is_none() {
-            match FfmpegVp9Decoder::new() {
-                Ok(decoder) => ctx.vp9 = Some(decoder),
-                Err(_) => return false,
-            }
-        }
+        let codec = ApplicationId::Vp9;
+        let state = &mut self.active_context_mut().vp9;
+        let Some(decoder) = state.get_or_open(codec, FfmpegVp9Decoder::new) else {
+            return false;
+        };
 
         let mut frame = FrameBuffer::new(width, height);
-        let produced = ctx
-            .vp9
-            .as_mut()
-            .expect("decoder opened above")
-            .decode_with_state(&pic, entropy.as_ref(), luma_addrs, &mut frame, &bitstream);
+        let produced =
+            decoder.decode_with_state(&pic, entropy.as_ref(), luma_addrs, &mut frame, &bitstream);
+        state.record(codec, produced, false);
         if !produced || frame.field() != FrameField::Progressive {
             tracing::debug!(
                 ?pic,
@@ -490,14 +608,17 @@ impl<M: DeviceMemory + Send + Sync> IDeviceStateWithContext for NvdecDevice<M> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvdecDevice, extend_offset, offset};
+    use super::{
+        CodecState, MAX_BITSTREAM_SIZE, MAX_CONSECUTIVE_FAILURES, NvdecDevice, extend_offset,
+        offset,
+    };
     use crate::application_id::ApplicationId;
     use crate::memory::DeviceMemory;
     use crate::picture_info::PICTURE_INFO_SIZE;
     use crate::surface_writer::block_linear_size;
-    use crate::vp8_picture_info;
+    use crate::{vp8_picture_info, vp9_picture_info};
     use ryujinx_graphics_texture::layout_converter::convert_block_linear_to_linear;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// A memory that reads as all-zero and discards writes (no decode triggered).
     struct NullMemory;
@@ -613,22 +734,11 @@ mod tests {
         buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
     }
 
-    /// End-to-end (M13.2): program the engine's registers, lay a picture-setup
-    /// struct and headerless IDR slice out in guest memory, execute 3 frames
-    /// consecutively on the same device (verifying no `send_eof()` poisoning),
-    /// and verify the decoded block-linear surface in guest RAM.
-    #[test]
-    fn execute_decodes_h264_and_writes_block_linear_frame() {
-        const SETUP_UNIT: u32 = 0x10; // -> 0x1000
-        const BITSTREAM_UNIT: u32 = 0x20; // -> 0x2000
-        const LUMA_UNIT: u32 = 0x100; // -> 0x10000
-        const CHROMA_UNIT: u32 = 0x200; // -> 0x20000
-        const SURFACE_INDEX: usize = 0;
-
-        // Real Tegra NVDEC delivers headerless IDR slices + PictureInfo.
-        let idr_slice = extract_h264_nal(RED_64X64, 5);
+    /// The picture-setup for a headerless [`RED_64X64`] IDR slice of
+    /// `bitstream_size` bytes.
+    fn red_h264_setup(bitstream_size: usize) -> Vec<u8> {
         let mut setup = vec![0u8; PICTURE_INFO_SIZE];
-        let bitstream_size = u32::try_from(idr_slice.len()).expect("fixture fits u32");
+        let bitstream_size = u32::try_from(bitstream_size).expect("fixture fits u32");
         write_u32(&mut setup, 0x48, bitstream_size); // BitstreamSize
         write_u32(&mut setup, 0x58, 2); // Log2MaxPicOrderCntLsbMinus4
         write_u32(&mut setup, 0x60, 1); // FrameMbsOnlyFlag
@@ -648,6 +758,24 @@ mod tests {
         write_u64(&mut setup, 0xB0, flags);
         // Flat default 4x4 & 8x8 scaling matrices (16).
         setup[0x1C0..0x2A0].fill(16);
+        setup
+    }
+
+    /// End-to-end (M13.2): program the engine's registers, lay a picture-setup
+    /// struct and headerless IDR slice out in guest memory, execute 3 frames
+    /// consecutively on the same device (verifying no `send_eof()` poisoning),
+    /// and verify the decoded block-linear surface in guest RAM.
+    #[test]
+    fn execute_decodes_h264_and_writes_block_linear_frame() {
+        const SETUP_UNIT: u32 = 0x10; // -> 0x1000
+        const BITSTREAM_UNIT: u32 = 0x20; // -> 0x2000
+        const LUMA_UNIT: u32 = 0x100; // -> 0x10000
+        const CHROMA_UNIT: u32 = 0x200; // -> 0x20000
+        const SURFACE_INDEX: usize = 0;
+
+        // Real Tegra NVDEC delivers headerless IDR slices + PictureInfo.
+        let idr_slice = extract_h264_nal(RED_64X64, 5);
+        let setup = red_h264_setup(idr_slice.len());
 
         let mem = FlatMemory::new(0x40000);
         mem.write(extend_offset(SETUP_UNIT), &setup);
@@ -743,7 +871,7 @@ mod tests {
 
     #[test]
     fn execute_decodes_vp9_and_writes_block_linear_frame() {
-        use crate::vp9_picture_info::{self, frame_flags};
+        use crate::vp9_picture_info::frame_flags;
         const SETUP_UNIT: u32 = 0x10;
         const BITSTREAM_UNIT: u32 = 0x20;
         const LUMA_UNIT: u32 = 0x100;
@@ -786,6 +914,135 @@ mod tests {
             luma.iter().all(|&p| p.abs_diff(luma[0]) <= 2),
             "decoded VP9 luma should be uniform"
         );
+    }
+
+    /// A memory that serves `setup` at address 0 and records the largest read.
+    struct RecordingMemory {
+        setup: Vec<u8>,
+        largest_read: Cell<usize>,
+    }
+    impl DeviceMemory for RecordingMemory {
+        fn read(&self, address: u64, buffer: &mut [u8]) {
+            self.largest_read
+                .set(self.largest_read.get().max(buffer.len()));
+            buffer.fill(0);
+            if address == 0 {
+                let len = buffer.len().min(self.setup.len());
+                buffer[..len].copy_from_slice(&self.setup[..len]);
+            }
+        }
+        fn write(&self, _address: u64, _data: &[u8]) {
+            panic!("a rejected picture must not write a surface");
+        }
+    }
+
+    #[test]
+    fn malformed_picture_sizes_are_skipped_without_allocating() {
+        let too_large = u32::try_from(MAX_BITSTREAM_SIZE + 1).unwrap();
+        let h264 = |size: u32, width_mbs: u32| {
+            let mut setup = vec![0u8; PICTURE_INFO_SIZE];
+            write_u32(&mut setup, 0x48, size);
+            write_u32(&mut setup, 0x64, width_mbs);
+            write_u32(&mut setup, 0x68, 4);
+            (ApplicationId::H264, setup)
+        };
+        let h264_with_too_many_references = {
+            let (codec, mut setup) = h264(16, 4);
+            write_u32(&mut setup, 0x78, 33); // NumRefIdxL0ActiveMinus1
+            (codec, setup)
+        };
+        let vp8 = |size: u32, width: u16| {
+            let mut setup = vec![0u8; vp8_picture_info::PICTURE_INFO_SIZE];
+            write_u16(&mut setup, 0x38, width);
+            write_u16(&mut setup, 0x3A, 64);
+            write_u32(&mut setup, 0x48, size);
+            (ApplicationId::Vp8, setup)
+        };
+        let vp9 = |size: u32, width: u16| {
+            let mut setup = vec![0u8; vp9_picture_info::PICTURE_INFO_SIZE];
+            write_u32(&mut setup, 0x30, size);
+            write_u16(&mut setup, 0x60, width);
+            write_u16(&mut setup, 0x62, 64);
+            (ApplicationId::Vp9, setup)
+        };
+
+        for (codec, setup) in [
+            h264(u32::MAX, 4),
+            h264(too_large, 4),
+            h264(16, u32::MAX),
+            h264(16, 513),
+            h264_with_too_many_references,
+            vp8(u32::MAX, 64),
+            vp8(16, u16::MAX),
+            vp9(u32::MAX, 64),
+            vp9(16, u16::MAX),
+        ] {
+            let setup_len = setup.len();
+            let mut device = NvdecDevice::new(RecordingMemory {
+                setup,
+                largest_read: Cell::new(0),
+            });
+            device.write(offset::SET_APPLICATION_ID, codec as u32);
+            device.write(offset::SET_IN_BUF_BASE_OFFSET, 0x20);
+            assert_eq!(device.write(offset::EXECUTE, 0), Some(codec));
+            assert_eq!(device.rejected_pictures, 1, "{codec:?}");
+            assert_eq!(
+                device.memory().largest_read.get(),
+                setup_len,
+                "{codec:?}: only the picture setup may be read"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_failures_reopen_the_decoder() {
+        let idr_slice = extract_h264_nal(RED_64X64, 5);
+        let mem = FlatMemory::new(0x40000);
+        mem.write(0x1000, &red_h264_setup(idr_slice.len()));
+
+        let mut device = NvdecDevice::new(mem);
+        device.write(offset::SET_APPLICATION_ID, ApplicationId::H264 as u32);
+        device.write(offset::SET_DRV_PIC_SETUP_OFFSET, 0x10);
+        device.write(offset::SET_IN_BUF_BASE_OFFSET, 0x20);
+        device.write(offset::SET_PICTURE_LUMA_OFFSET, 0x100);
+        device.write(offset::SET_PICTURE_CHROMA_OFFSET, 0x200);
+
+        // An all-zero slice never yields a frame.
+        for failures in 1..MAX_CONSECUTIVE_FAILURES {
+            device.write(offset::EXECUTE, 0);
+            let state = &device.contexts[&0].h264;
+            assert_eq!(state.consecutive_failures, failures);
+            assert!(state.decoder.is_some());
+        }
+        device.write(offset::EXECUTE, 0);
+        let state = &device.contexts[&0].h264;
+        assert!(state.decoder.is_none(), "the decoder must be discarded");
+        assert_eq!(state.total_failures, u64::from(MAX_CONSECUTIVE_FAILURES));
+
+        // A good picture then decodes on a fresh decoder.
+        device.memory().write(0x2000, &idr_slice);
+        device.write(offset::EXECUTE, 0);
+        let state = &device.contexts[&0].h264;
+        assert!(state.decoder.is_some());
+        assert_eq!(state.consecutive_failures, 0);
+        let mut luma = [0u8; 1];
+        device.memory().read(0x10000, &mut luma);
+        assert_ne!(luma[0], 0);
+    }
+
+    #[test]
+    fn first_field_of_a_pair_is_not_a_failure() {
+        let mut state = CodecState::<()>::default();
+        for _ in 0..MAX_CONSECUTIVE_FAILURES * 2 {
+            state.record(ApplicationId::H264, false, true);
+            state.record(ApplicationId::H264, true, true);
+        }
+        assert_eq!(state.total_failures, 0);
+
+        // Two in a row means the second field failed as well.
+        state.record(ApplicationId::H264, false, true);
+        state.record(ApplicationId::H264, false, true);
+        assert_eq!(state.total_failures, 1);
     }
 
     #[test]

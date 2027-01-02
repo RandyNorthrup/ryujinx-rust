@@ -9,7 +9,9 @@
 //! addresses, and hosts a [`Host1xDevice`] with [`NvdecDevice`] (`ClassId::Nvdec`)
 //! and [`VicDevice`] (`ClassId::Vic`) registered on it.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -18,7 +20,9 @@ use parking_lot::Mutex;
 use ryujinx_cpu::GuestMemoryView;
 use ryujinx_graphics_device::{DeviceMemory, SynchronizationManager as DeviceSyncManager};
 use ryujinx_graphics_gpu::memory::PhysicalMemory;
-use ryujinx_graphics_gpu::synchronization::SynchronizationManager as GpuSyncManager;
+use ryujinx_graphics_gpu::synchronization::{
+    MAX_HARDWARE_SYNCPOINTS, SynchronizationManager as GpuSyncManager,
+};
 use ryujinx_graphics_host1x::{ClassId, Host1xDevice};
 use ryujinx_graphics_nvdec::NvdecDevice;
 use ryujinx_graphics_vic::VicDevice;
@@ -27,20 +31,92 @@ use ryujinx_graphics_vic::VicDevice;
 const SMMU_BASE_VA: u64 = 0x1000_0000;
 /// Page granularity for Host1x SMMU allocations (4 KiB).
 const SMMU_PAGE_SIZE: u64 = 0x1000;
+/// Size of the DMA address space from [`SMMU_BASE_VA`] up to the last 32-bit page,
+/// which stays unused.
+const SMMU_ARENA_SIZE: u64 = 0xFFFF_F000 - SMMU_BASE_VA;
 
-/// One `(dma_va, size, cpu_va)` entry in the Host1x SMMU table.
+/// One entry in the Host1x SMMU table.
 #[derive(Debug, Clone, Copy)]
 struct SmmuMapping {
-    dma_va: u64,
     size: u64,
     cpu_va: u64,
+    /// The `map` calls that no `unmap` has undone yet.
+    users: u32,
+    /// [`SmmuState::clock`] when this was last mapped or accessed.
+    last_use: u64,
 }
 
 /// Interior state of [`Host1xSmmu`].
 #[derive(Debug)]
 struct SmmuState {
-    next_va: u64,
-    mappings: Vec<SmmuMapping>,
+    /// The mappings by DMA address.
+    mappings: BTreeMap<u64, SmmuMapping>,
+    /// The sizes of the unused DMA ranges by address. No two are adjacent.
+    free: BTreeMap<u64, u64>,
+    clock: u64,
+}
+
+impl SmmuState {
+    fn new() -> Self {
+        Self {
+            mappings: BTreeMap::new(),
+            free: BTreeMap::from([(SMMU_BASE_VA, SMMU_ARENA_SIZE)]),
+            clock: 0,
+        }
+    }
+
+    const fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    /// The mapping that covers `dma_va`, and its address.
+    fn mapping_at(&mut self, dma_va: u64) -> Option<(u64, &mut SmmuMapping)> {
+        let (&start, mapping) = self.mappings.range_mut(..=dma_va).next_back()?;
+        (dma_va - start < mapping.size).then_some((start, mapping))
+    }
+
+    /// Takes the lowest free range that `size` fits in.
+    fn allocate(&mut self, size: u64) -> Option<u64> {
+        let (&start, &available) = self.free.iter().find(|&(_, &free)| free >= size)?;
+        self.free.remove(&start);
+        if available > size {
+            self.free.insert(start + size, available - size);
+        }
+        Some(start)
+    }
+
+    /// Removes the mapping at `start`, joining its range with the free ones around it.
+    fn remove(&mut self, start: u64) {
+        let Some(mapping) = self.mappings.remove(&start) else {
+            return;
+        };
+        let (mut start, mut size) = (start, mapping.size);
+        if let Some((&previous, &free)) = self.free.range(..start).next_back() {
+            if previous + free == start {
+                self.free.remove(&previous);
+                start = previous;
+                size += free;
+            }
+        }
+        if let Some(free) = self.free.remove(&(start + size)) {
+            size += free;
+        }
+        self.free.insert(start, size);
+    }
+
+    /// Removes the mapping unused for the longest time. Returns `false` if there is none.
+    fn remove_least_recently_used(&mut self) -> bool {
+        let oldest = self
+            .mappings
+            .iter()
+            .min_by_key(|(_, mapping)| mapping.last_use)
+            .map(|(&start, _)| start);
+        if let Some(start) = oldest {
+            self.remove(start);
+        }
+        oldest.is_some()
+    }
 }
 
 /// 32-bit Host1x SMMU translating DMA addresses into guest virtual addresses.
@@ -58,7 +134,7 @@ pub struct Host1xSmmu {
 
 impl std::fmt::Debug for Host1xSmmu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self.state.lock().mappings.len();
+        let count = self.mapping_count();
         f.debug_struct("Host1xSmmu")
             .field("mappings", &count)
             .finish_non_exhaustive()
@@ -83,32 +159,75 @@ impl Host1xSmmu {
         Self {
             view,
             physical_memory,
-            state: Arc::new(Mutex::new(SmmuState {
-                next_va: SMMU_BASE_VA,
-                mappings: Vec::new(),
-            })),
+            state: Arc::new(Mutex::new(SmmuState::new())),
         }
+    }
+
+    fn mapping_count(&self) -> usize {
+        self.state.lock().mappings.len()
     }
 
     /// Maps `size` bytes of guest memory at `cpu_va` into the 32-bit Host1x
     /// DMA address space, returning the assigned 32-bit DMA address.
+    ///
+    /// Memory that is mapped already keeps its address. When the address space
+    /// is full, the mappings unused for the longest time make room: the guest
+    /// cannot back 3.75 GiB of video buffers, so most of them are long gone.
     #[must_use]
     pub fn map(&self, cpu_va: u64, size: u64) -> Option<u32> {
-        let aligned = size.max(SMMU_PAGE_SIZE).div_ceil(SMMU_PAGE_SIZE) * SMMU_PAGE_SIZE;
-        let mut st = self.state.lock();
-        let va = st.next_va;
-        let end = va.checked_add(aligned)?;
-        if end > u64::from(u32::MAX) {
+        let size = size
+            .max(SMMU_PAGE_SIZE)
+            .checked_next_multiple_of(SMMU_PAGE_SIZE)?;
+        let end = cpu_va.checked_add(size)?;
+        if size > SMMU_ARENA_SIZE {
             return None;
         }
-        st.next_va = end;
-        st.mappings.push(SmmuMapping {
-            dma_va: va,
-            size: aligned,
-            cpu_va,
+        let mut st = self.state.lock();
+        let now = st.tick();
+        let existing = st.mappings.iter_mut().find(|(_, m)| {
+            cpu_va >= m.cpu_va
+                && end <= m.cpu_va + m.size
+                && (cpu_va - m.cpu_va) % SMMU_PAGE_SIZE == 0
         });
+        let va = if let Some((&start, mapping)) = existing {
+            mapping.users += 1;
+            mapping.last_use = now;
+            start + (cpu_va - mapping.cpu_va)
+        } else {
+            let start = loop {
+                if let Some(start) = st.allocate(size) {
+                    break start;
+                }
+                if !st.remove_least_recently_used() {
+                    return None;
+                }
+            };
+            st.mappings.insert(
+                start,
+                SmmuMapping {
+                    size,
+                    cpu_va,
+                    users: 1,
+                    last_use: now,
+                },
+            );
+            start
+        };
         drop(st);
         u32::try_from(va).ok()
+    }
+
+    /// Undoes one [`map`](Self::map) that returned `dma_va`. The address range is
+    /// free again once every `map` of it has been undone.
+    pub fn unmap(&self, dma_va: u32) {
+        let mut st = self.state.lock();
+        let Some((start, mapping)) = st.mapping_at(u64::from(dma_va)) else {
+            return;
+        };
+        mapping.users -= 1;
+        if mapping.users == 0 {
+            st.remove(start);
+        }
     }
 
     /// Reads raw bytes directly from guest CPU memory (used by `Submit` when
@@ -124,13 +243,15 @@ impl Host1xSmmu {
 
     /// Translates `dma_va` to `(cpu_va, available_bytes)` via the SMMU table.
     fn translate(&self, dma_va: u64) -> Option<(u64, usize)> {
-        self.state.lock().mappings.iter().find_map(|m| {
-            (dma_va >= m.dma_va && dma_va < m.dma_va + m.size).then(|| {
-                let offset = dma_va - m.dma_va;
-                let avail = usize::try_from(m.size - offset).unwrap_or(usize::MAX);
-                (m.cpu_va.saturating_add(offset), avail)
-            })
-        })
+        let mut st = self.state.lock();
+        let now = st.tick();
+        let (start, mapping) = st.mapping_at(dma_va)?;
+        mapping.last_use = now;
+        let offset = dma_va - start;
+        let avail = usize::try_from(mapping.size - offset).unwrap_or(usize::MAX);
+        let cpu_va = mapping.cpu_va + offset;
+        drop(st);
+        Some((cpu_va, avail))
     }
 }
 
@@ -173,19 +294,44 @@ impl DeviceMemory for Host1xSmmu {
 /// Bridges `ryujinx_graphics_gpu::synchronization::SynchronizationManager` to
 /// `ryujinx_graphics_device::SynchronizationManager` so Host1x THI syncpoint
 /// increments advance the exact same syncpoints `nvdrv` waits on.
+///
+/// Command buffers carry 8-bit syncpoint ids, which the GPU side panics on if they
+/// are out of range. Those increments are ignored, and those waits over at once.
 struct Host1xSyncAdapter(Arc<GpuSyncManager>);
+
+impl Host1xSyncAdapter {
+    fn is_valid(id: u32) -> bool {
+        static REJECTED: AtomicU64 = AtomicU64::new(0);
+
+        let is_valid = (id as usize) < MAX_HARDWARE_SYNCPOINTS;
+        if !is_valid {
+            let rejected = REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+            if rejected.is_power_of_two() {
+                tracing::warn!(id, rejected, "Host1x: syncpoint id out of range");
+            }
+        }
+        is_valid
+    }
+}
 
 impl DeviceSyncManager for Host1xSyncAdapter {
     fn increment_syncpoint(&self, id: u32) -> u32 {
+        if !Self::is_valid(id) {
+            return 0;
+        }
         self.0.increment_syncpoint(id)
     }
 
     fn get_syncpoint_value(&self, id: u32) -> u32 {
+        if !Self::is_valid(id) {
+            return 0;
+        }
         self.0.get_syncpoint_value(id)
     }
 
     fn wait_on_syncpoint(&self, id: u32, threshold: u32, timeout: Duration) -> bool {
-        self.0.wait_on_syncpoint(id, threshold, timeout)
+        // The GPU side returns whether the wait timed out, not whether it succeeded.
+        !Self::is_valid(id) || !self.0.wait_on_syncpoint(id, threshold, timeout)
     }
 }
 
@@ -193,6 +339,51 @@ impl DeviceSyncManager for Host1xSyncAdapter {
 enum Host1xWork {
     Submit { words: Vec<i32>, context_id: i64 },
     DestroyContext(i64),
+}
+
+/// Runs work on the Host1x device, surviving the panics of its engines: they parse
+/// what the guest wrote, and without the worker no syncpoint would advance again.
+struct Host1xWorker {
+    device: Host1xDevice,
+    panics: u64,
+}
+
+impl Host1xWorker {
+    const fn new(device: Host1xDevice) -> Self {
+        Self { device, panics: 0 }
+    }
+
+    fn process(&mut self, work: Host1xWork) {
+        match work {
+            Host1xWork::Submit { words, context_id } => {
+                self.guard(|device| device.bind_context(context_id));
+                // A panic costs the command that caused it, but not the syncpoint
+                // increments behind it, which the guest waits for.
+                let mut words = words.iter();
+                while !self.guard(|device| {
+                    for word in words.by_ref() {
+                        device.submit(std::slice::from_ref(word));
+                    }
+                }) {}
+            }
+            Host1xWork::DestroyContext(id) => {
+                self.guard(|device| device.destroy_context(id));
+            }
+        }
+    }
+
+    /// Returns `false` if `run` panicked.
+    fn guard(&mut self, run: impl FnOnce(&mut Host1xDevice)) -> bool {
+        let device = &mut self.device;
+        let completed = catch_unwind(AssertUnwindSafe(|| run(device))).is_ok();
+        if !completed {
+            self.panics += 1;
+            if self.panics.is_power_of_two() {
+                tracing::error!(panics = self.panics, "Host1x: engine panicked");
+            }
+        }
+        completed
+    }
 }
 
 /// Live Host1x engine bundle (`NVDEC` + `VIC`) owned by [`crate::gpu_executor::GpuExecutor`].
@@ -243,18 +434,12 @@ impl Host1xExecutor {
         device.register_device_with_context(ClassId::Nvdec, NvdecDevice::new(smmu.clone()));
         device.register_device(ClassId::Vic, VicDevice::new(smmu.clone()));
         let (tx, rx) = mpsc::channel::<Host1xWork>();
+        let mut processor = Host1xWorker::new(device);
         let worker = std::thread::Builder::new()
             .name("Host1x.Processor".into())
             .spawn(move || {
                 while let Ok(work) = rx.recv() {
-                    match work {
-                        Host1xWork::Submit { words, context_id } => {
-                            device.submit_with_context(&words, context_id);
-                        }
-                        Host1xWork::DestroyContext(id) => {
-                            device.destroy_context(id);
-                        }
-                    }
+                    processor.process(work);
                 }
             })
             .expect("spawn Host1x.Processor");
@@ -270,6 +455,11 @@ impl Host1xExecutor {
     #[must_use]
     pub fn map_buffer(&self, cpu_va: u64, size: u64) -> Option<u32> {
         self.smmu.map(cpu_va, size)
+    }
+
+    /// Undoes one [`map_buffer`](Self::map_buffer) that returned `dma_va`.
+    pub fn unmap_buffer(&self, dma_va: u32) {
+        self.smmu.unmap(dma_va);
     }
 
     /// Allocates a unique NVDEC decoder context ID for a `/dev/nvhost-nvdec`
@@ -351,14 +541,23 @@ impl Drop for Host1xExecutor {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::time::Duration;
 
     use ryujinx_cpu::HostMappedAddressSpace;
+    use ryujinx_graphics_device::{
+        DeviceMemory, IDeviceState, IDeviceStateWithContext, SynchronizationManager,
+    };
     use ryujinx_graphics_gpu::null_renderer::NullRenderer;
-    use ryujinx_graphics_host1x::ClassId;
+    use ryujinx_graphics_host1x::{ClassId, Host1xDevice};
     use ryujinx_horizon::services::gpu_backend::GpuChannelBackend;
     use ryujinx_horizon::services::nvdrv::{NvDrv, nv_result};
     use ryujinx_kernel::memory::KMemoryPermission;
 
+    use super::{
+        GpuSyncManager, Host1xExecutor, Host1xSmmu, Host1xSyncAdapter, Host1xWork, Host1xWorker,
+        SMMU_ARENA_SIZE, SMMU_BASE_VA, SmmuState,
+    };
     use crate::gpu_executor::GpuExecutor;
 
     /// Real 64x64 red H.264 keyframe (we strip SPS/PPS/SEI to get the headerless
@@ -549,6 +748,188 @@ mod tests {
             nv_result::SUCCESS
         );
         u32::from_le_bytes(args[48..52].try_into().unwrap())
+    }
+
+    /// An engine that records its last write, and panics on negative data as well
+    /// as on binding or destroying its context.
+    struct FaultyEngine(Arc<AtomicI32>);
+
+    impl IDeviceState for FaultyEngine {
+        fn read(&self, _offset: i32) -> i32 {
+            0
+        }
+        fn write(&mut self, _offset: i32, data: i32) {
+            assert!(data >= 0, "malformed method");
+            self.0.store(data, Ordering::Relaxed);
+        }
+    }
+
+    impl IDeviceStateWithContext for FaultyEngine {
+        fn create_context(&mut self) -> i64 {
+            1
+        }
+        fn destroy_context(&mut self, id: i64) {
+            panic!("no context {id}");
+        }
+        fn bind_context(&mut self, id: i64) {
+            panic!("no context {id}");
+        }
+    }
+
+    #[test]
+    fn a_panicking_engine_does_not_cost_the_syncpoint_increments() {
+        let sync = Arc::new(GpuSyncManager::new());
+        let last_write = Arc::new(AtomicI32::new(0));
+        let mut device = Host1xDevice::new(Arc::new(Host1xSyncAdapter(Arc::clone(&sync))));
+        device.register_device_with_context(ClassId::Nvdec, FaultyEngine(Arc::clone(&last_write)));
+        let mut worker = Host1xWorker::new(device);
+
+        let mut words = vec![host1x_set_class(ClassId::Nvdec)];
+        words.extend(host1x_thi_method(0x400, 1));
+        words.extend(host1x_thi_method(0x300, u32::MAX));
+        words.push(host1x_incr_syncpt_done(5));
+        words.extend(host1x_thi_method(0x300, u32::MAX));
+        words.extend(host1x_thi_method(0x400, 7));
+        words.push(host1x_incr_syncpt_done(5));
+        worker.process(Host1xWork::Submit {
+            words: words.clone(),
+            context_id: -1,
+        });
+        assert_eq!(sync.get_syncpoint_value(5), 2);
+        assert_eq!(last_write.load(Ordering::Relaxed), 7);
+        assert_eq!(worker.panics, 2);
+
+        // Neither do panics outside of the commands.
+        worker.process(Host1xWork::Submit {
+            words,
+            context_id: 1,
+        });
+        worker.process(Host1xWork::DestroyContext(1));
+        assert_eq!(sync.get_syncpoint_value(5), 4);
+        assert_eq!(worker.panics, 6);
+    }
+
+    #[test]
+    fn out_of_range_syncpoints_are_ignored() {
+        let sync = Arc::new(GpuSyncManager::new());
+        let adapter = Host1xSyncAdapter(Arc::clone(&sync));
+        assert_eq!(adapter.increment_syncpoint(192), 0);
+        assert_eq!(adapter.get_syncpoint_value(255), 0);
+        assert!(adapter.wait_on_syncpoint(192, 1, Duration::from_secs(60)));
+        assert!(adapter.wait_on_syncpoint(5, 0, Duration::from_millis(1)));
+        assert!(!adapter.wait_on_syncpoint(5, 1, Duration::from_millis(1)));
+
+        let space = HostMappedAddressSpace::new(16);
+        let executor = Host1xExecutor::new(space.memory_view(), Arc::clone(&sync));
+        executor.submit(&[
+            host1x_set_class(ClassId::Vic),
+            host1x_incr_syncpt_done(200),
+            host1x_incr_syncpt_done(5),
+        ]);
+        executor.submit(&[host1x_incr_syncpt_done(5)]);
+        executor.stop();
+        assert_eq!(sync.get_syncpoint_value(5), 2);
+    }
+
+    #[test]
+    fn smmu_reuses_existing_mappings() {
+        let space = HostMappedAddressSpace::new(16);
+        let smmu = Host1xSmmu::new(space.memory_view());
+        let first = smmu.map(0x4000_0000, 0x1_0000).unwrap();
+        assert_eq!(u64::from(first), SMMU_BASE_VA);
+        assert_eq!(smmu.map(0x4000_0000, 0x1_0000), Some(first));
+        assert_eq!(smmu.map(0x4000_3000, 0x800), Some(first + 0x3000));
+        assert_eq!(
+            smmu.translate(u64::from(first) + 0x3010),
+            Some((0x4000_3010, 0xCFF0))
+        );
+        assert_eq!(smmu.mapping_count(), 1);
+
+        // Neither a range that exceeds the mapping nor one off its page grid is in it.
+        assert_eq!(smmu.map(0x4000_F000, 0x1001), Some(first + 0x1_0000));
+        assert_eq!(smmu.map(0x4000_0100, 0x1000), Some(first + 0x1_2000));
+        assert_eq!(smmu.mapping_count(), 3);
+
+        // Each of the three maps of the first range has to be undone.
+        smmu.unmap(first);
+        smmu.unmap(first + 0x3000);
+        assert!(smmu.translate(u64::from(first)).is_some());
+        smmu.unmap(first);
+        assert_eq!(smmu.translate(u64::from(first)), None);
+        smmu.unmap(first);
+        assert_eq!(smmu.mapping_count(), 2);
+    }
+
+    #[test]
+    fn smmu_reclaims_unmapped_ranges() {
+        let space = HostMappedAddressSpace::new(16);
+        let smmu = Host1xSmmu::new(space.memory_view());
+        let free = |smmu: &Host1xSmmu| -> Vec<(u64, u64)> {
+            let state = smmu.state.lock();
+            state
+                .free
+                .iter()
+                .map(|(&start, &size)| (start, size))
+                .collect()
+        };
+        let map = |index: u64| smmu.map(0x4000_0000 + index * 0x10_0000, 0x1000).unwrap();
+        let [a, b, c, d] = [0, 1, 2, 3].map(map);
+        let rest = (u64::from(d) + 0x1000, SMMU_ARENA_SIZE - 0x4000);
+        assert_eq!(free(&smmu), [rest]);
+
+        // Apart from, behind, in front of, and between free ranges.
+        smmu.unmap(a);
+        assert_eq!(free(&smmu), [(a.into(), 0x1000), rest]);
+        smmu.unmap(b);
+        assert_eq!(free(&smmu), [(a.into(), 0x2000), rest]);
+        smmu.unmap(d);
+        assert_eq!(
+            free(&smmu),
+            [(a.into(), 0x2000), (d.into(), SMMU_ARENA_SIZE - 0x3000)]
+        );
+        smmu.unmap(c);
+        assert_eq!(free(&smmu), [(SMMU_BASE_VA, SMMU_ARENA_SIZE)]);
+
+        // A session that outlasts the address space many times over.
+        for index in 0..100 {
+            let dma_va = smmu.map(index << 32, 0x1000_0000).unwrap();
+            assert_eq!(u64::from(dma_va), SMMU_BASE_VA);
+            smmu.unmap(dma_va);
+        }
+    }
+
+    #[test]
+    fn smmu_replaces_the_least_recently_used_mappings_when_full() {
+        const SIZE: u64 = 0x1000_0000;
+        let space = HostMappedAddressSpace::new(16);
+        let smmu = Host1xSmmu::new(space.memory_view());
+        let cpu_va = |index: u64| 0x10_0000_0000 + index * SIZE;
+        // All but one page short of 15 * 256 MiB fits.
+        let in_use = smmu.map(cpu_va(0), SIZE).unwrap();
+        for index in 1..14 {
+            assert!(smmu.map(cpu_va(index), SIZE).is_some());
+        }
+        for index in 14..100 {
+            let mut word = [0u8; 4];
+            smmu.read(u64::from(in_use), &mut word);
+            let dma_va = smmu.map(cpu_va(index), SIZE).unwrap();
+            assert_eq!(
+                smmu.translate(u64::from(dma_va)),
+                Some((cpu_va(index), 0x1000_0000))
+            );
+            assert_eq!(
+                smmu.translate(u64::from(in_use)),
+                Some((cpu_va(0), 0x1000_0000))
+            );
+            assert_eq!(smmu.mapping_count(), 14);
+        }
+
+        // A size that cannot ever fit takes no mapping down with it.
+        assert_eq!(smmu.map(0, SMMU_ARENA_SIZE + 1), None);
+        assert_eq!(smmu.map(0, u64::MAX), None);
+        assert_eq!(smmu.map(u64::MAX - 0xFFF, 0x2000), None);
+        assert_eq!(smmu.mapping_count(), 14);
+        assert!(!SmmuState::new().remove_least_recently_used());
     }
 
     /// Full E2E video pipeline through `nvdrv`: `/dev/nvhost-nvdec` decodes a
