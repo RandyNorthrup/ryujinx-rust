@@ -69,12 +69,12 @@ function buildFaq(live: LiveData | null): Faq[] {
             a: "Yes. The source code and the builds are free under the MIT license. No account is needed.",
         },
         {
-            q: "Where do I get keys, firmware, and games?",
-            a: "From your own console. SwitchEmu contains no Nintendo code, firmware, keys, or games, and the project does not link to places that offer them. Rules on copying software you own differ between countries, so check the law where you live.",
+            q: "Where do I get keys, firmware, and games — and do I need both Switch 1 and Switch 2 firmware?",
+            a: "Dump them from your own console. SwitchEmu contains no Nintendo code, firmware, keys, or games, and does not link to places that offer them. You only need ONE up-to-date firmware install (latest Switch 2 or Switch 1 firmware) plus ONE up-to-date prod.keys file covering master_key_00 through the firmware's key generation — that single setup runs both Switch 1 and Switch 2 games.",
         },
         {
             q: "Does it run on macOS, Android, or Steam Deck?",
-            a: "Rolling Nightly pre-releases are built automatically from main for 64-bit Windows, Linux, and macOS (Apple Silicon arm64 and Intel x86_64 via MoltenVK). Stable tagged releases currently target Windows and Linux; there are no Android builds. Steam Deck runs x86_64 Linux, but the project has not published test results for it.",
+            a: "Yes on macOS: both Stable tagged releases and rolling Nightly pre-releases publish 64-bit builds for Windows (Azure-signed), Linux, and macOS (Apple Silicon arm64 and Intel x86_64 via MoltenVK). There are no Android builds. Steam Deck runs x86_64 Linux, though the project has not published dedicated Steam Deck benchmarks yet.",
         },
         {
             q: "What is the difference between Stable and Nightly builds?",
@@ -251,7 +251,7 @@ ${HEADER}
             <a class="btn btn-cyan" href="${LINKS.nightly}">Nightly Pre-Release</a>
             <a class="btn btn-line" href="${LINKS.gettingStarted}">Setup guide</a>
         </div>
-        <p class="small">${version}Windows, Linux &amp; macOS (Nightly). Free under the MIT license.</p>
+        <p class="small">${version}Windows, Linux &amp; macOS (MoltenVK). Free under the MIT license.</p>
     </div>
     <figure class="shot">
         <picture>
@@ -283,7 +283,7 @@ ${switch2Section(live)}
         <h2 id="start">Set it up</h2>
         <ol class="steps">
             <li><h3>Download a build</h3><p>Get the latest stable build or the rolling <a href="${LINKS.nightly}">Nightly Pre-Release</a> (Windows, Linux, and macOS MoltenVK) from <a href="${LINKS.releases}">GitHub Releases</a> or the <a href="${LINKS.forgejoReleases}">Forgejo mirror</a>.</p></li>
-            <li><h3>Add your keys and firmware</h3><p>Dump them from your own console, then install both under Settings, System.</p></li>
+            <li><h3>Add your keys and firmware</h3><p>Dump them from your own console, then install under Settings, System. One up-to-date Switch 2 (or Switch 1) firmware and one <code>prod.keys</code> covers both Switch 1 and Switch 2 games.</p></li>
             <li><h3>Point it at your games</h3><p>Choose Add Folder in the library and select the folder with your dumped titles.</p></li>
             <li><h3>Tune it for your PC</h3><p>Start at 1080p and raise the resolution from there. The <a href="${LINKS.tuning}">graphics guide</a> explains each setting.</p></li>
         </ol>
@@ -417,7 +417,7 @@ ${REQUIREMENTS.map(([k, min, rec]) => `- ${m(k)}: ${m(min)} (recommended: ${m(re
 
 ## Project
 
-- [Downloads (Stable)](${LINKS.releases}): Windows and Linux x86_64 builds with checksums and attestations
+- [Downloads (Stable)](${LINKS.releases}): Windows x86_64 (Azure-signed), Linux x86_64, and macOS (arm64 & x86_64 via MoltenVK) builds with checksums, SPDX SBOMs, and attestations
 - [Downloads (Nightly)](${LINKS.nightly}): Rolling 4-platform pre-releases synced from main (Windows, Linux, macOS arm64 & x86_64)
 - [Setup guide](${LINKS.gettingStarted}): keys, firmware, and first launch
 - [Wiki](${LINKS.wiki}): controls, graphics settings, and troubleshooting

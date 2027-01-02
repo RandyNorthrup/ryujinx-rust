@@ -1,5 +1,7 @@
 # Faithfulness Audit
 
+> **Historical Snapshot Notice**: The file counts and findings log below reflect the July 2026 C#-to-Rust Switch 1 core audit (prior to Nintendo Switch 2 `Ounce` clean-room additions). As of January 2027 the workspace contains **1,092** `.rs` files across **31** workspace crates (root package `ryujinx` + 30 crates under `crates/`, including 4 `*-macros` proc-macro crates). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for current architecture.
+
 A file-accounted, resumable audit of this port against the original Ryujinx C#
 (`ryujinx_original/`). Goal: confirm every piece of code we wrote traces to the
 original, and surface every divergence/invention so the port can be brought back
@@ -12,7 +14,7 @@ that and drives remediation.
 
 ## Scale
 
-- Port (Rust): **1,020** `.rs` files across 31 workspace crates + root `ryujinx` binary.
+- Port (Rust, July 2026 snapshot): **1,020** `.rs` files across 31 workspace crates total (root `ryujinx` binary + 30 crates under `crates/`, including 4 `*-macros` proc-macro crates; grown to **1,092** `.rs` files as of January 2027).
 - Original (C#): **4,133** `.cs` files across `ryujinx_original/src` (plus latest oracle `temp/ryubing_canary_1.4.8_src/`, commit `cefc4b47`, .NET 10.0).
 
 ## Status legend
@@ -63,7 +65,7 @@ deep-read — they are explicitly *not* yet claimed faithful.
 | ryujinx-sdl3-common | 1 | Ryujinx.SDL3.Common | MAPPED |
 | spv-generator | 3 | Spv.Generator | MAPPED |
 | ryujinx-shader-tools | 1 | Ryujinx.ShaderTools | MAPPED |
-| *-macros (5 crates) | 5 | *.Generators | MAPPED |
+| *-macros (4 crates) | 4 | *.Generators | MAPPED |
 
 ---
 

@@ -879,7 +879,7 @@
                 title_name: qs.get("title_name") || "",
                 console: qs.get("console") || "switch2",
                 status: qs.get("status") || "playable",
-                emu_version: qs.get("emu_version") || "0.4.0",
+                emu_version: qs.get("emu_version") || "0.5.0",
                 game_version: qs.get("game_version") || "1.0.0",
                 os: qs.get("os") || "Windows",
                 gpu: qs.get("gpu") || "",

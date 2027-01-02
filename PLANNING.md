@@ -1,6 +1,6 @@
 # Ryujinx Rust Port -- Master Planning Document (Historical Archive: 2026-04-06 to 2026-12-13)
 
-> **Historical Note**: This document preserves the original initial-port engineering plan from April–December 2026 (prior to Nintendo Switch 2 `Ounce` support, Switch 2 Big Picture Mode, Native 4K / 120 Hz, `compat.switchemu.dev`, and the `v0.4.0` dependency refresh that removed `chrono` and other unused crates). For current `v0.4.0+` architecture, supported crates, MSRV (`1.91`), and benchmarks, see [`README.md`](README.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and [`CHANGELOG.md`](CHANGELOG.md).
+> **Historical Note**: This document preserves the original initial-port engineering plan from April–December 2026 (prior to Nintendo Switch 2 `Ounce` support, Switch 2 Big Picture Mode, Native 4K / 120 Hz, `compat.switchemu.dev`, and the SwitchEmu rebrand). For current `v0.5.0+` architecture, supported crates, MSRV (`1.85`), and live verified benchmarks, see [`README.md`](README.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and [`CHANGELOG.md`](CHANGELOG.md).
 
 **Project**: Port Ryujinx Nintendo Switch Emulator from C#/.NET to Rust
 **Created**: 2026-04-06
