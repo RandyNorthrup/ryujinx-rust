@@ -54,7 +54,7 @@ pub fn block_linear_size(width: i32, height: i32, bytes_per_pixel: i32) -> usize
     )
 }
 
-/// Buffers [`write`] and [`write_interlaced`] reuse from frame to frame.
+/// Buffers [`write()`] and [`write_interlaced`] reuse from frame to frame.
 #[derive(Default)]
 pub struct SwizzleScratch {
     /// The block-linear plane last written to guest memory.
