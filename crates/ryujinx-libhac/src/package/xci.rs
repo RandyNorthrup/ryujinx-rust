@@ -5,14 +5,19 @@
 //! partition, whose `secure` sub-partition (another HFS0) holds the title's
 //! NCAs. Corresponds to C# `LibHac.Tools.Fs.Xci`.
 
-use std::path::Path;
-
+use super::nsp::{has_extension, open_entry};
 use crate::fs::{FsError, PartitionEntry, PartitionFileSystem, read_u64};
+
+const HEADER_MAGIC: &[u8; 4] = b"HEAD";
+const HEADER_OFFSET: usize = 0x100;
+/// Size of the key area some dumping tools keep in front of the gamecard header.
+const KEY_AREA_SIZE: usize = 0x1000;
 
 /// Errors from parsing an XCI.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum XciError {
-    /// The gamecard header magic at `0x100` was not `HEAD`.
+    /// No `HEAD` gamecard header magic at `0x100`, or at `0x1100` behind a key
+    /// area.
     #[error("not an XCI (bad gamecard magic)")]
     BadMagic,
     /// The data ended before a required structure could be read.
@@ -34,21 +39,34 @@ pub struct Xci {
 }
 
 impl Xci {
-    /// Parses an XCI from `data`, locating its `secure` partition.
+    /// Parses an XCI from `data`, locating its `secure` partition. Dumps with
+    /// and without the leading `0x1000`-byte key area are accepted.
     ///
     /// # Errors
     ///
     /// Returns an [`XciError`] if the magic is wrong, the data is truncated, or
     /// the secure partition is missing/malformed.
     pub fn read(data: &[u8]) -> Result<Self, XciError> {
-        let magic = data.get(0x100..0x104).ok_or(XciError::Truncated)?;
-        if magic != b"HEAD" {
+        let has_header = |base: usize| {
+            data.get(base + HEADER_OFFSET..)
+                .is_some_and(|header| header.starts_with(HEADER_MAGIC))
+        };
+        let base = if has_header(0) {
+            0
+        } else if has_header(KEY_AREA_SIZE) {
+            KEY_AREA_SIZE
+        } else if data.len() < HEADER_OFFSET + HEADER_MAGIC.len() {
+            return Err(XciError::Truncated);
+        } else {
             return Err(XciError::BadMagic);
-        }
+        };
 
-        // Gamecard header field +0x30 (file offset 0x130): root HFS0 offset.
-        let root_off = usize::try_from(read_u64(data, 0x130).ok_or(XciError::Truncated)?)
-            .map_err(|_| XciError::Truncated)?;
+        // Gamecard header field +0x30: root HFS0 offset, which does not count
+        // the key area.
+        let root_off = read_u64(data, base + HEADER_OFFSET + 0x30)
+            .and_then(|off| usize::try_from(off).ok())
+            .and_then(|off| off.checked_add(base))
+            .ok_or(XciError::Truncated)?;
         let root = PartitionFileSystem::read(data.get(root_off..).ok_or(XciError::Truncated)?)?;
 
         let secure_entry = root
@@ -80,7 +98,7 @@ impl Xci {
     /// Returns the bytes of a named file from the secure partition.
     #[must_use]
     pub fn open<'a>(&self, data: &'a [u8], name: &str) -> Option<&'a [u8]> {
-        self.secure.open(data.get(self.secure_base..)?, name)
+        open_entry(&self.secure, data.get(self.secure_base..)?, name)
     }
 
     /// Iterates the `.nca` entries in the secure partition.
@@ -88,7 +106,7 @@ impl Xci {
         self.secure
             .entries()
             .iter()
-            .filter(|e| Path::new(&e.name).extension() == Some("nca".as_ref()))
+            .filter(|e| has_extension(&e.name, "nca"))
     }
 
     /// Iterates the `.ncz` (Zstd-compressed NCA) entries in the secure partition
@@ -97,18 +115,16 @@ impl Xci {
         self.secure
             .entries()
             .iter()
-            .filter(|e| Path::new(&e.name).extension() == Some("ncz".as_ref()))
+            .filter(|e| has_extension(&e.name, "ncz"))
     }
 
     /// Iterates both `.nca` and `.ncz` content entries in the secure partition
     /// (supports both standard `.xci` and compressed `.xcz` images).
     pub fn content_entries(&self) -> impl Iterator<Item = &PartitionEntry> {
-        self.secure.entries().iter().filter(|e| {
-            matches!(
-                Path::new(&e.name).extension().and_then(|s| s.to_str()),
-                Some("nca" | "ncz")
-            )
-        })
+        self.secure
+            .entries()
+            .iter()
+            .filter(|e| has_extension(&e.name, "nca") || has_extension(&e.name, "ncz"))
     }
 
     /// Returns `true` if the secure partition contains any `.ncz` entries (`.xcz`).
@@ -175,10 +191,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_key_area_prefixed_dump_with_uppercase_extensions() {
+        let secure = build_hfs0(&[("GAME.NCA", b"NCAHEADER..."), ("DLC.NCZ", b"NCZ")]);
+        let root = build_hfs0(&[("secure", &secure)]);
+
+        // The header's root offset excludes the 0x1000-byte key area.
+        let root_off = 0xf000usize;
+        let mut xci = vec![0u8; 0x1000 + root_off];
+        xci[0x1100..0x1104].copy_from_slice(b"HEAD");
+        xci[0x1130..0x1138].copy_from_slice(&(root_off as u64).to_le_bytes());
+        xci.extend_from_slice(&root);
+
+        let parsed = Xci::read(&xci).unwrap();
+        let ncas: Vec<_> = parsed.nca_entries().map(|e| e.name.as_str()).collect();
+        assert_eq!(ncas, vec!["GAME.NCA"]);
+        let content: Vec<_> = parsed.content_entries().map(|e| e.name.as_str()).collect();
+        assert_eq!(content, vec!["GAME.NCA", "DLC.NCZ"]);
+        assert!(parsed.is_xcz());
+        assert_eq!(parsed.open(&xci, "game.nca"), Some(&b"NCAHEADER..."[..]));
+    }
+
+    #[test]
     fn rejects_bad_magic() {
         let mut data = vec![0u8; 0x200];
         data[0x100..0x104].copy_from_slice(b"XXXX");
         assert_eq!(Xci::read(&data).unwrap_err(), super::XciError::BadMagic);
+        assert_eq!(
+            Xci::read(&data[..0x103]).unwrap_err(),
+            super::XciError::Truncated
+        );
     }
 
     /// Real-asset validation: loads an XCI named by `$RYUJINX_TEST_XCI`,

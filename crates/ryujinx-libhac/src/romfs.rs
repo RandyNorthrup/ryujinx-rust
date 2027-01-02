@@ -19,7 +19,7 @@ const DIR_ENTRY_FIXED: usize = 0x18;
 const FILE_ENTRY_FIXED: usize = 0x20;
 /// Sentinel meaning "no entry" in the metadata tables.
 const NONE: u32 = 0xFFFF_FFFF;
-/// Guards path reconstruction against malformed parent cycles.
+/// Deepest directory nesting path reconstruction follows.
 const MAX_PATH_DEPTH: usize = 4096;
 
 /// Errors from parsing a `RomFS`.
@@ -60,6 +60,8 @@ const fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
+/// Reads an entry name. Names are not guaranteed to be UTF-8, and one odd name
+/// must not make the rest of the image unreadable.
 fn read_name(table: &[u8], name_off: usize, name_size: usize) -> Result<String, RomFsError> {
     let bytes = table
         .get(
@@ -69,7 +71,7 @@ fn read_name(table: &[u8], name_off: usize, name_size: usize) -> Result<String, 
                     .ok_or(RomFsError::Truncated)?,
         )
         .ok_or(RomFsError::Truncated)?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| RomFsError::BadMetadata)
+    Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
 impl RomFs {
@@ -303,15 +305,16 @@ fn parse_files(
 }
 
 /// Reconstructs a file's absolute path by walking parent directories up to the
-/// root (offset 0, which has an empty name).
+/// root (offset 0, which has an empty name). A walk longer than the number of
+/// directories has revisited one, so parent cycles are an error.
 fn build_path(
     dirs: &HashMap<u32, Dir>,
     parent: u32,
     file_name: &str,
 ) -> Result<String, RomFsError> {
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
     let mut cur = parent;
-    for _ in 0..MAX_PATH_DEPTH {
+    for _ in 0..=dirs.len().min(MAX_PATH_DEPTH) {
         if cur == 0 || cur == NONE {
             let mut path = String::from("/");
             for part in parts.iter().rev() {
@@ -322,7 +325,7 @@ fn build_path(
             return Ok(path);
         }
         let dir = dirs.get(&cur).ok_or(RomFsError::BadMetadata)?;
-        parts.push(dir.name.clone());
+        parts.push(&dir.name);
         cur = dir.parent;
     }
     Err(RomFsError::BadMetadata)
@@ -330,7 +333,7 @@ fn build_path(
 
 #[cfg(test)]
 mod tests {
-    use super::RomFs;
+    use super::{RomFs, RomFsError};
 
     /// Builds a minimal `RomFS`: root with `a.txt`, and a subdir `sub` with
     /// `b.bin`. Layout: header (0x50), dir table, file table, then file data.
@@ -435,8 +438,49 @@ mod tests {
     fn rejects_truncated_header() {
         assert_eq!(
             RomFs::read(&[0u8; 0x10]).unwrap_err(),
-            super::RomFsError::Truncated,
+            RomFsError::Truncated,
         );
+    }
+
+    #[test]
+    fn rejects_directory_parent_cycles() {
+        // "sub" (directory offset 0x18) as its own parent.
+        let mut image = build_romfs();
+        let sub = 0x50 + 0x18;
+        image[sub..sub + 4].copy_from_slice(&0x18u32.to_le_bytes());
+        assert_eq!(RomFs::read(&image).unwrap_err(), RomFsError::BadMetadata);
+
+        // Two directories that are each other's parent: append "two" (offset
+        // 0x34, parent "sub") to the directory table and point "sub" at it.
+        let mut image = build_romfs();
+        let dir_end = 0x50 + 0x18 + 0x1C;
+        let mut two = image[sub..dir_end].to_vec();
+        two[0..4].copy_from_slice(&0x18u32.to_le_bytes());
+        two[0x18..0x1B].copy_from_slice(b"two");
+        image.splice(dir_end..dir_end, two);
+        image[0x20..0x28].copy_from_slice(&(0x34u64 + 0x1C).to_le_bytes());
+        for field in [0x38, 0x48] {
+            let moved = u64::from_le_bytes(image[field..field + 8].try_into().unwrap()) + 0x1C;
+            image[field..field + 8].copy_from_slice(&moved.to_le_bytes());
+        }
+        // Still a valid tree while "sub" hangs off the root.
+        let romfs = RomFs::read(&image).unwrap();
+        assert_eq!(romfs.open(&image, "/sub/b.bin"), Some(&b"world!!"[..]));
+        image[sub..sub + 4].copy_from_slice(&0x34u32.to_le_bytes());
+        assert_eq!(RomFs::read(&image).unwrap_err(), RomFsError::BadMetadata);
+    }
+
+    #[test]
+    fn keeps_files_with_non_utf8_names() {
+        let mut image = build_romfs();
+        let name = image
+            .windows(5)
+            .position(|window| window == b"a.txt")
+            .unwrap();
+        image[name] = 0x82; // Shift-JIS lead byte
+        let romfs = RomFs::read(&image).unwrap();
+        assert_eq!(romfs.open(&image, "/\u{fffd}.txt"), Some(&b"hello"[..]));
+        assert_eq!(romfs.open(&image, "/sub/b.bin"), Some(&b"world!!"[..]));
     }
 
     #[test]
