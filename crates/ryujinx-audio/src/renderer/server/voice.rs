@@ -36,6 +36,9 @@ pub struct VoiceChannelResource {
     pub prev_mix: [f32; MIX_BUFFER_COUNT_MAX],
     /// Whether `prev_mix` has been initialized.
     pub volume_initialized: bool,
+    /// Whether whatever this resource feeds started over since the last frame,
+    /// so it must not ramp from the `prev_mix` its predecessor was heard at.
+    pub restarted: bool,
 }
 
 impl VoiceChannelResource {
@@ -44,7 +47,7 @@ impl VoiceChannelResource {
     /// held.
     pub const fn update(&mut self, parameter: &VoiceChannelResourceInParameter) {
         if parameter.is_used && !self.is_used {
-            self.volume_initialized = false;
+            self.restarted = true;
         }
         self.is_used = parameter.is_used;
         self.mix = parameter.mix;
@@ -61,13 +64,39 @@ impl VoiceChannelResource {
         }
     }
 
+    /// The volume into mix buffer `index` this frame's ramp starts from.
+    #[must_use]
+    pub const fn ramp_start_at(&self, index: usize) -> f32 {
+        if self.restarted {
+            self.mix[index]
+        } else {
+            self.prev_volume_at(index)
+        }
+    }
+
     /// Commits current volumes as previous volumes after one rendered frame.
     pub const fn commit_prev_volumes(&mut self) {
         if self.is_used {
             self.prev_mix = self.mix;
         }
         self.volume_initialized = self.is_used;
+        self.restarted = false;
     }
+}
+
+/// Where a voice's last rendered frame went. The guest may point the voice
+/// elsewhere in the update that cuts it off, but the depop decay belongs where
+/// the voice was heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VoiceRoute {
+    /// Target mix id (`-1` = none).
+    pub mix_id: i32,
+    /// Target splitter id (`u32::MAX` = none).
+    pub splitter_id: u32,
+    /// Channel-resource ids for the voice's channels.
+    pub channel_resource_ids: [i32; CHANNEL_COUNT_MAX],
+    /// How many channels were rendered.
+    pub channel_count: usize,
 }
 
 /// The server-side state of one voice. Mirrors the persistent fields of C#
@@ -136,6 +165,8 @@ pub struct VoiceServerState {
     pub last_output_sample: [f32; CHANNEL_COUNT_MAX],
     /// Pending depop impulse amplitude per channel injected into target mix on stop/starve.
     pub pending_depop: [f32; CHANNEL_COUNT_MAX],
+    /// The route `last_output_sample` and `pending_depop` were heard on.
+    pub last_route: VoiceRoute,
 }
 
 impl VoiceServerState {
@@ -148,6 +179,14 @@ impl VoiceServerState {
     /// Returns whether playback starts over, in which case no volume may ramp
     /// from what the voice played before.
     pub fn update(&mut self, parameter: &VoiceInParameter) -> bool {
+        // Cutting a voice off, by stopping or pausing it or by handing its slot
+        // to a new one, leaves its last output sample to decay.
+        let keeps_playing =
+            !parameter.is_new && parameter.in_use && parameter.play_state == PlayState::Start;
+        if self.is_playing() && !keeps_playing {
+            self.capture_depop();
+        }
+
         let prev_play_state = self.play_state;
         let had_valid_buffers = self.wave_buffer_valid.iter().any(|&v| v);
         if parameter.is_new {
@@ -166,7 +205,6 @@ impl VoiceServerState {
             self.adpcm_contexts = [AdpcmLoopContext::default(); CHANNEL_COUNT_MAX];
             self.resampler_history = [[0; 4]; CHANNEL_COUNT_MAX];
             self.last_output_sample = [0.0; CHANNEL_COUNT_MAX];
-            self.pending_depop = [0.0; CHANNEL_COUNT_MAX];
             self.prev_volume = parameter.volume;
             self.prev_volume_initialized = true;
         }
@@ -249,17 +287,8 @@ impl VoiceServerState {
             self.played_wave_buffers_count = self.playback[0].completed_wave_buffers;
         }
 
-        // Transitioning into `PlayState::Stop` (or Pause) captures the last
-        // output sample for smooth depop decay; `Stop` also flushes queued
-        // wave buffers and resets playback cursors (mirrors `PlayState.Stopping`).
-        if self.play_state != PlayState::Start && prev_play_state == PlayState::Start {
-            for ch in 0..CHANNEL_COUNT_MAX {
-                if self.last_output_sample[ch].abs() > 1.0e-3 {
-                    self.pending_depop[ch] += self.last_output_sample[ch];
-                    self.last_output_sample[ch] = 0.0;
-                }
-            }
-        }
+        // Transitioning into `PlayState::Stop` flushes queued wave buffers and
+        // resets playback cursors (mirrors `PlayState.Stopping`).
         if self.play_state == PlayState::Stop && prev_play_state != PlayState::Stop {
             for i in 0..WAVE_BUFFER_COUNT {
                 if self.wave_buffer_valid[i] {
@@ -282,6 +311,18 @@ impl VoiceServerState {
             self.played_wave_buffers_count = self.playback[0].completed_wave_buffers;
         }
         parameter.is_new || restarted
+    }
+
+    /// Moves the last output samples into the pending depop, so the next frame
+    /// decays from them instead of dropping to silence.
+    pub fn capture_depop(&mut self) {
+        for (pending, last) in self
+            .pending_depop
+            .iter_mut()
+            .zip(&mut self.last_output_sample)
+        {
+            *pending += std::mem::take(last);
+        }
     }
 
     /// Whether the voice should currently produce output.

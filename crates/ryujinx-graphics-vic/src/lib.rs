@@ -41,4 +41,4 @@ pub use matrix::ColorMatrix;
 pub use reader::read_nv12;
 pub use registers::{PlaneOffsets, VicRegisters};
 pub use surface::{Pixel, Rectangle, Surface};
-pub use writer::{write_a8b8g8r8, write_a8r8g8b8, write_nv12};
+pub use writer::{PlaneSizes, write_a8b8g8r8, write_a8r8g8b8, write_nv12};

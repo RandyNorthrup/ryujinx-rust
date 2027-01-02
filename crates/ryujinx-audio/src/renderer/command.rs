@@ -11,15 +11,12 @@
 //! the final buffers out. This module implements the foundational buffer
 //! commands that compose the [`dsp`](super::dsp) primitives.
 
+use super::dsp::math::madd;
 use super::dsp::{BiquadFilter, BiquadState};
 
 /// `MultiplyRoundUp`: `round_half_to_even(a * b)`. Mirrors C#
 /// `FloatingPointHelper.MultiplyRoundUp` (the scalar reference path,
 /// `MathF.Round`).
-///
-/// C# `FloatingPointHelper.MultiplyRoundDown` is `MathF.Round(a * b, 0)`, which
-/// is the *same* round-half-to-even operation, so the depop decay path reuses
-/// this helper too.
 fn multiply_round_up(a: f32, b: f32) -> f32 {
     (a * b).round_ties_even()
 }
@@ -34,19 +31,22 @@ const DEPOP_DECAY_32K: f32 = 0.943_695;
 /// to carry into the next frame. Mirrors `DepopForMixBuffersCommand`'s
 /// `ProcessDepopMix`: a negative residual subtracts the decaying tail, a
 /// positive one adds it.
+///
+/// Every step truncates toward zero. Rounding to nearest, as C#'s
+/// `MultiplyRoundDown` does, stalls the decay at a small DC offset that never
+/// goes away.
 fn process_depop_mix(buffer: &mut [f32], depop_value: f32, decay: f32) -> f32 {
     if depop_value < 0.0 {
         let mut value = -depop_value;
         for sample in buffer.iter_mut() {
-            // C# MultiplyRoundDown == round-half-to-even (see multiply_round_up).
-            value = multiply_round_up(decay, value);
+            value = (decay * value).trunc();
             *sample -= value;
         }
         -value
     } else {
         let mut value = depop_value;
         for sample in buffer.iter_mut() {
-            value = multiply_round_up(decay, value);
+            value = (decay * value).trunc();
             *sample += value;
         }
         value
@@ -232,22 +232,34 @@ impl CommandList {
         }
     }
 
+    /// Copies mix buffer `input` over mix buffer `output`.
+    fn copy_buffer(&mut self, input: usize, output: usize) {
+        let source = self.range(input);
+        let target = self.range(output);
+        self.buffers.copy_within(source, target.start);
+    }
+
+    /// Hands every sample of mix buffer `output` to `apply` along with the sample
+    /// of `input` at the same position. The two may be the same buffer.
+    fn combine(&mut self, input: usize, output: usize, mut apply: impl FnMut(&mut f32, f32)) {
+        for (source, target) in self.range(input).zip(self.range(output)) {
+            let sample = self.buffers[source];
+            apply(&mut self.buffers[target], sample);
+        }
+    }
+
     fn run_one(&mut self, command: Command) {
         match command {
             Command::ClearMixBuffer { index } => self.buffer_mut(index).fill(0.0),
             Command::CopyMixBuffer { input, output } => {
-                let source = self.buffer(input).to_vec();
-                self.buffer_mut(output).copy_from_slice(&source);
+                self.copy_buffer(input, output);
             }
             Command::Mix {
                 input,
                 output,
                 volume,
             } => {
-                let source = self.buffer(input).to_vec();
-                for (o, &s) in self.buffer_mut(output).iter_mut().zip(&source) {
-                    *o += multiply_round_up(s, volume);
-                }
+                self.combine(input, output, |o, s| *o += multiply_round_up(s, volume));
             }
             Command::MixRamp {
                 input,
@@ -260,10 +272,7 @@ impl CommandList {
                 output,
                 volume,
             } => {
-                let source = self.buffer(input).to_vec();
-                for (o, &s) in self.buffer_mut(output).iter_mut().zip(&source) {
-                    *o = multiply_round_up(s, volume);
-                }
+                self.combine(input, output, |o, s| *o = multiply_round_up(s, volume));
             }
             Command::VolumeRamp {
                 input,
@@ -282,11 +291,10 @@ impl CommandList {
                 if reset {
                     self.biquad_states[state_index].reset();
                 }
-                let source = self.buffer(input).to_vec();
+                self.copy_buffer(input, output);
                 let range = self.range(output);
-                filter.process(
+                filter.process_in_place(
                     &mut self.biquad_states[state_index],
-                    &source,
                     &mut self.buffers[range],
                 );
             }
@@ -358,32 +366,19 @@ impl CommandList {
         outputs: [usize; 6],
         coefficients: [f32; 4],
     ) {
-        let channels: Vec<Vec<f32>> = inputs.iter().map(|&i| self.buffer(i).to_vec()).collect();
         let [front, centre, lfe, back] = coefficients;
-        // FL=0, FR=1, FC=2, LFE=3, BL=4, BR=5.
         let mix = |b: f32, l: f32, c: f32, f: f32| {
-            back.mul_add(b, lfe.mul_add(l, centre.mul_add(c, front * f)))
-                .round_ties_even()
+            madd(back, b, madd(lfe, l, madd(centre, c, front * f))).round_ties_even()
         };
 
-        let mut left = vec![0.0f32; self.sample_count];
-        let mut right = vec![0.0f32; self.sample_count];
-        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
-            *l = mix(
-                channels[4][i],
-                channels[3][i],
-                channels[2][i],
-                channels[0][i],
-            );
-            *r = mix(
-                channels[5][i],
-                channels[3][i],
-                channels[2][i],
-                channels[1][i],
-            );
+        let inputs = inputs.map(|index| self.range(index).start);
+        let [left, right] = [outputs[0], outputs[1]].map(|index| self.range(index).start);
+        for i in 0..self.sample_count {
+            // All six are read before either is written: an output may be an input.
+            let [fl, fr, fc, lf, bl, br] = inputs.map(|start| self.buffers[start + i]);
+            self.buffers[left + i] = mix(bl, lf, fc, fl);
+            self.buffers[right + i] = mix(br, lf, fc, fr);
         }
-        self.buffer_mut(outputs[0]).copy_from_slice(&left);
-        self.buffer_mut(outputs[1]).copy_from_slice(&right);
         for &output in &outputs[2..6] {
             self.buffer_mut(output).fill(0.0);
         }
@@ -391,13 +386,12 @@ impl CommandList {
 
     /// Shared body of `MixRamp` (accumulate) and `VolumeRamp` (replace).
     fn ramp(&mut self, input: usize, output: usize, volume0: f32, volume1: f32, mix: bool) {
-        let source = self.buffer(input).to_vec();
         // Audio frames are short (<= a few hundred samples), so the count is
         // exactly representable as f32 via u16.
         let count = f32::from(u16::try_from(self.sample_count).unwrap_or(1));
         let step = (volume1 - volume0) / count;
         let mut volume = volume0;
-        for (o, &s) in self.buffer_mut(output).iter_mut().zip(&source) {
+        self.combine(input, output, |o, s| {
             let value = multiply_round_up(s, volume);
             if mix {
                 *o += value;
@@ -405,7 +399,7 @@ impl CommandList {
                 *o = value;
             }
             volume += step;
-        }
+        });
     }
 }
 
@@ -601,15 +595,33 @@ mod tests {
             mix_buffer_count: 1,
             sample_rate: 48_000,
         }]);
-        // decay = 0.962189, round-half-to-even each step:
-        // round(96.2189)=96, round(92.370)=92, round(88.521)=89, round(85.635)=86.
+        // decay = 0.962189, truncated toward zero each step:
+        // trunc(96.2189)=96, trunc(92.370)=92, trunc(88.521)=88, trunc(84.673)=84.
         let approx = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} != {b}");
         approx(cl.buffer(0)[0], 96.0);
         approx(cl.buffer(0)[1], 92.0);
-        approx(cl.buffer(0)[2], 89.0);
-        approx(cl.buffer(0)[3], 86.0);
+        approx(cl.buffer(0)[2], 88.0);
+        approx(cl.buffer(0)[3], 84.0);
         // The residual carried to the next frame is the final decayed value.
-        approx(cl.depop_value(0), 86.0);
+        approx(cl.depop_value(0), 84.0);
+    }
+
+    #[test]
+    fn depop_residual_decays_to_exactly_zero() {
+        for (sample_rate, amplitude) in [(48_000, 32_767.0f32), (32_000, -32_768.0)] {
+            let mut cl = CommandList::new(1, 240);
+            cl.prepare_depop(0, &mut [amplitude]);
+            for _ in 0..2 {
+                cl.buffer_mut(0).fill(0.0);
+                cl.run(&[Command::DepopForMixBuffers {
+                    mix_buffer_offset: 0,
+                    mix_buffer_count: 1,
+                    sample_rate,
+                }]);
+            }
+            assert_eq!(cl.depop_value(0), 0.0, "{sample_rate} Hz");
+            assert_eq!(cl.buffer(0)[239], 0.0, "{sample_rate} Hz");
+        }
     }
 
     #[test]
@@ -625,8 +637,8 @@ mod tests {
         // Mirror image of the positive case: the tail subtracts.
         let approx = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} != {b}");
         approx(cl.buffer(0)[0], -96.0);
-        approx(cl.buffer(0)[3], -86.0);
-        approx(cl.depop_value(0), -86.0);
+        approx(cl.buffer(0)[3], -84.0);
+        approx(cl.depop_value(0), -84.0);
         // A zero residual is a no-op and does not panic on an out-of-range count.
         cl.run(&[Command::DepopForMixBuffers {
             mix_buffer_offset: 1,

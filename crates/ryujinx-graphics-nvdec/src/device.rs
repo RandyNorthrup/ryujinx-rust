@@ -23,7 +23,7 @@ use crate::h264::FfmpegH264Decoder;
 use crate::memory::DeviceMemory;
 use crate::picture_info::{PICTURE_INFO_SIZE, PictureInfo};
 use crate::sps_pps;
-use crate::surface_writer;
+use crate::surface_writer::{self, SwizzleScratch};
 use crate::vp8::FfmpegVp8Decoder;
 use crate::vp8_picture_info::{self, PictureInfo as Vp8PictureSetup};
 use crate::vp9::FfmpegVp9Decoder;
@@ -249,6 +249,25 @@ struct NvdecDecoderContext {
     vp9: CodecState<FfmpegVp9Decoder>,
 }
 
+/// Buffers reused from picture to picture. Every context shares them, as the
+/// engine decodes one picture at a time.
+#[derive(Default)]
+struct NvdecScratch {
+    bitstream: Vec<u8>,
+    frame: FrameBuffer,
+    swizzle: SwizzleScratch,
+}
+
+impl NvdecScratch {
+    /// Replaces the bitstream with the `size` bytes at `address`.
+    fn read_bitstream(&mut self, memory: &impl DeviceMemory, address: u64, size: usize) {
+        // Whatever cannot be read stays zero.
+        self.bitstream.clear();
+        self.bitstream.resize(size, 0);
+        memory.read(address, &mut self.bitstream);
+    }
+}
+
 /// The NVDEC engine. Holds the register file, the guest-memory accessor, and
 /// per-channel decoder contexts; decodes when the guest writes `Execute`.
 pub struct NvdecDevice<M: DeviceMemory> {
@@ -259,6 +278,9 @@ pub struct NvdecDevice<M: DeviceMemory> {
     next_context_id: i64,
     /// Pictures skipped because their guest-supplied sizes were not sane.
     rejected_pictures: u64,
+    /// H.264 pictures using picture order count type 1.
+    poc_type_1_pictures: u64,
+    scratch: NvdecScratch,
 }
 
 impl<M: DeviceMemory> NvdecDevice<M> {
@@ -273,6 +295,8 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             current_context: 0,
             next_context_id: 1,
             rejected_pictures: 0,
+            poc_type_1_pictures: 0,
+            scratch: NvdecScratch::default(),
         }
     }
 
@@ -316,20 +340,22 @@ impl<M: DeviceMemory> NvdecDevice<M> {
     /// are not yet wired (see [`crate`] docs).
     fn execute(&mut self) -> Option<ApplicationId> {
         let application_id = self.registers.application_id()?;
+        let mut scratch = std::mem::take(&mut self.scratch);
         match application_id {
             ApplicationId::H264 => {
-                self.decode_h264();
+                self.decode_h264(&mut scratch);
             }
             ApplicationId::Vp8 => {
-                self.decode_vp8();
+                self.decode_vp8(&mut scratch);
             }
             ApplicationId::Vp9 => {
-                self.decode_vp9();
+                self.decode_vp9(&mut scratch);
             }
             other => {
                 tracing::warn!(codec = ?other, "NVDEC: unsupported codec, decode skipped");
             }
         }
+        self.scratch = scratch;
         Some(application_id)
     }
 
@@ -374,7 +400,7 @@ impl<M: DeviceMemory> NvdecDevice<M> {
     /// H.264 frame, and writes it back to the output surface in block-linear
     /// layout. Returns whether a frame was decoded and written. Port of
     /// `H264Decoder.Decode`.
-    fn decode_h264(&mut self) -> bool {
+    fn decode_h264(&mut self, scratch: &mut NvdecScratch) -> bool {
         let mut setup = [0u8; PICTURE_INFO_SIZE];
         self.memory
             .read(self.registers.picture_setup_address(), &mut setup);
@@ -397,10 +423,20 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         if !self.accepts_picture(codec, bitstream_size, width, height) {
             return false;
         }
+        if info.pic_order_cnt_type == 1 {
+            self.poc_type_1_pictures += 1;
+            if self.poc_type_1_pictures.is_power_of_two() {
+                // It is B-frames that suffer, as picture order decides which
+                // references they use and how these are weighted.
+                tracing::warn!(
+                    pictures = self.poc_type_1_pictures,
+                    "NVDEC H.264: picture order count type 1 decoded without its offsets, which the guest does not pass on"
+                );
+            }
+        }
 
-        let mut bitstream = vec![0u8; bitstream_size];
-        self.memory
-            .read(self.registers.bitstream_address(), &mut bitstream);
+        let bitstream_address = self.registers.bitstream_address();
+        scratch.read_bitstream(&self.memory, bitstream_address, bitstream_size);
 
         // Lazily open the libavcodec decoder on the active channel context.
         let state = &mut self.active_context_mut().h264;
@@ -408,10 +444,11 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             return false;
         };
 
-        let mut frame = FrameBuffer::new(width, height);
+        let frame = &mut scratch.frame;
+        frame.reset(width, height);
         // Decode-order synchronous delivery preserves reference pictures
         // across multi-frame B-frame streams within this channel context.
-        let produced = decoder.decode(&info, &mut frame, &bitstream);
+        let produced = decoder.decode(&info, frame, &scratch.bitstream);
         state.record(codec, produced, pic.is_field_pic());
         if !produced {
             return false;
@@ -432,16 +469,21 @@ impl<M: DeviceMemory> NvdecDevice<M> {
                 extend_offset(base_chroma.wrapping_add(pic.chroma_bottom_field_offset()));
             surface_writer::write_interlaced(
                 &self.memory,
-                &frame,
-                luma_top,
-                luma_bottom,
-                chroma_top,
-                chroma_bottom,
+                frame,
+                [luma_top, luma_bottom],
+                [chroma_top, chroma_bottom],
+                &mut scratch.swizzle,
             );
         } else {
             let luma_address = extend_offset(base_luma.wrapping_add(pic.luma_frame_offset()));
             let chroma_address = extend_offset(base_chroma.wrapping_add(pic.chroma_frame_offset()));
-            surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
+            surface_writer::write(
+                &self.memory,
+                frame,
+                luma_address,
+                chroma_address,
+                &mut scratch.swizzle,
+            );
         }
         true
     }
@@ -450,7 +492,7 @@ impl<M: DeviceMemory> NvdecDevice<M> {
     /// VP8 frame, and writes it back to output surface slot 3 in block-linear
     /// layout. Returns whether a frame was decoded and written. Port of
     /// `Vp8Decoder.Decode`.
-    fn decode_vp8(&mut self) -> bool {
+    fn decode_vp8(&mut self, scratch: &mut NvdecScratch) -> bool {
         let mut setup = [0u8; vp8_picture_info::PICTURE_INFO_SIZE];
         self.memory
             .read(self.registers.picture_setup_address(), &mut setup);
@@ -465,9 +507,8 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             return false;
         }
 
-        let mut bitstream = vec![0u8; bitstream_size];
-        self.memory
-            .read(self.registers.bitstream_address(), &mut bitstream);
+        let bitstream_address = self.registers.bitstream_address();
+        scratch.read_bitstream(&self.memory, bitstream_address, bitstream_size);
 
         let codec = ApplicationId::Vp8;
         let state = &mut self.active_context_mut().vp8;
@@ -476,8 +517,9 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         };
 
         let info = pic.convert();
-        let mut frame = FrameBuffer::new(width, height);
-        let produced = decoder.decode(&info, &mut frame, &bitstream);
+        let frame = &mut scratch.frame;
+        frame.reset(width, height);
+        let produced = decoder.decode(&info, frame, &scratch.bitstream);
         state.record(codec, produced, false);
         if !produced || frame.field() != FrameField::Progressive {
             return false;
@@ -486,14 +528,20 @@ impl<M: DeviceMemory> NvdecDevice<M> {
         // VP8 always targets output-surface slot 3 (no per-frame plane offset).
         let luma_address = self.registers.picture_luma_address(VP8_SURFACE_SLOT);
         let chroma_address = self.registers.picture_chroma_address(VP8_SURFACE_SLOT);
-        surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
+        surface_writer::write(
+            &self.memory,
+            frame,
+            luma_address,
+            chroma_address,
+            &mut scratch.swizzle,
+        );
         true
     }
 
     /// Reads the VP9 picture-setup and tile bitstream from guest memory,
     /// reconstructs the VP9 headers, decodes via `libavcodec` VP9, and writes
     /// the frame back to output surface slot 3 in block-linear layout.
-    fn decode_vp9(&mut self) -> bool {
+    fn decode_vp9(&mut self, scratch: &mut NvdecScratch) -> bool {
         let mut setup = [0u8; vp9_picture_info::PICTURE_INFO_SIZE];
         self.memory
             .read(self.registers.picture_setup_address(), &mut setup);
@@ -508,14 +556,13 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             return false;
         }
 
-        let mut bitstream = vec![0u8; bitstream_size];
-        self.memory
-            .read(self.registers.bitstream_address(), &mut bitstream);
+        let bitstream_address = self.registers.bitstream_address();
+        scratch.read_bitstream(&self.memory, bitstream_address, bitstream_size);
 
         let entropy = {
             let prob_addr = self.registers.vp9_prob_tab_address();
             if prob_addr != 0 {
-                let mut raw = vec![0u8; vp9_picture_info::ENTROPY_PROBS_SIZE];
+                let mut raw = [0u8; vp9_picture_info::ENTROPY_PROBS_SIZE];
                 self.memory.read(prob_addr, &mut raw);
                 Vp9EntropyProbs::parse_nvdec(&raw)
             } else {
@@ -535,9 +582,15 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             return false;
         };
 
-        let mut frame = FrameBuffer::new(width, height);
-        let produced =
-            decoder.decode_with_state(&pic, entropy.as_ref(), luma_addrs, &mut frame, &bitstream);
+        let frame = &mut scratch.frame;
+        frame.reset(width, height);
+        let produced = decoder.decode_with_state(
+            &pic,
+            entropy.as_ref(),
+            luma_addrs,
+            frame,
+            &scratch.bitstream,
+        );
         state.record(codec, produced, false);
         if !produced || frame.field() != FrameField::Progressive {
             tracing::debug!(
@@ -561,7 +614,13 @@ impl<M: DeviceMemory> NvdecDevice<M> {
             prob_addr = format_args!("{:#x}", self.registers.vp9_prob_tab_address()),
             "NVDEC VP9 decoded frame"
         );
-        surface_writer::write(&self.memory, &frame, luma_address, chroma_address);
+        surface_writer::write(
+            &self.memory,
+            frame,
+            luma_address,
+            chroma_address,
+            &mut scratch.swizzle,
+        );
         true
     }
 }
@@ -609,8 +668,8 @@ impl<M: DeviceMemory + Send + Sync> IDeviceStateWithContext for NvdecDevice<M> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CodecState, MAX_BITSTREAM_SIZE, MAX_CONSECUTIVE_FAILURES, NvdecDevice, extend_offset,
-        offset,
+        CodecState, MAX_BITSTREAM_SIZE, MAX_CONSECUTIVE_FAILURES, NvdecDevice, NvdecScratch,
+        extend_offset, offset,
     };
     use crate::application_id::ApplicationId;
     use crate::memory::DeviceMemory;
@@ -618,6 +677,7 @@ mod tests {
     use crate::surface_writer::block_linear_size;
     use crate::{vp8_picture_info, vp9_picture_info};
     use ryujinx_graphics_texture::layout_converter::convert_block_linear_to_linear;
+    use ryujinx_graphics_video::surface::Surface;
     use std::cell::{Cell, RefCell};
 
     /// A memory that reads as all-zero and discards writes (no decode triggered).
@@ -761,6 +821,36 @@ mod tests {
         setup
     }
 
+    /// The picture-setup for a headerless [`RED_VP8`] frame, or for its top left
+    /// `width` x `height` pixels.
+    fn red_vp8_setup(width: u16, height: u16) -> Vec<u8> {
+        let mut setup = vec![0u8; vp8_picture_info::PICTURE_INFO_SIZE];
+        write_u16(&mut setup, 0x38, width); // FrameWidth
+        write_u16(&mut setup, 0x3A, height); // FrameHeight
+        setup[0x3C] = 1; // KeyFrame
+        setup[0x3D] = 0; // Version
+        write_u32(&mut setup, 0x40, 30); // FirstPartSize
+        write_u32(&mut setup, 0x48, u32::try_from(RED_VP8.len() - 10).unwrap()); // VLDBufferSize
+        setup
+    }
+
+    /// The picture-setup for the tiles of [`RED_VP9`].
+    fn red_vp9_setup() -> Vec<u8> {
+        use crate::vp9_picture_info::frame_flags;
+        let mut setup = vec![0u8; vp9_picture_info::PICTURE_INFO_SIZE];
+        write_u32(&mut setup, 0x30, u32::try_from(RED_VP9.len() - 21).unwrap());
+        write_u16(&mut setup, 0x60, 64); // width
+        write_u16(&mut setup, 0x62, 64); // height
+        write_u32(&mut setup, 0x68, frame_flags::IS_KEY_FRAME);
+        setup[0x72] = 33; // base_q_index
+        setup[0x77] = 3; // tx_mode = ALLOW_32X32
+        setup[0xE4] = 1; // mode_ref_delta_enabled
+        setup[0xE5] = 1; // ref_deltas = [1, 0, -1, -1]
+        setup[0xE7] = 0xFF;
+        setup[0xE8] = 0xFF;
+        setup
+    }
+
     /// End-to-end (M13.2): program the engine's registers, lay a picture-setup
     /// struct and headerless IDR slice out in guest memory, execute 3 frames
     /// consecutively on the same device (verifying no `send_eof()` poisoning),
@@ -830,13 +920,7 @@ mod tests {
 
         // NVDEC delivers the frame without its 10-byte key-frame header.
         let headerless = &RED_VP8[10..];
-        let mut setup = vec![0u8; vp8_picture_info::PICTURE_INFO_SIZE];
-        write_u16(&mut setup, 0x38, 64); // FrameWidth
-        write_u16(&mut setup, 0x3A, 64); // FrameHeight
-        setup[0x3C] = 1; // KeyFrame
-        setup[0x3D] = 0; // Version
-        write_u32(&mut setup, 0x40, 30); // FirstPartSize
-        write_u32(&mut setup, 0x48, u32::try_from(headerless.len()).unwrap()); // VLDBufferSize
+        let setup = red_vp8_setup(64, 64);
 
         let mem = FlatMemory::new(0x40000);
         mem.write(extend_offset(SETUP_UNIT), &setup);
@@ -871,24 +955,13 @@ mod tests {
 
     #[test]
     fn execute_decodes_vp9_and_writes_block_linear_frame() {
-        use crate::vp9_picture_info::frame_flags;
         const SETUP_UNIT: u32 = 0x10;
         const BITSTREAM_UNIT: u32 = 0x20;
         const LUMA_UNIT: u32 = 0x100;
         const CHROMA_UNIT: u32 = 0x200;
 
         let tiles = &RED_VP9[21..];
-        let mut setup = vec![0u8; vp9_picture_info::PICTURE_INFO_SIZE];
-        write_u32(&mut setup, 0x30, u32::try_from(tiles.len()).unwrap());
-        write_u16(&mut setup, 0x60, 64); // width
-        write_u16(&mut setup, 0x62, 64); // height
-        write_u32(&mut setup, 0x68, frame_flags::IS_KEY_FRAME);
-        setup[0x72] = 33; // base_q_index
-        setup[0x77] = 3; // tx_mode = ALLOW_32X32
-        setup[0xE4] = 1; // mode_ref_delta_enabled
-        setup[0xE5] = 1; // ref_deltas = [1, 0, -1, -1]
-        setup[0xE7] = 0xFF;
-        setup[0xE8] = 0xFF;
+        let setup = red_vp9_setup();
 
         let mem = FlatMemory::new(0x40000);
         mem.write(extend_offset(SETUP_UNIT), &setup);
@@ -1076,5 +1149,101 @@ mod tests {
         assert_eq!(device.current_context, 0);
         assert!(device.contexts.contains_key(&ctx_a));
         assert!(device.contexts.contains_key(&ctx_b));
+    }
+
+    /// Has `device` decode one picture, and returns the guest memory its luma and
+    /// chroma were written to.
+    fn decode(
+        device: &mut NvdecDevice<FlatMemory>,
+        codec: ApplicationId,
+        setup: &[u8],
+        bitstream: &[u8],
+    ) -> Vec<u8> {
+        let mut output = vec![0xAA; 0x20000];
+        device.memory().write(0x1000, setup);
+        device.memory().write(0x2000, bitstream);
+        device.memory().write(0x10000, &output);
+        device.write(offset::SET_APPLICATION_ID, codec as u32);
+        device.write(offset::SET_DRV_PIC_SETUP_OFFSET, 0x10);
+        device.write(offset::SET_IN_BUF_BASE_OFFSET, 0x20);
+        for slot in [0, 3] {
+            device.write(offset::SET_PICTURE_LUMA_OFFSET + slot * 4, 0x100);
+            device.write(offset::SET_PICTURE_CHROMA_OFFSET + slot * 4, 0x200);
+        }
+        device.write(offset::EXECUTE, 0);
+
+        device.memory().read(0x10000, &mut output);
+        assert!(output.iter().any(|&b| b != 0xAA), "{codec:?}: no output");
+        output
+    }
+
+    #[test]
+    fn reused_scratch_decodes_like_a_fresh_device() {
+        let idr_slice = extract_h264_nal(RED_64X64, 5);
+        let pictures = [
+            (
+                ApplicationId::H264,
+                red_h264_setup(idr_slice.len()),
+                &idr_slice[..],
+            ),
+            (ApplicationId::Vp8, red_vp8_setup(33, 17), &RED_VP8[10..]),
+            (ApplicationId::Vp9, red_vp9_setup(), &RED_VP9[21..]),
+            (ApplicationId::Vp8, red_vp8_setup(64, 64), &RED_VP8[10..]),
+        ];
+        let new_device = || NvdecDevice::new(FlatMemory::new(0x40000));
+        let expected = pictures
+            .each_ref()
+            .map(|(codec, setup, bitstream)| decode(&mut new_device(), *codec, setup, bitstream));
+
+        let mut device = new_device();
+        let mut buffers = Vec::new();
+        for pass in 0..3 {
+            for ((codec, setup, bitstream), expected) in pictures.iter().zip(&expected) {
+                let output = decode(&mut device, *codec, setup, bitstream);
+                assert!(output == *expected, "{codec:?} differs in pass {pass}");
+            }
+            let NvdecScratch {
+                bitstream, frame, ..
+            } = &device.scratch;
+            buffers.push([
+                bitstream.as_ptr(),
+                frame.y_plane().as_ptr(),
+                frame.u_plane().as_ptr(),
+                frame.v_plane().as_ptr(),
+            ]);
+        }
+        // The first pass has grown every buffer to the size the others need.
+        assert_eq!(buffers[1], buffers[0]);
+        assert_eq!(buffers[2], buffers[0]);
+    }
+
+    #[test]
+    fn unreadable_bitstream_bytes_are_not_those_of_the_last_picture() {
+        /// A memory of which nothing is mapped.
+        struct UnmappedMemory;
+        impl DeviceMemory for UnmappedMemory {
+            fn read(&self, _address: u64, _buffer: &mut [u8]) {}
+            fn write(&self, _address: u64, _data: &[u8]) {}
+        }
+
+        let mut scratch = NvdecScratch {
+            bitstream: vec![0xFF; 100],
+            ..NvdecScratch::default()
+        };
+        scratch.read_bitstream(&UnmappedMemory, 0, 50);
+        assert_eq!(scratch.bitstream, [0; 50]);
+    }
+
+    #[test]
+    fn pictures_using_order_count_type_1_are_counted() {
+        let idr_slice = extract_h264_nal(RED_64X64, 5);
+        let mut setup = red_h264_setup(idr_slice.len());
+        let mut device = NvdecDevice::new(FlatMemory::new(0x40000));
+        decode(&mut device, ApplicationId::H264, &setup, &idr_slice);
+        assert_eq!(device.poc_type_1_pictures, 0);
+
+        setup[0xB1] |= 1 << 6; // pic_order_cnt_type = 1
+        decode(&mut device, ApplicationId::H264, &setup, &idr_slice);
+        assert_eq!(device.poc_type_1_pictures, 1);
     }
 }

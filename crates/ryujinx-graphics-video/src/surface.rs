@@ -48,7 +48,7 @@ pub trait Surface {
 
 /// A software YUV 4:2:0 frame buffer: owns tightly-packed Y/U/V planes. The
 /// concrete [`Surface`] a software decoder fills and the VIC reads.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FrameBuffer {
     width: usize,
     height: usize,
@@ -66,17 +66,24 @@ impl FrameBuffer {
     /// chroma is centred on 128, so anything a decoder leaves uncovered is not green.
     #[must_use]
     pub fn new(width: usize, height: usize) -> Self {
-        let uv_width = width.div_ceil(2);
-        let uv_height = height.div_ceil(2);
-        Self {
-            width,
-            height,
-            uv_width,
-            uv_height,
-            field: FrameField::Progressive,
-            y: vec![0; width * height],
-            u: vec![NEUTRAL_CHROMA; uv_width * uv_height],
-            v: vec![NEUTRAL_CHROMA; uv_width * uv_height],
+        let mut frame = Self::default();
+        frame.reset(width, height);
+        frame
+    }
+
+    /// Turns this into the buffer [`Self::new`] would return, keeping its planes'
+    /// allocations.
+    pub fn reset(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+        self.uv_width = width.div_ceil(2);
+        self.uv_height = height.div_ceil(2);
+        self.field = FrameField::Progressive;
+        self.y.clear();
+        self.y.resize(width * height, 0);
+        for plane in [&mut self.u, &mut self.v] {
+            plane.clear();
+            plane.resize(self.uv_width * self.uv_height, NEUTRAL_CHROMA);
         }
     }
 
@@ -167,5 +174,26 @@ mod tests {
         assert!(frame.y_plane().iter().all(|&y| y == 0));
         assert!(frame.u_plane().iter().all(|&u| u == 128));
         assert!(frame.v_plane().iter().all(|&v| v == 128));
+    }
+
+    #[test]
+    fn reset_matches_a_new_frame_without_reallocating() {
+        let mut frame = FrameBuffer::new(64, 48);
+        let planes = [&frame.y, &frame.u, &frame.v].map(Vec::as_ptr);
+        for (width, height) in [(64, 48), (33, 17), (64, 48)] {
+            frame.y.fill(1);
+            frame.u.fill(2);
+            frame.v.fill(3);
+            frame.set_field(FrameField::Interlaced);
+
+            frame.reset(width, height);
+            let new = FrameBuffer::new(width, height);
+            assert_eq!((frame.width(), frame.height()), (width, height));
+            assert_eq!(frame.uv_width(), new.uv_width());
+            assert_eq!(frame.uv_height(), new.uv_height());
+            assert_eq!(frame.field(), FrameField::Progressive);
+            assert!(frame.y == new.y && frame.u == new.u && frame.v == new.v);
+        }
+        assert_eq!([&frame.y, &frame.u, &frame.v].map(Vec::as_ptr), planes);
     }
 }

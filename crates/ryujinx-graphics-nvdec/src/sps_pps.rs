@@ -56,9 +56,16 @@ pub(crate) const fn is_valid(picture_info: &H264PictureInfo) -> bool {
 /// `picture_info`, ready to be prepended to a header-less slice.
 #[must_use]
 pub fn reconstruct(picture_info: &H264PictureInfo) -> Vec<u8> {
+    let mut headers = Vec::new();
+    reconstruct_into(picture_info, &mut headers);
+    headers
+}
+
+/// [`reconstruct`], replacing the contents of `headers`.
+pub(crate) fn reconstruct_into(picture_info: &H264PictureInfo, headers: &mut Vec<u8>) {
     let flags = picture_info.flags;
     let frame_mbs_only = flags.contains(H264Flags::FRAME_MBS_ONLY);
-    let mut writer = H264BitStreamWriter::new();
+    let mut writer = H264BitStreamWriter::new(std::mem::take(headers));
 
     // Sequence Parameter Set.
     writer.write_u(1, 24); // start code
@@ -87,6 +94,7 @@ pub fn reconstruct(picture_info: &H264PictureInfo) -> Vec<u8> {
         writer.write_ue(picture_info.log2_max_pic_order_cnt_lsb_minus4);
     } else if picture_info.pic_order_cnt_type == 1 {
         writer.write_bit(flags.contains(H264Flags::DELTA_PIC_ORDER_ALWAYS_ZERO));
+        // NVDEC is not given the offsets (see `NvdecDevice::decode_h264`).
         writer.write_se(0); // offset_for_non_ref_pic
         writer.write_se(0); // offset_for_top_to_bottom_field
         writer.write_ue(0); // num_ref_frames_in_pic_order_cnt_cycle
@@ -159,7 +167,7 @@ pub fn reconstruct(picture_info: &H264PictureInfo) -> Vec<u8> {
 
     writer.end();
 
-    writer.into_bytes()
+    *headers = writer.into_bytes();
 }
 
 /// Writes a 4x4 (16-entry) or 8x8 (64-entry) scaling list as `se(v)` deltas, in
@@ -336,7 +344,7 @@ mod tests {
             for (i, &scan_index) in scan.iter().enumerate() {
                 list[usize::from(scan_index)] = [255, 1, 200, 16][i % 4];
             }
-            let mut writer = H264BitStreamWriter::new();
+            let mut writer = H264BitStreamWriter::new(Vec::new());
             write_scaling_list(&mut writer, &list);
             writer.end();
             let data = writer.into_bytes();
@@ -353,7 +361,7 @@ mod tests {
     fn a_zero_scale_ends_the_list() {
         let mut list = [32u8; 16];
         list[usize::from(ZIG_ZAG_SCAN[3])] = 0;
-        let mut writer = H264BitStreamWriter::new();
+        let mut writer = H264BitStreamWriter::new(Vec::new());
         write_scaling_list(&mut writer, &list);
         writer.end();
         let data = writer.into_bytes();

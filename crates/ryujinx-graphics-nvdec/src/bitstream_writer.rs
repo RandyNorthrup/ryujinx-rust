@@ -22,10 +22,11 @@ pub struct H264BitStreamWriter {
 }
 
 impl H264BitStreamWriter {
-    /// Creates an empty writer.
-    pub const fn new() -> Self {
+    /// Creates a writer that replaces the contents of `data`.
+    pub fn new(mut data: Vec<u8>) -> Self {
+        data.clear();
         Self {
-            data: Vec::new(),
+            data,
             buffer: 0,
             buffer_pos: 0,
         }
@@ -151,7 +152,7 @@ mod tests {
 
     #[test]
     fn write_bits_is_msb_first_and_byte_aligned() {
-        let mut w = H264BitStreamWriter::new();
+        let mut w = H264BitStreamWriter::new(Vec::new());
         // 0b101 then 0b01101 fills exactly one byte: 1010_1101 = 0xAD.
         w.write_bits(0b101, 3);
         w.write_bits(0b01101, 5);
@@ -162,7 +163,7 @@ mod tests {
     #[test]
     fn writes_a_nal_start_code_and_header() {
         // 00 00 01 then an SPS NAL header byte (0x67: forbidden 0, ref_idc 3, type 7).
-        let mut w = H264BitStreamWriter::new();
+        let mut w = H264BitStreamWriter::new(Vec::new());
         w.write_u(1, 24);
         w.write_u(0, 1);
         w.write_u(3, 2);
@@ -177,7 +178,7 @@ mod tests {
         let unsigned = [0u32, 1, 2, 3, 16, 255, 1000, u32::MAX - 1, u32::MAX];
         let signed = [0i32, 1, -1, 3, -3, -26, 127, i32::MAX, i32::MIN];
 
-        let mut w = H264BitStreamWriter::new();
+        let mut w = H264BitStreamWriter::new(Vec::new());
         for &v in &unsigned {
             w.write_ue(v);
         }
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn largest_unsigned_code_is_32_zeros_then_33_bits() {
-        let mut w = H264BitStreamWriter::new();
+        let mut w = H264BitStreamWriter::new(Vec::new());
         w.write_ue(u32::MAX);
         w.end();
         // 32 zeros, a one, 32 zeros (`2^32`), then the stop bit.
