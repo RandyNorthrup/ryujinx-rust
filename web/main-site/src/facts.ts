@@ -17,11 +17,16 @@ export const LINKS = {
     security: `${COMPAT_LINKS.github}/blob/main/SECURITY.md`,
     contributing: `${COMPAT_LINKS.github}/blob/main/CONTRIBUTING.md`,
     forgejoReleases: `${COMPAT_LINKS.forgejo}/releases`,
+    rssStable: `${SITE_ORIGIN}/feed.xml`,
+    rssNightly: `${SITE_ORIGIN}/nightly.xml`,
+    rssAll: `${SITE_ORIGIN}/releases.xml`,
+    rssCompat: `${COMPAT_ORIGIN}/feed.xml`,
 } as const;
 
 export const DISCOVERY_LINK = [
     `<${SITE_ORIGIN}/llms.txt>; rel="describedby"; type="text/markdown"`,
     `<${COMPAT_ORIGIN}/openapi.json>; rel="service-desc"; type="application/openapi+json"`,
+    `<${SITE_ORIGIN}/feed.xml>; rel="alternate"; type="application/rss+xml"`,
 ].join(", ");
 
 export const TITLE = "SwitchEmu: Open-Source Nintendo Switch & Switch 2 Emulator";

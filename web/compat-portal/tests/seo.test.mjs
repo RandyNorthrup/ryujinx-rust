@@ -580,3 +580,20 @@ test("the IndexNow script sends live sitemap pages for one host only", async () 
     assert.equal(batches[0].keyLocation, `${ORIGIN}/${readKey()}.txt`);
     assert.throws(() => buildBatches(ORIGIN, readKey(), ["https://example.com/"]), /not on/);
 });
+
+test("compatibility RSS 2.0 feed is valid XML, excludes spam titles, and /rss.xml redirects", async () => {
+    const res = await get("/feed.xml");
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type"), /^application\/rss\+xml/);
+    assert.equal(res.headers.get("access-control-allow-origin"), "*");
+    assertSecurityHeaders(res);
+    const xml = await res.text();
+    assertWellFormedXml(xml);
+    assert.ok(xml.includes(`<atom:link href="${ORIGIN}/feed.xml" rel="self" type="application/rss+xml" />`));
+    assert.ok(xml.includes("<item>"));
+    assert.ok(!xml.includes(COMMUNITY_ID), "non-catalog community-only entries must stay out of public RSS");
+
+    const alias = await get("/rss.xml");
+    assert.equal(alias.status, 301);
+    assert.equal(alias.headers.get("location"), `${ORIGIN}/feed.xml`);
+});

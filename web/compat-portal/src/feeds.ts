@@ -7,6 +7,7 @@ import {
     COMMUNITY_QUORUM,
     evidenceSentence,
     fpsPhrase,
+    gameSummary,
     isCommunityTier,
     SITEMAP_SHARD_SIZE,
     tierLabel,
@@ -20,6 +21,7 @@ import {
     gameUrl,
     LEGAL_NOTE,
     LINKS,
+    nameWithConsole,
     ORIGIN,
     TIER_ORDER,
     TIERS,
@@ -179,6 +181,8 @@ const API_SECTION = [
     "All endpoints are read-only GET requests that need no key and allow cross-origin use.",
     "",
     `- [OpenAPI 3.1 description](${ORIGIN}/openapi.json): full parameter and schema reference`,
+    `- [Compatibility RSS 2.0 feed](${ORIGIN}/feed.xml): recently updated tested titles`,
+    `- [Release RSS 2.0 feed](${LINKS.site}feed.xml): stable SwitchEmu releases (also [nightly.xml](${LINKS.site}nightly.xml) and [releases.xml](${LINKS.site}releases.xml))`,
     `- [GET /api/stats](${ORIGIN}/api/stats): counts by console and tier`,
     `- [GET /api/games](${ORIGIN}/api/games?q=zelda&tested=only): search and filter titles (q, console, status, tested, gpu, sort, page, limit)`,
     `- GET ${ORIGIN}/api/games/{title_id}: one title with its test reports, as JSON`,
@@ -673,4 +677,64 @@ export function buildApiCatalog(): Record<string, unknown> {
             },
         ],
     };
+}
+
+// ---------------------------------------------------------------------------------------------
+// RSS 2.0 Compatibility Feed (/feed.xml)
+// ---------------------------------------------------------------------------------------------
+
+function toRfc2822(value: string | null | undefined): string | null {
+    const iso = toIso(value);
+    if (!iso) {
+        return null;
+    }
+    const ms = Date.parse(iso);
+    return Number.isNaN(ms) ? null : new Date(ms).toUTCString();
+}
+
+export function renderCompatRss(games: GameRow[]): string {
+    const selfUrl = `${ORIGIN}/feed.xml`;
+    const latest = games.map((g) => toRfc2822(g.updated_at)).find(Boolean) ?? new Date().toUTCString();
+    const items = games
+        .map((g) => {
+            const link = gameUrl(g.title_id);
+            const title = `${nameWithConsole(g.name, g.console)} — ${tierLabel(g)}`;
+            const summary = gameSummary(g, g.report_count ?? 0);
+            const fps = fpsPhrase(g);
+            const details = [
+                summary,
+                fps ? `Measured: ${fps}.` : null,
+                g.verified_scene ? `Scene: ${clip(g.verified_scene, 240)}` : null,
+                g.known_issues ? `Known issues: ${clip(g.known_issues, 240)}` : null,
+            ]
+                .filter(Boolean)
+                .join("\n");
+            const pubDate = toRfc2822(g.updated_at);
+            return [
+                "    <item>",
+                `      <title>${x(title)}</title>`,
+                `      <link>${x(link)}</link>`,
+                `      <guid isPermaLink="true">${x(link)}</guid>`,
+                pubDate ? `      <pubDate>${x(pubDate)}</pubDate>` : null,
+                `      <category>${x(consoleShort(g.console))}</category>`,
+                `      <category>${x(tierLabel(g))}</category>`,
+                `      <description>${x(details)}</description>`,
+                "    </item>",
+            ]
+                .filter(Boolean)
+                .join("\n");
+        })
+        .join("\n");
+
+    return `${XML_HEAD}<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>SwitchEmu Compatibility Updates</title>
+    <link>${ORIGIN}/</link>
+    <description>Recently updated Nintendo Switch and Switch 2 compatibility test results on SwitchEmu.</description>
+    <language>en-us</language>
+    <lastBuildDate>${x(latest)}</lastBuildDate>
+    <atom:link href="${selfUrl}" rel="self" type="application/rss+xml" />
+${items ? `${items}\n` : ""}  </channel>
+</rss>
+`;
 }

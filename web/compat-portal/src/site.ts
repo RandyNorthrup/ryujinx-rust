@@ -93,6 +93,7 @@ export const LEGAL_NOTE =
 export const DISCOVERY_LINK = [
     `<${ORIGIN}/llms.txt>; rel="describedby"; type="text/markdown"`,
     `<${ORIGIN}/openapi.json>; rel="service-desc"; type="application/openapi+json"`,
+    `<${ORIGIN}/feed.xml>; rel="alternate"; type="application/rss+xml"`,
 ].join(", ");
 
 export const gameUrl = (titleId: string): string => `${ORIGIN}/game/${titleId}`;

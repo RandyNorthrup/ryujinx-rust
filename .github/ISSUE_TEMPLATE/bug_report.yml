@@ -47,7 +47,7 @@ body:
       label: Environment
       description: OS, CPU, GPU + Vulkan/OpenGL driver version, SwitchEmu version, and graphics/VSync settings.
       placeholder: |
-        - SwitchEmu Version: v0.5.0 / nightly
+        - SwitchEmu Version: v0.6.0 / nightly
         - OS: Windows 11 / Ubuntu 24.04 / macOS 15
         - CPU / GPU:
         - Graphics Backend: Vulkan

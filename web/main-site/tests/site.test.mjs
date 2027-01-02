@@ -20,6 +20,7 @@ registerHooks({
     },
 });
 const { renderHome } = await import("../src/page.ts");
+const { loadReleases, renderReleasesRss } = await import("../src/rss.ts");
 
 const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ORIGIN = "https://switchemu.dev";
@@ -174,5 +175,116 @@ test("www redirects to the apex, and the page never shows stale numbers without 
         assert.match(page, /An open-source Nintendo Switch and Switch 2 emulator/);
     } finally {
         await alone.stop();
+    }
+});
+
+test("RSS 2.0 release feeds filter channels, escape XML, fail over to Forgejo, and advertise discovery links", async () => {
+    assert.ok(html.includes(`<link rel="alternate" type="application/rss+xml" href="${ORIGIN}/feed.xml"`));
+    assert.ok(html.includes(`<link rel="alternate" type="application/rss+xml" href="${ORIGIN}/nightly.xml"`));
+    assert.ok(html.includes(`<link rel="alternate" type="application/rss+xml" href="${ORIGIN}/releases.xml"`));
+
+    const sample = [
+        {
+            tagName: "v0.6.0",
+            name: "SwitchEmu v0.6.0 & Graphics",
+            htmlUrl: "https://github.com/RandyNorthrup/switchemu/releases/tag/v0.6.0",
+            body: "Native 4K & <Vulkan> improvements.",
+            publishedAt: "2027-01-02T20:00:00Z",
+            prerelease: false,
+            draft: false,
+            assets: [{ name: "switchemu-windows-x86_64.zip", size: 25 * 1024 * 1024, downloadUrl: "https://github.com/RandyNorthrup/switchemu/releases/download/v0.6.0/switchemu-windows-x86_64.zip" }],
+        },
+        {
+            tagName: "nightly-2027-01-02-8eceba646",
+            name: "SwitchEmu Nightly (2027-01-02)",
+            htmlUrl: "https://github.com/RandyNorthrup/switchemu/releases/tag/nightly-2027-01-02-8eceba646",
+            body: "Nightly build.",
+            publishedAt: "2027-01-02T12:00:00Z",
+            prerelease: true,
+            draft: false,
+            assets: [],
+        },
+        {
+            tagName: "v0.7.0-draft",
+            name: "Draft",
+            htmlUrl: "https://github.com/RandyNorthrup/switchemu/releases/tag/v0.7.0-draft",
+            body: "Draft only",
+            publishedAt: "2027-01-02T21:00:00Z",
+            prerelease: false,
+            draft: true,
+            assets: [],
+        },
+    ];
+    const stableXml = renderReleasesRss("stable", sample);
+    assert.ok(stableXml.includes("SwitchEmu v0.6.0 &amp; Graphics"));
+    assert.ok(stableXml.includes("Native 4K &amp; &lt;Vulkan&gt; improvements."));
+    assert.ok(!stableXml.includes("nightly-2027-01-02"));
+    assert.ok(!stableXml.includes("v0.7.0-draft"));
+
+    const nightlyXml = renderReleasesRss("nightly", sample);
+    assert.ok(nightlyXml.includes("SwitchEmu Nightly (2027-01-02)"));
+    assert.ok(!nightlyXml.includes("v0.6.0"));
+
+    const allXml = renderReleasesRss("all", sample);
+    assert.ok(allXml.includes("v0.6.0") && allXml.includes("nightly-2027-01-02") && !allXml.includes("v0.7.0-draft"));
+
+    // Failover: GitHub 503 -> Forgejo 200, and GUID stays canonical (GitHub tag URL) while <link> uses Forgejo.
+    let hits = 0;
+    const failover = await loadReleases("stable", async (url) => {
+        hits++;
+        if (String(url).includes("api.github.com")) {
+            return new Response("rate limit", { status: 503 });
+        }
+        return new Response(JSON.stringify([
+            { tag_name: "v0.6.0", name: "SwitchEmu v0.6.0", html_url: "https://git.switchemu.dev/RandyNorthrup/switchemu/releases/tag/v0.6.0", body: "Mirrored", published_at: "2027-01-02T20:00:00Z", prerelease: false, draft: false, assets: [] },
+        ]), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    assert.equal(hits, 2);
+    assert.equal(failover.degraded, false);
+    assert.equal(failover.releases.length, 1);
+    assert.equal(failover.releases[0].tagName, "v0.6.0");
+    const failoverXml = renderReleasesRss("stable", failover.releases);
+    assert.ok(failoverXml.includes("<link>https://git.switchemu.dev/RandyNorthrup/switchemu/releases/tag/v0.6.0</link>"));
+    assert.ok(failoverXml.includes('<guid isPermaLink="true">https://github.com/RandyNorthrup/switchemu/releases/tag/v0.6.0</guid>'));
+
+    // Pagination: 100 nightlies on page 1 must still retrieve stable releases from page 2 (and /latest fallback).
+    const page1Nightlies = Array.from({ length: 100 }, (_, i) => ({
+        tag_name: `nightly-2027-01-${String(i).padStart(3, "0")}`,
+        name: `Nightly ${i}`,
+        html_url: `https://github.com/RandyNorthrup/switchemu/releases/tag/nightly-2027-01-${String(i).padStart(3, "0")}`,
+        body: "Nightly",
+        published_at: "2027-01-02T12:00:00Z",
+        prerelease: true,
+        draft: false,
+        assets: [],
+    }));
+    let pagesFetched = 0;
+    const paginated = await loadReleases("stable", async (url) => {
+        pagesFetched++;
+        const pageNum = new URL(String(url)).searchParams.get("page");
+        if (pageNum === "1") {
+            return new Response(JSON.stringify(page1Nightlies), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify([
+            { tag_name: "v0.6.0", name: "SwitchEmu v0.6.0", html_url: "https://github.com/RandyNorthrup/switchemu/releases/tag/v0.6.0", body: "Stable", published_at: "2027-01-02T10:00:00Z", prerelease: false, draft: false, assets: [] },
+        ]), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    assert.equal(pagesFetched, 2);
+    assert.equal(paginated.degraded, false);
+    const paginatedXml = renderReleasesRss("stable", paginated.releases);
+    assert.ok(paginatedXml.includes("SwitchEmu v0.6.0"));
+    assert.ok(!paginatedXml.includes("Nightly 0"));
+
+    // Live route checks on the Worker
+    const alias = await get("/rss.xml");
+    assert.equal(alias.status, 301);
+    assert.equal(alias.headers.get("location"), `${ORIGIN}/feed.xml`);
+    for (const p of ["/feed.xml", "/nightly.xml", "/releases.xml"]) {
+        const res = await get(p);
+        assert.equal(res.status, 200, p);
+        assert.match(res.headers.get("content-type"), /^application\/rss\+xml/, p);
+        const xml = await res.text();
+        assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'), p);
+        assert.ok(xml.includes(`<atom:link href="${ORIGIN}${p}" rel="self" type="application/rss+xml" />`), p);
     }
 });

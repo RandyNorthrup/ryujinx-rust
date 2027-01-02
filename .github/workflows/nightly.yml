@@ -694,6 +694,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Publish immutable dated Nightly Pre-Release (draft -> upload -> publish)
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -705,6 +706,7 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
             echo "Immutable nightly release $TAG already exists; skipping duplicate publish."
             exit 0
           fi
@@ -715,16 +717,22 @@ jobs:
             dist/switchemu.spdx.json
             dist/SHA256SUMS.txt
           )
+          PLATFORMS=("Windows x86_64 (Azure-signed)" "Linux x86_64")
           for mac in dist/switchemu-macos-arm64.tar.gz dist/switchemu-macos-x86_64.tar.gz; do
             if [ -f "$mac" ]; then
               ASSETS+=("$mac")
+              if [[ "$mac" == *arm64* ]]; then
+                PLATFORMS+=("macOS arm64 (MoltenVK)")
+              else
+                PLATFORMS+=("macOS x86_64 (MoltenVK)")
+              fi
             fi
           done
 
           cat > /tmp/nightly-notes.md <<EOF
           > **Nightly Pre-Release (\`${TAG}\`)** — Automated rolling build from [\`main\`](https://github.com/${REPO}/tree/main) (synced to the [\`nightly\`](https://github.com/${REPO}/tree/nightly) branch at commit \`${TARGET_SHA}\`).
           >
-          > Nightly builds let you test the latest Switch 1 & Switch 2 optimizations and fixes before the next stable tagged release (\`v*.*.*\`) is cut. For stable builds, see the [Latest Stable Release](https://github.com/${REPO}/releases/latest).
+          > Nightly builds let you test the latest Switch 1 & Switch 2 optimizations and fixes before the next stable tagged release (\`v*.*.*\`) is cut. For stable builds, see the [Latest Stable Release](https://github.com/${REPO}/releases/latest) or subscribe via [RSS](https://switchemu.dev/nightly.xml).
 
           ### Included Archives
           - **Windows (\`x86_64\`)**: \`switchemu-windows-x86_64.zip\` (Authenticode-signed by \`CN=Randy Northrup\` via Azure Artifact Signing, embedded multi-resolution icon, direct-to-GUI & CLI bundle with FFmpeg 8.1 LGPL & Opus/Zstd DLLs)
@@ -749,4 +757,104 @@ jobs:
             --notes-file /tmp/nightly-notes.md \
             "${ASSETS[@]}"
           gh release edit "$TAG" --draft=false --prerelease --latest=false
+          echo "published=true" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "${PLATFORMS[@]}" > /tmp/nightly-platforms.txt
           echo "Published immutable nightly pre-release $TAG."
+      - name: Announce nightly pre-release in Discord (#nightly-builds)
+        if: steps.publish.outputs.published == 'true'
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_NIGHTLY_WEBHOOK_URL }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ needs.sync-nightly-branch.outputs.sha }}
+          SHORT_SHA: ${{ needs.sync-nightly-branch.outputs.short_sha }}
+          DATE_TAG: ${{ needs.sync-nightly-branch.outputs.date }}
+          TAG: ${{ needs.sync-nightly-branch.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, urllib.request
+          from pathlib import Path
+
+          webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+          if not webhook:
+              print("DISCORD_NIGHTLY_WEBHOOK_URL secret is not configured; skipping announcement.")
+              raise SystemExit(0)
+          if not webhook.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+              raise SystemExit("DISCORD_NIGHTLY_WEBHOOK_URL must be a Discord webhook URL")
+
+          repo = os.environ["REPO"]
+          sha = os.environ["TARGET_SHA"]
+          short_sha = os.environ["SHORT_SHA"]
+          date_tag = os.environ["DATE_TAG"]
+          tag = os.environ["TAG"]
+          gh_token = os.environ.get("GH_TOKEN", "")
+
+          commit_subject = ""
+          try:
+              creq = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/commits/{sha}",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {gh_token}",
+                      "User-Agent": "SwitchEmu-Nightly-Notifier/1.0",
+                  },
+              )
+              with urllib.request.urlopen(creq, timeout=15) as resp:
+                  cdata = json.loads(resp.read().decode("utf-8"))
+                  commit_subject = (cdata.get("commit", {}).get("message") or "").splitlines()[0].strip()
+          except Exception as err:
+              print(f"Could not fetch commit subject (continuing): {err}")
+
+          plat_path = Path("/tmp/nightly-platforms.txt")
+          platforms = [line.strip() for line in plat_path.read_text(encoding="utf-8").splitlines() if line.strip()] if plat_path.is_file() else []
+          plat_text = "\n".join(f"• {p}" for p in platforms) or "• Windows x86_64, Linux x86_64, macOS arm64 & x86_64"
+
+          desc_lines = [
+              f"Rolling CI-verified nightly build from [`main`](https://github.com/{repo}/tree/main) at commit [`{short_sha}`](https://github.com/{repo}/commit/{sha}).",
+          ]
+          if commit_subject:
+              desc_lines.append(f"\n**Latest change:** {commit_subject[:240]}")
+
+          payload = {
+              "username": "SwitchEmu Nightly",
+              "avatar_url": "https://switchemu.dev/logo.png",
+              "allowed_mentions": {"parse": []},
+              "embeds": [
+                  {
+                      "title": f"SwitchEmu Nightly ({date_tag} · {short_sha})",
+                      "url": f"https://github.com/{repo}/releases/tag/{tag}",
+                      "description": "\n".join(desc_lines),
+                      "color": 0x00C3E3,
+                      "thumbnail": {"url": "https://switchemu.dev/logo.png"},
+                      "fields": [
+                          {"name": "Included Builds", "value": plat_text, "inline": False},
+                          {
+                              "name": "Links",
+                              "value": (
+                                  f"[GitHub Nightly](https://github.com/{repo}/releases/tag/{tag}) · "
+                                  f"[Forgejo Mirror](https://git.switchemu.dev/{repo}/releases/tag/{tag}) · "
+                                  "[Nightly RSS](https://switchemu.dev/nightly.xml) · "
+                                  "[Compatibility DB](https://compat.switchemu.dev/)"
+                              ),
+                              "inline": False,
+                          },
+                      ],
+                      "footer": {"text": "SwitchEmu Automated Nightly Pipeline • switchemu.dev/nightly.xml"},
+                      "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  }
+              ],
+          }
+
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "SwitchEmu-Nightly-Notifier/1.0",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print(f"Posted SwitchEmu nightly {tag} announcement to Discord (HTTP {resp.status}).")
+          PY

@@ -1,0 +1,211 @@
+name: Discord Activity Sync
+
+# Automatically mirrors GitHub issue lifecycle events and commits landed on
+# `main` into the matching SwitchEmu Discord channels (#bug-reports,
+# #feature-requests, #development). Reads the event payload strictly from
+# `$GITHUB_EVENT_PATH` inside Python to prevent shell/expression injection.
+
+on:
+  issues:
+    types: [opened, closed, reopened]
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  sync-issue:
+    name: Sync GitHub Issue to Discord
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: read
+    steps:
+      - name: Post issue update to Discord
+        continue-on-error: true
+        env:
+          DISCORD_BUG_REPORTS_WEBHOOK_URL: ${{ secrets.DISCORD_BUG_REPORTS_WEBHOOK_URL }}
+          DISCORD_FEATURE_REQUESTS_WEBHOOK_URL: ${{ secrets.DISCORD_FEATURE_REQUESTS_WEBHOOK_URL }}
+          DISCORD_DEVELOPMENT_WEBHOOK_URL: ${{ secrets.DISCORD_DEVELOPMENT_WEBHOOK_URL }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, urllib.request
+          from pathlib import Path
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          action = event.get("action", "updated")
+          issue = event.get("issue") or {}
+          repo = (event.get("repository") or {}).get("full_name", "RandyNorthrup/switchemu")
+          number = issue.get("number", 0)
+          title = (issue.get("title") or "Untitled issue").strip()
+          html_url = issue.get("html_url") or f"https://github.com/{repo}/issues/{number}"
+          author = (issue.get("user") or {}).get("login", "unknown")
+          avatar = (issue.get("user") or {}).get("avatar_url", "")
+          labels = [str(l.get("name", "")).strip() for l in (issue.get("labels") or []) if l.get("name")]
+          label_set = {l.lower() for l in labels}
+          body = (issue.get("body") or "").replace("\r\n", "\n").strip()
+
+          bug_labels = {"bug", "crash", "regression", "bug-report", "crash-dump", "compatibility"}
+          feat_labels = {"enhancement", "feature", "feature-request"}
+
+          if label_set & bug_labels:
+              webhook = os.environ.get("DISCORD_BUG_REPORTS_WEBHOOK_URL", "").strip()
+              username = "SwitchEmu Bug Reports"
+              base_color = 0xE60012
+              channel_label = "Bug Report"
+          elif label_set & feat_labels:
+              webhook = os.environ.get("DISCORD_FEATURE_REQUESTS_WEBHOOK_URL", "").strip()
+              username = "SwitchEmu Features"
+              base_color = 0x8B5CF6
+              channel_label = "Feature Request"
+          else:
+              webhook = os.environ.get("DISCORD_DEVELOPMENT_WEBHOOK_URL", "").strip()
+              username = "SwitchEmu Dev"
+              base_color = 0x00C3E3
+              channel_label = "Issue"
+
+          if not webhook:
+              print(f"Webhook secret not configured for {channel_label}; skipping.")
+              raise SystemExit(0)
+          if not webhook.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+              raise SystemExit("Configured Discord webhook secret is not a valid Discord webhook URL")
+
+          if action == "closed":
+              color = 0x10B981
+              reason = issue.get("state_reason") or "completed"
+              action_title = f"Closed ({reason})"
+          elif action == "reopened":
+              color = 0xF59E0B
+              action_title = "Reopened"
+          else:
+              color = base_color
+              action_title = "Opened"
+
+          preview = ""
+          if action == "opened" and body:
+              lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("###")]
+              snippet = "\n".join(lines)[:480].strip()
+              if len("\n".join(lines)) > 480:
+                  snippet += "…"
+              preview = snippet
+
+          fields = [
+              {"name": "Author", "value": f"`{author}`", "inline": True},
+              {"name": "Status", "value": action_title, "inline": True},
+          ]
+          if labels:
+              fields.append({"name": "Labels", "value": ", ".join(f"`{l}`" for l in labels[:8]), "inline": True})
+
+          embed = {
+              "title": f"[{action_title}] #{number}: {title}"[:250],
+              "url": html_url,
+              "color": color,
+              "fields": fields,
+              "footer": {"text": f"{repo} • GitHub Issues"},
+              "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          if preview:
+              embed["description"] = preview
+          if avatar.startswith("https://"):
+              embed["thumbnail"] = {"url": avatar}
+
+          payload = {
+              "username": username,
+              "avatar_url": "https://switchemu.dev/logo.png",
+              "allowed_mentions": {"parse": []},
+              "embeds": [embed],
+          }
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "SwitchEmu-GitHub-Sync/1.0",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print(f"Synced issue #{number} ({action}) to Discord (HTTP {resp.status}).")
+          PY
+
+  sync-main-push:
+    name: Sync main Commits to Discord (#development)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Post landed commits to Discord (#development)
+        continue-on-error: true
+        env:
+          DISCORD_DEVELOPMENT_WEBHOOK_URL: ${{ secrets.DISCORD_DEVELOPMENT_WEBHOOK_URL }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, urllib.request
+          from pathlib import Path
+
+          webhook = os.environ.get("DISCORD_DEVELOPMENT_WEBHOOK_URL", "").strip()
+          if not webhook:
+              print("DISCORD_DEVELOPMENT_WEBHOOK_URL not configured; skipping.")
+              raise SystemExit(0)
+          if not webhook.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+              raise SystemExit("DISCORD_DEVELOPMENT_WEBHOOK_URL must be a Discord webhook URL")
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          repo = (event.get("repository") or {}).get("full_name", "RandyNorthrup/switchemu")
+          commits = event.get("commits") or []
+          if not commits:
+              print("No commits in push event; skipping.")
+              raise SystemExit(0)
+
+          compare_url = event.get("compare") or f"https://github.com/{repo}/commits/main"
+          pusher = (event.get("pusher") or {}).get("name", "maintainer")
+          lines = []
+          for c in commits[:10]:
+              sha = str(c.get("id") or "")[:9]
+              curl = c.get("url") or f"https://github.com/{repo}/commit/{c.get('id', '')}"
+              msg = str(c.get("message") or "").splitlines()[0].strip()[:120]
+              author = (c.get("author") or {}).get("username") or (c.get("author") or {}).get("name") or pusher
+              lines.append(f"[`{sha}`]({curl}) {msg} — *{author}*")
+          if len(commits) > 10:
+              lines.append(f"…and {len(commits) - 10} more commit(s).")
+
+          noun = "commit" if len(commits) == 1 else "commits"
+          payload = {
+              "username": "SwitchEmu Dev",
+              "avatar_url": "https://switchemu.dev/logo.png",
+              "allowed_mentions": {"parse": []},
+              "embeds": [
+                  {
+                      "title": f"{len(commits)} new {noun} landed on main",
+                      "url": compare_url,
+                      "description": "\n".join(lines)[:3500],
+                      "color": 0x00C3E3,
+                      "fields": [
+                          {
+                              "name": "Automated Pipelines",
+                              "value": (
+                                  f"[Compare Diff]({compare_url}) · "
+                                  f"[Actions](https://github.com/{repo}/actions) · "
+                                  "[Nightly RSS](https://switchemu.dev/nightly.xml)"
+                              ),
+                              "inline": False,
+                          }
+                      ],
+                      "footer": {"text": f"{repo} • main branch"},
+                      "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  }
+              ],
+          }
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "SwitchEmu-GitHub-Sync/1.0",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print(f"Synced {len(commits)} main {noun} to Discord (HTTP {resp.status}).")
+          PY
