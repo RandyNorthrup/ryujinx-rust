@@ -74,19 +74,14 @@ fn copy_region(
     }
 }
 
-/// Fills `dst` with `OutputConfig`'s background color when any channel is non-zero.
+/// Fills `dst` with `OutputConfig`'s background color.
 pub fn fill_background(dst: &mut Surface, output_config: &OutputConfig) {
-    let bg = Pixel {
+    dst.pixels_mut().fill(Pixel {
         r: output_config.background_r,
         g: output_config.background_g,
         b: output_config.background_b,
         a: output_config.background_alpha,
-    };
-    if bg.r != 0 || bg.g != 0 || bg.b != 0 || bg.a != 0 {
-        for pixel in dst.pixels_mut() {
-            *pixel = bg;
-        }
-    }
+    });
 }
 
 /// How a slot's source surface maps onto the output surface.
@@ -387,12 +382,15 @@ pub fn blend_slot(
 
 /// Applies `OutColorMatrix`, `OutputFlipX`, `OutputFlipY`, and `OutputTranspose`
 /// to the composited surface before format encoding.
-#[must_use]
+///
+/// A flipped or transposed image is built in `scratch`, which then changes places
+/// with `surface`.
 pub fn apply_output_postprocess(
-    mut surface: Surface,
+    surface: &mut Surface,
+    scratch: &mut Surface,
     output_config: &OutputConfig,
     out_matrix: &ColorMatrix,
-) -> Surface {
+) {
     if out_matrix.is_enabled() {
         for p in surface.pixels_mut() {
             let (r, g, b) = out_matrix.multiply(i32::from(p.r), i32::from(p.g), i32::from(p.b));
@@ -406,7 +404,7 @@ pub fn apply_output_postprocess(
         && !output_config.output_flip_y
         && !output_config.output_transpose
     {
-        return surface;
+        return;
     }
 
     let w = surface.width();
@@ -416,7 +414,7 @@ pub fn apply_output_postprocess(
     } else {
         (w, h)
     };
-    let mut out = Surface::new(new_w, new_h);
+    scratch.resize(new_w, new_h);
     for y in 0..h {
         let fy = if output_config.output_flip_y {
             h - 1 - y
@@ -431,13 +429,13 @@ pub fn apply_output_postprocess(
             };
             let p = surface.pixel(x, y);
             if output_config.output_transpose {
-                *out.pixel_mut(fy, fx) = p;
+                *scratch.pixel_mut(fy, fx) = p;
             } else {
-                *out.pixel_mut(fx, fy) = p;
+                *scratch.pixel_mut(fx, fy) = p;
             }
         }
     }
-    out
+    std::mem::swap(surface, scratch);
 }
 
 /// Bilinear 10-bit pixel sampling clamped to surface bounds.

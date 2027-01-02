@@ -15,6 +15,11 @@ use ryujinx_graphics_video::decoder::Decoder;
 use ryujinx_graphics_video::surface::FrameBuffer;
 use ryujinx_graphics_video::vp8::{Vp8Decoder, Vp8PictureInfo};
 
+/// Size of a key frame's uncompressed header.
+const KEY_FRAME_HEADER_SIZE: usize = 10;
+/// Size of an inter frame's uncompressed header.
+const INTER_FRAME_HEADER_SIZE: usize = 3;
+
 /// A libavcodec-backed VP8 decoder.
 pub struct FfmpegVp8Decoder {
     inner: FfmpegDecoder,
@@ -69,19 +74,19 @@ impl Vp8Decoder for FfmpegVp8Decoder {
             self.last_width = picture_info.frame_width;
             self.last_height = picture_info.frame_height;
         }
-        let mut frame = reconstruct_frame_header(picture_info);
-        frame.extend_from_slice(bitstream);
-        self.inner.decode_into(output, &frame)
+        let mut header = [0u8; KEY_FRAME_HEADER_SIZE];
+        let header = reconstruct_frame_header(picture_info, &mut header);
+        self.inner.decode_into(output, &[header, bitstream])
     }
 }
 
 /// Reconstructs the VP8 uncompressed frame header (3 bytes for an inter frame,
-/// 10 for a key frame) from `info`. Port of the header-building code in C#
-/// `Vp8.Decoder.Decode`.
-fn reconstruct_frame_header(info: &Vp8PictureInfo) -> Vec<u8> {
-    let header_size = if info.key_frame { 10 } else { 3 };
-    let mut frame = vec![0u8; header_size];
-
+/// 10 for a key frame) from `info` in `frame`, returning the bytes it takes up.
+/// Port of the header-building code in C# `Vp8.Decoder.Decode`.
+fn reconstruct_frame_header<'a>(
+    info: &Vp8PictureInfo,
+    frame: &'a mut [u8; KEY_FRAME_HEADER_SIZE],
+) -> &'a [u8] {
     let first_part_size_shifted = info.first_part_size << 5;
 
     // frame_tag: key_frame(1) | version(3) | show_frame(1) | first_part_size(19),
@@ -102,9 +107,10 @@ fn reconstruct_frame_header(info: &Vp8PictureInfo) -> Vec<u8> {
         frame[7] = u8::try_from((info.frame_width >> 8) & 0x3f).expect("6-bit field fits u8");
         frame[8] = u8::try_from(info.frame_height & 0xff).expect("byte fits u8");
         frame[9] = u8::try_from((info.frame_height >> 8) & 0x3f).expect("6-bit field fits u8");
+        frame
+    } else {
+        &frame[..INTER_FRAME_HEADER_SIZE]
     }
-
-    frame
 }
 
 #[cfg(test)]
@@ -124,7 +130,7 @@ mod tests {
             frame_height: 64,
         };
         assert_eq!(
-            reconstruct_frame_header(&info),
+            reconstruct_frame_header(&info, &mut [0; 10]),
             [0xd0, 0x03, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x00, 0x40, 0x00]
         );
     }
@@ -136,7 +142,8 @@ mod tests {
             first_part_size: 1,
             ..Vp8PictureInfo::default()
         };
-        let header = reconstruct_frame_header(&info);
+        let mut header = [0; 10];
+        let header = reconstruct_frame_header(&info, &mut header);
         assert_eq!(header.len(), 3);
         assert_eq!(header[0] & 1, 1, "inter frame sets bit 0");
     }

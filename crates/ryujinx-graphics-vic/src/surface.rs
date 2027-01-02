@@ -49,8 +49,9 @@ impl Rectangle {
     }
 }
 
-/// A 2D RGBA16 pixel buffer. Port of C# `Surface` (without the buffer pool).
-#[derive(Debug, Clone)]
+/// A 2D RGBA16 pixel buffer. Port of C# `Surface`; the engine reuses surfaces
+/// through [`Surface::resize`] in place of the C# buffer pool.
+#[derive(Debug, Clone, Default)]
 pub struct Surface {
     width: usize,
     height: usize,
@@ -66,6 +67,14 @@ impl Surface {
             height,
             data: vec![Pixel::default(); width * height],
         }
+    }
+
+    /// Makes this a `width` x `height` surface, reusing its allocation. Pixels
+    /// keep unspecified earlier values, so the caller must write all of them.
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+        self.data.resize(width * height, Pixel::default());
     }
 
     /// Surface width in pixels.
@@ -101,6 +110,23 @@ impl Surface {
     pub fn pixels_mut(&mut self) -> &mut [Pixel] {
         &mut self.data
     }
+
+    /// How many pixels fit without reallocating.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// The pixels of row `y`.
+    #[must_use]
+    pub fn row(&self, y: usize) -> &[Pixel] {
+        &self.data[y * self.width..(y + 1) * self.width]
+    }
+
+    /// The rows from top to bottom.
+    pub fn rows_mut(&mut self) -> std::slice::ChunksExactMut<'_, Pixel> {
+        self.data.chunks_exact_mut(self.width.max(1))
+    }
 }
 
 #[cfg(test)]
@@ -131,5 +157,19 @@ mod tests {
         );
         // Row-major: (1, 2) is index 2 * 4 + 1 = 9.
         assert_eq!(surface.pixels()[9].r, 10);
+        assert_eq!(surface.row(2)[1].r, 10);
+        assert_eq!(surface.rows_mut().nth(2).unwrap()[1].r, 10);
+    }
+
+    #[test]
+    fn resize_reuses_the_allocation() {
+        let mut surface = Surface::new(4, 3);
+        let allocation = surface.pixels().as_ptr();
+        surface.resize(3, 2);
+        assert_eq!((surface.width(), surface.height()), (3, 2));
+        assert_eq!(surface.pixels().len(), 6);
+        surface.resize(4, 3);
+        assert_eq!(surface.pixels().len(), 12);
+        assert_eq!(surface.pixels().as_ptr(), allocation);
     }
 }

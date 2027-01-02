@@ -54,6 +54,66 @@ pub fn block_linear_size(width: i32, height: i32, bytes_per_pixel: i32) -> usize
     )
 }
 
+/// Buffers [`write()`] and [`write_interlaced`] reuse from frame to frame.
+#[derive(Default)]
+pub struct SwizzleScratch {
+    /// The block-linear plane last written to guest memory.
+    block_linear: Vec<u8>,
+    /// The chroma plane with its U and V samples interleaved.
+    linear_uv: Vec<u8>,
+}
+
+/// A linear plane of a decoded surface, or the rows of it that make up a field.
+#[derive(Clone, Copy)]
+struct Plane<'a> {
+    data: &'a [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+impl<'a> Plane<'a> {
+    fn luma(surface: &'a dyn Surface) -> Self {
+        Self {
+            data: surface.y_plane(),
+            width: surface.width(),
+            height: surface.height(),
+            stride: surface.stride(),
+        }
+    }
+
+    /// The U and V planes.
+    fn chroma(surface: &'a dyn Surface) -> [Self; 2] {
+        [surface.u_plane(), surface.v_plane()].map(|data| Self {
+            data,
+            width: surface.uv_width(),
+            height: surface.uv_height(),
+            stride: surface.uv_stride(),
+        })
+    }
+
+    /// The even rows (the top field) if `first_row` is 0, or the odd ones (the
+    /// bottom field) if it is 1. A plane of fewer than two rows has neither.
+    fn field(self, first_row: usize) -> Self {
+        let height = self.height / 2;
+        let start = if height == 0 {
+            0
+        } else {
+            first_row * self.stride
+        };
+        Self {
+            data: &self.data[start..],
+            height,
+            stride: self.stride * 2,
+            ..self
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
 /// Writes `surface`'s luma plane to `luma_address` and its (interleaved) chroma
 /// plane to `chroma_address`, both in block-linear layout. Port of
 /// `SurfaceWriter.Write` (progressive frames).
@@ -62,32 +122,10 @@ pub fn write(
     surface: &dyn Surface,
     luma_address: u64,
     chroma_address: u64,
+    scratch: &mut SwizzleScratch,
 ) {
-    let width = to_i32(surface.width());
-    let height = to_i32(surface.height());
-    let mut luma = vec![0u8; block_linear_size(width, height, 1)];
-    convert_linear_to_block_linear(
-        &mut luma,
-        width,
-        height,
-        to_i32(surface.stride()),
-        1,
-        GOB_BLOCKS_IN_Y,
-        surface.y_plane(),
-    );
-    mem.write(luma_address, &luma);
-
-    let mut chroma =
-        vec![0u8; block_linear_size(to_i32(surface.uv_width()), to_i32(surface.uv_height()), 2)];
-    write_chroma(
-        &mut chroma,
-        surface.u_plane(),
-        surface.v_plane(),
-        surface.uv_stride(),
-        surface.uv_width(),
-        surface.uv_height(),
-    );
-    mem.write(chroma_address, &chroma);
+    write_luma(mem, luma_address, Plane::luma(surface), scratch);
+    write_chroma(mem, chroma_address, Plane::chroma(surface), scratch);
 }
 
 /// Writes an interlaced `surface` to the four NVDEC field addresses.
@@ -97,116 +135,94 @@ pub fn write(
 pub fn write_interlaced(
     mem: &dyn DeviceMemory,
     surface: &dyn Surface,
-    luma_top: u64,
-    luma_bottom: u64,
-    chroma_top: u64,
-    chroma_bottom: u64,
+    [luma_top, luma_bottom]: [u64; 2],
+    [chroma_top, chroma_bottom]: [u64; 2],
+    scratch: &mut SwizzleScratch,
 ) {
-    let width = surface.width();
-    let full_h = surface.height();
-    let field_h = full_h / 2;
-    let stride = surface.stride();
-    if width == 0 || field_h == 0 {
-        return;
+    let luma = Plane::luma(surface);
+    let chroma = Plane::chroma(surface);
+    for (row, luma_address, chroma_address) in
+        [(0, luma_top, chroma_top), (1, luma_bottom, chroma_bottom)]
+    {
+        write_luma(mem, luma_address, luma.field(row), scratch);
+        let field = chroma.map(|plane| plane.field(row));
+        write_chroma(mem, chroma_address, field, scratch);
     }
-
-    let y_src = surface.y_plane();
-    let mut y_top = vec![0u8; width * field_h];
-    let mut y_bot = vec![0u8; width * field_h];
-    for row in 0..field_h {
-        let t_off = (row * 2) * stride;
-        let b_off = (row * 2 + 1) * stride;
-        y_top[row * width..(row + 1) * width].copy_from_slice(&y_src[t_off..t_off + width]);
-        y_bot[row * width..(row + 1) * width].copy_from_slice(&y_src[b_off..b_off + width]);
-    }
-    let mut luma_bl = vec![0u8; block_linear_size(to_i32(width), to_i32(field_h), 1)];
-    convert_linear_to_block_linear(
-        &mut luma_bl,
-        to_i32(width),
-        to_i32(field_h),
-        to_i32(width),
-        1,
-        GOB_BLOCKS_IN_Y,
-        &y_top,
-    );
-    mem.write(luma_top, &luma_bl);
-    luma_bl.fill(0);
-    convert_linear_to_block_linear(
-        &mut luma_bl,
-        to_i32(width),
-        to_i32(field_h),
-        to_i32(width),
-        1,
-        GOB_BLOCKS_IN_Y,
-        &y_bot,
-    );
-    mem.write(luma_bottom, &luma_bl);
-
-    let uv_w = surface.uv_width();
-    let uv_field_h = surface.uv_height() / 2;
-    let uv_stride = surface.uv_stride();
-    if uv_w == 0 || uv_field_h == 0 {
-        return;
-    }
-    let u_src = surface.u_plane();
-    let v_src = surface.v_plane();
-    let mut u_top = vec![0u8; uv_w * uv_field_h];
-    let mut v_top = vec![0u8; uv_w * uv_field_h];
-    let mut u_bot = vec![0u8; uv_w * uv_field_h];
-    let mut v_bot = vec![0u8; uv_w * uv_field_h];
-    for row in 0..uv_field_h {
-        let t_off = (row * 2) * uv_stride;
-        let b_off = (row * 2 + 1) * uv_stride;
-        u_top[row * uv_w..(row + 1) * uv_w].copy_from_slice(&u_src[t_off..t_off + uv_w]);
-        v_top[row * uv_w..(row + 1) * uv_w].copy_from_slice(&v_src[t_off..t_off + uv_w]);
-        u_bot[row * uv_w..(row + 1) * uv_w].copy_from_slice(&u_src[b_off..b_off + uv_w]);
-        v_bot[row * uv_w..(row + 1) * uv_w].copy_from_slice(&v_src[b_off..b_off + uv_w]);
-    }
-    let mut chroma_bl = vec![0u8; block_linear_size(to_i32(uv_w), to_i32(uv_field_h), 2)];
-    write_chroma(&mut chroma_bl, &u_top, &v_top, uv_w, uv_w, uv_field_h);
-    mem.write(chroma_top, &chroma_bl);
-    chroma_bl.fill(0);
-    write_chroma(&mut chroma_bl, &u_bot, &v_bot, uv_w, uv_w, uv_field_h);
-    mem.write(chroma_bottom, &chroma_bl);
 }
 
-/// Interleaves the U and V planes (NV12 semi-planar: `U V U V ...`) into a
-/// contiguous linear buffer and swizzles it into block-linear layout via
-/// [`convert_linear_to_block_linear`].
+/// Swizzles `luma` into block-linear layout and writes it to `address`.
+fn write_luma(mem: &dyn DeviceMemory, address: u64, luma: Plane<'_>, scratch: &mut SwizzleScratch) {
+    if !luma.is_empty() {
+        write_plane(mem, address, luma, 1, &mut scratch.block_linear);
+    }
+}
+
+/// Interleaves the U and V planes (NV12 semi-planar: `U V U V ...`), swizzles the
+/// result into block-linear layout and writes it to `address`.
 fn write_chroma(
-    dst: &mut [u8],
-    src_u: &[u8],
-    src_v: &[u8],
-    src_stride: usize,
-    width: usize,
-    height: usize,
+    mem: &dyn DeviceMemory,
+    address: u64,
+    [u, v]: [Plane<'_>; 2],
+    scratch: &mut SwizzleScratch,
 ) {
-    let linear_stride = width * 2;
-    let mut linear_uv = vec![0u8; linear_stride * height];
-    for y in 0..height {
-        let src_base = y * src_stride;
-        let u_row = &src_u[src_base..src_base + width];
-        let v_row = &src_v[src_base..src_base + width];
-        let dst_row = &mut linear_uv[y * linear_stride..(y + 1) * linear_stride];
+    if u.is_empty() {
+        return;
+    }
+    let linear_stride = u.width * 2;
+    // Every sample is overwritten below.
+    scratch.linear_uv.resize(linear_stride * u.height, 0);
+    for (y, dst_row) in scratch
+        .linear_uv
+        .chunks_exact_mut(linear_stride)
+        .enumerate()
+    {
+        let u_row = &u.data[y * u.stride..][..u.width];
+        let v_row = &v.data[y * v.stride..][..v.width];
         for ((pair, &u), &v) in dst_row.chunks_exact_mut(2).zip(u_row).zip(v_row) {
             pair[0] = u;
             pair[1] = v;
         }
     }
+    let interleaved = Plane {
+        data: &scratch.linear_uv,
+        stride: linear_stride,
+        ..u
+    };
+    write_plane(mem, address, interleaved, 2, &mut scratch.block_linear);
+}
+
+/// Swizzles `plane` into `block_linear` via [`convert_linear_to_block_linear`] and
+/// writes it to `address`.
+fn write_plane(
+    mem: &dyn DeviceMemory,
+    address: u64,
+    plane: Plane<'_>,
+    bytes_per_pixel: i32,
+    block_linear: &mut Vec<u8>,
+) {
+    let width = to_i32(plane.width);
+    let height = to_i32(plane.height);
+    // The swizzle skips the padding of partly covered blocks, so it must not find
+    // the last plane there.
+    block_linear.clear();
+    block_linear.resize(block_linear_size(width, height, bytes_per_pixel), 0);
     convert_linear_to_block_linear(
-        dst,
-        to_i32(width),
-        to_i32(height),
-        to_i32(linear_stride),
-        2,
+        block_linear,
+        width,
+        height,
+        to_i32(plane.stride),
+        bytes_per_pixel,
         GOB_BLOCKS_IN_Y,
-        &linear_uv,
+        plane.data,
     );
+    mem.write(address, block_linear);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GOB_BLOCKS_IN_Y, block_linear_size, to_i32, write};
+    use super::{
+        GOB_BLOCKS_IN_Y, SwizzleScratch, block_linear_size, to_i32, write, write_interlaced,
+    };
     use crate::memory::DeviceMemory;
     use ryujinx_graphics_texture::layout_converter::convert_block_linear_to_linear;
     use ryujinx_graphics_video::surface::{FrameBuffer, Surface};
@@ -262,7 +278,13 @@ mod tests {
         let mem = FlatMemory {
             bytes: RefCell::new(vec![0; 0x40000]),
         };
-        write(&mem, &frame, luma_addr, chroma_addr);
+        write(
+            &mem,
+            &frame,
+            luma_addr,
+            chroma_addr,
+            &mut SwizzleScratch::default(),
+        );
 
         // De-swizzle luma and compare to the original Y plane.
         let mut bl_luma = vec![0u8; block_linear_size(to_i32(w), to_i32(h), 1)];
@@ -304,5 +326,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A surface whose rows all differ from one another.
+    fn patterned_frame(width: usize, height: usize) -> FrameBuffer {
+        let mut frame = FrameBuffer::new(width, height);
+        for (i, p) in frame.y_plane_mut().iter_mut().enumerate() {
+            *p = byte(i, 251, 1);
+        }
+        for (i, p) in frame.u_plane_mut().iter_mut().enumerate() {
+            *p = byte(i, 199, 1);
+        }
+        for (i, p) in frame.v_plane_mut().iter_mut().enumerate() {
+            *p = byte(i, 149, 100);
+        }
+        frame
+    }
+
+    /// The guest memory after `write` has filled some of it.
+    fn written(write: impl FnOnce(&FlatMemory)) -> Vec<u8> {
+        let mem = FlatMemory {
+            bytes: RefCell::new(vec![0xAA; 0x40000]),
+        };
+        write(&mem);
+        mem.bytes.into_inner()
+    }
+
+    #[test]
+    fn reused_scratch_does_not_show_in_the_output() {
+        let write_all = |frame: &FrameBuffer, scratch: &mut SwizzleScratch| {
+            written(|mem| {
+                write(mem, frame, 0, 0x10000, scratch);
+                write_interlaced(mem, frame, [0x20000, 0x28000], [0x30000, 0x38000], scratch);
+            })
+        };
+        let mut scratch = SwizzleScratch::default();
+        write_all(&patterned_frame(128, 128), &mut scratch);
+        let capacities = [
+            scratch.block_linear.capacity(),
+            scratch.linear_uv.capacity(),
+        ];
+
+        // None of the smaller sizes fill their last blocks.
+        for (width, height) in [(50, 38), (33, 17), (2, 1), (0, 0), (128, 128)] {
+            let frame = patterned_frame(width, height);
+            assert!(
+                write_all(&frame, &mut scratch)
+                    == write_all(&frame, &mut SwizzleScratch::default()),
+                "{width}x{height}"
+            );
+        }
+        assert_eq!(
+            [
+                scratch.block_linear.capacity(),
+                scratch.linear_uv.capacity()
+            ],
+            capacities
+        );
+    }
+
+    #[test]
+    fn interlaced_writeback_splits_the_fields() {
+        let (width, height) = (50, 40);
+        let frame = patterned_frame(width, height);
+        let [top, bottom] = [0, 1].map(|first_row| {
+            let copy_rows = |dst: &mut [u8], src: &[u8], width| {
+                let rows = src.chunks_exact(width).skip(first_row).step_by(2);
+                for (dst, src) in dst.chunks_exact_mut(width).zip(rows) {
+                    dst.copy_from_slice(src);
+                }
+            };
+            let mut field = FrameBuffer::new(width, height / 2);
+            copy_rows(field.y_plane_mut(), frame.y_plane(), width);
+            copy_rows(field.u_plane_mut(), frame.u_plane(), frame.uv_width());
+            copy_rows(field.v_plane_mut(), frame.v_plane(), frame.uv_width());
+            field
+        });
+
+        let scratch = &mut SwizzleScratch::default();
+        let expected = written(|mem| {
+            write(mem, &top, 0, 0x20000, scratch);
+            write(mem, &bottom, 0x10000, 0x30000, scratch);
+        });
+        let fields = written(|mem| {
+            write_interlaced(mem, &frame, [0, 0x10000], [0x20000, 0x30000], scratch);
+        });
+        assert!(fields == expected);
     }
 }

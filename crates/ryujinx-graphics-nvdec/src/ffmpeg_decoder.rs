@@ -140,9 +140,53 @@ impl Drop for CodecContextPtr {
     }
 }
 
+/// The packet every bitstream is sent to libavcodec in. Its buffer is reused, and
+/// grows to fit the largest of them.
+struct InputPacket(Packet);
+
+impl InputPacket {
+    /// Replaces the packet's contents with `parts`, one after the other. Returns
+    /// whether there was memory for them.
+    fn fill(&mut self, parts: &[&[u8]]) -> bool {
+        use ffmpeg::packet::{Mut, Ref};
+
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        let Ok(len) = c_int::try_from(len) else {
+            return false;
+        };
+        // SAFETY: `buf` is null or the packet's own reference to a live buffer.
+        let is_writable = unsafe {
+            let buf = (*self.0.as_ptr()).buf;
+            !buf.is_null() && ffi::av_buffer_is_writable(buf) == 1
+        };
+        if is_writable {
+            self.0.shrink(0);
+        } else {
+            // There is no buffer yet, or libavcodec still refers to it.
+            self.0 = Packet::empty();
+        }
+        // libavcodec's bitstream readers run past the end of their input, into
+        // padding that `av_grow_packet` zeroes again each time.
+        // SAFETY: the packet is valid and its buffer, if any, is not shared.
+        if unsafe { ffi::av_grow_packet(self.0.as_mut_ptr(), len) } < 0 {
+            return false;
+        }
+        let Some(mut rest) = self.0.data_mut() else {
+            return false;
+        };
+        for part in parts {
+            let (dst, tail) = rest.split_at_mut(part.len());
+            dst.copy_from_slice(part);
+            rest = tail;
+        }
+        true
+    }
+}
+
 /// A libavcodec video decoder for a single codec.
 pub struct FfmpegDecoder {
     ctx: Mutex<CodecContextPtr>,
+    input: InputPacket,
     /// Direct `FFCodec::cb.decode` callback for decode-order H.264 delivery
     /// (allowing delayed B-frames to be popped immediately with a 0-byte packet
     /// without poisoning `avcodec_send_packet` with EOF or wiping the DPB).
@@ -162,6 +206,24 @@ const fn canonical_decoder_name(codec_id: ffmpeg::codec::Id) -> Option<&'static 
     }
 }
 
+/// How many slice threads `codec_id` is decoded with.
+///
+/// H.264's `cb.decode` callback can be called directly all the same, which is what
+/// libavcodec does unless it uses frame threads: the callback hands out the slices
+/// of one picture and returns once all are decoded. The output is that of a single
+/// thread, except that libavcodec does not conceal lost slices. Pictures of only
+/// one slice are decoded no faster.
+///
+/// The others are better off with one thread. VP8's rows race against each other,
+/// so that a few pixels vary from run to run, and VP9 no longer reports tiles that
+/// fail to decode, so that corrupt pictures would count as good ones.
+const fn slice_threads(codec_id: ffmpeg::codec::Id) -> c_int {
+    match codec_id {
+        ffmpeg::codec::Id::H264 => 4,
+        _ => 1,
+    }
+}
+
 impl FfmpegDecoder {
     /// Opens a libavcodec decoder for `codec_id`. `codec_name` is used only for
     /// error messages.
@@ -171,6 +233,15 @@ impl FfmpegDecoder {
     /// Returns [`FfmpegError`] if libavcodec cannot initialise or the decoder is
     /// unavailable.
     pub fn new(codec_id: ffmpeg::codec::Id, codec_name: &str) -> Result<Self, FfmpegError> {
+        Self::with_slice_threads(codec_id, codec_name, slice_threads(codec_id))
+    }
+
+    /// [`Self::new`] with `thread_count` slice threads.
+    pub(crate) fn with_slice_threads(
+        codec_id: ffmpeg::codec::Id,
+        codec_name: &str,
+        thread_count: c_int,
+    ) -> Result<Self, FfmpegError> {
         ffmpeg::init().map_err(|e| FfmpegError::Unavailable(format!("{codec_name}: {e}")))?;
 
         // Prefer lookup by canonical decoder name so numeric `AVCodecID` enum
@@ -213,8 +284,8 @@ impl FfmpegDecoder {
         }
         let guard = CodecContextPtr(raw_ctx);
 
-        // Configure single-threaded slice-only decode so frame-level threading
-        // never buffers frames out of decode order. For H.264 using
+        // Configure slice-only threading so frame-level threading never buffers
+        // frames out of decode order. For H.264 using
         // `direct_decode`, do NOT set `AV_CODEC_FLAG_LOW_DELAY` so libavcodec
         // maintains a spec-compliant DPB for B-frame reference pictures; delayed
         // output is popped immediately by the 0-length `direct_decode` call.
@@ -222,7 +293,7 @@ impl FfmpegDecoder {
         // `avcodec_open2` initializes the codec instance.
         unsafe {
             (*guard.0).thread_type = ffi::FF_THREAD_SLICE;
-            (*guard.0).thread_count = 1;
+            (*guard.0).thread_count = thread_count;
             if direct_decode.is_none() {
                 (*guard.0).flags |= i32::from_ne_bytes(ffi::AV_CODEC_FLAG_LOW_DELAY.to_ne_bytes());
             }
@@ -236,6 +307,7 @@ impl FfmpegDecoder {
 
         Ok(Self {
             ctx: Mutex::new(guard),
+            input: InputPacket(Packet::empty()),
             direct_decode,
         })
     }
@@ -247,10 +319,14 @@ impl FfmpegDecoder {
         self.direct_decode.is_some()
     }
 
-    /// Sends a framed `bitstream` to the decoder without expecting a visible
-    /// output frame (used for VP9 invisible `show_frame == 0` packets).
-    pub fn send_packet_only(&mut self, bitstream: &[u8]) -> bool {
-        let packet = Packet::copy(bitstream);
+    /// Sends a framed bitstream, the concatenation of `parts`, to the decoder
+    /// without expecting a visible output frame (used for VP9 invisible
+    /// `show_frame == 0` packets).
+    pub fn send_packet_only(&mut self, parts: &[&[u8]]) -> bool {
+        if !self.input.fill(parts) {
+            return false;
+        }
+        let packet = &self.input.0;
         let Ok(guard) = self.ctx.get_mut() else {
             return false;
         };
@@ -263,39 +339,27 @@ impl FfmpegDecoder {
         if send_ret < 0 {
             tracing::debug!(
                 send_ret,
-                len = bitstream.len(),
-                "libavcodec send_packet_only failed"
+                len = packet.size(),
+                "libavcodec send_packet failed"
             );
             return false;
         }
         true
     }
 
-    /// Sends a framed `bitstream` to the decoder, then copies the next available
-    /// frame into `output`. Returns whether a frame was produced.
-    pub fn decode_into(&mut self, output: &mut FrameBuffer, bitstream: &[u8]) -> bool {
+    /// Sends a framed bitstream, the concatenation of `parts`, to the decoder, then
+    /// copies the next available frame into `output`. Returns whether a frame was
+    /// produced.
+    pub fn decode_into(&mut self, output: &mut FrameBuffer, parts: &[&[u8]]) -> bool {
         if let Some(decode_fn) = self.direct_decode {
-            return self.decode_direct(decode_fn, output, bitstream);
+            return self.decode_direct(decode_fn, output, parts);
         }
-
-        let packet = Packet::copy(bitstream);
+        if !self.send_packet_only(parts) {
+            return false;
+        }
         let Ok(guard) = self.ctx.get_mut() else {
             return false;
         };
-        // SAFETY: `guard.0` is an opened `AVCodecContext` exclusively accessed
-        // via `&mut self`, and `packet.as_ptr()` points to a valid `AVPacket`.
-        let send_ret = unsafe {
-            use ffmpeg::packet::Ref;
-            ffi::avcodec_send_packet(guard.0, packet.as_ptr())
-        };
-        if send_ret < 0 {
-            tracing::debug!(
-                send_ret,
-                len = bitstream.len(),
-                "libavcodec send_packet failed"
-            );
-            return false;
-        }
         Self::receive_from(guard.0, output)
     }
 
@@ -310,9 +374,12 @@ impl FfmpegDecoder {
         &mut self,
         decode_fn: AvCodecDecodeFn,
         output: &mut FrameBuffer,
-        bitstream: &[u8],
+        parts: &[&[u8]],
     ) -> bool {
-        let mut packet = Packet::copy(bitstream);
+        if !self.input.fill(parts) {
+            return false;
+        }
+        let packet = &mut self.input.0;
         let Ok(guard) = self.ctx.get_mut() else {
             return false;
         };
@@ -320,9 +387,9 @@ impl FfmpegDecoder {
         let mut frame = VideoFrame::empty();
         let mut got_frame: c_int = 0;
 
-        // SAFETY: `ctx` is an opened single-threaded `AVCodecContext`,
+        // SAFETY: `ctx` is an opened `AVCodecContext` without frame threads,
         // `frame.as_mut_ptr()` is a freshly allocated `AVFrame`, and
-        // `packet.as_mut_ptr()` is a valid `AVPacket` owning `bitstream`.
+        // `packet.as_mut_ptr()` is a valid `AVPacket` owning the bitstream.
         let mut ret = unsafe {
             use ffmpeg::packet::Mut;
             decode_fn(
@@ -355,7 +422,7 @@ impl FfmpegDecoder {
             tracing::debug!(
                 ret,
                 got_frame,
-                len = bitstream.len(),
+                len = packet.size(),
                 "libavcodec direct decode produced no frame"
             );
             return false;
@@ -612,5 +679,51 @@ mod tests {
                 "H.264 must resolve FFCodec::cb.decode on libavcodec {major}.x"
             );
         }
+    }
+
+    /// The bytes past the end of `packet` that libavcodec may read.
+    fn padding(packet: &Packet) -> &[u8] {
+        let data = packet.data().expect("the packet has a buffer");
+        // SAFETY: `av_grow_packet` allocates the padding along with the data.
+        unsafe {
+            std::slice::from_raw_parts(
+                data.as_ptr_range().end,
+                ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize,
+            )
+        }
+    }
+
+    #[test]
+    fn input_packet_reuses_its_buffer_and_clears_the_padding() {
+        let mut input = InputPacket(Packet::empty());
+        assert!(input.fill(&[&[0xFF; 1000]]));
+        assert!(padding(&input.0).iter().all(|&b| b == 0));
+        let buffer = input.0.data().unwrap().as_ptr();
+
+        // The padding now lies where the last bitstream was.
+        for len in [10, 500, 0, 998] {
+            assert!(input.fill(&[&[1, 2], &[], &vec![0xFF; len]]));
+            let data = input.0.data().unwrap();
+            assert_eq!(data.as_ptr(), buffer);
+            assert_eq!(data[..2], [1, 2]);
+            assert_eq!(data[2..], vec![0xFF; len]);
+            assert!(padding(&input.0).iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn input_packet_leaves_a_buffer_in_use_alone() {
+        use ffmpeg::packet::{Mut, Ref};
+
+        let mut input = InputPacket(Packet::empty());
+        assert!(input.fill(&[&[1; 100]]));
+        let mut held = Packet::empty();
+        // SAFETY: both packets are valid, and `held` is empty.
+        let ret = unsafe { ffi::av_packet_ref(held.as_mut_ptr(), input.0.as_ptr()) };
+        assert_eq!(ret, 0);
+
+        assert!(input.fill(&[&[2; 50]]));
+        assert_eq!(input.0.data().unwrap(), [2; 50]);
+        assert_eq!(held.data().unwrap(), [1; 100]);
     }
 }

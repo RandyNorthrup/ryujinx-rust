@@ -57,6 +57,13 @@ const INVISIBLE_MV_BARRIER_FRAME: [u8; 40] = [
     0xFF, 0xFF, 0x62, 0x98, 0x1D, 0x44, 0xC0, 0x00,
 ];
 
+/// The headers rebuilt for a VP9 frame, whose buffers are reused for the next.
+#[derive(Default)]
+struct FrameHeaders {
+    uncompressed: Vec<u8>,
+    compressed: Vec<u8>,
+}
+
 /// A libavcodec-backed VP9 decoder with stateful DPB slot tracking and
 /// frame-context probability synchronization.
 pub struct FfmpegVp9Decoder {
@@ -80,6 +87,7 @@ pub struct FfmpegVp9Decoder {
     frame_counter: u64,
     /// References whose guest surface was in no DPB slot.
     reference_misses: u64,
+    headers: FrameHeaders,
 }
 
 impl FfmpegVp9Decoder {
@@ -104,6 +112,7 @@ impl FfmpegVp9Decoder {
             last_frame_dims: (0, 0),
             frame_counter: 0,
             reference_misses: 0,
+            headers: FrameHeaders::default(),
         })
     }
 
@@ -156,7 +165,7 @@ impl FfmpegVp9Decoder {
             && self.last_frame_dims == (info.width, info.height);
         if libav_would_use_prev_mvs
             && !info.use_prev_frame_mvs()
-            && self.inner.send_packet_only(&INVISIBLE_MV_BARRIER_FRAME)
+            && self.inner.send_packet_only(&[&INVISIBLE_MV_BARRIER_FRAME])
         {
             // `intra_only` runs `setup_past_independence()`, resetting
             // loop-filter deltas in `libavcodec` while leaving `frame_contexts[0]`
@@ -225,7 +234,7 @@ impl FfmpegVp9Decoder {
         };
 
         let show_frame = !intra_only;
-        let frame = reconstruct_vp9_frame_with_state(
+        reconstruct_vp9_headers(
             info,
             &target_probs,
             &mut working_probs,
@@ -235,8 +244,13 @@ impl FfmpegVp9Decoder {
             effective_error_resilient,
             1u8 << write_slot,
             ref_slots,
-            tile_bitstream,
+            &mut self.headers,
         );
+        let frame = [
+            &self.headers.uncompressed,
+            &self.headers.compressed,
+            tile_bitstream,
+        ];
 
         let produced = if intra_only {
             // VP9 spec mandates `show_frame == 0` for `intra_only` frames, so
@@ -244,7 +258,7 @@ impl FfmpegVp9Decoder {
             // `show_existing_frame` packet without disturbing other slots.
             let _ = self.inner.send_packet_only(&frame);
             let show_existing = [0x88u8 | (write_slot & 7)];
-            self.inner.decode_into(output, &show_existing)
+            self.inner.decode_into(output, &[&show_existing])
         } else {
             self.inner.decode_into(output, &frame)
         };
@@ -337,9 +351,11 @@ struct BitWriter {
 }
 
 impl BitWriter {
-    const fn new() -> Self {
+    /// Creates a writer that replaces the contents of `bytes`.
+    fn new(mut bytes: Vec<u8>) -> Self {
+        bytes.clear();
         Self {
-            bytes: Vec::new(),
+            bytes,
             current: 0,
             bit_count: 0,
         }
@@ -398,9 +414,11 @@ struct BoolEncoder {
 }
 
 impl BoolEncoder {
-    fn new() -> Self {
+    /// Creates an encoder that replaces the contents of `output`.
+    fn new(mut output: Vec<u8>) -> Self {
+        output.clear();
         let mut enc = Self {
-            output: Vec::new(),
+            output,
             lowvalue: 0,
             range: 255,
             count: -24,
@@ -621,15 +639,16 @@ fn tile_col_log2_bounds(width: u16) -> (u8, u8) {
     (min_log2, max_log2)
 }
 
-/// Builds the VP9 boolean-coded compressed header (VP9 Spec Section 6.3),
-/// mutating `old_probs` in-place to reflect the exact probability values that
-/// `libavcodec` will hold after parsing this compressed header.
+/// Builds the VP9 boolean-coded compressed header (VP9 Spec Section 6.3) in
+/// `output`, mutating `old_probs` in-place to reflect the exact probability values
+/// that `libavcodec` will hold after parsing this compressed header.
 fn build_compressed_header(
     info: &Vp9PictureSetup,
     new_probs: &Vp9EntropyProbs,
     old_probs: &mut Vp9EntropyProbs,
+    output: Vec<u8>,
 ) -> Vec<u8> {
-    let mut enc = BoolEncoder::new();
+    let mut enc = BoolEncoder::new(output);
     let tx_mode = if info.lossless {
         0
     } else {
@@ -817,7 +836,8 @@ fn write_tile_info(bw: &mut BitWriter, info: &Vp9PictureSetup) {
 pub fn reconstruct_vp9_frame(info: &Vp9PictureSetup, tile_bitstream: &[u8]) -> Vec<u8> {
     let defaults = Vp9EntropyProbs::vp9_default();
     let mut working = defaults.clone();
-    reconstruct_vp9_frame_with_state(
+    let mut headers = FrameHeaders::default();
+    reconstruct_vp9_headers(
         info,
         &defaults,
         &mut working,
@@ -827,8 +847,9 @@ pub fn reconstruct_vp9_frame(info: &Vp9PictureSetup, tile_bitstream: &[u8]) -> V
         info.is_error_resilient(),
         0x01,
         [0, 1, 2],
-        tile_bitstream,
-    )
+        &mut headers,
+    );
+    [&headers.uncompressed, &headers.compressed, tile_bitstream].concat()
 }
 
 /// Maps NVDEC's (libvpx's) interpolation filter enum to the `raw_interpolation_filter`
@@ -838,9 +859,9 @@ const fn interp_filter_literal(interp_filter: u8) -> u8 {
     filter ^ (filter <= 1) as u8
 }
 
-/// Stateful VP9 frame reconstructor used by [`FfmpegVp9Decoder`].
+/// Stateful VP9 header reconstructor used by [`FfmpegVp9Decoder`].
 #[allow(clippy::too_many_arguments)]
-fn reconstruct_vp9_frame_with_state(
+fn reconstruct_vp9_headers(
     info: &Vp9PictureSetup,
     new_probs: &Vp9EntropyProbs,
     old_probs: &mut Vp9EntropyProbs,
@@ -850,10 +871,11 @@ fn reconstruct_vp9_frame_with_state(
     error_resilient: bool,
     refresh_frame_flags: u8,
     ref_frame_idx: [u8; 3],
-    tile_bitstream: &[u8],
-) -> Vec<u8> {
-    let compressed = build_compressed_header(info, new_probs, old_probs);
-    let mut bw = BitWriter::new();
+    headers: &mut FrameHeaders,
+) {
+    let compressed = std::mem::take(&mut headers.compressed);
+    headers.compressed = build_compressed_header(info, new_probs, old_probs, compressed);
+    let mut bw = BitWriter::new(std::mem::take(&mut headers.uncompressed));
 
     let is_key = info.is_key_frame();
     let intra_only = !is_key && info.is_intra_only();
@@ -952,13 +974,10 @@ fn reconstruct_vp9_frame_with_state(
     write_segmentation_params(&mut bw, &info.segmentation, new_probs);
     write_tile_info(&mut bw, info);
 
-    let hdr_size = u32::try_from(compressed.len()).unwrap_or(0);
+    let hdr_size = u32::try_from(headers.compressed.len()).unwrap_or(0);
     bw.write_bits(hdr_size, 16);
 
-    let mut frame = bw.into_bytes();
-    frame.extend_from_slice(&compressed);
-    frame.extend_from_slice(tile_bitstream);
-    frame
+    headers.uncompressed = bw.into_bytes();
 }
 
 #[cfg(test)]
@@ -1238,14 +1257,14 @@ mod tests {
 
         // Unchanged even default (e.g. joints[0] == 32) must NOT emit an update
         // or corrupt `old_prob` to 33.
-        let mut enc_same = BoolEncoder::new();
+        let mut enc_same = BoolEncoder::new(Vec::new());
         let mut old = 32u8;
         enc_same.write_mv_prob_update(32, &mut old);
         assert_eq!(old, 32);
 
         // Changing from even default 32 -> odd updated probability 65 must emit
         // the 7-bit literal and update `old_prob` to 65.
-        let mut enc_diff = BoolEncoder::new();
+        let mut enc_diff = BoolEncoder::new(Vec::new());
         let mut old_diff = 32u8;
         enc_diff.write_mv_prob_update(65, &mut old_diff);
         assert_eq!(old_diff, 65);
@@ -1286,7 +1305,7 @@ mod tests {
         assert!(
             decoder
                 .inner
-                .send_packet_only(&super::INVISIBLE_MV_BARRIER_FRAME),
+                .send_packet_only(&[&super::INVISIBLE_MV_BARRIER_FRAME]),
             "invisible MV barrier packet must be accepted cleanly by libavcodec"
         );
         assert!(

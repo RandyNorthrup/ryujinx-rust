@@ -28,7 +28,8 @@ fn uniform_nv12() -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn nv12_identity_matrix_round_trips_to_rgba() {
     let (y, uv) = uniform_nv12();
-    let src = read_nv12(&y, 4, &uv, 4, 4, 4);
+    let mut src = Surface::default();
+    read_nv12(&mut src, &y, 4, &uv, 4, (4, 4));
 
     let mut dst = Surface::new(4, 4);
     blend_one(
@@ -41,14 +42,16 @@ fn nv12_identity_matrix_round_trips_to_rgba() {
     );
 
     // Identity matrix: Y/U/V pass through and downsample back to the input bytes.
-    let out = write_a8b8g8r8(&dst);
+    let mut out = Vec::new();
+    write_a8b8g8r8(&dst, &mut out);
     assert_eq!(&out[0..4], &[0x40, 0x80, 0xC0, 0xFF]); // R, G, B, A
 }
 
 #[test]
 fn nv12_scaling_matrix_is_applied_in_pipeline() {
     let (y, uv) = uniform_nv12();
-    let src = read_nv12(&y, 4, &uv, 4, 4, 4);
+    let mut src = Surface::default();
+    read_nv12(&mut src, &y, 4, &uv, 4, (4, 4));
 
     let mut dst = Surface::new(4, 4);
     // 512 on the diagonal doubles each component: out = (512 * (v << 2)) >> 8 = 2v << 2.
@@ -61,7 +64,8 @@ fn nv12_scaling_matrix_is_applied_in_pipeline() {
         Rectangle::new(0, 0, 4, 4),
     );
 
-    let out = write_a8b8g8r8(&dst);
+    let mut out = Vec::new();
+    write_a8b8g8r8(&dst, &mut out);
     // Downsample(2 * (v << 2)) = 2v: R = 0x80, G = 0x100->clamped? 2*0x80=0x100=256, <1023 ok -> 0x100>>2... wait recompute.
     // R: (512 * (0x40<<2)) >> 8 = (512 * 0x100) >> 8 = 0x200; downsample(0x200) = 0x80.
     // G: (512 * (0x80<<2)) >> 8 = (512 * 0x200) >> 8 = 0x400 = 1024 -> clamped to 1023; downsample = 0xFF.
