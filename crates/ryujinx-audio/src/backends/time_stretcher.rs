@@ -21,6 +21,9 @@ const TARGET_LATENCY_MS: f32 = 45.0;
 const DEADBAND_LOW_MS: f32 = 28.0;
 /// Upper bound of the unity-speed deadband (ms).
 const DEADBAND_HIGH_MS: f32 = 90.0;
+/// Backlog above `DEADBAND_HIGH_MS` (ms) over which the catch-up speed fades in,
+/// so crossing the bound does not jump straight to 1.35x.
+const SPEEDUP_FADE_IN_MS: f32 = 20.0;
 /// Maximum retained input backlog (ms); excess samples beyond this are dropped
 /// with a short crossfade so audio never drifts seconds behind video or clicks.
 const MAX_BACKLOG_MS: f32 = 220.0;
@@ -71,6 +74,9 @@ pub struct AdaptiveTimeStretcher {
     search_frames: usize,
     /// Minimum buffered guest frames required before exiting genuine underrun.
     prefill_frames: usize,
+    /// Frames the guest can be relied on to keep queued
+    /// ([`set_queue_depth`](Self::set_queue_depth)).
+    queue_depth_frames: usize,
     /// Total length (in host output frames) of the post-underrun fade-in ramp.
     recovery_ramp_total: usize,
     /// Remaining frames in the post-underrun raised-cosine fade-in ramp.
@@ -135,6 +141,7 @@ impl AdaptiveTimeStretcher {
             hop_frames,
             search_frames,
             prefill_frames,
+            queue_depth_frames: usize::MAX,
             recovery_ramp_total,
             underrun_recovery_frames: 0,
             smoothed_ratio: 1.0,
@@ -165,6 +172,15 @@ impl AdaptiveTimeStretcher {
     #[must_use]
     pub fn total_buffered_frames(&self) -> usize {
         (self.input.len() + self.ola_out.len()) / self.channels
+    }
+
+    /// Sets how many frames the guest can be relied on to keep queued, or
+    /// `usize::MAX` (the default) when nothing limits it.
+    ///
+    /// A guest that waits for its buffers to come back cannot build up more, so
+    /// waiting for a deeper queue would slow its audio down for good.
+    pub const fn set_queue_depth(&mut self, frames: usize) {
+        self.queue_depth_frames = frames;
     }
 
     /// Pushes interleaved guest `f32` samples into the stretcher.
@@ -242,19 +258,26 @@ impl AdaptiveTimeStretcher {
         };
         let pending_after = total_pending_frames.saturating_sub(requested_guest_frames);
         let pending_ms = (pending_after as f32) * 1000.0 / (self.guest_rate as f32);
+        // A limited queue is at most this deep once the callback took its share.
+        let reachable = self
+            .queue_depth_frames
+            .saturating_sub(requested_guest_frames);
+        let deadband_low_ms =
+            ((reachable as f32) * 1000.0 / (self.guest_rate as f32)).min(DEADBAND_LOW_MS);
 
-        let desired = if (DEADBAND_LOW_MS..=DEADBAND_HIGH_MS).contains(&pending_ms) {
+        let desired = if (deadband_low_ms..=DEADBAND_HIGH_MS).contains(&pending_ms) {
             1.0
-        } else if pending_ms < DEADBAND_LOW_MS {
-            // Smoothly slow down as post-callback buffer drops below `DEADBAND_LOW_MS`.
-            let t = (pending_ms / DEADBAND_LOW_MS).clamp(0.0, 1.0);
+        } else if pending_ms < deadband_low_ms {
+            // Smoothly slow down as post-callback buffer drops below the deadband.
+            let t = (pending_ms / deadband_low_ms).clamp(0.0, 1.0);
             (1.0 - MIN_RATIO)
                 .mul_add(t, MIN_RATIO)
                 .clamp(MIN_RATIO, 1.0)
         } else {
             // Smoothly speed up when Turbo Mode or catch-up fills the buffer.
             let excess = (pending_ms - TARGET_LATENCY_MS) / TARGET_LATENCY_MS;
-            0.35f32.mul_add(excess, 1.0).clamp(1.0, MAX_RATIO)
+            let fade_in = ((pending_ms - DEADBAND_HIGH_MS) / SPEEDUP_FADE_IN_MS).min(1.0);
+            0.35f32.mul_add(excess * fade_in, 1.0).clamp(1.0, MAX_RATIO)
         };
 
         let callback_ms = if requested_frames > 0 {
@@ -272,7 +295,7 @@ impl AdaptiveTimeStretcher {
         self.smoothed_ratio = (desired - self.smoothed_ratio).mul_add(alpha, self.smoothed_ratio);
 
         if (self.smoothed_ratio - 1.0).abs() < 0.015
-            && (DEADBAND_LOW_MS..=DEADBAND_HIGH_MS).contains(&pending_ms)
+            && (deadband_low_ms..=DEADBAND_HIGH_MS).contains(&pending_ms)
         {
             self.smoothed_ratio = 1.0;
         }
@@ -293,9 +316,10 @@ impl AdaptiveTimeStretcher {
         }
 
         // Underrun prefill hysteresis: hold silence until at least
-        // `prefill_frames` (~24 ms >= win) are queued before resuming, but
-        // bound the wait once non-empty guest data is queued so guests that
-        // submit <24 ms and block on buffer release cannot stall indefinitely.
+        // `prefill_frames` (~24 ms >= win) are queued before resuming, or as
+        // much as the guest can queue. Bound the wait once non-empty guest data
+        // is queued so guests that submit less and block on buffer release
+        // cannot stall indefinitely.
         if self.in_underrun {
             let buffered = self.buffered_input_frames();
             if buffered == 0 {
@@ -303,7 +327,7 @@ impl AdaptiveTimeStretcher {
                 self.fill_underrun_decay(&mut out[..out_frames * ch]);
                 return 0;
             }
-            if buffered < self.prefill_frames {
+            if buffered < self.prefill_frames.min(self.queue_depth_frames) {
                 let max_wait = self.prefill_max_wait_frames();
                 if self.underrun_prefill_wait_frames < max_wait {
                     self.underrun_prefill_wait_frames =
@@ -876,6 +900,59 @@ mod tests {
             "expected speedup ratio > 1.2, got {}",
             st.current_ratio()
         );
+    }
+
+    /// The ratio [`AdaptiveTimeStretcher::update_ratio`] settles at for a
+    /// constant post-callback backlog of `pending` frames.
+    fn settled_ratio(pending: usize, queue_depth: usize) -> f32 {
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        st.set_queue_depth(queue_depth);
+        for _ in 0..400 {
+            st.update_ratio(pending + 480, 480, true);
+        }
+        st.current_ratio()
+    }
+
+    #[test]
+    fn speed_is_continuous_in_the_backlog() {
+        // 0..=200 ms in 1 ms steps: no step may change the speed by much.
+        let mut previous = settled_ratio(0, usize::MAX);
+        for ms in 1..=200 {
+            let ratio = settled_ratio(ms * 48, usize::MAX);
+            assert!(
+                ratio >= previous - 1e-3 && ratio - previous < 0.06,
+                "{previous} -> {ratio} at {ms} ms"
+            );
+            previous = ratio;
+        }
+        assert!((settled_ratio(90 * 48, usize::MAX) - 1.0).abs() < 1e-3);
+        assert!(settled_ratio(115 * 48, usize::MAX) > 1.5);
+    }
+
+    #[test]
+    fn a_short_queue_scales_the_deadband_down() {
+        // 15 ms of reliable queue less a 10 ms callback leaves 5 ms.
+        let depth = 15 * 48;
+        assert!((settled_ratio(5 * 48, depth) - 1.0).abs() < 1e-3);
+        assert!(settled_ratio(5 * 48, usize::MAX) < 0.5);
+        // Falling behind what the guest can queue still slows down.
+        assert!(settled_ratio(2 * 48, depth) < 0.8);
+        // A callback larger than the whole queue leaves nothing to react to.
+        assert!((settled_ratio(0, 240) - 1.0).abs() < 1e-3);
+        // A deep queue keeps the regular bound.
+        assert!(settled_ratio(20 * 48, 100 * 48) < 0.9);
+    }
+
+    #[test]
+    fn a_short_queue_shortens_the_underrun_prefill() {
+        let mut st = AdaptiveTimeStretcher::new(48_000, 48_000, 2);
+        st.set_queue_depth(720);
+        let mut out = vec![0.0f32; 480 * 2];
+        assert_eq!(st.process(&mut out, true), 0);
+        st.push_input(&[0.5; 719 * 2]);
+        assert_eq!(st.process(&mut out, true), 0);
+        st.push_input(&[0.5; 2]);
+        assert_eq!(st.process(&mut out, true), 480);
     }
 
     #[test]

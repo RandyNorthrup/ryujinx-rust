@@ -1328,6 +1328,10 @@ pub fn a_tex(context: &mut EmitterContext) {
             offset = x.bit(76);
             depth = x.bit(78);
             n1 = usize::from(lod >= 2) + usize::from(offset) + usize::from(depth);
+            if lod >= 4 {
+                // These also clamp the level, which the IR has no equivalent for.
+                a_fail(context, &format!("texture LOD mode {lod}, operand ignored"));
+            }
         }
         0xb66 => {
             lod = x.bits(87, 90);
@@ -1389,10 +1393,11 @@ pub fn a_tex(context: &mut EmitterContext) {
             let arr_idx = context.bitwise_and(a[coords], const_val(0xffff));
             sources.push(arr_idx);
         }
-        sources.extend_from_slice(&b);
-        if is_1d_to_2d {
-            sources.push(const_f(0.0));
-            sources.push(const_f(0.0));
+        for &derivative in &b {
+            sources.push(derivative);
+            if is_1d_to_2d {
+                sources.push(const_f(0.0));
+            }
         }
         if offset {
             for i in 0..coords as i32 {
@@ -1492,6 +1497,12 @@ pub fn a_tex(context: &mut EmitterContext) {
             flags |= TextureFlags::LOD_LEVEL;
         }
 
+        // The sample index takes the place of the level, before the offset.
+        if ms {
+            sources.push(b[ib]);
+            sampler_type = sampler_type | SamplerType::MULTISAMPLE;
+        }
+
         if offset && opcode != 0xb63 {
             let o0 = off0.unwrap_or_else(|| const_val(0));
             for i in 0..coords as i32 {
@@ -1525,11 +1536,6 @@ pub fn a_tex(context: &mut EmitterContext) {
                 sources.push(lv);
                 flags |= TextureFlags::LOD_BIAS;
             }
-        }
-
-        if ms {
-            sources.push(b[ib]);
-            sampler_type = sampler_type | SamplerType::MULTISAMPLE;
         }
 
         if opcode == 0xb63 && !depth {
@@ -1752,10 +1758,18 @@ pub fn a_txq(context: &mut EmitterContext) {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::decoders::inst_name::InstName;
+    use crate::decoders::inst_op::InstOp;
+    use crate::decoders::inst_props::InstProps;
+    use crate::enums::ShaderStage;
+    use crate::gpu_accessor::GpuAccessor;
     use crate::instructions::ampere::get_op;
-    use crate::ir::{IrNode, OperandType};
+    use crate::instructions::inst_emit_texture::txd;
+    use crate::ir::{IrNode, OperandType, TextureOperation};
+    use crate::translation::resource_manager::ResourceManager;
 
     const LDG: u64 = 0x381;
     const STG: u64 = 0x386;
@@ -1961,5 +1975,128 @@ mod tests {
                 vec![0x4_FFFF_FFF8, 0x4_FFFF_FFFC, 0x5_0000_0000, 0x5_0000_0004]
             );
         }
+    }
+
+    /// Accessor that keeps all logged messages.
+    #[derive(Default)]
+    struct LogGpuAccessor {
+        messages: Mutex<Vec<String>>,
+    }
+
+    impl GpuAccessor for LogGpuAccessor {
+        fn log(&self, message: &str) {
+            self.messages.lock().unwrap().push(message.to_string());
+        }
+
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
+
+    /// Emits a texture instruction. Returns its sources, with registers in place of copies of
+    /// them, the whole operation, and the logged messages.
+    fn emit_texture(
+        op: InstOp,
+        emit: fn(&mut EmitterContext),
+    ) -> (Vec<Operand>, TextureOperation, Vec<String>) {
+        let accessor = Arc::new(LogGpuAccessor::default());
+        let mut ctx = EmitterContext::new();
+        ctx.set_gpu_accessor(accessor.clone());
+        let stage = ShaderStage::Fragment;
+        ctx.set_resource_manager(ResourceManager::new(stage, accessor.clone(), None));
+        ctx.curr_op = op;
+        emit(&mut ctx);
+
+        let nodes = ctx.get_operations();
+        let tex_op = nodes.iter().find_map(IrNode::as_texture_op).unwrap();
+        let sources = tex_op.op.sources.iter().map(|source| {
+            let mut operations = nodes.iter().filter_map(IrNode::as_operation);
+            let copy = operations
+                .find(|op| op.inst == Instruction::COPY && op.dests.first() == Some(source));
+            copy.map_or(*source, |op| *op.source(0))
+        });
+        let messages = accessor.messages.lock().unwrap().clone();
+        (sources.collect(), tex_op.clone(), messages)
+    }
+
+    /// Encodes a texture instruction with coordinates at `R2`, other operands at `R8`, and
+    /// `R4` as its only destination.
+    fn texture_op(opcode: u64, dim: u64, hi: u64) -> InstOp {
+        let lo = opcode | 4 << 16 | 2 << 24 | 8 << 32 | dim << 61;
+        get_op(0, lo, hi | 1 << 8 | 0xFF)
+    }
+
+    #[test]
+    fn gradients_of_1d_textures_are_padded_like_on_maxwell() {
+        let gpr = |index| register(index, RegisterType::Gpr);
+        let zero = const_f(0.0);
+        let maxwell = 4 | 2 << 8 | 8 << 20 | (TexDim::Dim1d as u64) << 28 | 1 << 31;
+        let maxwell = InstOp::new(0, maxwell, InstName::Txd, InstProps::TEX);
+        let (expected, ..) = emit_texture(maxwell, txd);
+        assert_eq!(expected, [gpr(2), zero, gpr(8), zero, gpr(9), zero]);
+
+        let (sources, tex_op, _) = emit_texture(texture_op(0xb6c, 0, 0), a_tex);
+        assert_eq!(tex_op.sampler_type, SamplerType::TEXTURE_2D);
+        assert_eq!(sources, expected);
+
+        // Other dimensions do not have padding.
+        let (sources, ..) = emit_texture(texture_op(0xb6c, 1, 0), a_tex);
+        assert_eq!(sources, [2, 3, 8, 9, 10, 11].map(gpr));
+    }
+
+    #[test]
+    fn texture_lod_modes_with_clamping_are_logged() {
+        let gpr = |index| register(index, RegisterType::Gpr);
+        for mode in 0..8 {
+            // With a depth reference, which is after the operand of the LOD mode.
+            let op = texture_op(0xb60, 1, mode << 23 | 1 << 14);
+            let (sources, _, messages) = emit_texture(op, a_tex);
+            let depth = if mode < 2 { gpr(8) } else { gpr(9) };
+            assert_eq!(sources[..3], [gpr(2), gpr(3), depth]);
+            assert_eq!(messages.len(), usize::from(mode >= 4), "{messages:?}");
+        }
+    }
+
+    #[test]
+    fn multisample_fetches_take_the_sample_before_the_offset() {
+        let gpr = |index| register(index, RegisterType::Gpr);
+        // The offset is in R8, and the sample in R9.
+        let op = texture_op(0xb66, 1, 1 << 12 | 1 << 14 | 1 << 23);
+        let (sources, tex_op, _) = emit_texture(op, a_tex);
+        assert!(tex_op.sampler_type.is_multisample());
+        assert_eq!(
+            tex_op.flags,
+            TextureFlags::INT_COORDS | TextureFlags::OFFSET
+        );
+        assert_eq!(sources.len(), 5);
+        assert_eq!(sources[..3], [gpr(2), gpr(3), gpr(9)]);
     }
 }

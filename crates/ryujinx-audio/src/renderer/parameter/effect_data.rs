@@ -8,6 +8,7 @@
 //! `Renderer/Parameter/Effect`); these convert the fixed-point wire form to the
 //! renderer's float effect parameters.
 
+use crate::renderer::effect::delay_line::MAX_SAMPLE_RATE_KHZ;
 use crate::renderer::effect::{
     CompressorParameters, DelayParameters, LimiterParameters, ReverbEarlyMode, ReverbLateMode,
     ReverbParameter,
@@ -64,15 +65,22 @@ fn raw_f32(value: u32) -> f32 {
     num_traits::cast::<u32, f32>(value).unwrap_or(0.0)
 }
 
+/// The channel count every routed effect stores at offset 14, or `None` unless
+/// it is one the renderer supports (1, 2, 4, or 6).
+fn channel_count(data: &[u8]) -> Option<usize> {
+    let count = usize::from(read_u16(data, 14));
+    matches!(count, 1 | 2 | 4 | 6).then_some(count)
+}
+
 /// Parses the [`DelayParameters`] from a Delay effect's type-specific data
 /// (C# `Renderer/Parameter/Effect/DelayParameter`). Returns `None` if the data
-/// is too short.
+/// is too short or the channel count is unsupported.
 ///
 /// The gains are Q14 fixed-point; the sample rate is a Q14 Hz value reduced to
 /// kHz (`(rate >> 14) / 1000`), matching C# `DelayState.UpdateParameter`. The
 /// `0.98`/`0.95` feedback/low-pass scalings are applied by the runtime
 /// [`DelayEffect`](crate::renderer::effect::DelayEffect), so the raw gains are
-/// passed through here.
+/// passed through here. The delay times, which size the delay lines, are capped.
 #[must_use]
 pub fn delay_parameters(data: &[u8]) -> Option<DelayParameters> {
     // Fields up to LowPassAmount end at offset 52.
@@ -80,8 +88,8 @@ pub fn delay_parameters(data: &[u8]) -> Option<DelayParameters> {
         return None;
     }
     debug_assert_eq!(EFFECT_PARAMETER_Q_BITS, 14);
-    Some(DelayParameters {
-        channel_count: usize::from(read_u16(data, 14)),
+    let params = DelayParameters {
+        channel_count: channel_count(data)?,
         sample_rate_khz: (read_u32(data, 24) >> EFFECT_PARAMETER_Q_BITS) / 1000,
         delay_time_max_ms: raw_f32(read_u32(data, 16)),
         delay_time_ms: raw_f32(read_u32(data, 20)),
@@ -91,16 +99,17 @@ pub fn delay_parameters(data: &[u8]) -> Option<DelayParameters> {
         dry_gain: q14(read_u32(data, 40)),
         channel_spread: q14(read_u32(data, 44)),
         low_pass_amount: q14(read_u32(data, 48)),
-    })
+    };
+    Some(params.sanitized())
 }
 
 /// Parses the [`ReverbParameter`] from a Reverb effect's type-specific data
 /// (C# `Renderer/Parameter/Effect/ReverbParameter`). Returns `None` if the data
-/// is too short.
+/// is too short or the channel count is unsupported.
 ///
-/// All gains/times are Q14; the sample rate is `SampleRate >> 14` kHz; the
-/// early/late modes are `u32` enum values. Mirrors C#
-/// `ReverbState.UpdateParameter`'s conversions.
+/// All gains/times are Q14; the sample rate is `SampleRate >> 14` kHz (capped,
+/// since it sizes the delay lines); the early/late modes are `u32` enum values.
+/// Mirrors C# `ReverbState.UpdateParameter`'s conversions.
 #[must_use]
 pub fn reverb_parameter(data: &[u8]) -> Option<ReverbParameter> {
     // Fields end at DryGain (offset 60..64).
@@ -122,8 +131,8 @@ pub fn reverb_parameter(data: &[u8]) -> Option<ReverbParameter> {
         _ => ReverbLateMode::Room,
     };
     Some(ReverbParameter {
-        channel_count: usize::from(read_u16(data, 14)),
-        sample_rate_khz: read_u32(data, 16) >> EFFECT_PARAMETER_Q_BITS,
+        channel_count: channel_count(data)?,
+        sample_rate_khz: (read_u32(data, 16) >> EFFECT_PARAMETER_Q_BITS).min(MAX_SAMPLE_RATE_KHZ),
         early_mode,
         late_mode,
         early_gain: q14i(read_i32(data, 24)),
@@ -142,14 +151,16 @@ pub fn reverb_parameter(data: &[u8]) -> Option<ReverbParameter> {
 ///
 /// Mirrors C# `Renderer/Parameter/Effect/LimiterParameter`. The attack/release
 /// coefficients are already-computed `f32` on the wire; the look-ahead delay is
-/// `DelayBufferSampleCountMin`/`Max`. Returns `None` if too short.
+/// `DelayBufferSampleCountMin`/`Max`, capped since it sizes the look-ahead
+/// buffer. Non-finite floats become their defaults. Returns `None` if the data is
+/// too short or the channel count is unsupported.
 #[must_use]
 pub fn limiter_parameters(data: &[u8]) -> Option<LimiterParameters> {
     if data.len() < 64 {
         return None;
     }
-    Some(LimiterParameters {
-        channel_count: usize::from(read_u16(data, 14)),
+    let params = LimiterParameters {
+        channel_count: channel_count(data)?,
         attack_coefficient: read_f32(data, 36),
         release_coefficient: read_f32(data, 40),
         threshold: read_f32(data, 44),
@@ -157,22 +168,24 @@ pub fn limiter_parameters(data: &[u8]) -> Option<LimiterParameters> {
         output_gain: read_f32(data, 52),
         delay_sample_count: usize::try_from(read_i32(data, 56)).unwrap_or(0),
         delay_sample_count_max: usize::try_from(read_i32(data, 60)).unwrap_or(0),
-    })
+    };
+    Some(params.sanitized())
 }
 
 /// Parses the [`CompressorParameters`] from a Compressor effect's type-specific
 /// data.
 ///
 /// Mirrors C# `Renderer/Parameter/Effect/CompressorParameter`. The
-/// attack/release coefficients are already-computed `f32` on the wire. Returns
-/// `None` if too short.
+/// attack/release coefficients are already-computed `f32` on the wire. Non-finite
+/// floats become their defaults. Returns `None` if the data is too short or the
+/// channel count is unsupported.
 #[must_use]
 pub fn compressor_parameters(data: &[u8]) -> Option<CompressorParameters> {
     if data.len() < 54 {
         return None;
     }
-    Some(CompressorParameters {
-        channel_count: usize::from(read_u16(data, 14)),
+    let params = CompressorParameters {
+        channel_count: channel_count(data)?,
         threshold: read_f32(data, 20),
         ratio: read_f32(data, 24),
         input_gain: read_f32(data, 36),
@@ -180,13 +193,17 @@ pub fn compressor_parameters(data: &[u8]) -> Option<CompressorParameters> {
         release_coefficient: read_f32(data, 44),
         output_gain: read_f32(data, 48),
         makeup_gain_enabled: data[53] != 0,
-    })
+    };
+    Some(params.sanitized())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{compressor_parameters, delay_parameters, limiter_parameters, reverb_parameter};
-    use crate::renderer::effect::{ReverbEarlyMode, ReverbLateMode};
+    use crate::renderer::effect::{
+        CompressorEffect, DelayEffect, LimiterEffect, ReverbEarlyMode, ReverbEffect, ReverbLateMode,
+    };
+    use proptest::prelude::*;
 
     #[test]
     fn delay_parameters_convert_q14_fields() {
@@ -281,5 +298,84 @@ mod tests {
         assert!(reverb_parameter(&[0u8; 63]).is_none());
         assert!(limiter_parameters(&[0u8; 63]).is_none());
         assert!(compressor_parameters(&[0u8; 53]).is_none());
+    }
+
+    #[test]
+    fn only_supported_channel_counts_are_accepted() {
+        let with_channels = |count: u16| {
+            let mut data = [0u8; 160];
+            data[14..16].copy_from_slice(&count.to_le_bytes());
+            [
+                delay_parameters(&data).map(|p| p.channel_count),
+                reverb_parameter(&data).map(|p| p.channel_count),
+                limiter_parameters(&data).map(|p| p.channel_count),
+                compressor_parameters(&data).map(|p| p.channel_count),
+            ]
+        };
+        for count in [0u16, 3, 5, 7, 8, 255, u16::MAX] {
+            assert_eq!(with_channels(count), [None; 4], "{count} channels");
+        }
+        for count in [1u16, 2, 4, 6] {
+            let expected = [Some(usize::from(count)); 4];
+            assert_eq!(with_channels(count), expected, "{count} channels");
+        }
+    }
+
+    #[test]
+    fn buffer_sizing_fields_are_bounded() {
+        let mut data = [0xffu8; 160];
+        data[14..16].copy_from_slice(&6u16.to_le_bytes());
+        let delay = delay_parameters(&data).unwrap();
+        assert_eq!(delay.sample_rate_khz, 96);
+        assert_eq!(delay.delay_time_ms, 10_000.0);
+        assert_eq!(delay.delay_time_max_ms, 10_000.0);
+        assert_eq!(reverb_parameter(&data).unwrap().sample_rate_khz, 96);
+
+        // All-ones floats are NaN: they fall back to the defaults.
+        let compressor = compressor_parameters(&data).unwrap();
+        assert!(compressor.threshold.is_finite() && compressor.ratio.is_finite());
+
+        for (wire, samples) in [(i32::MAX, 4800), (-1, 0), (i32::MIN, 0), (240, 240)] {
+            data[56..60].copy_from_slice(&wire.to_le_bytes());
+            data[60..64].copy_from_slice(&wire.to_le_bytes());
+            let limiter = limiter_parameters(&data).unwrap();
+            assert_eq!(limiter.delay_sample_count, samples);
+            assert_eq!(limiter.delay_sample_count_max, samples);
+            assert!(limiter.threshold.is_finite() && limiter.input_gain.is_finite());
+        }
+    }
+
+    fn views(buffers: &mut [Vec<f32>]) -> Vec<&mut [f32]> {
+        buffers.iter_mut().map(Vec::as_mut_slice).collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Whatever bytes the guest supplies, each effect builds, processes, and
+        /// only ever outputs finite samples.
+        #[test]
+        fn arbitrary_guest_parameters_never_panic(
+            mut data in proptest::collection::vec(any::<u8>(), 160),
+            channels in prop::sample::select(vec![1u16, 2, 4, 6]),
+            samples in proptest::collection::vec(any::<f32>(), 64),
+        ) {
+            data[14..16].copy_from_slice(&channels.to_le_bytes());
+            let inputs = vec![samples; usize::from(channels)];
+            let input_views: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
+            let mut delay = DelayEffect::new(delay_parameters(&data).unwrap());
+            let mut reverb = ReverbEffect::new(&reverb_parameter(&data).unwrap(), true);
+            let mut limiter = LimiterEffect::new(limiter_parameters(&data).unwrap());
+            let mut compressor = CompressorEffect::new(compressor_parameters(&data).unwrap());
+            for _ in 0..3 {
+                let mut buffers = [(); 4].map(|()| inputs.clone());
+                let [d, r, l, c] = &mut buffers;
+                delay.process(&mut views(d));
+                reverb.process(&input_views, &mut views(r));
+                limiter.process(&mut views(l));
+                compressor.process(&mut views(c));
+                prop_assert!(buffers.iter().flatten().flatten().all(|s| s.is_finite()));
+            }
+        }
     }
 }

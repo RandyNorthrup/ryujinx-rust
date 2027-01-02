@@ -12,15 +12,63 @@
 
 use crate::renderer::dsp::{AdpcmLoopContext, BiquadState};
 use crate::renderer::parameter::{
-    BiquadFilterParameter2, PlayState, SampleFormat, SampleRateConversionQuality, VoiceInParameter,
-    VoiceOutStatus, WaveBufferInternal,
+    BiquadFilterParameter2, PlayState, SampleFormat, SampleRateConversionQuality,
+    VoiceChannelResourceInParameter, VoiceInParameter, VoiceOutStatus, WaveBufferInternal,
 };
+use crate::renderer::server::mix::MIX_BUFFER_COUNT_MAX;
 use crate::renderer::voice::VoiceState as PlaybackState;
 
 /// The number of wave buffers a voice can queue.
 pub const WAVE_BUFFER_COUNT: usize = 4;
 /// The maximum channel count of a voice.
 pub const CHANNEL_COUNT_MAX: usize = 6;
+
+/// The server-side state of one voice channel's output volumes, with the
+/// previous frame's volumes for click-free ramping. Mirrors C#
+/// `VoiceChannelResource`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VoiceChannelResource {
+    /// Whether the resource is in use.
+    pub is_used: bool,
+    /// The per-mix-buffer output volumes for this channel.
+    pub mix: [f32; MIX_BUFFER_COUNT_MAX],
+    /// Previous frame's output volumes for linear volume ramping.
+    pub prev_mix: [f32; MIX_BUFFER_COUNT_MAX],
+    /// Whether `prev_mix` has been initialized.
+    pub volume_initialized: bool,
+}
+
+impl VoiceChannelResource {
+    /// Folds a guest update parameter into this resource. One that was unused
+    /// starts at its new volumes instead of ramping from whatever its slot last
+    /// held.
+    pub const fn update(&mut self, parameter: &VoiceChannelResourceInParameter) {
+        if parameter.is_used && !self.is_used {
+            self.volume_initialized = false;
+        }
+        self.is_used = parameter.is_used;
+        self.mix = parameter.mix;
+    }
+
+    /// Previous frame's volume into mix buffer `index`, or the current one when
+    /// there is no frame to ramp from.
+    #[must_use]
+    pub const fn prev_volume_at(&self, index: usize) -> f32 {
+        if self.volume_initialized {
+            self.prev_mix[index]
+        } else {
+            self.mix[index]
+        }
+    }
+
+    /// Commits current volumes as previous volumes after one rendered frame.
+    pub const fn commit_prev_volumes(&mut self) {
+        if self.is_used {
+            self.prev_mix = self.mix;
+        }
+        self.volume_initialized = self.is_used;
+    }
+}
 
 /// The server-side state of one voice. Mirrors the persistent fields of C#
 /// `VoiceState`.
@@ -96,7 +144,10 @@ impl VoiceServerState {
     /// into the 4-slot circular ring whenever `sent_to_server == false`, and
     /// `flush_wave_buffer_count` / `PlayState::Stop` consume active slots.
     /// Mirrors `VoiceInfo.UpdateParameters` + `UpdateWaveBuffers`.
-    pub fn update(&mut self, parameter: &VoiceInParameter) {
+    ///
+    /// Returns whether playback starts over, in which case no volume may ramp
+    /// from what the voice played before.
+    pub fn update(&mut self, parameter: &VoiceInParameter) -> bool {
         let prev_play_state = self.play_state;
         let had_valid_buffers = self.wave_buffer_valid.iter().any(|&v| v);
         if parameter.is_new {
@@ -127,11 +178,11 @@ impl VoiceServerState {
         // the ring read cursor to the guest's `wave_buffers_index` when no
         // prior buffers remain active, otherwise playback stays stuck on a
         // consumed slot.
-        if !parameter.is_new
+        let restarted = !parameter.is_new
             && prev_play_state == PlayState::Stop
             && parameter.play_state == PlayState::Start
-            && !had_valid_buffers
-        {
+            && !had_valid_buffers;
+        if restarted {
             let start_idx =
                 usize::try_from(parameter.wave_buffers_index).unwrap_or(0) % WAVE_BUFFER_COUNT;
             for pb in &mut self.playback {
@@ -230,6 +281,7 @@ impl VoiceServerState {
             self.played_sample_count = 0;
             self.played_wave_buffers_count = self.playback[0].completed_wave_buffers;
         }
+        parameter.is_new || restarted
     }
 
     /// Whether the voice should currently produce output.
