@@ -473,19 +473,19 @@ impl MultiRegionHandle {
                 let start_index = ((old_handle.real_address() - address) / granularity) as usize;
 
                 // Fill any gap left before this handle.
-                while i < start_index {
-                    let fill = tracking.begin_tracking_bitmap(
-                        address + i as u64 * granularity,
-                        granularity,
-                        Arc::clone(&dirty_bitmap),
-                        i,
-                        id,
-                        flags,
-                    );
-                    wire(&fill, i);
-                    handles.push(Arc::new(fill));
-                    i += 1;
-                }
+                tracking.begin_tracking_bitmap_bulk(
+                    address,
+                    granularity,
+                    &dirty_bitmap,
+                    i..start_index,
+                    id,
+                    flags,
+                    |fill, bit| {
+                        wire(&fill, bit);
+                        handles.push(Arc::new(fill));
+                    },
+                );
+                i = i.max(start_index);
 
                 // Mirrors C# `lock (tracking.TrackingLock)` around the
                 // state transfer.
@@ -501,25 +501,25 @@ impl MultiRegionHandle {
                     let end_index =
                         ((old_handle.real_end_address() - address) / granularity) as usize;
 
-                    while i < end_index {
-                        let split = tracking.begin_tracking_bitmap(
-                            address + i as u64 * granularity,
-                            granularity,
-                            Arc::clone(&dirty_bitmap),
-                            i,
-                            id,
-                            flags,
-                        );
-                        wire(&split, i);
-                        split.reprotect(old_handle.dirty());
+                    tracking.begin_tracking_bitmap_bulk(
+                        address,
+                        granularity,
+                        &dirty_bitmap,
+                        i..end_index,
+                        id,
+                        flags,
+                        |split, bit| {
+                            wire(&split, bit);
+                            split.reprotect(old_handle.dirty());
 
-                        if let Some(signal) = old_handle.pre_action_shared() {
-                            split.register_action_shared(signal);
-                        }
+                            if let Some(signal) = old_handle.pre_action_shared() {
+                                split.register_action_shared(signal);
+                            }
 
-                        handles.push(Arc::new(split));
-                        i += 1;
-                    }
+                            handles.push(Arc::new(split));
+                        },
+                    );
+                    i = i.max(end_index);
 
                     // Mirrors C# `handle.Dispose()`: unlink the old handle.
                     drop(old_handle);
@@ -528,19 +528,18 @@ impl MultiRegionHandle {
         }
 
         // Fill any remaining space with new handles.
-        while i < handle_count {
-            let handle = tracking.begin_tracking_bitmap(
-                address + i as u64 * granularity,
-                granularity,
-                Arc::clone(&dirty_bitmap),
-                i,
-                id,
-                flags,
-            );
-            wire(&handle, i);
-            handles.push(Arc::new(handle));
-            i += 1;
-        }
+        tracking.begin_tracking_bitmap_bulk(
+            address,
+            granularity,
+            &dirty_bitmap,
+            i..handle_count,
+            id,
+            flags,
+            |handle, bit| {
+                wire(&handle, bit);
+                handles.push(Arc::new(handle));
+            },
+        );
 
         let mut volatile_raw = vec![0_u64; word_count];
         let mut uniform_page_bounds = true;
