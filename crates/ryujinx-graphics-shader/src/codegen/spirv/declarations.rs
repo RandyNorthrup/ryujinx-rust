@@ -372,6 +372,12 @@ fn declare_buffers(
     // `type_struct_unique` so a UBO (`Block`) and an SSBO (`BufferBlock`) with
     // identical member types never deduplicate onto the same `OpTypeStruct` ID.
     let mut struct_types: HashMap<(Vec<Word>, Vec<i32>), Word> = HashMap::new();
+    let writes_any_buffer = context.all_storage_buffers_written
+        || context.uses_global_bda_write
+        || !context.written_storage_buffers.is_empty()
+        || buffers
+            .iter()
+            .any(|buffer| buffer.flags.contains(BufferUsageFlags::WRITE));
 
     for buffer in buffers {
         let set_index = if context.target_api == crate::translation::target::TargetApi::Vulkan {
@@ -467,9 +473,13 @@ fn declare_buffers(
                 context
                     .module
                     .decorate(variable, spirv::Decoration::NonWritable, &[]);
-                context
-                    .module
-                    .decorate(variable, spirv::Decoration::Restrict, &[]);
+                // The guest can bind the same memory twice, so the writes of another
+                // buffer may have to be visible in this one.
+                if !writes_any_buffer {
+                    context
+                        .module
+                        .decorate(variable, spirv::Decoration::Restrict, &[]);
+                }
             } else if context.uses_atomics_or_membar {
                 context
                     .module
@@ -882,6 +892,12 @@ fn declare_per_vertex_block(context: &mut CodeGenContext<'_>) {
     );
 }
 
+/// Returns whether the `Invariant` decoration of positions is forced for testing.
+fn is_invariant_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var("RYUJINX_TEST_INVARIANT").as_deref() == Ok("1"))
+}
+
 fn create_per_vertex_struct_type(context: &mut CodeGenContext<'_>) -> Word {
     let fp32_ty = context.type_fp32();
     let vec4_fp32 = context.module.type_vector(fp32_ty, 4);
@@ -915,8 +931,7 @@ fn create_per_vertex_struct_type(context: &mut CodeGenContext<'_>) -> Word {
         .module
         .decorate(struct_type, spirv::Decoration::Block, &[]);
 
-    let force_invariant = std::env::var("RYUJINX_TEST_INVARIANT").as_deref() == Ok("1");
-    if context.host_capabilities.reduced_precision || force_invariant {
+    if context.host_capabilities.reduced_precision || is_invariant_forced() {
         context
             .module
             .member_decorate(struct_type, 0, spirv::Decoration::Invariant, &[]);
@@ -1049,8 +1064,7 @@ fn declare_input_or_output(
                 .module
                 .decorate(spv_var, spirv::Decoration::Patch, &[]);
         }
-        let force_invariant = std::env::var("RYUJINX_TEST_INVARIANT").as_deref() == Ok("1");
-        if (context.host_capabilities.reduced_precision || force_invariant)
+        if (context.host_capabilities.reduced_precision || is_invariant_forced())
             && io_variable == IoVariable::Position
         {
             context

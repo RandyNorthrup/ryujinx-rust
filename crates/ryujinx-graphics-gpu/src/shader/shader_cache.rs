@@ -833,6 +833,8 @@ pub struct ShaderCache<R: Renderer> {
     async_texture_pool: Option<Arc<Vec<u8>>>,
     /// Callback fired on shader cache state changes.
     state_change_callback: Option<Arc<StateChangeCallback>>,
+    /// Number of shaders that failed to load during the most recent [`Self::initialize`] pass.
+    last_load_error_count: i32,
 }
 
 impl<R: Renderer + 'static> ShaderCache<R> {
@@ -886,6 +888,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             async_mesh_ready: Arc::new(Mutex::new(Vec::new())),
             async_texture_pool: None,
             state_change_callback: None,
+            last_load_error_count: 0,
         }
     }
 
@@ -1031,6 +1034,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             }
 
             let error_count = loader.error_count;
+            self.last_load_error_count = error_count;
             if error_count != 0 {
                 warn!(
                     "Failed to load {} shaders from the disk cache.",
@@ -3113,6 +3117,39 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 }
 
 impl<R: Renderer> ShaderCache<R> {
+    /// Returns the number of shaders that failed to load during the most recent
+    /// [`Self::initialize`] pass.
+    #[must_use]
+    pub const fn last_load_error_count(&self) -> i32 {
+        self.last_load_error_count
+    }
+
+    /// Waits until the background leftover-enqueue thread spawned by
+    /// [`Self::initialize`] finishes handing all shaders to the backend and
+    /// calling `flush_caches()`, forwarding `cancel` if triggered.
+    pub fn wait_background_prewarm_enqueue(&mut self, cancel: &AtomicBool) {
+        const POLL_INTERVAL: Duration = Duration::from_millis(50);
+        const CANCEL_STOP_TIMEOUT: Duration = Duration::from_millis(250);
+        let Some(handle) = self.bg_prewarm_worker.take() else {
+            return;
+        };
+        let (lock, cvar) = &*self.bg_prewarm_done;
+        let mut done = lock.lock();
+        while !*done {
+            if cancel.load(Ordering::Acquire) {
+                self.bg_prewarm_cancel.store(true, Ordering::Release);
+                let _ = cvar.wait_for(&mut done, CANCEL_STOP_TIMEOUT);
+                break;
+            }
+            let _ = cvar.wait_for(&mut done, POLL_INTERVAL);
+        }
+        let finished = *done;
+        drop(done);
+        if finished {
+            let _ = handle.join();
+        }
+    }
+
     /// Stops handing compute pipelines to the backend for background pre-warming
     /// and waits up to `250 ms` for the thread doing so, detaching it if it is
     /// stuck.

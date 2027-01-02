@@ -67,6 +67,8 @@ struct HotSemaphoreSlot {
     pa: AtomicU64,
     /// Latest payload written by a channel sharing this journal.
     payload: AtomicU64,
+    /// [`ReleasedSemaphore::is_acquired`] for that payload.
+    is_acquired: AtomicBool,
     /// `writes_epoch` at which `(pa, recorded_size)` was recorded in `State::writes`.
     recorded_epoch: AtomicU64,
     /// Maximum byte size recorded for `pa` at `recorded_epoch`.
@@ -80,6 +82,7 @@ impl HotSemaphoreSlot {
             epoch: AtomicU64::new(0),
             pa: AtomicU64::new(PTE_UNMAPPED),
             payload: AtomicU64::new(0),
+            is_acquired: AtomicBool::new(false),
             recorded_epoch: AtomicU64::new(u64::MAX),
             recorded_size: AtomicU64::new(0),
         }
@@ -98,6 +101,25 @@ impl HotSemaphoreSlot {
                 return s;
             }
             std::hint::spin_loop();
+        }
+    }
+}
+
+/// What is known about a semaphore that a channel released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReleasedSemaphore {
+    /// What it was last released with.
+    payload: u64,
+    /// Whether someone waited for exactly that payload since.
+    is_acquired: bool,
+}
+
+impl ReleasedSemaphore {
+    /// Returns a semaphore that was just released with `payload`.
+    const fn new(payload: u64) -> Self {
+        Self {
+            payload,
+            is_acquired: false,
         }
     }
 }
@@ -172,12 +194,12 @@ struct State {
     writes: Vec<(u64, u64)>,
     /// Who incremented a syncpoint, by its ID, as of the last wait for it.
     awaited: HashMap<u32, IncrementRun>,
-    /// Last payload that a channel released each semaphore with, by the physical address of
-    /// the semaphore.
+    /// Last release of each semaphore by a channel, by the physical address of the
+    /// semaphore.
     ///
     /// Outlives the searches: whatever the channel had to see before the release, it had
     /// all buffers searched for by itself.
-    gpu_semaphores: HashMap<u64, u64, BuildHasherDefault<VaHasher>>,
+    gpu_semaphores: HashMap<u64, ReleasedSemaphore, BuildHasherDefault<VaHasher>>,
 }
 
 impl State {
@@ -384,9 +406,9 @@ impl GuestWriteJournal {
         false
     }
 
-    /// Reads the cached payload for `pa` from `hot_semaphores` lock-free.
+    /// Reads the cached release of `pa` from `hot_semaphores` lock-free.
     #[inline]
-    fn read_hot_semaphore(&self, pa: u64) -> Option<u64> {
+    fn read_hot_semaphore(&self, pa: u64) -> Option<ReleasedSemaphore> {
         let cur_epoch = self.hot_epoch.load(Ordering::Acquire);
         let slot = &self.hot_semaphores[hot_semaphore_slot(pa)];
         loop {
@@ -397,14 +419,36 @@ impl GuestWriteJournal {
             }
             let slot_epoch = slot.epoch.load(Ordering::Relaxed);
             let cur_pa = slot.pa.load(Ordering::Relaxed);
-            let payload = slot.payload.load(Ordering::Relaxed);
+            let released = ReleasedSemaphore {
+                payload: slot.payload.load(Ordering::Relaxed),
+                is_acquired: slot.is_acquired.load(Ordering::Relaxed),
+            };
             std::sync::atomic::fence(Ordering::Acquire);
             if slot.seq.load(Ordering::Relaxed) == s0 {
                 return (slot_epoch == cur_epoch
                     && cur_pa == pa
                     && self.hot_epoch.load(Ordering::Acquire) == cur_epoch)
-                    .then_some(payload);
+                    .then_some(released);
             }
+        }
+    }
+
+    /// Notes that someone waited for `payload`, which the semaphore at `pa` was released
+    /// with. Does nothing if it was released with something else since.
+    fn mark_semaphore_acquired(&self, pa: u64, payload: u64) {
+        let slot = &self.hot_semaphores[hot_semaphore_slot(pa)];
+        let s = slot.lock_write();
+        let is_hot = slot.epoch.load(Ordering::Relaxed) == self.hot_epoch.load(Ordering::Acquire)
+            && slot.pa.load(Ordering::Relaxed) == pa;
+        if is_hot && slot.payload.load(Ordering::Relaxed) == payload {
+            slot.is_acquired.store(true, Ordering::Relaxed);
+        }
+        slot.seq.store(s + 2, Ordering::Release);
+        if is_hot {
+            return;
+        }
+        if let Some(entry) = self.state.lock().gpu_semaphores.get_mut(&pa) {
+            entry.is_acquired |= entry.payload == payload;
         }
     }
 
@@ -435,7 +479,7 @@ impl GuestWriteJournal {
     }
 
     /// Installs `(pa, payload, recorded_epoch, size)` into `hot_semaphores`,
-    /// flushing any evicted hot semaphore's newer fast-path payload back into
+    /// flushing any evicted hot semaphore's newer fast-path state back into
     /// `state.gpu_semaphores` first (caller holds `self.state.lock()`).
     #[inline]
     fn install_hot_semaphore_locked(
@@ -456,14 +500,17 @@ impl GuestWriteJournal {
             PTE_UNMAPPED
         };
         if old_pa != PTE_UNMAPPED && old_pa != pa {
-            let old_payload = slot.payload.load(Ordering::Relaxed);
             if let Some(entry) = state.gpu_semaphores.get_mut(&old_pa) {
-                *entry = old_payload;
+                *entry = ReleasedSemaphore {
+                    payload: slot.payload.load(Ordering::Relaxed),
+                    is_acquired: slot.is_acquired.load(Ordering::Relaxed),
+                };
             }
         }
         slot.epoch.store(cur_epoch, Ordering::Relaxed);
         slot.pa.store(pa, Ordering::Relaxed);
         slot.payload.store(payload, Ordering::Relaxed);
+        slot.is_acquired.store(false, Ordering::Relaxed);
         if old_live
             && old_pa == pa
             && recorded_epoch != u64::MAX
@@ -505,7 +552,9 @@ impl GuestWriteJournal {
                     == self.writes_epoch.load(Ordering::Acquire)
                     && slot.recorded_size.load(Ordering::Relaxed) >= size);
             if epoch_ok {
-                if slot.payload.load(Ordering::Relaxed) == payload {
+                if slot.payload.load(Ordering::Relaxed) == payload
+                    && !slot.is_acquired.load(Ordering::Relaxed)
+                {
                     std::sync::atomic::fence(Ordering::Acquire);
                     if slot.seq.load(Ordering::Relaxed) == s0
                         && self.hot_epoch.load(Ordering::Acquire) == cur_epoch
@@ -526,6 +575,7 @@ impl GuestWriteJournal {
                                 && slot.recorded_size.load(Ordering::Relaxed) >= size));
                     if still_ok {
                         slot.payload.store(payload, Ordering::Relaxed);
+                        slot.is_acquired.store(false, Ordering::Relaxed);
                         slot.seq.store(s0 + 2, Ordering::Release);
                         if self.hot_epoch.load(Ordering::Acquire) == cur_epoch {
                             return;
@@ -551,21 +601,21 @@ impl GuestWriteJournal {
         {
             // `pa` is already registered in `state.gpu_semaphores` and occupies
             // `slot`; skip HashMap probe/insert and only update the seqlock slot
-            // when payload or recorded epoch/size actually changed.
-            let payload_same = slot.payload.load(Ordering::Relaxed) == payload;
+            // when payload or recorded epoch/size actually changed, or the last
+            // release was acquired.
+            let payload_same = slot.payload.load(Ordering::Relaxed) == payload
+                && !slot.is_acquired.load(Ordering::Relaxed);
             let epoch_same = recorded_epoch == u64::MAX
                 || (slot.recorded_epoch.load(Ordering::Relaxed) == recorded_epoch
                     && slot.recorded_size.load(Ordering::Relaxed) >= size);
             if !(payload_same && epoch_same) {
                 if !payload_same {
-                    if let Some(entry) = state.gpu_semaphores.get_mut(&pa) {
-                        *entry = payload;
-                    } else {
-                        state.gpu_semaphores.insert(pa, payload);
-                    }
+                    let released = ReleasedSemaphore::new(payload);
+                    state.gpu_semaphores.insert(pa, released);
                 }
                 let s = slot.lock_write();
                 slot.payload.store(payload, Ordering::Relaxed);
+                slot.is_acquired.store(false, Ordering::Relaxed);
                 if recorded_epoch != u64::MAX {
                     if slot.recorded_epoch.load(Ordering::Relaxed) == recorded_epoch {
                         if size > slot.recorded_size.load(Ordering::Relaxed) {
@@ -585,7 +635,7 @@ impl GuestWriteJournal {
                 semaphores.clear();
                 self.clear_all_hot_semaphores();
             }
-            semaphores.insert(pa, payload);
+            semaphores.insert(pa, ReleasedSemaphore::new(payload));
             self.install_hot_semaphore_locked(&mut state, pa, payload, recorded_epoch, size);
         }
     }
@@ -622,7 +672,7 @@ impl GuestWriteJournal {
             semaphores.clear();
             self.clear_all_hot_semaphores();
         }
-        semaphores.insert(address, payload);
+        semaphores.insert(address, ReleasedSemaphore::new(payload));
         self.install_hot_semaphore_locked(&mut state, address, payload, u64::MAX, 0);
     }
 
@@ -632,6 +682,12 @@ impl GuestWriteJournal {
     /// If it still holds what a channel that shares this journal released it with, that
     /// is who was waited for, rather than the CPU. As in [`Self::note_syncpoint_wait`],
     /// there is nothing that this channel has to see and the other one did not then.
+    ///
+    /// That holds once per release for the exact payload. The semaphore may not be a
+    /// counter but go back and forth between two values, in which case the CPU can signal
+    /// it with what the channel did before. Nothing but the first acquire tells them apart,
+    /// so any further one has all buffers searched, even if it is that of another channel.
+    /// Those that wait for less are late, which only happens with counters.
     ///
     /// Returns `true` when the semaphore was not satisfied by a known channel release
     /// (i.e. a CPU->GPU sync that must advance the context sequence number).
@@ -648,12 +704,14 @@ impl GuestWriteJournal {
             self.read_hot_semaphore(address)
                 .or_else(|| self.state.lock().gpu_semaphores.get(&address).copied())
         };
-        let is_from_gpu = released.is_some_and(|payload| {
-            // Others than counters are not worth telling apart.
+        let is_exact = |released: &ReleasedSemaphore| released.payload as u32 == expected;
+        let released = released.filter(|released| {
+            let payload = released.payload;
             let is_reached = i32::try_from((payload as u32).wrapping_sub(expected)).is_ok();
-            is_reached && holds_payload(memory, gpu_va, payload)
+            let is_used_up = released.is_acquired && is_exact(released);
+            is_reached && !is_used_up && holds_payload(memory, gpu_va, payload)
         });
-        if !is_from_gpu {
+        let Some(released) = released else {
             // The CPU may write what the channel did later on, which is not to be mistaken
             // for that.
             if address != PTE_UNMAPPED {
@@ -663,6 +721,9 @@ impl GuestWriteJournal {
             }
             self.invalidate_for(InvalidationCause::Semaphore);
             return true;
+        };
+        if is_exact(&released) {
+            self.mark_semaphore_acquired(address, released.payload);
         }
         false
     }
@@ -1213,6 +1274,77 @@ mod tests {
     }
 
     #[test]
+    fn acquired_payload_is_not_mistaken_for_that_of_the_cpu_later_on() {
+        let f = SemaphoreFixture::new();
+        let signal_by_cpu = |gpu_va, payload| {
+            f.write(gpu_va, 0);
+            f.write(gpu_va, payload);
+        };
+        // Neither value of the semaphore tells that the CPU reset it in between.
+        f.release(SEMAPHORE_VA, 1);
+        f.acquire(SEMAPHORE_VA, 1);
+        assert!(!f.is_search_due(), "one channel waited for another");
+        signal_by_cpu(SEMAPHORE_VA, 1);
+        f.acquire(SEMAPHORE_VA, 1);
+        assert!(f.is_search_due(), "the release was acquired before");
+
+        // Whether it is the CPU or a channel is up to the last one to signal it. The
+        // second release is not skipped for having the same payload.
+        for _ in 0..3 {
+            for _ in 0..2 {
+                f.release(SEMAPHORE_VA, 1);
+                f.acquire(SEMAPHORE_VA, 1);
+                assert!(!f.is_search_due());
+            }
+            signal_by_cpu(SEMAPHORE_VA, 1);
+            f.acquire(SEMAPHORE_VA, 1);
+            assert!(f.is_search_due());
+        }
+
+        // Same for the lower half of 64 bits.
+        let payload = (7 << 32) | 1;
+        f.release(SEMAPHORE_VA, payload);
+        f.acquire(SEMAPHORE_VA, 1);
+        assert!(!f.is_search_due());
+        signal_by_cpu(SEMAPHORE_VA, payload);
+        f.acquire(SEMAPHORE_VA, 1);
+        assert!(f.is_search_due());
+    }
+
+    #[test]
+    fn acquires_are_remembered_outside_of_the_hot_slots() {
+        let f = SemaphoreFixture::new();
+        let slot = hot_semaphore_slot(SEMAPHORE_PA);
+        let offset = (4..0x1_4000)
+            .step_by(4)
+            .find(|offset| hot_semaphore_slot(SEMAPHORE_PA + offset) == slot)
+            .expect("colliding hot semaphore slot");
+        let evict = || {
+            f.release(SEMAPHORE_VA + offset, 9);
+            assert_eq!(f.journal.read_hot_semaphore(SEMAPHORE_PA), None);
+        };
+        // Evicted after the acquire, and before it.
+        for evict_first in [false, true] {
+            f.release(SEMAPHORE_VA, 1);
+            if evict_first {
+                evict();
+            }
+            f.acquire(SEMAPHORE_VA, 1);
+            assert!(!f.is_search_due());
+            if !evict_first {
+                evict();
+            }
+            let released = f.journal.state.lock().gpu_semaphores[&SEMAPHORE_PA];
+            assert!(released.is_acquired);
+
+            f.acquire(SEMAPHORE_VA, 0);
+            assert!(!f.is_search_due(), "is late");
+            f.acquire(SEMAPHORE_VA, 1);
+            assert!(f.is_search_due());
+        }
+    }
+
+    #[test]
     fn cpu_modified_semaphore_acquire_invalidates_journal() {
         let f = SemaphoreFixture::new();
         // Nobody released it.
@@ -1526,6 +1658,11 @@ mod tests {
         assert!(journal.note_syncpoint_wait(&sync, ID + 1));
     }
 
+    /// What is known about a semaphore right after its release.
+    fn released(payload: u64) -> Option<ReleasedSemaphore> {
+        Some(ReleasedSemaphore::new(payload))
+    }
+
     #[test]
     fn record_semaphore_release_hot_slot_updates_and_eviction_keep_map_consistent() {
         let context = make_context();
@@ -1545,24 +1682,36 @@ mod tests {
 
         // Initial install into `gpu_semaphores` + hot slot.
         journal.record_semaphore_release_pa(pa1, 4, 10);
-        assert_eq!(journal.read_hot_semaphore(pa1), Some(10));
-        assert_eq!(journal.state.lock().gpu_semaphores.get(&pa1), Some(&10));
+        assert_eq!(journal.read_hot_semaphore(pa1), released(10));
+        assert_eq!(
+            journal.state.lock().gpu_semaphores.get(&pa1).copied(),
+            released(10)
+        );
 
         // Locked path (`size` grows 4 -> 16, so epoch_ok is false) must update
         // BOTH the hot slot AND `state.gpu_semaphores`.
         journal.record_semaphore_release_pa(pa1, 16, 20);
-        assert_eq!(journal.read_hot_semaphore(pa1), Some(20));
-        assert_eq!(journal.state.lock().gpu_semaphores.get(&pa1), Some(&20));
+        assert_eq!(journal.read_hot_semaphore(pa1), released(20));
+        assert_eq!(
+            journal.state.lock().gpu_semaphores.get(&pa1).copied(),
+            released(20)
+        );
 
         // Lock-free fast path (`size` <= recorded_size) updates hot slot to 30;
         // colliding install of `pa2` must flush 30 back into `state.gpu_semaphores`.
         journal.record_semaphore_release_pa(pa1, 16, 30);
-        assert_eq!(journal.read_hot_semaphore(pa1), Some(30));
+        assert_eq!(journal.read_hot_semaphore(pa1), released(30));
         journal.record_semaphore_release_pa(pa2, 4, 99);
         assert_eq!(journal.read_hot_semaphore(pa1), None);
-        assert_eq!(journal.read_hot_semaphore(pa2), Some(99));
-        assert_eq!(journal.state.lock().gpu_semaphores.get(&pa1), Some(&30));
-        assert_eq!(journal.state.lock().gpu_semaphores.get(&pa2), Some(&99));
+        assert_eq!(journal.read_hot_semaphore(pa2), released(99));
+        assert_eq!(
+            journal.state.lock().gpu_semaphores.get(&pa1).copied(),
+            released(30)
+        );
+        assert_eq!(
+            journal.state.lock().gpu_semaphores.get(&pa2).copied(),
+            released(99)
+        );
     }
 
     #[test]
@@ -1574,8 +1723,8 @@ mod tests {
         let epoch_before = journal.hot_epoch.load(Ordering::Acquire);
         journal.record_semaphore_release_pa(0x1000, 16, 11);
         journal.record_semaphore_release_pa(0x2000, 16, 22);
-        assert_eq!(journal.read_hot_semaphore(0x1000), Some(11));
-        assert_eq!(journal.read_hot_semaphore(0x2000), Some(22));
+        assert_eq!(journal.read_hot_semaphore(0x1000), released(11));
+        assert_eq!(journal.read_hot_semaphore(0x2000), released(22));
 
         // O(1) epoch bump invalidates every slot without touching slot PAs.
         {
@@ -1589,9 +1738,12 @@ mod tests {
 
         // Re-installing in the new epoch succeeds cleanly without resurrecting old payloads.
         journal.record_semaphore_release_pa(0x1000, 16, 33);
-        assert_eq!(journal.read_hot_semaphore(0x1000), Some(33));
+        assert_eq!(journal.read_hot_semaphore(0x1000), released(33));
         assert_eq!(journal.read_hot_semaphore(0x2000), None);
-        assert_eq!(journal.state.lock().gpu_semaphores.get(&0x1000), Some(&33));
+        assert_eq!(
+            journal.state.lock().gpu_semaphores.get(&0x1000).copied(),
+            released(33)
+        );
         assert!(!journal.state.lock().gpu_semaphores.contains_key(&0x2000));
     }
 }

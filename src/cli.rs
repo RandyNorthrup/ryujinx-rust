@@ -337,6 +337,39 @@ pub struct CliArgs {
     #[arg(long)]
     pub list_games: bool,
 
+    /// Pre-compile Vulkan shader caches offline without booting Horizon OS or a window.
+    /// Omit value to pre-compile the entire configured game library, or pass a 16-hex
+    /// Title ID or ROM path (`--precompile-shaders=<ROM_OR_TITLE_ID>` or space-separated).
+    #[allow(clippy::option_option)]
+    #[arg(long, value_name = "ROM_OR_TITLE_ID")]
+    pub precompile_shaders: Option<Option<String>>,
+
+    /// Target 16-hex Title ID (e.g. `01006a800016e000`) or ROM path for
+    /// `--precompile-shaders`, `--shader-cache-status`, `--export-shader-cache`, or
+    /// `--import-shader-cache`.
+    #[arg(long, value_name = "ROM_OR_TITLE_ID")]
+    pub precompile_title: Option<String>,
+
+    /// Force full re-compilation of host Vulkan SPIR-V and driver PSOs even when existing
+    /// shader caches appear up to date (used with `--precompile-shaders` or `--precompile-title`).
+    #[arg(long, alias = "force")]
+    pub force_precompile: bool,
+
+    /// Inspect shader cache status (Up to Date, Stale/Driver Changed, or No Cache) for
+    /// the game library or `--precompile-title`, then exit.
+    #[arg(long)]
+    pub shader_cache_status: bool,
+
+    /// Export a title's portable `SwitchEmu` guest shader cache (`.zip`, no GPU driver blobs)
+    /// and exit. Specify target via `--precompile-title <TID_OR_ROM>` or positional ROM path.
+    #[arg(long, value_name = "OUT_ZIP")]
+    pub export_shader_cache: Option<PathBuf>,
+
+    /// Import a portable `SwitchEmu` guest shader cache (`.zip`) for a title and exit
+    /// (combine with `--precompile-shaders` to pre-compile for your local GPU immediately).
+    #[arg(long, value_name = "IN_ZIP")]
+    pub import_shader_cache: Option<PathBuf>,
+
     /// Install firmware from a directory or `.zip` archive into the data dir, then exit.
     #[arg(long)]
     pub install_firmware: Option<PathBuf>,
@@ -533,5 +566,73 @@ mod tests {
 
         let invalid = CliArgs::try_parse_from(["switchemu", "--update-channel", "beta"]);
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn parses_precompile_shaders_library_inline_positional_and_force_flags() {
+        let lib = CliArgs::try_parse_from(["switchemu", "--precompile-shaders"])
+            .expect("parse library precompile");
+        assert_eq!(lib.precompile_shaders, Some(None));
+        assert!(!lib.force_precompile);
+        assert!(lib.rom.is_none());
+
+        let inline = CliArgs::try_parse_from([
+            "switchemu",
+            "--precompile-shaders=01006a800016e000",
+            "--force",
+        ])
+        .expect("parse inline precompile + force alias");
+        assert_eq!(
+            inline.precompile_shaders,
+            Some(Some("01006a800016e000".to_owned()))
+        );
+        assert!(inline.force_precompile);
+
+        let spaced = CliArgs::try_parse_from([
+            "switchemu",
+            "--precompile-shaders",
+            "/games/totk.nsp",
+            "--force-precompile",
+        ])
+        .expect("parse space-separated precompile");
+        assert_eq!(
+            spaced.precompile_shaders,
+            Some(Some("/games/totk.nsp".to_owned()))
+        );
+        assert!(spaced.force_precompile);
+
+        let positional =
+            CliArgs::try_parse_from(["switchemu", "--precompile-shaders", "--", "/games/totk.nsp"])
+                .expect("parse positional rom after --");
+        assert_eq!(positional.precompile_shaders, Some(None));
+        assert_eq!(
+            positional.rom.as_deref(),
+            Some(std::path::Path::new("/games/totk.nsp"))
+        );
+
+        let explicit = CliArgs::try_parse_from([
+            "switchemu",
+            "--precompile-title",
+            "04008e001f098000",
+            "--shader-cache-status",
+            "--export-shader-cache",
+            "/tmp/out.zip",
+            "--import-shader-cache",
+            "/tmp/in.zip",
+        ])
+        .expect("parse shader cache management flags");
+        assert_eq!(
+            explicit.precompile_title.as_deref(),
+            Some("04008e001f098000")
+        );
+        assert!(explicit.shader_cache_status);
+        assert_eq!(
+            explicit.export_shader_cache.as_deref(),
+            Some(std::path::Path::new("/tmp/out.zip"))
+        );
+        assert_eq!(
+            explicit.import_shader_cache.as_deref(),
+            Some(std::path::Path::new("/tmp/in.zip"))
+        );
     }
 }

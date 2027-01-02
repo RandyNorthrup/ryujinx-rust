@@ -110,7 +110,9 @@ impl BdaGlobalKind {
         }
     }
 
-    const fn returns_value(self) -> bool {
+    /// Whether this is a load or an atomic.
+    #[must_use]
+    pub const fn returns_value(self) -> bool {
         !matches!(
             self,
             Self::Store32 | Self::Store8 | Self::Store16 | Self::Store64 | Self::Store128
@@ -122,6 +124,24 @@ impl BdaGlobalKind {
     #[must_use]
     pub const fn is_subword_store(self) -> bool {
         matches!(self, Self::Store8 | Self::Store16)
+    }
+
+    /// Whether this is a single atomic operation.
+    #[must_use]
+    pub const fn is_atomic(self) -> bool {
+        matches!(
+            self,
+            Self::AtomicAdd
+                | Self::AtomicAnd
+                | Self::AtomicOr
+                | Self::AtomicXor
+                | Self::AtomicMinU32
+                | Self::AtomicMaxU32
+                | Self::AtomicMinS32
+                | Self::AtomicMaxS32
+                | Self::AtomicSwap
+                | Self::AtomicCas
+        )
     }
 
     /// Number of 32-bit operands that follow the address pair.
@@ -159,6 +179,15 @@ impl BdaGlobalKind {
     }
 }
 
+/// Memory operation of an access helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BdaAccess {
+    /// Access performed by the helper.
+    pub kind: BdaGlobalKind,
+    /// Whether the access uses a `Coherent` pointer type.
+    pub is_coherent: bool,
+}
+
 /// SPIR-V helper function emitted on demand for global memory accesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BdaHelper {
@@ -168,10 +197,10 @@ pub enum BdaHelper {
     /// so inlining an access never drags a second walk along with it.
     ColdWalk,
     /// `(page, lo, values..)` access to the very address `page` was walked for.
-    DirectAccess(BdaGlobalKind),
+    DirectAccess(BdaAccess),
     /// `(page, l1_bda, page_lo, page_hi, lo, hi, values..)` access through the page
     /// of a nearby address.
-    Access(BdaGlobalKind),
+    Access(BdaAccess),
 }
 
 /// Function controls of the helpers, except for [`BdaHelper::ColdWalk`], which always
@@ -202,11 +231,8 @@ pub struct BdaPage {
 }
 
 /// Lowers a `BdaGlobal*` call whose `args` are `[lo, hi, values..]`, all `U32`.
-pub fn gen_call(
-    ctx: &mut CodeGenContext<'_>,
-    kind: BdaGlobalKind,
-    args: &[Word],
-) -> OperationResult {
+pub fn gen_call(ctx: &mut CodeGenContext<'_>, access: BdaAccess, args: &[Word]) -> OperationResult {
+    let kind = access.kind;
     let (addr_lo, addr_hi) = (args[0], args[1]);
     let (base, offset) = ctx.resolve_address_offset(addr_lo);
     let page = ctx
@@ -222,11 +248,11 @@ pub fn gen_call(
         ctx.bda_access_calls += 1;
     }
     let (helper, mut call_args) = if is_direct {
-        (BdaHelper::DirectAccess(kind), vec![page.host, addr_lo])
+        (BdaHelper::DirectAccess(access), vec![page.host, addr_lo])
     } else {
         let l1_bda = ctx.get_or_load_bda_l1();
         (
-            BdaHelper::Access(kind),
+            BdaHelper::Access(access),
             vec![
                 page.host,
                 l1_bda,
@@ -238,18 +264,18 @@ pub fn gen_call(
         )
     };
     call_args.extend_from_slice(&args[2..]);
-    let access = ctx.bda_helper(helper);
+    let function = ctx.bda_helper(helper);
     if kind.returns_value() {
         let value_ty = ctx.get_type(kind.value_type(), 1);
         let value = ctx
             .module
-            .function_call(value_ty, access, &call_args)
+            .function_call(value_ty, function, &call_args)
             .expect("bda access");
         OperationResult::new(kind.value_type(), value)
     } else {
         let void_ty = ctx.module.type_void();
         ctx.module
-            .function_call(void_ty, access, &call_args)
+            .function_call(void_ty, function, &call_args)
             .expect("bda store");
         OperationResult::INVALID
     }
@@ -330,11 +356,13 @@ pub fn emit_helpers(ctx: &mut CodeGenContext<'_>, controls: BdaHelperControls) {
             BdaHelper::ColdWalk => {
                 emit_page_walk(ctx, id, spirv::FunctionControl::DONT_INLINE);
             }
-            BdaHelper::DirectAccess(kind) => {
-                emit_direct_access(ctx, id, kind, for_access(kind, controls.direct_access));
+            BdaHelper::DirectAccess(access) => {
+                let control = for_access(access.kind, controls.direct_access);
+                emit_direct_access(ctx, id, access, control);
             }
-            BdaHelper::Access(kind) => {
-                emit_page_access(ctx, id, kind, for_access(kind, controls.access));
+            BdaHelper::Access(access) => {
+                let control = for_access(access.kind, controls.access);
+                emit_page_access(ctx, id, access, control);
             }
         }
     }
@@ -373,7 +401,7 @@ fn join_u64(ctx: &mut CodeGenContext<'_>, lo: Word, hi: Word) -> Word {
 
 /// Loads `((u64 *)table)[index]` from a page-table level.
 fn load_table_entry(ctx: &mut CodeGenContext<'_>, table: Word, index: Word) -> Word {
-    let (u64_block_ptr, u64_field_ptr, _, _) = ctx.ensure_bda_pointer_types();
+    let (u64_block_ptr, u64_field_ptr) = ctx.ensure_bda_table_pointer_types();
     let s32_ty = ctx.type_s32();
     let u64_ty = ctx.module.type_int(64, 0);
     let field_zero = ctx.module.constant_bit32(s32_ty, 0);
@@ -511,14 +539,14 @@ fn begin_access_helper(
 fn emit_direct_access(
     ctx: &mut CodeGenContext<'_>,
     id: Word,
-    kind: BdaGlobalKind,
+    access: BdaAccess,
     control: spirv::FunctionControl,
 ) {
     let u32_ty = ctx.type_u32();
     let u64_ty = ctx.module.type_int(64, 0);
-    let params = begin_access_helper(ctx, id, kind, &[u64_ty, u32_ty], control);
+    let params = begin_access_helper(ctx, id, access.kind, &[u64_ty, u32_ty], control);
     let lbl_entry = ctx.module.begin_block(None).expect("blk direct");
-    emit_mapped_access(ctx, kind, (params[0], lbl_entry), params[1], &params[2..]);
+    emit_mapped_access(ctx, access, (params[0], lbl_entry), params[1], &params[2..]);
     ctx.module.end_function().expect("end direct access");
 }
 
@@ -527,7 +555,7 @@ fn emit_direct_access(
 fn emit_page_access(
     ctx: &mut CodeGenContext<'_>,
     id: Word,
-    kind: BdaGlobalKind,
+    access: BdaAccess,
     control: spirv::FunctionControl,
 ) {
     let u32_ty = ctx.type_u32();
@@ -537,7 +565,7 @@ fn emit_page_access(
     let c_page_mask = ctx.module.constant_bit32(u32_ty, !(PAGE_SIZE - 1));
 
     let prefix_tys = [u64_ty, u64_ty, u32_ty, u32_ty, u32_ty, u32_ty];
-    let params = begin_access_helper(ctx, id, kind, &prefix_tys, control);
+    let params = begin_access_helper(ctx, id, access.kind, &prefix_tys, control);
     let (known_page, l1_bda) = (params[0], params[1]);
     let (page_lo, page_hi) = (params[2], params[3]);
     let (addr_lo, addr_hi) = (params[4], params[5]);
@@ -591,7 +619,7 @@ fn emit_page_access(
         .module
         .phi(u64_ty, [(known_page, lbl_entry), (other_page, lbl_crossed)])
         .expect("phi page");
-    emit_mapped_access(ctx, kind, (page, lbl_resolved), addr_lo, &params[6..]);
+    emit_mapped_access(ctx, access, (page, lbl_resolved), addr_lo, &params[6..]);
     ctx.module.end_function().expect("end page access");
 }
 
@@ -600,17 +628,12 @@ fn emit_page_access(
 /// of the current block.
 fn emit_mapped_access(
     ctx: &mut CodeGenContext<'_>,
-    kind: BdaGlobalKind,
+    BdaAccess { kind, is_coherent }: BdaAccess,
     (page, lbl_page): (Word, Word),
     addr_lo: Word,
     values: &[Word],
 ) {
-    let (block_ptr_ty, field_ptr_ty) = if kind.words() == 1 {
-        let (_, _, block_ptr_ty, field_ptr_ty) = ctx.ensure_bda_pointer_types();
-        (block_ptr_ty, field_ptr_ty)
-    } else {
-        ctx.ensure_bda_vector_pointer_types(kind.words())
-    };
+    let (block_ptr_ty, field_ptr_ty) = ctx.ensure_bda_word_pointer_types(kind.words(), is_coherent);
     let u32_ty = ctx.type_u32();
     let s32_ty = ctx.type_s32();
     let u64_ty = ctx.module.type_int(64, 0);

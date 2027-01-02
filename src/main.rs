@@ -26,6 +26,7 @@ mod emulator;
 mod gui;
 mod locale;
 mod save_manager;
+mod shader_precompile;
 mod test_harness;
 mod updater;
 mod window;

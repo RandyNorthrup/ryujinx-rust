@@ -6,6 +6,7 @@
 //! Translates a structured shader program (AST) into a SPIR-V binary module.
 
 mod bda;
+mod bda_coherency;
 mod context;
 mod declarations;
 mod enum_conversion;

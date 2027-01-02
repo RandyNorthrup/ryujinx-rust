@@ -779,6 +779,11 @@ impl ShaderSpecializationState {
         }
 
         spec_state.constant_buffer_use_per_stage = reader.read_pod()?;
+        if (spec_state.constant_buffer_use_per_stage & !0x1F) != 0 {
+            return Err(
+                crate::shader::disk_cache::DiskCacheLoadResult::FileCorruptedGeneric.into(),
+            );
+        }
 
         let mut mask = u32::from(spec_state.constant_buffer_use_per_stage);
         while mask != 0 {

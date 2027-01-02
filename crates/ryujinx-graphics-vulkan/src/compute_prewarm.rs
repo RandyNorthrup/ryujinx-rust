@@ -338,6 +338,8 @@ struct PrewarmState {
     workers: usize,
     /// How many of them wait for enough RAM, which may take the whole session.
     sleeping_workers: usize,
+    /// Number of real pipeline compiles (not cache-only lookups) that returned `None`.
+    failed: u32,
     /// Set at teardown: nothing new is started or kept.
     stopped: bool,
     /// Unused pipelines that may stay alive; 0 keeps none.
@@ -1084,6 +1086,53 @@ impl ComputePrewarmer {
         }
     }
 
+    /// Returns `(compiled_count, pending_count, live_workers, failed_count)` for progress reporting.
+    #[must_use]
+    pub(crate) fn progress(&self) -> (usize, usize, usize, u32) {
+        let state = self.state.lock();
+        (
+            state.compiled.len(),
+            state.queue.len() + state.compiling.len(),
+            state.workers,
+            state.failed,
+        )
+    }
+
+    /// Destroys unused prewarmed compute handles without reporting VRAM exhaustion.
+    pub(crate) fn trim_live_handles_quiet(&self) -> usize {
+        let mut state = self.state.lock();
+        let unused = state.trim_unwaited();
+        let count = unused.len();
+        state.pending_destroy.extend(unused);
+        drop(state);
+        self.destroy_pending(false);
+        count
+    }
+
+    /// Resets per-title state and clears `stopped` so the prewarmer can be reused
+    /// for another title in an offline batch. Call [`Self::stop`] first.
+    pub(crate) fn reset_for_next_title(&self) {
+        {
+            let mut state = self.state.lock();
+            state.queue.clear();
+            state.promoted = 0;
+            state.to_look_up.clear();
+            state.last_stall = None;
+            state.claim_waits = false;
+            state.found_at_startup = 0;
+            state.found_later = 0;
+            state.checkpoint = CheckpointTimer::default();
+            state.compiling.clear();
+            state.compiled.clear();
+            state.discard_ready();
+            state.waiters.clear();
+            state.deleted.clear();
+            state.failed = 0;
+            state.stopped = false;
+        }
+        self.destroy_pending(true);
+    }
+
     /// Whether any worker is running, be it compiling, saving, or paused. Those that wait
     /// for enough RAM do not count, so that what is compiled by then gets saved.
     pub fn has_active_workers(&self) -> bool {
@@ -1363,6 +1412,8 @@ impl ComputePrewarmer {
     ) -> bool {
         if pipeline.is_some() {
             self.file.record_program_compiled(key.program_id);
+        } else if !state.stopped && !state.deleted.contains(&key.program_id) {
+            state.failed = state.failed.saturating_add(1);
         }
         let was_boosted = self.finish_unrecorded(state, key, pipeline);
         self.drain_pending(state);
@@ -3606,5 +3657,101 @@ mod tests {
         prewarm.cancel();
         prewarm.finish_startup_lookup();
         assert!(!prewarm.has_active_workers());
+    }
+
+    #[test]
+    fn progress_reports_pending_and_compiled_counts() {
+        let prewarm = capped_prewarmer(0xc00d, &Arc::default(), 4, None);
+        assert_eq!(prewarm.progress(), (0, 0, 0, 0));
+
+        assert!(prewarm.state.lock().push(job(1)));
+        assert!(prewarm.state.lock().push(job(2)));
+        assert_eq!(prewarm.progress(), (0, 2, 0, 0));
+
+        assert!(prewarm.state.lock().begin(key(1)));
+        assert_eq!(prewarm.progress(), (0, 2, 0, 0));
+
+        prewarm.finish(&mut prewarm.state.lock(), key(1), Some(pipeline(101)));
+        assert_eq!(prewarm.progress(), (1, 1, 0, 0));
+
+        // Failed compile increments `failed` count without marking compiled.
+        assert!(prewarm.state.lock().begin(key(2)));
+        prewarm.finish(&mut prewarm.state.lock(), key(2), None);
+        assert_eq!(prewarm.progress(), (1, 0, 0, 1));
+    }
+
+    #[test]
+    fn reset_for_next_title_clears_stopped_flag_and_allows_subsequent_batch_title() {
+        const DEVICE: u64 = 0xc00e;
+        let prewarm = capped_prewarmer(DEVICE, &Arc::default(), 4, None);
+        finish_fake(&prewarm, 1, 1001);
+        assert!(prewarm.state.lock().begin(key(9)));
+        prewarm.finish(&mut prewarm.state.lock(), key(9), None);
+        assert_eq!(prewarm.progress(), (1, 0, 0, 1));
+
+        assert!(prewarm.stop(Duration::from_secs(1)));
+        assert!(prewarm.state.lock().stopped);
+        assert!(!prewarm.state.lock().push(job(2)));
+
+        prewarm.reset_for_next_title();
+        assert!(!prewarm.state.lock().stopped);
+        assert_eq!(prewarm.progress(), (0, 0, 0, 0));
+        assert!(prewarm.state.lock().push(job(2)));
+        assert_eq!(prewarm.progress(), (0, 1, 0, 0));
+    }
+
+    #[test]
+    fn stop_timeout_skips_blocking_driver_cache_reset() {
+        use crate::device::{DynamicStateCaps, ForegroundCompiles, try_reset_after_stop};
+        use crate::driver_cache::DriverPipelineCache;
+        use crate::graphics_prewarm::GraphicsGplPrewarmer;
+
+        const DEVICE: u64 = 0xc00f;
+        let dev = fake_device::new(DEVICE);
+        let file = Arc::new(DriverPipelineCache::with_single(
+            dev.clone(),
+            vk::PipelineCache::null(),
+        ));
+        let fg = Arc::new(ForegroundCompiles::default());
+        let compute = Arc::new(ComputePrewarmer::new(
+            dev.clone(),
+            Arc::clone(&file),
+            Arc::clone(&fg),
+            4,
+            None,
+        ));
+        let graphics = Arc::new(GraphicsGplPrewarmer::new(
+            dev,
+            Arc::clone(&file),
+            fg,
+            DynamicStateCaps::default(),
+            false,
+            true,
+            4,
+            None,
+        ));
+
+        // Simulate a worker stuck inside a slow Vulkan driver compile holding `shard.in_use.read()`.
+        compute.state.lock().workers = 1;
+        let lease = file.lease_shard(1);
+
+        // Must return `false` promptly on timeout instead of deadlocking on `shard.in_use.write()`.
+        assert!(!try_reset_after_stop(
+            &compute,
+            &graphics,
+            &file,
+            Duration::from_millis(20),
+        ));
+
+        // Once the worker exits and releases its shard lease, reset succeeds cleanly.
+        drop(lease);
+        compute.state.lock().workers = 0;
+        assert!(try_reset_after_stop(
+            &compute,
+            &graphics,
+            &file,
+            Duration::from_millis(50),
+        ));
+        assert!(!compute.state.lock().stopped);
     }
 }

@@ -6,6 +6,11 @@
 
 #![deny(unsafe_code)]
 
+use std::io::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -28,6 +33,11 @@ use crate::emulator::{
 use crate::gui::{GuiLaunchOptions, run_gui};
 use crate::save_manager::{
     backup_title_save_to_zip, import_title_save_from_path, inspect_title_save, list_installed_saves,
+};
+use crate::shader_precompile::{
+    CacheClassification, HostShaderEnvironment, NO_CACHE_EXPLANATION, TitlePrecompileOutcome,
+    classify_title_cache, discover_precompile_targets, export_portable_shader_cache,
+    import_portable_shader_cache, precompile_titles, resolve_single_target,
 };
 use crate::test_harness::{InputScript, TestHarnessConfig};
 use crate::updater::{
@@ -260,6 +270,15 @@ pub fn run() -> Result<()> {
         }
         println!("Total: {} title(s)", entries.len());
         return Ok(());
+    }
+
+    if args.export_shader_cache.is_some()
+        || args.import_shader_cache.is_some()
+        || args.shader_cache_status
+        || args.precompile_shaders.is_some()
+        || args.precompile_title.is_some()
+    {
+        return run_shader_cache_cli(&args, &config, &data_dir);
     }
 
     if args.check_update {
@@ -564,4 +583,246 @@ fn resolve_save_target_title_id(
         return quick_rom_title_id(rom_path, keys_dir.as_deref());
     }
     anyhow::bail!("specify --save-title <16-HEX-TID-OR-ROM> (or pass a ROM path)")
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_shader_cache_cli(
+    args: &CliArgs,
+    config: &EmulatorConfig,
+    data_dir: &std::path::Path,
+) -> Result<()> {
+    let single_spec = args
+        .precompile_title
+        .as_deref()
+        .or_else(|| {
+            args.precompile_shaders
+                .as_ref()
+                .and_then(|opt| opt.as_deref())
+        })
+        .or(args.save_title.as_deref())
+        .or_else(|| args.rom.as_deref().and_then(std::path::Path::to_str));
+
+    if let Some(ref dest_zip) = args.export_shader_cache {
+        let spec = single_spec.ok_or_else(|| {
+            anyhow::anyhow!(
+                "specify a Title ID or ROM path via --precompile-title <TID_OR_ROM> for --export-shader-cache"
+            )
+        })?;
+        let target = resolve_single_target(spec, config, data_dir, args.keys.as_deref())?;
+        let rep = export_portable_shader_cache(
+            data_dir,
+            target.title_id,
+            Some(&target.title_name),
+            dest_zip,
+        )?;
+        println!(
+            "Exported portable SwitchEmu shader cache for {:016x} ({}): {} shader(s), {} bytes -> {}",
+            rep.title_id,
+            target.title_name,
+            rep.program_count,
+            rep.bytes_written,
+            rep.dest_path.display()
+        );
+        if args.import_shader_cache.is_none()
+            && !args.shader_cache_status
+            && args.precompile_shaders.is_none()
+        {
+            return Ok(());
+        }
+    }
+
+    if let Some(ref src_zip) = args.import_shader_cache {
+        let spec = single_spec.ok_or_else(|| {
+            anyhow::anyhow!(
+                "specify a Title ID or ROM path via --precompile-title <TID_OR_ROM> for --import-shader-cache"
+            )
+        })?;
+        let target = resolve_single_target(spec, config, data_dir, args.keys.as_deref())?;
+        let rep = import_portable_shader_cache(data_dir, target.title_id, src_zip)?;
+        println!(
+            "Imported portable SwitchEmu shader cache for {:016x} ({}): {} shader(s), {} bytes installed.",
+            rep.title_id, target.title_name, rep.program_count, rep.bytes_imported
+        );
+        if args.precompile_shaders.is_none() && !args.shader_cache_status {
+            println!(
+                "Next step: run `switchemu --precompile-title {:016x}` to pre-compile these shaders for your local GPU.",
+                rep.title_id
+            );
+            return Ok(());
+        }
+    }
+
+    let dirs = if args.rom_dirs.is_empty() {
+        config.game_dirs.clone()
+    } else {
+        args.rom_dirs.clone()
+    };
+    let keys_dir = config.resolve_keys_dir(data_dir, args.keys.as_deref());
+    let targets = if let Some(spec) = single_spec {
+        vec![resolve_single_target(
+            spec,
+            config,
+            data_dir,
+            args.keys.as_deref(),
+        )?]
+    } else {
+        discover_precompile_targets(data_dir, &dirs, keys_dir.as_deref(), None)
+    };
+
+    if args.shader_cache_status {
+        let env = HostShaderEnvironment::probe_vulkan()?;
+        println!(
+            "SwitchEmu Shader Cache Status — GPU: {} (Vulkan driver {:#x}, SwitchEmu v{})",
+            env.device_name, env.driver_version, env.switchemu_version
+        );
+        println!(
+            "{:<16}  {:<14}  {:>8}  {:>10}  DETAILS / NAME",
+            "TITLE_ID", "STATUS", "SHADERS", "SIZE"
+        );
+        let mut up_to_date = 0usize;
+        let mut needs_compile = 0usize;
+        let mut no_cache = 0usize;
+        for target in &targets {
+            match classify_title_cache(data_dir, target.title_id, &env, args.force_precompile) {
+                CacheClassification::NoCache => {
+                    no_cache += 1;
+                    println!(
+                        "{:016x}  {:<14}  {:>8}  {:>10}  {}",
+                        target.title_id, "NO CACHE", "-", "-", target.title_name
+                    );
+                }
+                CacheClassification::UpToDate {
+                    program_count,
+                    total_bytes,
+                } => {
+                    up_to_date += 1;
+                    println!(
+                        "{:016x}  {:<14}  {:>8}  {:>9}K  {}",
+                        target.title_id,
+                        "UP TO DATE",
+                        program_count,
+                        total_bytes / 1024,
+                        target.title_name
+                    );
+                }
+                CacheClassification::NeedsCompile {
+                    program_count,
+                    total_bytes,
+                    reason,
+                } => {
+                    needs_compile += 1;
+                    println!(
+                        "{:016x}  {:<14}  {:>8}  {:>9}K  {} [{}]",
+                        target.title_id,
+                        reason.badge_label(),
+                        program_count,
+                        total_bytes / 1024,
+                        target.title_name,
+                        reason.label()
+                    );
+                }
+            }
+        }
+        println!(
+            "Summary: {up_to_date} up to date, {needs_compile} need pre-compile/rebuild, {no_cache} no cache yet."
+        );
+        if no_cache > 0 {
+            println!("Note: {NO_CACHE_EXPLANATION}");
+        }
+        if args.precompile_shaders.is_none() {
+            return Ok(());
+        }
+    }
+
+    println!(
+        "SwitchEmu Offline Shader Pre-Compiler — {} title(s), force={}",
+        targets.len(),
+        args.force_precompile
+    );
+    let mut last_print = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let summary = precompile_titles(
+        data_dir,
+        config,
+        &targets,
+        args.force_precompile,
+        &Arc::new(AtomicBool::new(false)),
+        move |p| {
+            let is_boundary = p.compiled == 0 || p.compiled >= p.total_shaders;
+            if is_boundary || last_print.elapsed() >= Duration::from_millis(120) {
+                print!(
+                    "\r[{}/{}] {} — {} ({}/{})          ",
+                    p.game_idx,
+                    p.total_games,
+                    p.title_name,
+                    p.stage_label,
+                    p.compiled,
+                    p.total_shaders
+                );
+                let _ = std::io::stdout().flush();
+                last_print = Instant::now();
+            }
+        },
+    )?;
+    println!();
+
+    for (tid, name, outcome) in &summary.per_title {
+        match outcome {
+            TitlePrecompileOutcome::Compiled {
+                shaders_compiled,
+                errors,
+                elapsed_ms,
+            } => {
+                println!(
+                    "  [COMPILED]   {tid:016x}  {name} ({shaders_compiled} shaders, {errors} error(s), {:.1}s)",
+                    Duration::from_millis(*elapsed_ms).as_secs_f64()
+                );
+            }
+            TitlePrecompileOutcome::UpToDate { shaders } => {
+                println!("  [UP TO DATE] {tid:016x}  {name} ({shaders} shaders)");
+            }
+            TitlePrecompileOutcome::NoCache => {
+                println!("  [NO CACHE]   {tid:016x}  {name} (Play or import portable cache)");
+            }
+            TitlePrecompileOutcome::Cancelled {
+                shaders_done,
+                total_shaders,
+            } => {
+                println!(
+                    "  [CANCELLED]  {tid:016x}  {name} ({shaders_done}/{total_shaders} shaders)"
+                );
+            }
+            TitlePrecompileOutcome::Failed { error } => {
+                eprintln!("  [FAILED]     {tid:016x}  {name} — {error}");
+            }
+        }
+    }
+
+    println!(
+        "\nShader Pre-compile Summary ({:.1}s):",
+        Duration::from_millis(summary.elapsed_ms).as_secs_f64()
+    );
+    println!("  Compiled:    {}", summary.compiled);
+    println!("  Up to Date:  {}", summary.up_to_date);
+    println!(
+        "  No Cache:    {}  (Play or import to build)",
+        summary.no_cache
+    );
+    if summary.cancelled > 0 {
+        println!("  Cancelled:   {}", summary.cancelled);
+    }
+    println!("  Failed:      {}", summary.failed);
+    if summary.no_cache > 0 {
+        println!("\nNote: {NO_CACHE_EXPLANATION}");
+    }
+
+    if summary.failed == 0 {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "shader pre-compilation failed for {} title(s)",
+            summary.failed
+        )
+    }
 }
