@@ -218,6 +218,76 @@ struct BlockLabel {
 }
 
 // ---------------------------------------------------------------------------
+// Facts about emitted operations
+// ---------------------------------------------------------------------------
+
+/// Address range that an Ampere bindless constant buffer handle points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindlessConstantBase {
+    /// Low half of the address.
+    pub lo: Operand,
+    /// High half of the address.
+    pub hi: Operand,
+    /// Size in bytes.
+    pub size: Operand,
+}
+
+/// What is known about the operations emitted so far. Queries only look at the
+/// operations that were added or changed since the last one.
+#[derive(Default)]
+struct EmittedFacts {
+    /// Number of operations that were already looked at.
+    scanned: usize,
+    /// Index after the highest `RegisterType::Shadow` register in use.
+    next_shadow: i32,
+    /// Bases computed in the current basic block, by the first uniform register of
+    /// their handle.
+    constant_bases: Vec<(i32, BindlessConstantBase)>,
+}
+
+impl EmittedFacts {
+    fn scan(&mut self, operations: &[IrNode]) {
+        for op in operations[self.scanned..]
+            .iter()
+            .filter_map(IrNode::as_operation)
+        {
+            for operand in op.dests.iter().chain(&op.sources) {
+                if operand.op_type == OperandType::Register {
+                    let reg = operand.register();
+                    if reg.reg_type == RegisterType::Shadow {
+                        self.next_shadow = self.next_shadow.max(reg.index + 1);
+                    }
+                }
+            }
+            // Code after a label might be reached without the operations before it, and
+            // calls can write any register.
+            if matches!(op.inst, Instruction::MARK_LABEL | Instruction::CALL) {
+                self.constant_bases.clear();
+            }
+            self.forget_written_handles(op);
+        }
+        self.scanned = operations.len();
+    }
+
+    /// Makes the next query look at the operations from `index` again.
+    fn rescan_from(&mut self, index: usize) {
+        self.scanned = self.scanned.min(index);
+    }
+
+    fn forget_written_handles(&mut self, op: &Operation) {
+        for dest in &op.dests {
+            if dest.op_type == OperandType::Register {
+                let reg = dest.register();
+                if reg.reg_type == RegisterType::Uniform {
+                    self.constant_bases
+                        .retain(|&(ur, _)| reg.index != ur && reg.index != ur + 1);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // EmitterContext
 // ---------------------------------------------------------------------------
 
@@ -278,6 +348,9 @@ pub struct EmitterContext {
 
     operations: Vec<IrNode>,
     labels: HashMap<u64, BlockLabel>,
+    emitted_facts: EmittedFacts,
+    /// Mask of the constant buffers that the instructions of the current function name.
+    function_constant_banks: Option<u32>,
 }
 
 impl Default for EmitterContext {
@@ -312,6 +385,8 @@ impl EmitterContext {
             gp_passthrough_vp_mask_plan: None,
             operations: Vec::new(),
             labels: HashMap::new(),
+            emitted_facts: EmittedFacts::default(),
+            function_constant_banks: None,
         }
     }
 
@@ -382,18 +457,32 @@ impl EmitterContext {
     /// Sets the GPU accessor for this context.
     pub fn set_gpu_accessor(&mut self, accessor: Arc<dyn GpuAccessor>) {
         self.gpu_accessor = Some(accessor);
+        self.function_constant_banks = None;
     }
 
     /// Sets the blocks of the function currently being emitted (successor
     /// indices in branch emission resolve against these).
     pub fn set_function_blocks(&mut self, blocks: Vec<Block>) {
         self.func_blocks = blocks;
+        self.function_constant_banks = None;
     }
 
     /// Returns the blocks of the function currently being emitted.
     #[must_use]
     pub fn function_blocks(&self) -> &[Block] {
         &self.func_blocks
+    }
+
+    /// Returns the mask given to [`Self::set_function_constant_banks`] for the blocks
+    /// of the current function.
+    #[must_use]
+    pub const fn function_constant_banks(&self) -> Option<u32> {
+        self.function_constant_banks
+    }
+
+    /// Remembers which constant buffers the instructions of the current function name.
+    pub fn set_function_constant_banks(&mut self, banks: u32) {
+        self.function_constant_banks = Some(banks);
     }
 
     /// Sets the decoded call-target table (entry address -> function type +
@@ -488,12 +577,45 @@ impl EmitterContext {
 
     /// Returns a mutable slice of emitted operations in `range`.
     pub fn operations_slice_mut(&mut self, range: std::ops::Range<usize>) -> &mut [IrNode] {
+        self.emitted_facts.rescan_from(range.start);
+        // A base that was computed after one of these writes does not belong to the
+        // register anymore if the write is renamed.
+        for op in self.operations[range.clone()]
+            .iter()
+            .filter_map(IrNode::as_operation)
+        {
+            self.emitted_facts.forget_written_handles(op);
+        }
         &mut self.operations[range]
     }
 
     /// Inserts an operation at `index`.
     pub fn insert_operation(&mut self, index: usize, op: Operation) {
+        self.emitted_facts.rescan_from(index);
         self.operations.insert(index, IrNode::Op(op));
+    }
+
+    /// Returns a `RegisterType::Shadow` register above all that are in use.
+    pub fn next_shadow_register(&mut self) -> Operand {
+        self.emitted_facts.scan(&self.operations);
+        register(self.emitted_facts.next_shadow, RegisterType::Shadow)
+    }
+
+    /// Returns the base of the constant buffer handle in the uniform registers `ur` and
+    /// `ur + 1` if it was computed in this basic block and they were not written since.
+    pub fn bindless_constant_base(&mut self, ur: i32) -> Option<BindlessConstantBase> {
+        self.emitted_facts.scan(&self.operations);
+        self.emitted_facts
+            .constant_bases
+            .iter()
+            .find(|&&(handle, _)| handle == ur)
+            .map(|&(_, base)| base)
+    }
+
+    /// Remembers the base computed from the current value of the handle in `ur`.
+    pub fn set_bindless_constant_base(&mut self, ur: i32, base: BindlessConstantBase) {
+        self.emitted_facts.scan(&self.operations);
+        self.emitted_facts.constant_bases.push((ur, base));
     }
 
     /// Decodes the current raw opcode into the requested decoder struct.
@@ -1760,6 +1882,16 @@ impl EmitterContext {
         d
     }
 
+    /// Combines the values of all active lanes of the subgroup with `inst`, which is an
+    /// addition, a minimum, a maximum or a bitwise operation on integers.
+    pub fn subgroup_reduce(&mut self, inst: Instruction, a: Operand) -> Operand {
+        let d = local();
+        let index = inst.opcode() as i32;
+        let op = Operation::with_index(Instruction::SUBGROUP_REDUCE, index, Some(d), vec![a]);
+        self.add_operation(op);
+        d
+    }
+
     /// Vote all.
     pub fn vote_all(&mut self, a: Operand) -> Operand {
         let d = local();
@@ -2239,6 +2371,18 @@ impl EmitterContext {
 
             let supports_bgra = self.gpu_accessor().query_host_supports_bgra_format();
             let omap_targets = self.definitions.omap_targets;
+
+            if self.definitions.omap_sample_mask {
+                let mask_reg = super::translator_context::sample_mask_output_register(omap_targets);
+                self.store_io_indexed(
+                    StorageKind::Output,
+                    &[
+                        const_val(IoVariable::SampleMask as i32),
+                        const_val(0),
+                        register(mask_reg, RegisterType::Gpr),
+                    ],
+                );
+            }
 
             if self.definitions.omap_depth {
                 let depth_reg = super::translator_context::depth_output_register(omap_targets);
@@ -2862,6 +3006,57 @@ mod tests {
         fn query_host_supports_demote_to_helper_invocation(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn shadow_registers_are_above_those_of_all_operations() {
+        fn check(context: &mut EmitterContext) {
+            let highest = context
+                .operations
+                .iter()
+                .filter_map(IrNode::as_operation)
+                .flat_map(|op| op.dests.iter().chain(&op.sources))
+                .filter(|operand| operand.op_type == OperandType::Register)
+                .map(|operand| operand.register())
+                .filter(|reg| reg.reg_type == RegisterType::Shadow)
+                .map(|reg| reg.index)
+                .max();
+            let expected = register(highest.map_or(0, |index| index + 1), RegisterType::Shadow);
+            // Without new operations, the result stays the same and nothing is looked at.
+            assert_eq!(context.next_shadow_register(), expected);
+            assert_eq!(context.emitted_facts.scanned, context.operations_count());
+            assert_eq!(context.next_shadow_register(), expected);
+        }
+
+        let shadow = |index| register(index, RegisterType::Shadow);
+        let gpr = |index| register(index, RegisterType::Gpr);
+        let mut context = EmitterContext::new();
+        check(&mut context);
+        for index in 0..100 {
+            context.copy_to(gpr(index % 7), const_val(index));
+            check(&mut context);
+            let cursor = context.next_shadow_register();
+            context.copy_to(cursor, gpr(index % 7));
+            check(&mut context);
+        }
+
+        // Only used as a source.
+        context.copy_to(gpr(0), shadow(150));
+        check(&mut context);
+        context.copy_to(gpr(0), const_val(0));
+
+        // Operations before the last one that was looked at.
+        let count = context.operations_count();
+        context.insert_operation(
+            count / 2,
+            Operation::with_dest(Instruction::COPY, Some(shadow(200)), vec![const_val(0)]),
+        );
+        assert_eq!(context.emitted_facts.scanned, count / 2);
+        check(&mut context);
+        let op = context.operations_slice_mut(10..11)[0].as_operation_mut();
+        op.expect("operation").dests[0] = shadow(300);
+        assert_eq!(context.emitted_facts.scanned, 10);
+        check(&mut context);
     }
 
     /// The `DISCARD` and `DEMOTE` operations that `emit` adds for `op`.

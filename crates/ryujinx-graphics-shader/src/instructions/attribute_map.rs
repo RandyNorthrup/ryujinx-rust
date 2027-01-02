@@ -502,11 +502,10 @@ pub fn generate_attribute_load(
         return emitter_context::const_val(0);
     }
 
-    let prim_vertex = if has_invocation_id(context.definitions.stage, is_output) && !is_per_patch {
-        Some(context.load_io(StorageKind::Input, IoVariable::InvocationId as i32, None))
-    } else {
-        prim_vertex
-    };
+    let prim_vertex = prim_vertex.or_else(|| {
+        (has_invocation_id(context.definitions.stage, is_output) && !is_per_patch)
+            .then(|| context.load_io(StorageKind::Input, IoVariable::InvocationId as i32, None))
+    });
 
     let inner_offset = offset - entry.base_offset;
     let inner_index = inner_offset / 4;

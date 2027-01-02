@@ -1032,6 +1032,7 @@ fn gen_load_or_store(
         } else if src_index == first_src_index
             && context.definitions.stage == ShaderStage::TessellationControl
             && storage_kind == StorageKind::Output
+            && is_store
         {
             var_name.push_str("[gl_InvocationID]");
             src_index += 1;

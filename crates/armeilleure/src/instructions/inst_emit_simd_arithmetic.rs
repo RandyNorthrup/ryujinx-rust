@@ -31,22 +31,24 @@ use super::inst_emit_simd_helper::{
     SaturatingFlags, SaturatingNarrowFlags, X86_PADD_INSTRUCTION, X86_PCMPEQ_INSTRUCTION,
     X86_PCMPGT_INSTRUCTION, X86_PMAXS_INSTRUCTION, X86_PMAXU_INSTRUCTION, X86_PMINS_INSTRUCTION,
     X86_PMINU_INSTRUCTION, X86_PMOVSXINSTRUCTION, X86_PMOVZX_INSTRUCTION, X86_PSUB_INSTRUCTION,
-    emit_saturating_binary_op, emit_saturating_narrow_op, emit_saturating_unary_op_sx,
-    emit_scalar_binary_op_zx, emit_scalar_unary_op_sx, emit_ssse3_vector_pairwise_op,
-    emit_vector_across_vector_op_sx, emit_vector_across_vector_op_zx,
-    emit_vector_binary_op_by_elem_zx, emit_vector_binary_op_sx, emit_vector_binary_op_zx,
+    emit_binary_signed_sat_q_add, emit_binary_signed_sat_q_sub, emit_native_call,
+    emit_packed_add_sub_sat_q, emit_packed_doubling_mul_high_16, emit_saturating_binary_op,
+    emit_saturating_narrow_op, emit_saturating_unary_op_sx, emit_scalar_binary_op_zx,
+    emit_scalar_unary_op_sx, emit_set_qc_if_any, emit_signed_src_sat_q,
+    emit_ssse3_vector_pairwise_op, emit_vector_binary_op_sx, emit_vector_binary_op_zx,
     emit_vector_extract, emit_vector_extract_sx, emit_vector_extract_zx, emit_vector_insert,
     emit_vector_long_across_vector_op_sx, emit_vector_long_across_vector_op_zx,
-    emit_vector_pairwise_op_sx, emit_vector_pairwise_op_zx, emit_vector_ternary_op_by_elem_zx,
-    emit_vector_ternary_op_sx, emit_vector_ternary_op_zx, emit_vector_unary_op_sx,
-    emit_vector_widen_binary_op_by_elem_sx, emit_vector_widen_binary_op_by_elem_zx,
-    emit_vector_widen_rm_binary_op_sx, emit_vector_widen_rm_binary_op_zx,
-    emit_vector_widen_rn_rm_binary_op_sx, emit_vector_widen_rn_rm_binary_op_zx,
-    emit_vector_widen_rn_rm_ternary_op_sx, emit_vector_widen_rn_rm_ternary_op_zx,
-    emit_vector_widen_ternary_op_by_elem_sx, emit_vector_widen_ternary_op_by_elem_zx,
-    x86_get_all_elements_i32, x86_get_all_elements_i64, x86_get_elements, x86_get_scalar_i64,
+    emit_vector_pairwise_op_sx, emit_vector_pairwise_op_zx, emit_vector_ternary_op_sx,
+    emit_vector_ternary_op_zx, emit_vector_unary_op_sx, emit_vector_widen_binary_op_by_elem_sx,
+    emit_vector_widen_binary_op_by_elem_zx, emit_vector_widen_rm_binary_op_sx,
+    emit_vector_widen_rm_binary_op_zx, emit_vector_widen_rn_rm_binary_op_sx,
+    emit_vector_widen_rn_rm_binary_op_zx, emit_vector_widen_rn_rm_ternary_op_sx,
+    emit_vector_widen_rn_rm_ternary_op_zx, emit_vector_widen_ternary_op_by_elem_sx,
+    emit_vector_widen_ternary_op_by_elem_zx, get_vec_m_or_splat, x86_get_all_elements_i32,
+    x86_get_all_elements_i64, x86_get_elements, x86_get_scalar_i64,
 };
 use super::soft_fallback::count_leading_signs;
+use super::soft_float::{unsigned_recip_estimate, unsigned_rsqrt_estimate};
 
 // =========================================================================
 // Private helpers -- Abs
@@ -214,20 +216,103 @@ fn emit_dmulh_round(ctx: &mut ArmEmitterContext, n: OperandId, m: OperandId) -> 
     emit_doubling_multiply_high_half(ctx, n, m, true)
 }
 
-// =========================================================================
-// Private helpers -- SSE4.1 vector multiply with optional add/sub
-// =========================================================================
+/// `SQDMULH` / `SQRDMULH`, vector or by element.
+fn emit_doubling_mul_high_v(ctx: &mut ArmEmitterContext, round: bool, by_elem: bool) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let is_simd128 = op.register_size() == RegisterSize::Simd128;
 
-fn emit_sse41_vector_mul_add_sub(ctx: &mut ArmEmitterContext, add_sub: &AddSub) {
+    if op.simd_size() == 1 {
+        let n = get_vec(ctx, rn as i32);
+        let m = get_vec_m_or_splat(ctx, by_elem);
+        let res = emit_packed_doubling_mul_high_16(ctx, n, m, None, round, is_simd128);
+        let d = get_vec(ctx, rd as i32);
+        ctx.ctx.copy_to(d, res);
+        return;
+    }
+
+    let emit = if round {
+        emit_dmulh_round
+    } else {
+        emit_dmulh_no_round
+    };
+    let flags = if by_elem {
+        SaturatingFlags::SIGNED.or(SaturatingFlags::BY_ELEM)
+    } else {
+        SaturatingFlags::SIGNED
+    };
+    emit_saturating_binary_op(ctx, Some(emit), flags);
+}
+
+/// `SQRDMLAH` / (`sub`) `SQRDMLSH`: `d ± n * m` in double-width fixed point with a
+/// single rounding and saturation (`FEAT_RDM`).
+fn emit_rounding_doubling_mul_acc(
+    ctx: &mut ArmEmitterContext,
+    sub: bool,
+    by_elem: bool,
+    scalar: bool,
+) {
     let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
     let rd = op.simd_rd();
     let rn = op.simd_rn();
     let rm = op.simd_rm();
     let size = op.simd_size();
+    let elem_idx = if by_elem { op.simd_index() } else { 0 };
+    let is_simd128 = op.register_size() == RegisterSize::Simd128;
+    let elems = if scalar {
+        1
+    } else {
+        op.get_bytes_count() >> size
+    };
+
+    if size == 1 && !scalar {
+        let n = get_vec(ctx, rn as i32);
+        let m = get_vec_m_or_splat(ctx, by_elem);
+        let d = get_vec(ctx, rd as i32);
+        let res = emit_packed_doubling_mul_high_16(ctx, n, m, Some((d, sub)), true, is_simd128);
+        ctx.ctx.copy_to(d, res);
+        return;
+    }
+
+    // Everything is halved relative to the architectural definition, so the
+    // 32-bit case fits 64-bit arithmetic without changing the result.
+    let shift = ctx.ctx.const_i32((8 << size) - 1);
+    let bias = ctx.ctx.const_i64(1 << ((8 << size) - 2));
+    let mut res = ctx.ctx.vector_zero();
+    for index in 0..elems {
+        let ne = emit_vector_extract_sx(ctx, rn, index, size);
+        let me = emit_vector_extract_sx(ctx, rm, if by_elem { elem_idx } else { index }, size);
+        let de = emit_vector_extract_sx(ctx, rd, index, size);
+        let product = ctx.ctx.multiply(ne, me);
+        let acc = ctx.ctx.shift_left(de, shift);
+        let acc = if sub {
+            ctx.ctx.subtract(acc, product)
+        } else {
+            ctx.ctx.add(acc, product)
+        };
+        let acc = ctx.ctx.add(acc, bias);
+        let acc = ctx.ctx.shift_right_si(acc, shift);
+        let acc = emit_signed_src_sat_q(ctx, acc, size, true);
+        res = emit_vector_insert(ctx, res, acc, index, size);
+    }
+    let d = get_vec(ctx, rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
+
+// =========================================================================
+// Private helpers -- SSE4.1 vector multiply with optional add/sub
+// =========================================================================
+
+fn emit_sse41_vector_mul_add_sub(ctx: &mut ArmEmitterContext, add_sub: &AddSub, by_elem: bool) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let size = op.simd_size();
     let reg_size = op.register_size();
 
     let n = get_vec(ctx, rn as i32);
-    let m = get_vec(ctx, rm as i32);
+    let m = get_vec_m_or_splat(ctx, by_elem);
 
     let res = if size == 0 {
         // 8-bit multiply: split into high/low halves, blend.
@@ -406,21 +491,22 @@ fn emit_sse41_widen_rm(
     ctx.ctx.copy_to(d, res);
 }
 
-/// SSE4.1 widen-multiply-accumulate path for SMLAL/UMLAL/SMLSL/UMLSL.
+/// SSE4.1 widen-multiply path for SMULL/UMULL and, with `acc_inst`, for
+/// SMLAL/UMLAL/SMLSL/UMLSL. Covers 8-bit and 16-bit source elements.
 fn emit_sse41_widen_mul_acc(
     ctx: &mut ArmEmitterContext,
     mov_inst: &[Intrinsic],
-    acc_inst: [Intrinsic; 4],
+    acc_inst: Option<[Intrinsic; 4]>,
+    by_elem: bool,
 ) {
     let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
     let rd = op.simd_rd();
     let rn = op.simd_rn();
-    let rm = op.simd_rm();
     let size = op.simd_size();
     let reg_size = op.register_size();
 
     let mut n = get_vec(ctx, rn as i32);
-    let mut m = get_vec(ctx, rm as i32);
+    let mut m = get_vec_m_or_splat(ctx, by_elem);
 
     if reg_size == RegisterSize::Simd128 {
         let c8 = ctx.ctx.const_i32(8);
@@ -438,12 +524,100 @@ fn emit_sse41_widen_mul_acc(
     } else {
         Intrinsic::X86_PMULLD
     };
-    let res = ctx.ctx.add_intrinsic(mul_inst, &[n, m]);
+    let mut res = ctx.ctx.add_intrinsic(mul_inst, &[n, m]);
+
+    if let Some(acc_inst) = acc_inst {
+        let d = get_vec(ctx, rd as i32);
+        let acc = acc_inst[(size + 1) as usize];
+        res = ctx.ctx.add_intrinsic(acc, &[d, res]);
+    }
 
     let d = get_vec(ctx, rd as i32);
-    let acc = acc_inst[(size + 1) as usize];
-    let res = ctx.ctx.add_intrinsic(acc, &[d, res]);
+    ctx.ctx.copy_to(d, res);
+}
 
+// =========================================================================
+// Private helpers -- packed across-vector reduction
+// =========================================================================
+
+/// Combine every lane of Rn into lane 0 with the packed operation of `insts`,
+/// halving the number of live lanes at each step, and zero the other lanes.
+fn emit_packed_across_vector_op(ctx: &mut ArmEmitterContext, insts: &[Intrinsic]) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let size = op.simd_size();
+    let inst = insts[size as usize];
+    let mut live_bytes = op.get_bytes_count();
+
+    let mut res = get_vec(ctx, rn as i32);
+    while live_bytes > 1 << size {
+        live_bytes /= 2;
+        let count = ctx.ctx.const_i32(live_bytes as i32);
+        let upper = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRLDQ, &[res, count]);
+        res = ctx.ctx.add_intrinsic(inst, &[res, upper]);
+    }
+
+    let res = if size == 2 {
+        ctx.ctx.vector_zero_upper96(res)
+    } else {
+        let element = x86_get_scalar_i64(ctx, (1 << (8 << size)) - 1);
+        ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[res, element])
+    };
+    let d = get_vec(ctx, rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
+
+// =========================================================================
+// Private helpers -- rounding halving add
+// =========================================================================
+
+/// `(n + m + 1) >> 1` of every lane without widening, as
+/// `(n | m) - ((n ^ m) >> 1)`.
+fn emit_packed_rounding_halving_add(ctx: &mut ArmEmitterContext, signed: bool) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let rm = op.simd_rm();
+    let size = op.simd_size();
+    let reg_size = op.register_size();
+
+    let mut n = get_vec(ctx, rn as i32);
+    let mut m = get_vec(ctx, rm as i32);
+
+    // There is no byte shift. Bytes shift as 16-bit lanes with the incoming bit
+    // masked off, which is a logical shift, so signed bytes are biased to
+    // unsigned around the whole operation.
+    let bias = (signed && size == 0).then(|| x86_get_all_elements_i32(ctx, -0x7F7F_7F80));
+    if let Some(bias) = bias {
+        n = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[n, bias]);
+        m = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[m, bias]);
+    }
+
+    let either = ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[n, m]);
+    let differ = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[n, m]);
+    let shift_inst = match (size, signed) {
+        (0, _) | (1, false) => Intrinsic::X86_PSRLW,
+        (1, true) => Intrinsic::X86_PSRAW,
+        (_, false) => Intrinsic::X86_PSRLD,
+        (_, true) => Intrinsic::X86_PSRAD,
+    };
+    let c1 = ctx.ctx.const_i32(1);
+    let mut half = ctx.ctx.add_intrinsic(shift_inst, &[differ, c1]);
+    if size == 0 {
+        let mask = x86_get_all_elements_i32(ctx, 0x7F7F_7F7F);
+        half = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[half, mask]);
+    }
+    let mut res = ctx
+        .ctx
+        .add_intrinsic(X86_PSUB_INSTRUCTION[size as usize], &[either, half]);
+
+    if let Some(bias) = bias {
+        res = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[res, bias]);
+    }
+    if reg_size == RegisterSize::Simd64 {
+        res = ctx.ctx.vector_zero_upper64(res);
+    }
     let d = get_vec(ctx, rd as i32);
     ctx.ctx.copy_to(d, res);
 }
@@ -637,7 +811,32 @@ pub fn emit_abs_s(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_abs_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_unary_op_sx(ctx, emit_abs);
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let size = op.simd_size() as usize;
+    let reg_size = op.register_size();
+
+    let n = get_vec(ctx, rn as i32);
+    let zero = ctx.ctx.vector_zero();
+    let neg = ctx
+        .ctx
+        .add_intrinsic(X86_PSUB_INSTRUCTION[size], &[zero, n]);
+    let mut res = if size < 3 {
+        ctx.ctx
+            .add_intrinsic(X86_PMAXS_INSTRUCTION[size], &[n, neg])
+    } else {
+        let sign = ctx
+            .ctx
+            .add_intrinsic(X86_PCMPGT_INSTRUCTION[size], &[zero, n]);
+        ctx.ctx
+            .add_intrinsic(Intrinsic::X86_PBLENDVB, &[n, neg, sign])
+    };
+    if reg_size == RegisterSize::Simd64 {
+        res = ctx.ctx.vector_zero_upper64(res);
+    }
+    let d = get_vec(ctx, rd as i32);
+    ctx.ctx.copy_to(d, res);
 }
 
 // =========================================================================
@@ -744,7 +943,7 @@ pub fn emit_addp_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_addv_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_across_vector_op_zx(ctx, |ctx, op1, op2| ctx.ctx.add(op1, op2));
+    emit_packed_across_vector_op(ctx, &X86_PADD_INSTRUCTION);
 }
 
 // =========================================================================
@@ -907,7 +1106,7 @@ pub fn emit_mla_v(ctx: &mut ArmEmitterContext) {
     let size = op.simd_size();
 
     if size <= 2 {
-        emit_sse41_vector_mul_add_sub(ctx, &AddSub::Add);
+        emit_sse41_vector_mul_add_sub(ctx, &AddSub::Add, false);
     } else {
         emit_vector_ternary_op_zx(ctx, |ctx, op1, op2, op3| {
             let m = ctx.ctx.multiply(op2, op3);
@@ -922,10 +1121,7 @@ pub fn emit_mla_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_mla_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_ternary_op_by_elem_zx(ctx, |ctx, op1, op2, op3| {
-        let m = ctx.ctx.multiply(op2, op3);
-        ctx.ctx.add(op1, m)
-    });
+    emit_sse41_vector_mul_add_sub(ctx, &AddSub::Add, true);
 }
 
 /// Emits the `MLS` (vector) instruction.
@@ -938,7 +1134,7 @@ pub fn emit_mls_v(ctx: &mut ArmEmitterContext) {
     let size = op.simd_size();
 
     if size <= 2 {
-        emit_sse41_vector_mul_add_sub(ctx, &AddSub::Subtract);
+        emit_sse41_vector_mul_add_sub(ctx, &AddSub::Subtract, false);
     } else {
         emit_vector_ternary_op_zx(ctx, |ctx, op1, op2, op3| {
             let m = ctx.ctx.multiply(op2, op3);
@@ -953,10 +1149,7 @@ pub fn emit_mls_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_mls_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_ternary_op_by_elem_zx(ctx, |ctx, op1, op2, op3| {
-        let m = ctx.ctx.multiply(op2, op3);
-        ctx.ctx.subtract(op1, m)
-    });
+    emit_sse41_vector_mul_add_sub(ctx, &AddSub::Subtract, true);
 }
 
 /// Emits the `MUL` (vector) instruction.
@@ -969,7 +1162,7 @@ pub fn emit_mul_v(ctx: &mut ArmEmitterContext) {
     let size = op.simd_size();
 
     if size <= 2 {
-        emit_sse41_vector_mul_add_sub(ctx, &AddSub::None);
+        emit_sse41_vector_mul_add_sub(ctx, &AddSub::None, false);
     } else {
         emit_vector_binary_op_zx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
     }
@@ -981,7 +1174,7 @@ pub fn emit_mul_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_mul_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_binary_op_by_elem_zx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    emit_sse41_vector_mul_add_sub(ctx, &AddSub::None, true);
 }
 
 // =========================================================================
@@ -1027,6 +1220,59 @@ pub fn emit_neg_v(ctx: &mut ArmEmitterContext) {
 // =========================================================================
 // Public emitters -- Pmull
 // =========================================================================
+
+/// Carry-less product of every 16-bit lane of `n` and `m`, truncated to 16 bits.
+/// Only the low 8 bits of each lane of `n` are used.
+fn emit_polynomial_mul_16(ctx: &mut ArmEmitterContext, n: OperandId, m: OperandId) -> OperandId {
+    let mut res = ctx.ctx.vector_zero();
+    for i in 0..8_i32 {
+        let c15mi = ctx.ctx.const_i32(15 - i);
+        let mask = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLW, &[n, c15mi]);
+        let c15 = ctx.ctx.const_i32(15);
+        let mask = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRAW, &[mask, c15]);
+        let ci = ctx.ctx.const_i32(i);
+        let tmp = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLW, &[m, ci]);
+        let tmp = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[tmp, mask]);
+        res = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[res, tmp]);
+    }
+    res
+}
+
+/// Emits the `PMUL` (vector) instruction: the low byte of each byte-wise
+/// polynomial product.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_pmul_v(ctx: &mut ArmEmitterContext) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let rm = op.simd_rm();
+    let reg_size = op.register_size();
+
+    let n = get_vec(ctx, rn as i32);
+    let m = get_vec(ctx, rm as i32);
+    let c8 = ctx.ctx.const_i32(8);
+
+    // The low byte of a product depends only on the low bytes of its operands,
+    // so the even bytes need no widening; the odd ones move down and back up.
+    let even = emit_polynomial_mul_16(ctx, n, m);
+    let odd_n = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRLW, &[n, c8]);
+    let odd_m = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRLW, &[m, c8]);
+    let odd = emit_polynomial_mul_16(ctx, odd_n, odd_m);
+    let odd = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLW, &[odd, c8]);
+    let even_mask = x86_get_all_elements_i32(ctx, 0x00FF_00FF);
+    let mut res = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PBLENDVB, &[odd, even, even_mask]);
+
+    if reg_size == RegisterSize::Simd64 {
+        res = ctx.ctx.vector_zero_upper64(res);
+    }
+    let d = get_vec(ctx, rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
 
 /// Emits the `PMULL` (vector) instruction.
 ///
@@ -1077,17 +1323,7 @@ pub fn emit_pmull_v(ctx: &mut ArmEmitterContext) {
     n = ctx.ctx.add_intrinsic(Intrinsic::X86_PMOVZXBW, &[n]);
     m = ctx.ctx.add_intrinsic(Intrinsic::X86_PMOVZXBW, &[m]);
 
-    let mut res = ctx.ctx.vector_zero();
-    for i in 0..8_i32 {
-        let c15mi = ctx.ctx.const_i32(15 - i);
-        let mask = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLW, &[n, c15mi]);
-        let c15 = ctx.ctx.const_i32(15);
-        let mask = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRAW, &[mask, c15]);
-        let ci = ctx.ctx.const_i32(i);
-        let tmp = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLW, &[m, ci]);
-        let tmp = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[tmp, mask]);
-        res = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[res, tmp]);
-    }
+    let res = emit_polynomial_mul_16(ctx, n, m);
 
     let d = get_vec(ctx, rd as i32);
     ctx.ctx.copy_to(d, res);
@@ -1394,7 +1630,7 @@ pub fn emit_smaxp_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_smaxv_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_across_vector_op_sx(ctx, |ctx, op1, op2| emit_max_64_op(ctx, op1, op2, true));
+    emit_packed_across_vector_op(ctx, &X86_PMAXS_INSTRUCTION);
 }
 
 /// Emits the `SMIN` (vector) instruction.
@@ -1447,7 +1683,7 @@ pub fn emit_sminp_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_sminv_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_across_vector_op_sx(ctx, |ctx, op1, op2| emit_min_64_op(ctx, op1, op2, true));
+    emit_packed_across_vector_op(ctx, &X86_PMINS_INSTRUCTION);
 }
 
 // =========================================================================
@@ -1464,7 +1700,12 @@ pub fn emit_smlal_v(ctx: &mut ArmEmitterContext) {
     let size = op.simd_size();
 
     if size < 2 {
-        emit_sse41_widen_mul_acc(ctx, &X86_PMOVSXINSTRUCTION, X86_PADD_INSTRUCTION);
+        emit_sse41_widen_mul_acc(
+            ctx,
+            &X86_PMOVSXINSTRUCTION,
+            Some(X86_PADD_INSTRUCTION),
+            false,
+        );
     } else {
         emit_vector_widen_rn_rm_ternary_op_sx(ctx, |ctx, op1, op2, op3| {
             let m = ctx.ctx.multiply(op2, op3);
@@ -1479,10 +1720,21 @@ pub fn emit_smlal_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_smlal_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_widen_ternary_op_by_elem_sx(ctx, |ctx, op1, op2, op3| {
-        let m = ctx.ctx.multiply(op2, op3);
-        ctx.ctx.add(op1, m)
-    });
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+
+    if op.simd_size() < 2 {
+        emit_sse41_widen_mul_acc(
+            ctx,
+            &X86_PMOVSXINSTRUCTION,
+            Some(X86_PADD_INSTRUCTION),
+            true,
+        );
+    } else {
+        emit_vector_widen_ternary_op_by_elem_sx(ctx, |ctx, op1, op2, op3| {
+            let m = ctx.ctx.multiply(op2, op3);
+            ctx.ctx.add(op1, m)
+        });
+    }
 }
 
 /// Emits the `SMLSL` (vector) instruction.
@@ -1495,7 +1747,12 @@ pub fn emit_smlsl_v(ctx: &mut ArmEmitterContext) {
     let size = op.simd_size();
 
     if size < 2 {
-        emit_sse41_widen_mul_acc(ctx, &X86_PMOVSXINSTRUCTION, X86_PSUB_INSTRUCTION);
+        emit_sse41_widen_mul_acc(
+            ctx,
+            &X86_PMOVSXINSTRUCTION,
+            Some(X86_PSUB_INSTRUCTION),
+            false,
+        );
     } else {
         emit_vector_widen_rn_rm_ternary_op_sx(ctx, |ctx, op1, op2, op3| {
             let m = ctx.ctx.multiply(op2, op3);
@@ -1510,10 +1767,21 @@ pub fn emit_smlsl_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_smlsl_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_widen_ternary_op_by_elem_sx(ctx, |ctx, op1, op2, op3| {
-        let m = ctx.ctx.multiply(op2, op3);
-        ctx.ctx.subtract(op1, m)
-    });
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+
+    if op.simd_size() < 2 {
+        emit_sse41_widen_mul_acc(
+            ctx,
+            &X86_PMOVSXINSTRUCTION,
+            Some(X86_PSUB_INSTRUCTION),
+            true,
+        );
+    } else {
+        emit_vector_widen_ternary_op_by_elem_sx(ctx, |ctx, op1, op2, op3| {
+            let m = ctx.ctx.multiply(op2, op3);
+            ctx.ctx.subtract(op1, m)
+        });
+    }
 }
 
 // =========================================================================
@@ -1526,7 +1794,13 @@ pub fn emit_smlsl_ve(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_smull_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_widen_rn_rm_binary_op_sx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+
+    if op.simd_size() < 2 {
+        emit_sse41_widen_mul_acc(ctx, &X86_PMOVSXINSTRUCTION, None, false);
+    } else {
+        emit_vector_widen_rn_rm_binary_op_sx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    }
 }
 
 /// Emits the `SMULL` (vector, by element) instruction.
@@ -1535,7 +1809,13 @@ pub fn emit_smull_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_smull_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_widen_binary_op_by_elem_sx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+
+    if op.simd_size() < 2 {
+        emit_sse41_widen_mul_acc(ctx, &X86_PMOVSXINSTRUCTION, None, true);
+    } else {
+        emit_vector_widen_binary_op_by_elem_sx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    }
 }
 
 // =========================================================================
@@ -1689,7 +1969,7 @@ pub fn emit_sqdmulh_s(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_sqdmulh_v(ctx: &mut ArmEmitterContext) {
-    emit_saturating_binary_op(ctx, Some(emit_dmulh_no_round), SaturatingFlags::SIGNED);
+    emit_doubling_mul_high_v(ctx, false, false);
 }
 
 /// Emits the `SQDMULH` (vector, by element) instruction.
@@ -1698,11 +1978,7 @@ pub fn emit_sqdmulh_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_sqdmulh_ve(ctx: &mut ArmEmitterContext) {
-    emit_saturating_binary_op(
-        ctx,
-        Some(emit_dmulh_no_round),
-        SaturatingFlags::SIGNED.or(SaturatingFlags::BY_ELEM),
-    );
+    emit_doubling_mul_high_v(ctx, false, true);
 }
 
 /// Emits the `SQRDMULH` (scalar) instruction.
@@ -1724,7 +2000,7 @@ pub fn emit_sqrdmulh_s(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_sqrdmulh_v(ctx: &mut ArmEmitterContext) {
-    emit_saturating_binary_op(ctx, Some(emit_dmulh_round), SaturatingFlags::SIGNED);
+    emit_doubling_mul_high_v(ctx, true, false);
 }
 
 /// Emits the `SQRDMULH` (vector, by element) instruction.
@@ -1733,11 +2009,81 @@ pub fn emit_sqrdmulh_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_sqrdmulh_ve(ctx: &mut ArmEmitterContext) {
+    emit_doubling_mul_high_v(ctx, true, true);
+}
+
+/// Emits the `SQDMULH` (scalar, by element) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_sqdmulh_se(ctx: &mut ArmEmitterContext) {
+    emit_saturating_binary_op(
+        ctx,
+        Some(emit_dmulh_no_round),
+        SaturatingFlags::SCALAR
+            .or(SaturatingFlags::SIGNED)
+            .or(SaturatingFlags::BY_ELEM),
+    );
+}
+
+/// Emits the `SQRDMULH` (scalar, by element) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_sqrdmulh_se(ctx: &mut ArmEmitterContext) {
     emit_saturating_binary_op(
         ctx,
         Some(emit_dmulh_round),
-        SaturatingFlags::SIGNED.or(SaturatingFlags::BY_ELEM),
+        SaturatingFlags::SCALAR
+            .or(SaturatingFlags::SIGNED)
+            .or(SaturatingFlags::BY_ELEM),
     );
+}
+
+// =========================================================================
+// Public emitters -- Sqrdmlah / Sqrdmlsh (FEAT_RDM)
+// =========================================================================
+
+/// Emits the `SQRDMLAH` (scalar) instruction (`FEAT_RDM`).
+pub fn emit_sqrdmlah_s(ctx: &mut ArmEmitterContext) {
+    emit_rounding_doubling_mul_acc(ctx, false, false, true);
+}
+
+/// Emits the `SQRDMLAH` (scalar, by element) instruction (`FEAT_RDM`).
+pub fn emit_sqrdmlah_se(ctx: &mut ArmEmitterContext) {
+    emit_rounding_doubling_mul_acc(ctx, false, true, true);
+}
+
+/// Emits the `SQRDMLAH` (vector) instruction (`FEAT_RDM`).
+pub fn emit_sqrdmlah_v(ctx: &mut ArmEmitterContext) {
+    emit_rounding_doubling_mul_acc(ctx, false, false, false);
+}
+
+/// Emits the `SQRDMLAH` (vector, by element) instruction (`FEAT_RDM`).
+pub fn emit_sqrdmlah_ve(ctx: &mut ArmEmitterContext) {
+    emit_rounding_doubling_mul_acc(ctx, false, true, false);
+}
+
+/// Emits the `SQRDMLSH` (scalar) instruction (`FEAT_RDM`).
+pub fn emit_sqrdmlsh_s(ctx: &mut ArmEmitterContext) {
+    emit_rounding_doubling_mul_acc(ctx, true, false, true);
+}
+
+/// Emits the `SQRDMLSH` (scalar, by element) instruction (`FEAT_RDM`).
+pub fn emit_sqrdmlsh_se(ctx: &mut ArmEmitterContext) {
+    emit_rounding_doubling_mul_acc(ctx, true, true, true);
+}
+
+/// Emits the `SQRDMLSH` (vector) instruction (`FEAT_RDM`).
+pub fn emit_sqrdmlsh_v(ctx: &mut ArmEmitterContext) {
+    emit_rounding_doubling_mul_acc(ctx, true, false, false);
+}
+
+/// Emits the `SQRDMLSH` (vector, by element) instruction (`FEAT_RDM`).
+pub fn emit_sqrdmlsh_ve(ctx: &mut ArmEmitterContext) {
+    emit_rounding_doubling_mul_acc(ctx, true, true, false);
 }
 
 // =========================================================================
@@ -1808,13 +2154,7 @@ pub fn emit_uqxtn_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_srhadd_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_binary_op_sx(ctx, |ctx, op1, op2| {
-        let s = ctx.ctx.add(op1, op2);
-        let c = ctx.ctx.const_i64(1);
-        let s2 = ctx.ctx.add(s, c);
-        let one = ctx.ctx.const_i32(1);
-        ctx.ctx.shift_right_si(s2, one)
-    });
+    emit_packed_rounding_halving_add(ctx, true);
 }
 
 /// Emits the `SSUBL` (vector) instruction.
@@ -1897,6 +2237,45 @@ pub fn emit_sub_v(ctx: &mut ArmEmitterContext) {
 /// Panics if there is no current SIMD opcode.
 pub fn emit_subhn_v(ctx: &mut ArmEmitterContext) {
     emit_high_narrow(ctx, |ctx, a, b| ctx.ctx.subtract(a, b), false);
+}
+
+// =========================================================================
+// Public emitters -- Urecpe / Ursqrte
+// =========================================================================
+
+/// Apply a pure estimate helper to every 32-bit lane of Rn.
+fn emit_unsigned_estimate(ctx: &mut ArmEmitterContext, estimate: extern "C" fn(u64) -> u64) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let elems = op.get_bytes_count() >> 2;
+
+    let mut res = ctx.ctx.vector_zero();
+    for index in 0..elems {
+        let ne = emit_vector_extract_zx(ctx, rn, index, 2);
+        let e = emit_native_call(ctx, estimate as *const (), OperandType::I64, &[ne]);
+        res = emit_vector_insert(ctx, res, e, index, 2);
+    }
+    let d = get_vec(ctx, rd as i32);
+    ctx.ctx.copy_to(d, res);
+}
+
+/// Emits the `URECPE` (vector) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_urecpe_v(ctx: &mut ArmEmitterContext) {
+    emit_unsigned_estimate(ctx, unsigned_recip_estimate);
+}
+
+/// Emits the `URSQRTE` (vector) instruction.
+///
+/// # Panics
+///
+/// Panics if there is no current SIMD opcode.
+pub fn emit_ursqrte_v(ctx: &mut ArmEmitterContext) {
+    emit_unsigned_estimate(ctx, unsigned_rsqrt_estimate);
 }
 
 // =========================================================================
@@ -2232,7 +2611,7 @@ pub fn emit_umaxp_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_umaxv_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_across_vector_op_zx(ctx, |ctx, op1, op2| emit_max_64_op(ctx, op1, op2, false));
+    emit_packed_across_vector_op(ctx, &X86_PMAXU_INSTRUCTION);
 }
 
 /// Emits the `UMIN` (vector) instruction.
@@ -2285,7 +2664,7 @@ pub fn emit_uminp_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_uminv_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_across_vector_op_zx(ctx, |ctx, op1, op2| emit_min_64_op(ctx, op1, op2, false));
+    emit_packed_across_vector_op(ctx, &X86_PMINU_INSTRUCTION);
 }
 
 // =========================================================================
@@ -2302,7 +2681,12 @@ pub fn emit_umlal_v(ctx: &mut ArmEmitterContext) {
     let size = op.simd_size();
 
     if size < 2 {
-        emit_sse41_widen_mul_acc(ctx, &X86_PMOVZX_INSTRUCTION, X86_PADD_INSTRUCTION);
+        emit_sse41_widen_mul_acc(
+            ctx,
+            &X86_PMOVZX_INSTRUCTION,
+            Some(X86_PADD_INSTRUCTION),
+            false,
+        );
     } else {
         emit_vector_widen_rn_rm_ternary_op_zx(ctx, |ctx, op1, op2, op3| {
             let m = ctx.ctx.multiply(op2, op3);
@@ -2317,10 +2701,21 @@ pub fn emit_umlal_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_umlal_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_widen_ternary_op_by_elem_zx(ctx, |ctx, op1, op2, op3| {
-        let m = ctx.ctx.multiply(op2, op3);
-        ctx.ctx.add(op1, m)
-    });
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+
+    if op.simd_size() < 2 {
+        emit_sse41_widen_mul_acc(
+            ctx,
+            &X86_PMOVZX_INSTRUCTION,
+            Some(X86_PADD_INSTRUCTION),
+            true,
+        );
+    } else {
+        emit_vector_widen_ternary_op_by_elem_zx(ctx, |ctx, op1, op2, op3| {
+            let m = ctx.ctx.multiply(op2, op3);
+            ctx.ctx.add(op1, m)
+        });
+    }
 }
 
 /// Emits the `UMLSL` (vector) instruction.
@@ -2333,7 +2728,12 @@ pub fn emit_umlsl_v(ctx: &mut ArmEmitterContext) {
     let size = op.simd_size();
 
     if size < 2 {
-        emit_sse41_widen_mul_acc(ctx, &X86_PMOVZX_INSTRUCTION, X86_PSUB_INSTRUCTION);
+        emit_sse41_widen_mul_acc(
+            ctx,
+            &X86_PMOVZX_INSTRUCTION,
+            Some(X86_PSUB_INSTRUCTION),
+            false,
+        );
     } else {
         emit_vector_widen_rn_rm_ternary_op_zx(ctx, |ctx, op1, op2, op3| {
             let m = ctx.ctx.multiply(op2, op3);
@@ -2348,10 +2748,21 @@ pub fn emit_umlsl_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_umlsl_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_widen_ternary_op_by_elem_zx(ctx, |ctx, op1, op2, op3| {
-        let m = ctx.ctx.multiply(op2, op3);
-        ctx.ctx.subtract(op1, m)
-    });
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+
+    if op.simd_size() < 2 {
+        emit_sse41_widen_mul_acc(
+            ctx,
+            &X86_PMOVZX_INSTRUCTION,
+            Some(X86_PSUB_INSTRUCTION),
+            true,
+        );
+    } else {
+        emit_vector_widen_ternary_op_by_elem_zx(ctx, |ctx, op1, op2, op3| {
+            let m = ctx.ctx.multiply(op2, op3);
+            ctx.ctx.subtract(op1, m)
+        });
+    }
 }
 
 // =========================================================================
@@ -2364,7 +2775,13 @@ pub fn emit_umlsl_ve(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_umull_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_widen_rn_rm_binary_op_zx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+
+    if op.simd_size() < 2 {
+        emit_sse41_widen_mul_acc(ctx, &X86_PMOVZX_INSTRUCTION, None, false);
+    } else {
+        emit_vector_widen_rn_rm_binary_op_zx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    }
 }
 
 /// Emits the `UMULL` (vector, by element) instruction.
@@ -2373,7 +2790,13 @@ pub fn emit_umull_v(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_umull_ve(ctx: &mut ArmEmitterContext) {
-    emit_vector_widen_binary_op_by_elem_zx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+
+    if op.simd_size() < 2 {
+        emit_sse41_widen_mul_acc(ctx, &X86_PMOVZX_INSTRUCTION, None, true);
+    } else {
+        emit_vector_widen_binary_op_by_elem_zx(ctx, |ctx, op1, op2| ctx.ctx.multiply(op1, op2));
+    }
 }
 
 // =========================================================================
@@ -2386,13 +2809,7 @@ pub fn emit_umull_ve(ctx: &mut ArmEmitterContext) {
 ///
 /// Panics if there is no current SIMD opcode.
 pub fn emit_urhadd_v(ctx: &mut ArmEmitterContext) {
-    emit_vector_binary_op_zx(ctx, |ctx, op1, op2| {
-        let s = ctx.ctx.add(op1, op2);
-        let c = ctx.ctx.const_i64(1);
-        let s2 = ctx.ctx.add(s, c);
-        let one = ctx.ctx.const_i32(1);
-        ctx.ctx.shift_right_ui(s2, one)
-    });
+    emit_packed_rounding_halving_add(ctx, false);
 }
 
 // =========================================================================
@@ -2439,27 +2856,52 @@ fn emit_dot_prod(ctx: &mut ArmEmitterContext, signed: bool, by_elem: bool) {
     let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
     let rd = op.simd_rd();
     let rn = op.simd_rn();
-    let rm = op.simd_rm();
-    let elem_idx = if by_elem { op.simd_index() } else { 0 };
-    let lanes = if op.register_size() == RegisterSize::Simd128 {
-        4u32
-    } else {
-        2u32
-    };
+    let reg_size = op.register_size();
 
-    let mut res = ctx.ctx.vector_zero();
-    for lane in 0..lanes {
-        let mut acc = emit_vector_extract(ctx, rd, lane, 2, signed);
-        let m_lane = if by_elem { elem_idx } else { lane };
-        for k in 0..4u32 {
-            let ne = emit_vector_extract(ctx, rn, lane * 4 + k, 0, signed);
-            let me = emit_vector_extract(ctx, rm, m_lane * 4 + k, 0, signed);
-            let prod = ctx.ctx.multiply(ne, me);
-            acc = ctx.ctx.add(acc, prod);
-        }
-        res = emit_vector_insert(ctx, res, acc, lane, 2);
+    let n = get_vec(ctx, rn as i32);
+    let m = get_vec_m_or_splat(ctx, by_elem);
+    let c8 = ctx.ctx.const_i32(8);
+    let c16 = ctx.ctx.const_i32(16);
+
+    let (shr16_inst, shr32_inst) = if signed {
+        (Intrinsic::X86_PSRAW, Intrinsic::X86_PSRAD)
+    } else {
+        (Intrinsic::X86_PSRLW, Intrinsic::X86_PSRLD)
+    };
+    // Widen the even and odd bytes of each 16-bit lane in place, so all four
+    // products of a 32-bit lane stay inside it.
+    let even = |ctx: &mut ArmEmitterContext, value: OperandId| {
+        let value = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLW, &[value, c8]);
+        ctx.ctx.add_intrinsic(shr16_inst, &[value, c8])
+    };
+    let odd = |ctx: &mut ArmEmitterContext, value: OperandId| {
+        ctx.ctx.add_intrinsic(shr16_inst, &[value, c8])
+    };
+    let even_n = even(ctx, n);
+    let even_m = even(ctx, m);
+    let even_products = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PMULLW, &[even_n, even_m]);
+    let odd_n = odd(ctx, n);
+    let odd_m = odd(ctx, m);
+    let odd_products = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PMULLW, &[odd_n, odd_m]);
+
+    let mut res = get_vec(ctx, rd as i32);
+    for products in [even_products, odd_products] {
+        let low = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PSLLD, &[products, c16]);
+        let low = ctx.ctx.add_intrinsic(shr32_inst, &[low, c16]);
+        let high = ctx.ctx.add_intrinsic(shr32_inst, &[products, c16]);
+        let pair = ctx.ctx.add_intrinsic(Intrinsic::X86_PADDD, &[low, high]);
+        res = ctx.ctx.add_intrinsic(Intrinsic::X86_PADDD, &[res, pair]);
     }
 
+    if reg_size == RegisterSize::Simd64 {
+        res = ctx.ctx.vector_zero_upper64(res);
+    }
     let d = get_vec(ctx, rd as i32);
     ctx.ctx.copy_to(d, res);
 }
@@ -2485,7 +2927,7 @@ pub fn emit_udot_ve(ctx: &mut ArmEmitterContext) {
 }
 
 // =========================================================================
-// Public emitters -- SQDMLAL / SQDMLSL / SQDMULL (vector & by-element)
+// Public emitters -- SQDMLAL / SQDMLSL / SQDMULL (scalar, vector & by-element)
 // =========================================================================
 
 #[derive(Clone, Copy)]
@@ -2495,35 +2937,53 @@ enum SqdLongOp {
     Sub,
 }
 
-fn emit_sat_add64(ctx: &mut ArmEmitterContext, a: OperandId, b: OperandId) -> OperandId {
-    let sum = ctx.ctx.add(a, b);
-    let zero = ctx.ctx.const_i64(0);
-    let xor_a = ctx.ctx.bitwise_exclusive_or(a, sum);
-    let xor_b = ctx.ctx.bitwise_exclusive_or(b, sum);
-    let ovf_bits = ctx.ctx.bitwise_and(xor_a, xor_b);
-    let ovf = ctx.ctx.i_compare_less(ovf_bits, zero);
-    let neg_a = ctx.ctx.i_compare_less(a, zero);
-    let min64 = ctx.ctx.const_i64(i64::MIN);
-    let max64 = ctx.ctx.const_i64(i64::MAX);
-    let sat = ctx.ctx.conditional_select(neg_a, min64, max64);
-    ctx.ctx.conditional_select(ovf, sat, sum)
+/// The vector forms of [`emit_sqd_long`] on 16-bit sources.
+fn emit_packed_sqd_long_16(ctx: &mut ArmEmitterContext, kind: SqdLongOp, by_elem: bool) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rd = op.simd_rd();
+    let rn = op.simd_rn();
+    let high = op.register_size() == RegisterSize::Simd128;
+
+    let n = get_vec(ctx, rn as i32);
+    let m = get_vec_m_or_splat(ctx, by_elem);
+    let widen = |ctx: &mut ArmEmitterContext, mut value: OperandId| {
+        if high {
+            let c8 = ctx.ctx.const_i32(8);
+            value = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRLDQ, &[value, c8]);
+        }
+        ctx.ctx.add_intrinsic(Intrinsic::X86_PMOVSXWD, &[value])
+    };
+    let n = widen(ctx, n);
+    let m = widen(ctx, m);
+    let product = ctx.ctx.add_intrinsic(Intrinsic::X86_PMULLD, &[n, m]);
+    let doubled = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PADDD, &[product, product]);
+    // Only MIN * MIN overflows, to exactly i32::MIN; inverting that gives MAX.
+    let min = x86_get_all_elements_i32(ctx, i32::MIN);
+    let mut saturated = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PCMPEQD, &[doubled, min]);
+    let mut res = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PXOR, &[doubled, saturated]);
+
+    if !matches!(kind, SqdLongOp::Mul) {
+        let d = get_vec(ctx, rd as i32);
+        let sub = matches!(kind, SqdLongOp::Sub);
+        let (acc, acc_saturated) = emit_packed_add_sub_sat_q(ctx, d, res, 2, true, sub);
+        res = acc;
+        saturated = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_POR, &[saturated, acc_saturated]);
+    }
+    emit_set_qc_if_any(ctx, saturated, true);
+
+    let d = get_vec(ctx, rd as i32);
+    ctx.ctx.copy_to(d, res);
 }
 
-fn emit_sat_sub64(ctx: &mut ArmEmitterContext, a: OperandId, b: OperandId) -> OperandId {
-    let diff = ctx.ctx.subtract(a, b);
-    let zero = ctx.ctx.const_i64(0);
-    let xor_ab = ctx.ctx.bitwise_exclusive_or(a, b);
-    let xor_ad = ctx.ctx.bitwise_exclusive_or(a, diff);
-    let ovf_bits = ctx.ctx.bitwise_and(xor_ab, xor_ad);
-    let ovf = ctx.ctx.i_compare_less(ovf_bits, zero);
-    let neg_a = ctx.ctx.i_compare_less(a, zero);
-    let min64 = ctx.ctx.const_i64(i64::MIN);
-    let max64 = ctx.ctx.const_i64(i64::MAX);
-    let sat = ctx.ctx.conditional_select(neg_a, min64, max64);
-    ctx.ctx.conditional_select(ovf, sat, diff)
-}
-
-fn emit_sqd_long(ctx: &mut ArmEmitterContext, kind: SqdLongOp, by_elem: bool) {
+fn emit_sqd_long(ctx: &mut ArmEmitterContext, kind: SqdLongOp, by_elem: bool, scalar: bool) {
     let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
     let rd = op.simd_rd();
     let rn = op.simd_rn();
@@ -2532,8 +2992,13 @@ fn emit_sqd_long(ctx: &mut ArmEmitterContext, kind: SqdLongOp, by_elem: bool) {
     let reg_size = op.register_size();
     let elem_idx = if by_elem { op.simd_index() } else { 0 };
 
-    let elems = 8u32 >> size;
-    let part = if reg_size == RegisterSize::Simd128 {
+    if size == 1 && !scalar {
+        emit_packed_sqd_long_16(ctx, kind, by_elem);
+        return;
+    }
+
+    let elems = if scalar { 1 } else { 8u32 >> size };
+    let part = if !scalar && reg_size == RegisterSize::Simd128 {
         elems
     } else {
         0
@@ -2543,46 +3008,37 @@ fn emit_sqd_long(ctx: &mut ArmEmitterContext, kind: SqdLongOp, by_elem: bool) {
     for i in 0..elems {
         let ne = emit_vector_extract_sx(ctx, rn, part + i, size);
         let me = emit_vector_extract_sx(ctx, rm, if by_elem { elem_idx } else { part + i }, size);
-        let prod_raw = ctx.ctx.multiply(ne, me);
+        let prod = ctx.ctx.multiply(ne, me);
 
+        // The doubled product saturates on its own before it is accumulated, and
+        // either step sets FPSR.QC. Only MIN * MIN overflows the doubling.
         let val = if size == 1 {
-            // 16-bit -> 32-bit: 2 * n * m and d +/- 2*n*m both fit losslessly in i64.
-            let one = ctx.ctx.const_i32(1);
-            let prod = ctx.ctx.shift_left(prod_raw, one);
-            let raw = match kind {
+            let doubled = ctx.ctx.add(prod, prod);
+            let prod = emit_signed_src_sat_q(ctx, doubled, 2, true);
+            match kind {
                 SqdLongOp::Mul => prod,
                 SqdLongOp::Add => {
                     let de = emit_vector_extract_sx(ctx, rd, i, 2);
-                    ctx.ctx.add(de, prod)
+                    let sum = ctx.ctx.add(de, prod);
+                    emit_signed_src_sat_q(ctx, sum, 2, true)
                 }
                 SqdLongOp::Sub => {
                     let de = emit_vector_extract_sx(ctx, rd, i, 2);
-                    ctx.ctx.subtract(de, prod)
+                    let diff = ctx.ctx.subtract(de, prod);
+                    emit_signed_src_sat_q(ctx, diff, 2, true)
                 }
-            };
-            let min32 = ctx.ctx.const_i64(i64::from(i32::MIN));
-            let max32 = ctx.ctx.const_i64(i64::from(i32::MAX));
-            let too_lo = ctx.ctx.i_compare_less(raw, min32);
-            let clamped_lo = ctx.ctx.conditional_select(too_lo, min32, raw);
-            let too_hi = ctx.ctx.i_compare_greater(clamped_lo, max32);
-            ctx.ctx.conditional_select(too_hi, max32, clamped_lo)
+            }
         } else {
-            // 32-bit -> 64-bit: only i32::MIN * i32::MIN == (1 << 62) overflows doubling.
-            let ovf_thresh = ctx.ctx.const_i64(1i64 << 62);
-            let is_ovf = ctx.ctx.i_compare_equal(prod_raw, ovf_thresh);
-            let one = ctx.ctx.const_i32(1);
-            let doubled = ctx.ctx.shift_left(prod_raw, one);
-            let max64 = ctx.ctx.const_i64(i64::MAX);
-            let prod = ctx.ctx.conditional_select(is_ovf, max64, doubled);
+            let prod = emit_binary_signed_sat_q_add(ctx, prod, prod);
             match kind {
                 SqdLongOp::Mul => prod,
                 SqdLongOp::Add => {
                     let de = emit_vector_extract_sx(ctx, rd, i, 3);
-                    emit_sat_add64(ctx, de, prod)
+                    emit_binary_signed_sat_q_add(ctx, de, prod)
                 }
                 SqdLongOp::Sub => {
                     let de = emit_vector_extract_sx(ctx, rd, i, 3);
-                    emit_sat_sub64(ctx, de, prod)
+                    emit_binary_signed_sat_q_sub(ctx, de, prod)
                 }
             }
         };
@@ -2594,32 +3050,62 @@ fn emit_sqd_long(ctx: &mut ArmEmitterContext, kind: SqdLongOp, by_elem: bool) {
     ctx.ctx.copy_to(d, res);
 }
 
+/// Emits the `SQDMLAL` (scalar) instruction.
+pub fn emit_sqdmlal_s(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Add, false, true);
+}
+
+/// Emits the `SQDMLAL` (scalar, by element) instruction.
+pub fn emit_sqdmlal_se(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Add, true, true);
+}
+
 /// Emits the `SQDMLAL` (vector) instruction.
 pub fn emit_sqdmlal_v(ctx: &mut ArmEmitterContext) {
-    emit_sqd_long(ctx, SqdLongOp::Add, false);
+    emit_sqd_long(ctx, SqdLongOp::Add, false, false);
 }
 
 /// Emits the `SQDMLAL` (by element) instruction.
 pub fn emit_sqdmlal_ve(ctx: &mut ArmEmitterContext) {
-    emit_sqd_long(ctx, SqdLongOp::Add, true);
+    emit_sqd_long(ctx, SqdLongOp::Add, true, false);
+}
+
+/// Emits the `SQDMLSL` (scalar) instruction.
+pub fn emit_sqdmlsl_s(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Sub, false, true);
+}
+
+/// Emits the `SQDMLSL` (scalar, by element) instruction.
+pub fn emit_sqdmlsl_se(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Sub, true, true);
 }
 
 /// Emits the `SQDMLSL` (vector) instruction.
 pub fn emit_sqdmlsl_v(ctx: &mut ArmEmitterContext) {
-    emit_sqd_long(ctx, SqdLongOp::Sub, false);
+    emit_sqd_long(ctx, SqdLongOp::Sub, false, false);
 }
 
 /// Emits the `SQDMLSL` (by element) instruction.
 pub fn emit_sqdmlsl_ve(ctx: &mut ArmEmitterContext) {
-    emit_sqd_long(ctx, SqdLongOp::Sub, true);
+    emit_sqd_long(ctx, SqdLongOp::Sub, true, false);
+}
+
+/// Emits the `SQDMULL` (scalar) instruction.
+pub fn emit_sqdmull_s(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Mul, false, true);
+}
+
+/// Emits the `SQDMULL` (scalar, by element) instruction.
+pub fn emit_sqdmull_se(ctx: &mut ArmEmitterContext) {
+    emit_sqd_long(ctx, SqdLongOp::Mul, true, true);
 }
 
 /// Emits the `SQDMULL` (vector) instruction.
 pub fn emit_sqdmull_v(ctx: &mut ArmEmitterContext) {
-    emit_sqd_long(ctx, SqdLongOp::Mul, false);
+    emit_sqd_long(ctx, SqdLongOp::Mul, false, false);
 }
 
 /// Emits the `SQDMULL` (by element) instruction.
 pub fn emit_sqdmull_ve(ctx: &mut ArmEmitterContext) {
-    emit_sqd_long(ctx, SqdLongOp::Mul, true);
+    emit_sqd_long(ctx, SqdLongOp::Mul, true, false);
 }

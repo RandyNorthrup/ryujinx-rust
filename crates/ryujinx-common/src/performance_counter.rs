@@ -7,6 +7,7 @@
 //! equivalent to C# `Ryujinx.Common.PerformanceCounter` backed by
 //! `System.Diagnostics.Stopwatch`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -26,6 +27,25 @@ static SYSTEM_TICK_FREQ_HZ: AtomicU64 = AtomicU64::new(SWITCH_CNTFRQ_HZ);
 /// Sentinel stored in [`JIT_PAUSE_START_NS`] when no foreground JIT compile is active.
 const NOT_PAUSED: u64 = u64::MAX;
 
+/// Longest single freeze of the guest clock. Once a pause has lasted this long
+/// the clock resumes by itself, even if the compile is still running.
+const MAX_JIT_PAUSE_NS: u64 = 250 * PerformanceCounter::NANOS_PER_MILLISECOND;
+
+/// Most time the guest clock may spend frozen within any
+/// [`JIT_PAUSE_WINDOW_NS`] of wall time.
+const JIT_PAUSE_BUDGET_NS: u64 = 500 * PerformanceCounter::NANOS_PER_MILLISECOND;
+
+/// Sliding window over which [`JIT_PAUSE_BUDGET_NS`] is enforced.
+const JIT_PAUSE_WINDOW_NS: u64 = PerformanceCounter::NANOS_PER_SECOND;
+
+/// Pauses ending within the same slot share one [`PauseBudget`] entry, which
+/// bounds its history however many compiles finish per second.
+const JIT_PAUSE_SLOT_NS: u64 = 10 * PerformanceCounter::NANOS_PER_MILLISECOND;
+
+/// Seqlock retries a guest-clock reader spins through before it starts yielding
+/// its time slice to a writer that may have been preempted mid-update.
+const CLOCK_SPINS_BEFORE_YIELD: u32 = 64;
+
 /// Number of guest threads currently inside foreground Tier-0 JIT compilation.
 static ACTIVE_JIT_COMPILES: AtomicU32 = AtomicU32::new(0);
 
@@ -39,21 +59,32 @@ static JIT_COMPILE_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 /// Tier-0 JIT compile completed (`0` if none has completed yet).
 static LAST_JIT_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
 
-/// Seqlock generation protecting [`JIT_PAUSED_TOTAL_NS`] and [`JIT_PAUSE_START_NS`]
-/// (odd while a `0 -> 1` or `1 -> 0` pause transition is being committed).
+/// Seqlock generation protecting [`JIT_PAUSED_TOTAL_NS`], [`JIT_PAUSE_START_NS`]
+/// and [`JIT_PAUSE_ALLOWANCE_NS`] (odd while a `0 -> 1` or `1 -> 0` pause
+/// transition is being committed).
 static JIT_CLOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Cumulative wall-clock nanoseconds spent with at least one foreground Tier-0
-/// JIT compile active (union across concurrent compiles; never double-counted).
+/// Cumulative wall-clock nanoseconds the guest clock was frozen by foreground
+/// Tier-0 JIT compiles (union across concurrent compiles; never double-counted).
 static JIT_PAUSED_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Wall-clock timestamp when [`ACTIVE_JIT_COMPILES`] transitioned `0 -> 1`, or
 /// [`NOT_PAUSED`] when no foreground JIT compile is active.
 static JIT_PAUSE_START_NS: AtomicU64 = AtomicU64::new(NOT_PAUSED);
 
+/// How long the pause that began at [`JIT_PAUSE_START_NS`] may freeze the guest
+/// clock. Fixed when the pause begins, so readers agree on when it resumes.
+static JIT_PAUSE_ALLOWANCE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of pauses that outlasted their allowance and had the clock resumed.
+static JIT_PAUSE_CAP_HITS: AtomicU64 = AtomicU64::new(0);
+
 /// Serializes `0 -> 1` and `1 -> 0` pause transitions and speed-multiplier
 /// changes on the guest virtual clock.
-static JIT_CLOCK_LOCK: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+static JIT_CLOCK_LOCK: std::sync::Mutex<JitClockState> = std::sync::Mutex::new(JitClockState {
+    active: 0,
+    budget: PauseBudget::new(),
+});
 
 /// Guest clock speed multiplier encoded in thousandths (`1000` = `1.000x`,
 /// clamped to `250..=4000` = `0.25x..=4.00x`). Protected for writes by
@@ -66,12 +97,86 @@ static SPEED_BASE_RAW_NS: AtomicU64 = AtomicU64::new(0);
 /// Scaled virtual guest nanoseconds at the last speed-multiplier transition.
 static SPEED_BASE_SCALED_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Writer-side guest clock state behind [`JIT_CLOCK_LOCK`].
+struct JitClockState {
+    /// Live [`JitCompileGuard`]s.
+    active: u32,
+    budget: PauseBudget,
+}
+
+/// Recent guest-clock freezes, limiting them to [`JIT_PAUSE_BUDGET_NS`] per
+/// sliding [`JIT_PAUSE_WINDOW_NS`].
+struct PauseBudget {
+    /// `(slot, frozen_ns)` of recent pauses by the slot they ended in, oldest first.
+    recent: VecDeque<(u64, u64)>,
+    /// Sum of `frozen_ns` over `recent`.
+    frozen_ns: u64,
+}
+
+impl PauseBudget {
+    const fn new() -> Self {
+        Self {
+            recent: VecDeque::new(),
+            frozen_ns: 0,
+        }
+    }
+
+    /// Longest freeze a pause starting at `now` may cause.
+    fn allowance(&mut self, now: u64) -> u64 {
+        while let Some(&(slot, frozen)) = self.recent.front() {
+            if (slot + 1) * JIT_PAUSE_SLOT_NS + JIT_PAUSE_WINDOW_NS > now {
+                break;
+            }
+            self.recent.pop_front();
+            self.frozen_ns -= frozen;
+        }
+        JIT_PAUSE_BUDGET_NS
+            .saturating_sub(self.frozen_ns)
+            .min(MAX_JIT_PAUSE_NS)
+    }
+
+    /// Records that the clock was frozen for `frozen` nanoseconds up to `end`.
+    fn charge(&mut self, end: u64, frozen: u64) {
+        if frozen == 0 {
+            return;
+        }
+        self.frozen_ns += frozen;
+        let slot = end / JIT_PAUSE_SLOT_NS;
+        match self.recent.back_mut() {
+            Some((last, total)) if *last == slot => *total += frozen,
+            _ => self.recent.push_back((slot, frozen)),
+        }
+    }
+}
+
+/// Nanoseconds a pause that began at `pause_start` has frozen the guest clock for
+/// by `now`.
+fn frozen_nanoseconds(now: u64, pause_start: u64, allowance: u64) -> u64 {
+    if pause_start == NOT_PAUSED {
+        0
+    } else {
+        now.saturating_sub(pause_start).min(allowance)
+    }
+}
+
+/// Waits before retrying a guest-clock seqlock read.
+fn clock_read_backoff(retries: &mut u32) {
+    if *retries < CLOCK_SPINS_BEFORE_YIELD {
+        *retries += 1;
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
 /// Lock-free RAII guard tracking an active foreground Tier-0 JIT compilation.
 ///
 /// Pauses the virtual guest clock ([`PerformanceCounter::guest_elapsed_nanoseconds`])
 /// across foreground code generation so guest timers (`KTimeManager`), `CNTPCT_EL0`,
 /// `audren` ticks, and `VSync` pacing do not run ahead while a guest CPU core is
-/// momentarily stalled inside host JIT compilation.
+/// momentarily stalled inside host JIT compilation. The freeze is bounded to
+/// 250 ms per pause and 500 ms per second, so a long or stuck compile cannot stop
+/// guest time for good.
 #[derive(Debug)]
 pub struct JitCompileGuard {
     start_ns: u64,
@@ -84,21 +189,26 @@ impl Drop for JitCompileGuard {
         JIT_COMPILE_TOTAL_NS.fetch_add(dur, Ordering::Relaxed);
         LAST_JIT_COMPILE_NS.store(now, Ordering::Release);
         JIT_COMPILE_COUNT.fetch_add(1, Ordering::Release);
-        let mut active = JIT_CLOCK_LOCK
+        let mut clock = JIT_CLOCK_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active = active.saturating_sub(1);
-        if *active == 0 {
+        clock.active = clock.active.saturating_sub(1);
+        if clock.active == 0 {
             JIT_CLOCK_SEQ.fetch_add(1, Ordering::AcqRel);
             let pause_end = PerformanceCounter::elapsed_nanoseconds();
             let pause_start = JIT_PAUSE_START_NS.swap(NOT_PAUSED, Ordering::Release);
-            if pause_start != NOT_PAUSED {
-                JIT_PAUSED_TOTAL_NS
-                    .fetch_add(pause_end.saturating_sub(pause_start), Ordering::Release);
-            }
+            let allowance = JIT_PAUSE_ALLOWANCE_NS.load(Ordering::Relaxed);
+            let frozen = frozen_nanoseconds(pause_end, pause_start, allowance);
+            JIT_PAUSED_TOTAL_NS.fetch_add(frozen, Ordering::Release);
             JIT_CLOCK_SEQ.fetch_add(1, Ordering::Release);
+            if pause_start != NOT_PAUSED {
+                clock.budget.charge(pause_start + frozen, frozen);
+                if pause_end.saturating_sub(pause_start) > allowance {
+                    JIT_PAUSE_CAP_HITS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
-        ACTIVE_JIT_COMPILES.store(*active, Ordering::Release);
+        ACTIVE_JIT_COMPILES.store(clock.active, Ordering::Release);
     }
 }
 
@@ -162,9 +272,10 @@ impl PerformanceCounter {
 
     /// Strictly monotonic guest-virtual nanoseconds since the counter epoch,
     /// pausing whenever any guest thread is executing foreground Tier-0 JIT
-    /// compilation and advancing 1:1 with host wall time otherwise.
+    /// compilation and advancing 1:1 with host wall time otherwise. One pause
+    /// lasts at most 250 ms, and pauses add up to at most 500 ms per second.
     ///
-    /// Lock-free on the hot path (seqlock over two atomics); eliminates
+    /// Lock-free on the hot path (seqlock over the clock atomics); eliminates
     /// cross-thread cold-JIT timer skew where `KTimeManager` timeouts,
     /// `CNTPCT_EL0`, `audren` ticks, or `VSync` fire prematurely while a guest
     /// core is stalled inside Cranelift codegen.
@@ -177,26 +288,24 @@ impl PerformanceCounter {
                 return now;
             }
         }
+        let mut retries = 0;
         loop {
             let seq1 = JIT_CLOCK_SEQ.load(Ordering::Acquire);
             if (seq1 & 1) != 0 {
-                std::hint::spin_loop();
+                clock_read_backoff(&mut retries);
                 continue;
             }
             let paused_total = JIT_PAUSED_TOTAL_NS.load(Ordering::Acquire);
             let pause_start = JIT_PAUSE_START_NS.load(Ordering::Acquire);
+            let allowance = JIT_PAUSE_ALLOWANCE_NS.load(Ordering::Acquire);
             let mult_x1000 = SPEED_MULT_X1000.load(Ordering::Acquire);
             let base_raw = SPEED_BASE_RAW_NS.load(Ordering::Acquire);
             let base_scaled = SPEED_BASE_SCALED_NS.load(Ordering::Acquire);
             let now = Self::elapsed_nanoseconds();
             let seq2 = JIT_CLOCK_SEQ.load(Ordering::Acquire);
             if seq1 == seq2 {
-                let effective_now = if pause_start == NOT_PAUSED {
-                    now
-                } else {
-                    pause_start.min(now)
-                };
-                let raw_guest_ns = effective_now.saturating_sub(paused_total);
+                let frozen = frozen_nanoseconds(now, pause_start, allowance);
+                let raw_guest_ns = now.saturating_sub(frozen).saturating_sub(paused_total);
                 if mult_x1000 == 1000 && base_raw == 0 && base_scaled == 0 {
                     return raw_guest_ns;
                 }
@@ -209,6 +318,7 @@ impl PerformanceCounter {
                 };
                 return base_scaled.saturating_add(scaled_delta);
             }
+            clock_read_backoff(&mut retries);
         }
     }
 
@@ -229,7 +339,7 @@ impl PerformanceCounter {
         if SPEED_MULT_X1000.load(Ordering::Acquire) == new_mult_x1000 {
             return;
         }
-        let _active = JIT_CLOCK_LOCK
+        let _clock = JIT_CLOCK_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_mult_x1000 = SPEED_MULT_X1000.load(Ordering::Relaxed);
@@ -239,13 +349,10 @@ impl PerformanceCounter {
         JIT_CLOCK_SEQ.fetch_add(1, Ordering::AcqRel);
         let paused_total = JIT_PAUSED_TOTAL_NS.load(Ordering::Relaxed);
         let pause_start = JIT_PAUSE_START_NS.load(Ordering::Relaxed);
+        let allowance = JIT_PAUSE_ALLOWANCE_NS.load(Ordering::Relaxed);
         let now = Self::elapsed_nanoseconds();
-        let effective_now = if pause_start == NOT_PAUSED {
-            now
-        } else {
-            pause_start.min(now)
-        };
-        let raw_guest_ns = effective_now.saturating_sub(paused_total);
+        let frozen = frozen_nanoseconds(now, pause_start, allowance);
+        let raw_guest_ns = now.saturating_sub(frozen).saturating_sub(paused_total);
         let old_base_raw = SPEED_BASE_RAW_NS.load(Ordering::Relaxed);
         let old_base_scaled = SPEED_BASE_SCALED_NS.load(Ordering::Relaxed);
         let delta = raw_guest_ns.saturating_sub(old_base_raw);
@@ -331,17 +438,19 @@ impl PerformanceCounter {
     pub fn enter_jit_compile() -> JitCompileGuard {
         let start_ns = Self::elapsed_nanoseconds();
         {
-            let mut active = JIT_CLOCK_LOCK
+            let mut clock = JIT_CLOCK_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *active == 0 {
+            if clock.active == 0 {
+                let allowance = clock.budget.allowance(Self::elapsed_nanoseconds());
                 JIT_CLOCK_SEQ.fetch_add(1, Ordering::AcqRel);
                 let pause_at = Self::elapsed_nanoseconds();
+                JIT_PAUSE_ALLOWANCE_NS.store(allowance, Ordering::Release);
                 JIT_PAUSE_START_NS.store(pause_at, Ordering::Release);
                 JIT_CLOCK_SEQ.fetch_add(1, Ordering::Release);
             }
-            *active += 1;
-            ACTIVE_JIT_COMPILES.store(*active, Ordering::Release);
+            clock.active += 1;
+            ACTIVE_JIT_COMPILES.store(clock.active, Ordering::Release);
         }
         JIT_COMPILE_COUNT.fetch_add(1, Ordering::Relaxed);
         JitCompileGuard { start_ns }
@@ -352,6 +461,20 @@ impl PerformanceCounter {
     #[must_use]
     pub fn active_jit_compiles() -> u32 {
         ACTIVE_JIT_COMPILES.load(Ordering::Acquire)
+    }
+
+    /// Cumulative nanoseconds that finished foreground Tier-0 JIT compiles froze
+    /// the guest clock for.
+    #[must_use]
+    pub fn jit_clock_paused_nanoseconds() -> u64 {
+        JIT_PAUSED_TOTAL_NS.load(Ordering::Acquire)
+    }
+
+    /// Number of finished guest-clock pauses that outlasted the 250 ms pause
+    /// limit or the 500 ms per second budget, so the clock resumed early.
+    #[must_use]
+    pub fn jit_clock_pause_cap_hits() -> u64 {
+        JIT_PAUSE_CAP_HITS.load(Ordering::Relaxed)
     }
 
     /// Monotonic counter incremented whenever a foreground Tier-0 JIT
@@ -1111,6 +1234,19 @@ mod tests {
     /// assert `guest_system_tick` advances across a short sleep.
     static JIT_CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Takes [`JIT_CLOCK_TEST_LOCK`] with a full pause budget, which an earlier
+    /// test may have spent within the last second.
+    fn lock_clock() -> std::sync::MutexGuard<'static, ()> {
+        let lock = JIT_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        JIT_CLOCK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .budget = PauseBudget::new();
+        lock
+    }
+
     #[test]
     fn elapsed_is_monotonic() {
         let a = PerformanceCounter::elapsed_nanoseconds();
@@ -1158,9 +1294,7 @@ mod tests {
 
     #[test]
     fn guest_system_tick_is_monotonic() {
-        let _lock = JIT_CLOCK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = lock_clock();
         let a = PerformanceCounter::guest_system_tick();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let b = PerformanceCounter::guest_system_tick();
@@ -1169,9 +1303,7 @@ mod tests {
 
     #[test]
     fn jit_compile_burst_guard_tracks_active_and_quiesce_window() {
-        let _lock = JIT_CLOCK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = lock_clock();
         let before = PerformanceCounter::jit_compile_count();
         let guard = PerformanceCounter::enter_jit_compile();
         assert!(PerformanceCounter::active_jit_compiles() >= 1);
@@ -1214,10 +1346,129 @@ mod tests {
     }
 
     #[test]
-    fn speed_multiplier_scales_guest_clock_monotonically() {
-        let _lock = JIT_CLOCK_TEST_LOCK
+    fn stuck_jit_pause_resumes_guest_clock_after_cap() {
+        let _lock = lock_clock();
+        let cap_hits = PerformanceCounter::jit_clock_pause_cap_hits();
+        let paused_ns = PerformanceCounter::jit_clock_paused_nanoseconds();
+        let guard = PerformanceCounter::enter_jit_compile();
+        let frozen = PerformanceCounter::guest_elapsed_nanoseconds();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let resumed = PerformanceCounter::guest_elapsed_nanoseconds();
+        assert!(
+            resumed - frozen >= 100 * PerformanceCounter::NANOS_PER_MILLISECOND,
+            "a pause held for 400 ms must let the clock run again after 250 ms, advanced {} ns",
+            resumed - frozen
+        );
+        // A speed change must account for the capped pause the same way.
+        PerformanceCounter::set_speed_multiplier(2.0);
+        let rescaled = PerformanceCounter::guest_elapsed_nanoseconds();
+        assert!(rescaled >= resumed);
+        PerformanceCounter::set_speed_multiplier(1.0);
+        let restored = PerformanceCounter::guest_elapsed_nanoseconds();
+        assert!(restored >= rescaled);
+        drop(guard);
+        assert!(
+            PerformanceCounter::guest_elapsed_nanoseconds() >= restored,
+            "ending a capped pause must not move the clock backwards"
+        );
+        assert_eq!(
+            PerformanceCounter::jit_clock_paused_nanoseconds() - paused_ns,
+            MAX_JIT_PAUSE_NS
+        );
+        assert_eq!(PerformanceCounter::jit_clock_pause_cap_hits(), cap_hits + 1);
+    }
+
+    #[test]
+    fn exhausted_pause_budget_leaves_guest_clock_running() {
+        let _lock = lock_clock();
+        JIT_CLOCK_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .budget
+            .charge(
+                PerformanceCounter::elapsed_nanoseconds(),
+                JIT_PAUSE_BUDGET_NS,
+            );
+        let guard = PerformanceCounter::enter_jit_compile();
+        let before = PerformanceCounter::guest_elapsed_nanoseconds();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(PerformanceCounter::guest_elapsed_nanoseconds() > before);
+        drop(guard);
+    }
+
+    #[test]
+    fn pause_budget_limits_freeze_per_sliding_window() {
+        const MS: u64 = PerformanceCounter::NANOS_PER_MILLISECOND;
+        let mut budget = PauseBudget::new();
+        assert_eq!(budget.allowance(0), MAX_JIT_PAUSE_NS);
+
+        budget.charge(250 * MS, 250 * MS);
+        assert_eq!(budget.allowance(260 * MS), 250 * MS);
+        budget.charge(460 * MS, 200 * MS);
+        assert_eq!(budget.allowance(470 * MS), 50 * MS);
+        budget.charge(520 * MS, 50 * MS);
+        assert_eq!(budget.allowance(530 * MS), 0);
+
+        // Each pause is given back once it is a full window in the past.
+        assert_eq!(budget.allowance(1_249 * MS), 0);
+        assert_eq!(budget.allowance(1_260 * MS), 250 * MS);
+        assert_eq!(budget.allowance(1_530 * MS), 250 * MS);
+        assert!(budget.recent.is_empty());
+        assert_eq!(budget.frozen_ns, 0);
+
+        // Thousands of short compiles share entries.
+        for i in 0..10_000u64 {
+            budget.charge(2_000 * MS + i * 50_000, 10_000);
+        }
+        assert_eq!(budget.recent.len(), 50);
+        assert_eq!(budget.allowance(2_500 * MS), 250 * MS);
+        assert_eq!(budget.frozen_ns, 100 * MS);
+    }
+
+    #[test]
+    fn concurrent_clock_readers_progress_under_pause_churn() {
+        let _lock = lock_clock();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            drop(PerformanceCounter::enter_jit_compile());
+                        }
+                    })
+                })
+                .collect();
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut last = 0;
+                        for _ in 0..20_000 {
+                            let now = PerformanceCounter::guest_elapsed_nanoseconds();
+                            assert!(now >= last, "guest clock went backwards: {last} -> {now}");
+                            last = now;
+                        }
+                    })
+                })
+                .collect();
+            // A reader that failed must not leave the writers running.
+            let mut joined = Ok(());
+            for reader in readers {
+                let result = reader.join();
+                joined = joined.and(result);
+            }
+            stop.store(true, Ordering::Relaxed);
+            for writer in writers {
+                writer.join().expect("writer thread");
+            }
+            joined.expect("reader thread");
+        });
+        assert_eq!(PerformanceCounter::active_jit_compiles(), 0);
+    }
+
+    #[test]
+    fn speed_multiplier_scales_guest_clock_monotonically() {
+        let _lock = lock_clock();
         PerformanceCounter::set_speed_multiplier(1.0);
         let t0 = PerformanceCounter::guest_elapsed_nanoseconds();
         PerformanceCounter::set_speed_multiplier(2.0);

@@ -2062,8 +2062,8 @@ pub fn emit_signed_sign_sat_q(ctx: &mut ArmEmitterContext, op: OperandId, size: 
     let lbl_end = ctx.ctx.label();
 
     let zero_l = ctx.ctx.const_i64(0);
-    let max_t = ctx.ctx.const_i64((1_i64 << (e_size - 1)) - 1);
-    let min_t = ctx.ctx.const_i64(-(1_i64 << (e_size - 1)));
+    let max_t = ctx.ctx.const_i64(i64::MAX >> (64 - e_size));
+    let min_t = ctx.ctx.const_i64(i64::MIN >> (64 - e_size));
 
     let local = ctx.ctx.allocate_local(OperandType::I64);
     let res = ctx.ctx.copy_to(local, zero_l);
@@ -2499,6 +2499,308 @@ impl SaturatingNarrowFlags {
 }
 
 // ---------------------------------------------------------------------------
+// Packed saturating operations
+// ---------------------------------------------------------------------------
+
+/// Fill every lane of `value` with its sign bit.
+fn emit_packed_sign_mask(ctx: &mut ArmEmitterContext, value: OperandId, size: u32) -> OperandId {
+    let zero = ctx.ctx.vector_zero();
+    ctx.ctx
+        .add_intrinsic(X86_PCMPGT_INSTRUCTION[size as usize], &[zero, value])
+}
+
+/// A vector with every lane holding the most positive signed value of its width.
+fn emit_packed_signed_max(ctx: &mut ArmEmitterContext, size: u32) -> OperandId {
+    let value = match size {
+        0 => 0x7F7F_7F7F_7F7F_7F7F,
+        1 => 0x7FFF_7FFF_7FFF_7FFF,
+        2 => 0x7FFF_FFFF_7FFF_FFFF,
+        _ => i64::MAX,
+    };
+    x86_get_all_elements_i64(ctx, value)
+}
+
+/// Set `FPSR.QC` if any bit of `mask` is set. Unless `is_simd128`, only the low
+/// 64 bits count.
+pub fn emit_set_qc_if_any(ctx: &mut ArmEmitterContext, mask: OperandId, is_simd128: bool) {
+    let mut any = ctx.ctx.vector_extract(OperandType::I64, mask, 0);
+    if is_simd128 {
+        let high = ctx.ctx.vector_extract(OperandType::I64, mask, 1);
+        any = ctx.ctx.bitwise_or(any, high);
+    }
+    let zero = ctx.ctx.const_i64(0);
+    let saturated = ctx.ctx.i_compare_not_equal(any, zero);
+    let qc = get_fp_flag(ctx, FpState::QcFlag);
+    let qc = ctx.ctx.bitwise_or(qc, saturated);
+    set_fp_flag(ctx, FpState::QcFlag, qc);
+}
+
+/// Saturating `n + m` (or `n - m` if `sub`) of every lane. Also returns a mask
+/// that is non-zero in exactly the lanes that saturated.
+pub fn emit_packed_add_sub_sat_q(
+    ctx: &mut ArmEmitterContext,
+    n: OperandId,
+    m: OperandId,
+    size: u32,
+    signed: bool,
+    sub: bool,
+) -> (OperandId, OperandId) {
+    let add_inst = X86_PADD_INSTRUCTION[size as usize];
+    let sub_inst = X86_PSUB_INSTRUCTION[size as usize];
+    let cmpgt_inst = X86_PCMPGT_INSTRUCTION[size as usize];
+
+    if signed {
+        let res = ctx
+            .ctx
+            .add_intrinsic(if sub { sub_inst } else { add_inst }, &[n, m]);
+        // The result overflows when its sign differs from Rn's although the
+        // operands' signs could not cause that: equal for add, opposite for sub.
+        let operands = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[n, m]);
+        let flipped = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[n, res]);
+        let and_inst = if sub {
+            Intrinsic::X86_PAND
+        } else {
+            Intrinsic::X86_PANDN
+        };
+        let overflow = ctx.ctx.add_intrinsic(and_inst, &[operands, flipped]);
+        let overflow = emit_packed_sign_mask(ctx, overflow, size);
+        // MAX for a non-negative Rn, MIN for a negative one.
+        let sign = emit_packed_sign_mask(ctx, n, size);
+        let max = emit_packed_signed_max(ctx, size);
+        let limit = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[sign, max]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PBLENDVB, &[res, limit, overflow]);
+        return (res, overflow);
+    }
+
+    if size == 3 {
+        // No 64-bit unsigned compare: flip the sign bits and compare signed.
+        let sign_bits = x86_get_all_elements_i64(ctx, i64::MIN);
+        let n_flipped = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[n, sign_bits]);
+        return if sub {
+            let m_flipped = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[m, sign_bits]);
+            let borrow = ctx.ctx.add_intrinsic(cmpgt_inst, &[m_flipped, n_flipped]);
+            let res = ctx.ctx.add_intrinsic(sub_inst, &[n, m]);
+            let res = ctx.ctx.add_intrinsic(Intrinsic::X86_PANDN, &[borrow, res]);
+            (res, borrow)
+        } else {
+            let res = ctx.ctx.add_intrinsic(add_inst, &[n, m]);
+            let flipped = ctx
+                .ctx
+                .add_intrinsic(Intrinsic::X86_PXOR, &[res, sign_bits]);
+            let carry = ctx.ctx.add_intrinsic(cmpgt_inst, &[n_flipped, flipped]);
+            let res = ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[res, carry]);
+            (res, carry)
+        };
+    }
+
+    // Clamp Rn so that the operation cannot wrap: to at most MAX - Rm before an
+    // add, to at least Rm before a subtract.
+    let (clamped, res) = if sub {
+        let clamped = ctx
+            .ctx
+            .add_intrinsic(X86_PMAXU_INSTRUCTION[size as usize], &[n, m]);
+        (clamped, ctx.ctx.add_intrinsic(sub_inst, &[clamped, m]))
+    } else {
+        let ones = ctx.ctx.vector_one();
+        let room = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[m, ones]);
+        let clamped = ctx
+            .ctx
+            .add_intrinsic(X86_PMINU_INSTRUCTION[size as usize], &[n, room]);
+        (clamped, ctx.ctx.add_intrinsic(add_inst, &[clamped, m]))
+    };
+    let saturated = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[clamped, n]);
+    (res, saturated)
+}
+
+/// Narrow every `size + 1` lane of `n` to `size` with saturation, into the low
+/// 64 bits of the result (the high 64 bits are zero). Sets `FPSR.QC` if any lane
+/// saturated.
+fn emit_packed_narrow_sat_q(
+    ctx: &mut ArmEmitterContext,
+    n: OperandId,
+    size: u32,
+    signed_src: bool,
+    signed_dst: bool,
+) -> OperandId {
+    let ones = ctx.ctx.vector_one();
+
+    if size == 2 {
+        // Split into the low and high words of each lane. A lane fits when its
+        // high word is the extension of its low word.
+        let even = ctx.ctx.const_i32(0b10_00_10_00);
+        let low = ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPS, &[n, n, even]);
+        let odd = ctx.ctx.const_i32(0b11_01_11_01);
+        let high = ctx.ctx.add_intrinsic(Intrinsic::X86_SHUFPS, &[n, n, odd]);
+        let c31 = ctx.ctx.const_i32(31);
+        let extension = if signed_dst {
+            ctx.ctx.add_intrinsic(Intrinsic::X86_PSRAD, &[low, c31])
+        } else {
+            ctx.ctx.vector_zero()
+        };
+        let limit = if signed_src {
+            // MAX for a positive lane; MIN or 0 for a negative one.
+            let sign = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRAD, &[high, c31]);
+            let max = if signed_dst {
+                x86_get_all_elements_i32(ctx, i32::MAX)
+            } else {
+                ones
+            };
+            ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[sign, max])
+        } else {
+            ones
+        };
+        let fits = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PCMPEQD, &[high, extension]);
+        let res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PBLENDVB, &[limit, low, fits]);
+        let saturated = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[fits, ones]);
+        emit_set_qc_if_any(ctx, saturated, false);
+        return ctx.ctx.vector_zero_upper64(res);
+    }
+
+    let wide = size as usize + 1;
+    let splat = |ctx: &mut ArmEmitterContext, value: i32| {
+        if size == 0 {
+            x86_get_all_elements_i16(ctx, value as i16)
+        } else {
+            x86_get_all_elements_i32(ctx, value)
+        }
+    };
+    let bits = 8 << size;
+    let max = splat(ctx, (1 << if signed_dst { bits - 1 } else { bits }) - 1);
+    let clamped = if signed_src {
+        let min = splat(ctx, if signed_dst { -(1 << (bits - 1)) } else { 0 });
+        let clamped = ctx
+            .ctx
+            .add_intrinsic(X86_PMINS_INSTRUCTION[wide], &[n, max]);
+        ctx.ctx
+            .add_intrinsic(X86_PMAXS_INSTRUCTION[wide], &[clamped, min])
+    } else {
+        ctx.ctx
+            .add_intrinsic(X86_PMINU_INSTRUCTION[wide], &[n, max])
+    };
+    let saturated = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[clamped, n]);
+    emit_set_qc_if_any(ctx, saturated, true);
+    emit_packed_narrow(ctx, clamped, size)
+}
+
+/// Pack the low half of every `size + 1` lane (`size` 0 or 1) into the low 64
+/// bits, zeroing the high 64 bits.
+fn emit_packed_narrow(ctx: &mut ArmEmitterContext, value: OperandId, size: u32) -> OperandId {
+    let even_mask = x86_get_elements(ctx, ZERO_MASK, EVEN_MASKS[size as usize]);
+    ctx.ctx
+        .add_intrinsic(Intrinsic::X86_PSHUFB, &[value, even_mask])
+}
+
+/// `SQDMULH` / `SQRDMULH`, or with `accumulate` the `SQRDMLAH` / `SQRDMLSH`
+/// (`Some((d, sub))`), of every 16-bit lane. Sets `FPSR.QC` if any lane of the
+/// vector saturated. Unless `is_simd128`, only the low 64 bits are computed and
+/// the rest are zero.
+pub fn emit_packed_doubling_mul_high_16(
+    ctx: &mut ArmEmitterContext,
+    n: OperandId,
+    m: OperandId,
+    accumulate: Option<(OperandId, bool)>,
+    round: bool,
+    is_simd128: bool,
+) -> OperandId {
+    let c8 = ctx.ctx.const_i32(8);
+    let c15 = ctx.ctx.const_i32(15);
+    let max = x86_get_all_elements_i32(ctx, 0x7FFF);
+
+    let half = |ctx: &mut ArmEmitterContext, high: bool| {
+        let widen = |ctx: &mut ArmEmitterContext, value: OperandId| {
+            let value = if high {
+                ctx.ctx.add_intrinsic(Intrinsic::X86_PSRLDQ, &[value, c8])
+            } else {
+                value
+            };
+            ctx.ctx.add_intrinsic(Intrinsic::X86_PMOVSXWD, &[value])
+        };
+        let wide_n = widen(ctx, n);
+        let wide_m = widen(ctx, m);
+        let mut res = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PMULLD, &[wide_n, wide_m]);
+        // Work on half of the architectural (doubled) value, which fits 32 bits.
+        if let Some((d, sub)) = accumulate {
+            let wide_d = widen(ctx, d);
+            let wide_d = ctx.ctx.add_intrinsic(Intrinsic::X86_PSLLD, &[wide_d, c15]);
+            let inst = if sub {
+                Intrinsic::X86_PSUBD
+            } else {
+                Intrinsic::X86_PADDD
+            };
+            res = ctx.ctx.add_intrinsic(inst, &[wide_d, res]);
+        }
+        if round {
+            let bias = x86_get_all_elements_i32(ctx, 0x4000);
+            res = ctx.ctx.add_intrinsic(Intrinsic::X86_PADDD, &[res, bias]);
+        }
+        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_PSRAD, &[res, c15]);
+        let mut clamped = ctx.ctx.add_intrinsic(Intrinsic::X86_PMINSD, &[res, max]);
+        if accumulate.is_some() {
+            let min = x86_get_all_elements_i32(ctx, -0x8000);
+            clamped = ctx
+                .ctx
+                .add_intrinsic(Intrinsic::X86_PMAXSD, &[clamped, min]);
+        }
+        let saturated = ctx.ctx.add_intrinsic(Intrinsic::X86_PXOR, &[clamped, res]);
+        (emit_packed_narrow(ctx, clamped, 1), saturated)
+    };
+
+    let (low, mut saturated) = half(ctx, false);
+    let res = if is_simd128 {
+        let (high, saturated_high) = half(ctx, true);
+        saturated = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_POR, &[saturated, saturated_high]);
+        ctx.ctx.add_intrinsic(Intrinsic::X86_MOVLHPS, &[low, high])
+    } else {
+        low
+    };
+    emit_set_qc_if_any(ctx, saturated, true);
+    res
+}
+
+/// Copy element `index` of `vector` to every lane (`size` 1 or 2).
+pub fn emit_splat_element(
+    ctx: &mut ArmEmitterContext,
+    vector: OperandId,
+    index: u32,
+    size: u32,
+) -> OperandId {
+    if size == 2 {
+        let select = ctx.ctx.const_i32(index as i32 * 0b01_01_01_01);
+        return ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PSHUFD, &[vector, select]);
+    }
+    let bytes = i64::from(2 * index) | i64::from(2 * index + 1) << 8;
+    let mask = x86_get_all_elements_i64(ctx, bytes * 0x0001_0001_0001_0001);
+    ctx.ctx
+        .add_intrinsic(Intrinsic::X86_PSHUFB, &[vector, mask])
+}
+
+/// Read `Rm`, or for a by-element instruction a vector of its selected element.
+pub fn get_vec_m_or_splat(ctx: &mut ArmEmitterContext, by_elem: bool) -> OperandId {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rm = op.simd_rm();
+    let size = op.simd_size();
+    let index = if by_elem { op.simd_index() } else { 0 };
+    let m = get_vec(ctx, rm as i32);
+    if by_elem {
+        emit_splat_element(ctx, m, index, size)
+    } else {
+        m
+    }
+}
+
+// ---------------------------------------------------------------------------
 // High-level saturating operation emitters
 // ---------------------------------------------------------------------------
 
@@ -2561,6 +2863,20 @@ pub fn emit_saturating_binary_op(
     let add = flags.has(SaturatingFlags::ADD);
     let sub = flags.has(SaturatingFlags::SUB);
     let accumulate = flags.has(SaturatingFlags::ACCUMULATE);
+
+    if (add || sub) && !scalar {
+        let is_simd128 = op.register_size() == RegisterSize::Simd128;
+        let n = get_vec(ctx, rn as i32);
+        let m = get_vec(ctx, rm as i32);
+        let (mut res, saturated) = emit_packed_add_sub_sat_q(ctx, n, m, size, signed, sub);
+        emit_set_qc_if_any(ctx, saturated, is_simd128);
+        if !is_simd128 {
+            res = ctx.ctx.vector_zero_upper64(res);
+        }
+        let d = get_vec(ctx, rd as i32);
+        ctx.ctx.copy_to(d, res);
+        return;
+    }
 
     let elems = if scalar { 1 } else { bytes_count >> size };
 
@@ -2643,32 +2959,29 @@ pub fn emit_saturating_narrow_op(ctx: &mut ArmEmitterContext, flags: SaturatingN
     let signed_src = flags.signed_src();
     let signed_dst = flags.signed_dst();
 
-    let elems: u32 = if scalar { 1 } else { 8 >> size };
-    let part: u32 = if !scalar && reg_size == RegisterSize::Simd128 {
-        elems
-    } else {
-        0
-    };
-
-    let d = get_vec(ctx, rd as i32);
-    let mut res = if part == 0 {
-        ctx.ctx.vector_zero()
-    } else {
-        ctx.ctx.copy(d)
-    };
-
-    for index in 0..elems {
-        let ne = emit_vector_extract(ctx, rn, index, size + 1, signed_src);
-
-        let temp = if signed_src {
+    let res = if scalar {
+        let ne = emit_vector_extract(ctx, rn, 0, size + 1, signed_src);
+        let narrowed = if signed_src {
             emit_signed_src_sat_q(ctx, ne, size, signed_dst)
         } else {
             emit_unsigned_src_sat_q(ctx, ne, size, signed_dst)
         };
+        let zero = ctx.ctx.vector_zero();
+        emit_vector_insert(ctx, zero, narrowed, 0, size)
+    } else {
+        let n = get_vec(ctx, rn as i32);
+        let narrowed = emit_packed_narrow_sat_q(ctx, n, size, signed_src, signed_dst);
+        if reg_size == RegisterSize::Simd128 {
+            // The `2` forms write the high half and keep the low half.
+            let d = get_vec(ctx, rd as i32);
+            ctx.ctx
+                .add_intrinsic(Intrinsic::X86_MOVLHPS, &[d, narrowed])
+        } else {
+            narrowed
+        }
+    };
 
-        res = emit_vector_insert(ctx, res, temp, part + index, size);
-    }
-
+    let d = get_vec(ctx, rd as i32);
     ctx.ctx.copy_to(d, res);
 }
 
@@ -2990,10 +3303,11 @@ pub fn emit_sse2_vector_is_nan_op_f(
             .add_intrinsic(Intrinsic::X86_CMPPS, &[op_f, op_f, cond_unordered]);
 
         let mask2 = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[op_f, q_mask]);
-        let cond_eq = ctx.ctx.const_i32(cmp_condition::EQUAL);
+        // An integer compare, because under `FPCR.FZ` the quiet bit alone is a
+        // denormal and so would equal zero.
         let mask2 = ctx
             .ctx
-            .add_intrinsic(Intrinsic::X86_CMPPS, &[mask2, q_mask, cond_eq]);
+            .add_intrinsic(Intrinsic::X86_PCMPEQD, &[mask2, q_mask]);
 
         let q_nan_mask = if is_qnan.is_none() || is_qnan == Some(true) {
             ctx.ctx.add_intrinsic(Intrinsic::X86_ANDPS, &[mask2, mask1])
@@ -3017,10 +3331,9 @@ pub fn emit_sse2_vector_is_nan_op_f(
             .add_intrinsic(Intrinsic::X86_CMPPD, &[op_f, op_f, cond_unordered]);
 
         let mask2 = ctx.ctx.add_intrinsic(Intrinsic::X86_PAND, &[op_f, q_mask]);
-        let cond_eq = ctx.ctx.const_i32(cmp_condition::EQUAL);
         let mask2 = ctx
             .ctx
-            .add_intrinsic(Intrinsic::X86_CMPPD, &[mask2, q_mask, cond_eq]);
+            .add_intrinsic(Intrinsic::X86_PCMPEQQ, &[mask2, q_mask]);
 
         let q_nan_mask = if is_qnan.is_none() || is_qnan == Some(true) {
             ctx.ctx.add_intrinsic(Intrinsic::X86_ANDPD, &[mask2, mask1])
@@ -3037,329 +3350,151 @@ pub fn emit_sse2_vector_is_nan_op_f(
     }
 }
 
-/// SSE41 process-NaNs wrapper for FP max/min/add operations.
+/// FP max/min of every lane that holds no NaN.
 ///
-/// When `n` and `m` are `Some`, returns the result directly (for use inside
-/// pairwise wrappers). When they are `None`, reads from the opcode Rn/Rm,
-/// zeroes the appropriate upper lanes, and writes to Rd.
-pub fn emit_sse41_process_nans_op_f(
-    ctx: &mut ArmEmitterContext,
-    emit: impl Fn(&mut ArmEmitterContext, OperandId, OperandId) -> OperandId,
-    scalar: bool,
-    n: Option<OperandId>,
-    m: Option<OperandId>,
-) -> OperandId {
-    // Callers such as FMAXV/FMINV/FMAXNMV/FMINNMV pass both `n` and `m` as
-    // `Some` while the current opcode is a 2-register `OpCodeSimd` with no `Rm`
-    // field. Only read `Rn`/`Rm`/`Rd` when actually needed.
-    let curr = ctx.curr_op.expect("no current opcode");
-    let op_a64 = curr.as_a64();
-    let size_f = op_a64.simd_size() & 1;
-    let is_passthrough = n.is_some() || m.is_some();
-
-    let n_copy = match n {
-        Some(v) => v,
-        None => {
-            let nv = get_vec(ctx, op_a64.simd_rn() as i32);
-            ctx.ctx.copy(nv)
-        }
-    };
-    let m_copy = match m {
-        Some(v) => v,
-        None => {
-            let mv = get_vec(ctx, op_a64.simd_rm() as i32);
-            ctx.ctx.copy(mv)
-        }
-    };
-
-    let (n_q_nan_mask, n_s_nan_mask) = emit_sse2_vector_is_nan_op_f(ctx, n_copy, None);
-    let (_, m_s_nan_mask) = emit_sse2_vector_is_nan_op_f(ctx, m_copy, Some(false));
-
-    if size_f == 0 {
-        const Q_BIT: i32 = 22;
-        let q_mask = if scalar {
-            x86_get_scalar_i32(ctx, 1 << Q_BIT)
-        } else {
-            x86_get_all_elements_i32(ctx, 1 << Q_BIT)
-        };
-
-        let res_nan_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_PANDN, &[m_s_nan_mask, n_q_nan_mask]);
-        let res_nan_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_POR, &[res_nan_mask, n_s_nan_mask]);
-
-        let res_nan = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_BLENDVPS, &[m_copy, n_copy, res_nan_mask]);
-        let res_nan = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_POR, &[res_nan, q_mask]);
-
-        let cond_ordered = ctx.ctx.const_i32(cmp_condition::ORDERED_Q);
-        let res_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_CMPPS, &[n_copy, m_copy, cond_ordered]);
-
-        let emitted = emit(ctx, n_copy, m_copy);
-        let res = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_BLENDVPS, &[res_nan, emitted, res_mask]);
-
-        if is_passthrough {
-            return res;
-        }
-
-        let res = if scalar {
-            ctx.ctx.vector_zero_upper96(res)
-        } else if op_a64.register_size() == RegisterSize::Simd64 {
-            ctx.ctx.vector_zero_upper64(res)
-        } else {
-            res
-        };
-
-        let d = get_vec(ctx, op_a64.simd_rd() as i32);
-        ctx.ctx.copy_to(d, res);
-        OperandId::NONE
-    } else {
-        const Q_BIT: i32 = 51;
-        let q_mask = if scalar {
-            x86_get_scalar_i64(ctx, 1i64 << Q_BIT)
-        } else {
-            x86_get_all_elements_i64(ctx, 1i64 << Q_BIT)
-        };
-
-        let res_nan_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_PANDN, &[m_s_nan_mask, n_q_nan_mask]);
-        let res_nan_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_POR, &[res_nan_mask, n_s_nan_mask]);
-
-        let res_nan = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_BLENDVPD, &[m_copy, n_copy, res_nan_mask]);
-        let res_nan = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_POR, &[res_nan, q_mask]);
-
-        let cond_ordered = ctx.ctx.const_i32(cmp_condition::ORDERED_Q);
-        let res_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_CMPPD, &[n_copy, m_copy, cond_ordered]);
-
-        let emitted = emit(ctx, n_copy, m_copy);
-        let res = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_BLENDVPD, &[res_nan, emitted, res_mask]);
-
-        if is_passthrough {
-            return res;
-        }
-
-        let res = if scalar {
-            ctx.ctx.vector_zero_upper64(res)
-        } else {
-            res
-        };
-
-        let d = get_vec(ctx, op_a64.simd_rd() as i32);
-        ctx.ctx.copy_to(d, res);
-        OperandId::NONE
-    }
-}
-
-/// SSE2 vector FP max/min with sign-bit handling.
-pub fn emit_sse2_vector_max_min_op_f(
+/// The host returns its second operand for a pair of zeros, so combining both
+/// operand orders gives `+0` for the maximum and `-0` for the minimum of `+0`
+/// and `-0`. All other lanes get the same value from both, except that the host
+/// passes denormals through even if `FPCR.FZ` has made them compare like zeros.
+/// Multiplying by one flushes those and changes nothing else.
+fn emit_ordered_max_min_op_f(
     ctx: &mut ArmEmitterContext,
     n: OperandId,
     m: OperandId,
     is_max: bool,
+    size_f: u32,
+) -> OperandId {
+    let inst = match (is_max, size_f) {
+        (true, 0) => Intrinsic::X86_MAXPS,
+        (true, _) => Intrinsic::X86_MAXPD,
+        (false, 0) => Intrinsic::X86_MINPS,
+        (false, _) => Intrinsic::X86_MINPD,
+    };
+    let combine_inst = if is_max {
+        Intrinsic::X86_PAND
+    } else {
+        Intrinsic::X86_POR
+    };
+    let (mul_inst, one) = if size_f == 0 {
+        (Intrinsic::X86_MULPS, x86_get_all_elements_f32(ctx, 1f32))
+    } else {
+        (Intrinsic::X86_MULPD, x86_get_all_elements_f64(ctx, 1f64))
+    };
+    let nm = ctx.ctx.add_intrinsic(inst, &[n, m]);
+    let mn = ctx.ctx.add_intrinsic(inst, &[m, n]);
+    let res = ctx.ctx.add_intrinsic(combine_inst, &[nm, mn]);
+    ctx.ctx.add_intrinsic(mul_inst, &[res, one])
+}
+
+/// FP max/min of every lane with exact NaN propagation. If `is_num`, a number wins
+/// against a quiet NaN.
+fn emit_exact_max_min_op_f(
+    ctx: &mut ArmEmitterContext,
+    mut n: OperandId,
+    mut m: OperandId,
+    is_max: bool,
+    is_num: bool,
+    size_f: u32,
+) -> OperandId {
+    let (blend_inst, cmp_inst) = if size_f == 0 {
+        (Intrinsic::X86_BLENDVPS, Intrinsic::X86_CMPPS)
+    } else {
+        (Intrinsic::X86_BLENDVPD, Intrinsic::X86_CMPPD)
+    };
+
+    if is_num {
+        // Replace a lone quiet NaN with the value that loses every comparison.
+        let (n_q_nan, _) = emit_sse2_vector_is_nan_op_f(ctx, n, Some(true));
+        let (m_q_nan, _) = emit_sse2_vector_is_nan_op_f(ctx, m, Some(true));
+        let loser = match (size_f, is_max) {
+            (0, true) => x86_get_all_elements_f32(ctx, f32::NEG_INFINITY),
+            (0, false) => x86_get_all_elements_f32(ctx, f32::INFINITY),
+            (_, true) => x86_get_all_elements_f64(ctx, f64::NEG_INFINITY),
+            (_, false) => x86_get_all_elements_f64(ctx, f64::INFINITY),
+        };
+        let n_mask = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PANDN, &[m_q_nan, n_q_nan]);
+        let m_mask = ctx
+            .ctx
+            .add_intrinsic(Intrinsic::X86_PANDN, &[n_q_nan, m_q_nan]);
+        n = ctx.ctx.add_intrinsic(blend_inst, &[n, loser, n_mask]);
+        m = ctx.ctx.add_intrinsic(blend_inst, &[m, loser, m_mask]);
+    }
+
+    // The NaN to return, in order: signaling Rn, signaling Rm, quiet Rn, quiet Rm.
+    let (n_q_nan, n_s_nan) = emit_sse2_vector_is_nan_op_f(ctx, n, None);
+    let (_, m_s_nan) = emit_sse2_vector_is_nan_op_f(ctx, m, Some(false));
+    let take_n = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_PANDN, &[m_s_nan, n_q_nan]);
+    let take_n = ctx
+        .ctx
+        .add_intrinsic(Intrinsic::X86_POR, &[take_n, n_s_nan]);
+    let nan = ctx.ctx.add_intrinsic(blend_inst, &[m, n, take_n]);
+    let quiet_bit = if size_f == 0 {
+        x86_get_all_elements_i32(ctx, 1 << 22)
+    } else {
+        x86_get_all_elements_i64(ctx, 1 << 51)
+    };
+    let nan = ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[nan, quiet_bit]);
+
+    let cond_ordered = ctx.ctx.const_i32(cmp_condition::ORDERED_Q);
+    let ordered = ctx.ctx.add_intrinsic(cmp_inst, &[n, m, cond_ordered]);
+    let res = emit_ordered_max_min_op_f(ctx, n, m, is_max, size_f);
+    ctx.ctx.add_intrinsic(blend_inst, &[nan, res, ordered])
+}
+
+/// FP max/min of every lane: `FMAX`/`FMIN`, or `FMAXNM`/`FMINNM` if `is_num`.
+///
+/// The code for NaNs is out of line and only runs if an operand lane that counts
+/// is a NaN: the lowest one if `scalar`, else those of the vector size.
+pub fn emit_max_min_op_f(
+    ctx: &mut ArmEmitterContext,
+    n: OperandId,
+    m: OperandId,
+    is_max: bool,
+    is_num: bool,
+    scalar: bool,
 ) -> OperandId {
     let op = read_simd_op(ctx);
     let size_f = op.size & 1;
 
-    if size_f == 0 {
-        let mask = x86_get_all_elements_f32(ctx, -0f32);
+    let res = ctx.ctx.allocate_local(OperandType::V128);
+    let lbl_nan = ctx.ctx.label();
+    let lbl_end = ctx.ctx.label();
 
-        let maxmin_inst = if is_max {
-            Intrinsic::X86_MAXPS
-        } else {
-            Intrinsic::X86_MINPS
-        };
-        let res = ctx.ctx.add_intrinsic(maxmin_inst, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ANDNPS, &[mask, res]);
-
-        let sign_inst = if is_max {
-            Intrinsic::X86_PAND
-        } else {
-            Intrinsic::X86_POR
-        };
-        let res_sign = ctx.ctx.add_intrinsic(sign_inst, &[n, m]);
-        let res_sign = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_ANDPS, &[mask, res_sign]);
-
-        ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[res, res_sign])
+    let cmp_inst = if size_f == 0 {
+        Intrinsic::X86_CMPPS
     } else {
-        let mask = x86_get_all_elements_f64(ctx, -0f64);
-
-        let maxmin_inst = if is_max {
-            Intrinsic::X86_MAXPD
+        Intrinsic::X86_CMPPD
+    };
+    let cond_unordered = ctx.ctx.const_i32(cmp_condition::UNORDERED_Q);
+    let unordered = ctx.ctx.add_intrinsic(cmp_inst, &[n, m, cond_unordered]);
+    let any = if scalar && size_f == 0 {
+        ctx.ctx.vector_extract(OperandType::I32, unordered, 0)
+    } else {
+        let low = ctx.ctx.vector_extract(OperandType::I64, unordered, 0);
+        if scalar || op.is_simd64 {
+            low
         } else {
-            Intrinsic::X86_MINPD
-        };
-        let res = ctx.ctx.add_intrinsic(maxmin_inst, &[n, m]);
-        let res = ctx.ctx.add_intrinsic(Intrinsic::X86_ANDNPD, &[mask, res]);
-
-        let sign_inst = if is_max {
-            Intrinsic::X86_PAND
-        } else {
-            Intrinsic::X86_POR
-        };
-        let res_sign = ctx.ctx.add_intrinsic(sign_inst, &[n, m]);
-        let res_sign = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_ANDPD, &[mask, res_sign]);
-
-        ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[res, res_sign])
-    }
-}
-
-/// SSE41 maxNum/minNum with NaN replacement.
-///
-/// When `n` and `m` are `Some`, returns result directly (for pairwise use).
-/// When `None`, reads from Rn/Rm, handles upper-zero and writes to Rd.
-pub fn emit_sse41_max_min_num_op_f(
-    ctx: &mut ArmEmitterContext,
-    is_max_num: bool,
-    scalar: bool,
-    n: Option<OperandId>,
-    m: Option<OperandId>,
-) -> OperandId {
-    // Callers such as FMAXNMV/FMINNMV pass both `n` and `m` as `Some` while the
-    // current opcode is a 2-register `OpCodeSimd` with no `Rm` field.
-    let curr = ctx.curr_op.expect("no current opcode");
-    let op_a64 = curr.as_a64();
-    let size_f = op_a64.simd_size() & 1;
-    let is_passthrough = n.is_some() || m.is_some();
-
-    let n_copy = match n {
-        Some(v) => v,
-        None => {
-            let nv = get_vec(ctx, op_a64.simd_rn() as i32);
-            ctx.ctx.copy(nv)
+            let high = ctx.ctx.vector_extract(OperandType::I64, unordered, 1);
+            ctx.ctx.bitwise_or(low, high)
         }
     };
-    let m_copy = match m {
-        Some(v) => v,
-        None => {
-            let mv = get_vec(ctx, op_a64.simd_rm() as i32);
-            ctx.ctx.copy(mv)
-        }
-    };
+    ctx.ctx
+        .branch_if_true(lbl_nan, any, BasicBlockFrequency::Default);
 
-    let (n_q_nan_mask, _) = emit_sse2_vector_is_nan_op_f(ctx, n_copy, Some(true));
-    let (m_q_nan_mask, _) = emit_sse2_vector_is_nan_op_f(ctx, m_copy, Some(true));
+    let ordered = emit_ordered_max_min_op_f(ctx, n, m, is_max, size_f);
+    ctx.ctx.copy_to(res, ordered);
+    ctx.ctx.branch(lbl_end);
 
-    if size_f == 0 {
-        let neg_inf_val = if is_max_num {
-            f32::NEG_INFINITY
-        } else {
-            f32::INFINITY
-        };
-        let neg_inf_mask = if scalar {
-            x86_get_scalar_f32(ctx, neg_inf_val)
-        } else {
-            x86_get_all_elements_f32(ctx, neg_inf_val)
-        };
+    ctx.ctx.mark_label(lbl_nan, BasicBlockFrequency::Cold);
+    let exact = emit_exact_max_min_op_f(ctx, n, m, is_max, is_num, size_f);
+    ctx.ctx.copy_to(res, exact);
 
-        let n_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_ANDNPS, &[m_q_nan_mask, n_q_nan_mask]);
-        let m_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_ANDNPS, &[n_q_nan_mask, m_q_nan_mask]);
-
-        let n_copy = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_BLENDVPS, &[n_copy, neg_inf_mask, n_mask]);
-        let m_copy = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_BLENDVPS, &[m_copy, neg_inf_mask, m_mask]);
-
-        let res = emit_sse41_process_nans_op_f(
-            ctx,
-            |c, op1, op2| emit_sse2_vector_max_min_op_f(c, op1, op2, is_max_num),
-            scalar,
-            Some(n_copy),
-            Some(m_copy),
-        );
-
-        if is_passthrough {
-            return res;
-        }
-
-        let res = if scalar {
-            ctx.ctx.vector_zero_upper96(res)
-        } else if op_a64.register_size() == RegisterSize::Simd64 {
-            ctx.ctx.vector_zero_upper64(res)
-        } else {
-            res
-        };
-
-        let d = get_vec(ctx, op_a64.simd_rd() as i32);
-        ctx.ctx.copy_to(d, res);
-        OperandId::NONE
-    } else {
-        let neg_inf_val = if is_max_num {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-        let neg_inf_mask = if scalar {
-            x86_get_scalar_f64(ctx, neg_inf_val)
-        } else {
-            x86_get_all_elements_f64(ctx, neg_inf_val)
-        };
-
-        let n_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_ANDNPD, &[m_q_nan_mask, n_q_nan_mask]);
-        let m_mask = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_ANDNPD, &[n_q_nan_mask, m_q_nan_mask]);
-
-        let n_copy = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_BLENDVPD, &[n_copy, neg_inf_mask, n_mask]);
-        let m_copy = ctx
-            .ctx
-            .add_intrinsic(Intrinsic::X86_BLENDVPD, &[m_copy, neg_inf_mask, m_mask]);
-
-        let res = emit_sse41_process_nans_op_f(
-            ctx,
-            |c, op1, op2| emit_sse2_vector_max_min_op_f(c, op1, op2, is_max_num),
-            scalar,
-            Some(n_copy),
-            Some(m_copy),
-        );
-
-        if is_passthrough {
-            return res;
-        }
-
-        let res = if scalar {
-            ctx.ctx.vector_zero_upper64(res)
-        } else {
-            res
-        };
-
-        let d = get_vec(ctx, op_a64.simd_rd() as i32);
-        ctx.ctx.copy_to(d, res);
-        OperandId::NONE
-    }
+    ctx.ctx.mark_label(lbl_end, BasicBlockFrequency::Default);
+    res
 }
 
 /// SSE41 scalar rounding (FRINTA/FRINTM/FRINTN/FRINTP/FRINTZ).
@@ -3457,60 +3592,31 @@ pub fn emit_sse41_round_32_exp8_op_f(
         .add_intrinsic(Intrinsic::X86_BLENDVPS, &[value, o_value, is_nan_inf])
 }
 
-/// SSE41 recip-step select -- handles 0*inf => default result for FRECPS/FRSQRTS.
-pub fn emit_sse41_recip_step_select_op_f(
+/// Replace the lanes of an FRECPS/FRSQRTS result that come from `0 * inf` with
+/// `default`.
+///
+/// That product is the only way to get a NaN from operands that are not NaN.
+pub fn emit_recip_step_select_op_f(
     ctx: &mut ArmEmitterContext,
     n: OperandId,
     m: OperandId,
     res: OperandId,
-    mask: OperandId,
-    scalar: bool,
+    default: OperandId,
     size_f: u32,
 ) -> OperandId {
-    let zero = ctx.ctx.vector_zero();
-
-    let (cmp_op, shl_op, blend_op, exp_mask) = if size_f == 0 {
-        let em = if scalar {
-            x86_get_scalar_i32(ctx, 0x7F80_0000i32 << 1)
-        } else {
-            x86_get_all_elements_i32(ctx, 0x7F80_0000i32 << 1)
-        };
-        (
-            Intrinsic::X86_PCMPEQD,
-            Intrinsic::X86_PSLLD,
-            Intrinsic::X86_BLENDVPS,
-            em,
-        )
+    let (cmp_inst, blend_inst) = if size_f == 0 {
+        (Intrinsic::X86_CMPPS, Intrinsic::X86_BLENDVPS)
     } else {
-        let em = if scalar {
-            x86_get_scalar_i64(ctx, 0x7FF0_0000_0000_0000i64 << 1)
-        } else {
-            x86_get_all_elements_i64(ctx, 0x7FF0_0000_0000_0000i64 << 1)
-        };
-        (
-            Intrinsic::X86_PCMPEQQ,
-            Intrinsic::X86_PSLLQ,
-            Intrinsic::X86_BLENDVPD,
-            em,
-        )
+        (Intrinsic::X86_CMPPD, Intrinsic::X86_BLENDVPD)
     };
-
-    let one = ctx.ctx.const_i32(1);
-    let n = ctx.ctx.add_intrinsic(shl_op, &[n, one]);
-    let m = ctx.ctx.add_intrinsic(shl_op, &[m, one]);
-
-    let n_zero = ctx.ctx.add_intrinsic(cmp_op, &[n, zero]);
-    let m_zero = ctx.ctx.add_intrinsic(cmp_op, &[m, zero]);
-    let n_inf = ctx.ctx.add_intrinsic(cmp_op, &[n, exp_mask]);
-    let m_inf = ctx.ctx.add_intrinsic(cmp_op, &[m, exp_mask]);
-
-    let nm_zero = ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[n_zero, m_zero]);
-    let nm_inf = ctx.ctx.add_intrinsic(Intrinsic::X86_POR, &[n_inf, m_inf]);
-    let nm_zero_inf = ctx
+    let cond_unordered = ctx.ctx.const_i32(cmp_condition::UNORDERED_Q);
+    let res_nan = ctx.ctx.add_intrinsic(cmp_inst, &[res, res, cond_unordered]);
+    let cond_ordered = ctx.ctx.const_i32(cmp_condition::ORDERED_Q);
+    let ordered = ctx.ctx.add_intrinsic(cmp_inst, &[n, m, cond_ordered]);
+    let invalid = ctx
         .ctx
-        .add_intrinsic(Intrinsic::X86_PAND, &[nm_zero, nm_inf]);
-
-    ctx.ctx.add_intrinsic(blend_op, &[res, mask, nm_zero_inf])
+        .add_intrinsic(Intrinsic::X86_PAND, &[res_nan, ordered]);
+    ctx.ctx.add_intrinsic(blend_inst, &[res, default, invalid])
 }
 
 // =========================================================================

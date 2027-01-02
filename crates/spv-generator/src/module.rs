@@ -1844,6 +1844,120 @@ impl Module {
             .group_non_uniform_all_equal(result_type, None, execution, value)
     }
 
+    /// `OpGroupNonUniformIAdd`
+    pub fn group_non_uniform_i_add(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        operation: spirv::GroupOperation,
+        value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .group_non_uniform_i_add(result_type, None, execution, operation, value, None)
+    }
+
+    /// `OpGroupNonUniformSMin`
+    pub fn group_non_uniform_s_min(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        operation: spirv::GroupOperation,
+        value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .group_non_uniform_s_min(result_type, None, execution, operation, value, None)
+    }
+
+    /// `OpGroupNonUniformUMin`
+    pub fn group_non_uniform_u_min(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        operation: spirv::GroupOperation,
+        value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .group_non_uniform_u_min(result_type, None, execution, operation, value, None)
+    }
+
+    /// `OpGroupNonUniformSMax`
+    pub fn group_non_uniform_s_max(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        operation: spirv::GroupOperation,
+        value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .group_non_uniform_s_max(result_type, None, execution, operation, value, None)
+    }
+
+    /// `OpGroupNonUniformUMax`
+    pub fn group_non_uniform_u_max(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        operation: spirv::GroupOperation,
+        value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder
+            .group_non_uniform_u_max(result_type, None, execution, operation, value, None)
+    }
+
+    /// `OpGroupNonUniformBitwiseAnd`
+    pub fn group_non_uniform_bitwise_and(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        operation: spirv::GroupOperation,
+        value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder.group_non_uniform_bitwise_and(
+            result_type,
+            None,
+            execution,
+            operation,
+            value,
+            None,
+        )
+    }
+
+    /// `OpGroupNonUniformBitwiseOr`
+    pub fn group_non_uniform_bitwise_or(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        operation: spirv::GroupOperation,
+        value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder.group_non_uniform_bitwise_or(
+            result_type,
+            None,
+            execution,
+            operation,
+            value,
+            None,
+        )
+    }
+
+    /// `OpGroupNonUniformBitwiseXor`
+    pub fn group_non_uniform_bitwise_xor(
+        &mut self,
+        result_type: Word,
+        execution: Word,
+        operation: spirv::GroupOperation,
+        value: Word,
+    ) -> Result<Word, dr::Error> {
+        self.builder.group_non_uniform_bitwise_xor(
+            result_type,
+            None,
+            execution,
+            operation,
+            value,
+            None,
+        )
+    }
+
     // -- Dot product -------------------------------------------------------
 
     /// `OpDot`

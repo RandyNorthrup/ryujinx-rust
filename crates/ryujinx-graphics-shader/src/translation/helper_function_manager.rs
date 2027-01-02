@@ -22,6 +22,7 @@ use crate::translation::emitter_context::{
     EmitterContext, argument, const_f, const_val, label, local,
 };
 use crate::translation::helper_function_name::HelperFunctionName;
+use crate::translation::resource_manager::ResourceManager;
 
 // ---------------------------------------------------------------------------
 // Support-buffer field indices (must match `GetStructureType` layout)
@@ -41,6 +42,8 @@ const SUPPORT_BUFFER_FIELD_RENDER_SCALE: i32 = 5;
 pub struct HelperFunctionManager {
     function_list: Vec<IrFunction>,
     function_ids: HashMap<i32, usize>,
+    /// Ids of the functions that load from one of the constant buffers in a bit mask.
+    load_constant_bank_ids: HashMap<u32, usize>,
     stage: ShaderStage,
 }
 
@@ -51,6 +54,7 @@ impl HelperFunctionManager {
         Self {
             function_list,
             function_ids: HashMap::new(),
+            load_constant_bank_ids: HashMap::new(),
             stage,
         }
     }
@@ -156,6 +160,25 @@ impl HelperFunctionManager {
         let func = generate_movm(subgroup_size);
         let id = self.add_function(func);
         self.function_ids.insert(key, id);
+        id
+    }
+
+    /// Gets or creates a helper that loads a word from one of the constant buffers in
+    /// the bit mask `banks`.
+    ///
+    /// Its arguments are the slot, and the indices of the vector and the element. It
+    /// returns zero for slots that are not in `banks`.
+    pub fn get_or_create_load_constant_bank_function_id(
+        &mut self,
+        resource_manager: &mut ResourceManager,
+        banks: u32,
+    ) -> usize {
+        if let Some(&id) = self.load_constant_bank_ids.get(&banks) {
+            return id;
+        }
+        let func = generate_load_constant_bank(resource_manager, banks);
+        let id = self.add_function(func);
+        self.load_constant_bank_ids.insert(banks, id);
         id
     }
 
@@ -464,38 +487,31 @@ fn generate_shared_atomic_signed(id: i32, is_min: bool) -> IrFunction {
 
 fn generate_shared_store(id: i32, bit_size: i32) -> IrFunction {
     let mut ctx = EmitterContext::new();
+    emit_shared_store(&mut ctx, id, bit_size);
+    let name = format!("SharedStore{bit_size}_{id}");
+    build_function(ctx, &name, false, 2, 0)
+}
 
+fn emit_shared_store(ctx: &mut EmitterContext, id: i32, bit_size: i32) {
     let offset = argument(0);
     let value = argument(1);
 
     let word_offset = ctx.shift_right_u32(offset, const_val(2));
-    let bit_offset = get_bit_offset(&mut ctx, offset);
+    let bit_offset = get_bit_offset(ctx, offset);
     let mask = const_val(if bit_size == 8 { 0xff } else { 0xffff });
     let clear_bits = ctx.shift_left(mask, bit_offset);
     let clear_mask = ctx.bitwise_not(clear_bits);
     let masked_val = ctx.bitwise_and(value, mask);
     let insert_bits = ctx.shift_left(masked_val, bit_offset);
 
-    // Lock-free disjoint byte/halfword update: avoids SIMT subgroup CAS-loop
-    // livelock/LICM stalls when all 32 warp lanes update adjacent bytes of the
-    // same 32-bit shared memory word (e.g. Ampere mesh ISBEWR.MAP.U8).
-    let _ = ctx.atomic_and(
-        StorageKind::SharedMemory,
-        const_val(id),
-        word_offset,
-        clear_mask,
-    );
-    let _ = ctx.atomic_or(
-        StorageKind::SharedMemory,
-        const_val(id),
-        word_offset,
-        insert_bits,
-    );
+    // The word is replaced at once. If its old bits were cleared first, other lanes could
+    // see them as zero, and stores to the same bits could combine their values.
+    generate_shared_atomic_cas_loop(ctx, word_offset, id, |ctx_inner, mem| {
+        let kept_bits = ctx_inner.bitwise_and(mem, clear_mask);
+        ctx_inner.bitwise_or(kept_bits, insert_bits)
+    });
 
     ctx.return_void();
-
-    let name = format!("SharedStore{bit_size}_{id}");
-    build_function(ctx, &name, false, 2, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -917,22 +933,29 @@ fn get_bit_offset(ctx: &mut EmitterContext, offset: Operand) -> Operand {
 ///
 /// Calls `op_callback` with the current memory value; the callback returns
 /// the desired new value.  Loops until the CAS succeeds.
+///
+/// Each attempt after the first one uses the value that the failed CAS returned. At least
+/// one lane succeeds whenever others fail, so lanes that update the same word never wait
+/// for each other forever.
 fn generate_shared_atomic_cas_loop(
     ctx: &mut EmitterContext,
     word_offset: Operand,
     id: i32,
     op_callback: impl FnOnce(&mut EmitterContext, Operand) -> Operand,
 ) -> Operand {
-    let lbl_loop_head = label();
-
-    ctx.mark_label(lbl_loop_head);
-
-    let old_value = ctx.atomic_or(
+    let init_value = ctx.atomic_or(
         StorageKind::SharedMemory,
         const_val(id),
         word_offset,
         const_val(0),
     );
+    let old_value = local();
+    ctx.copy_to(old_value, init_value);
+
+    let lbl_loop_head = label();
+    let lbl_loop_end = label();
+    ctx.mark_label(lbl_loop_head);
+
     let new_value = op_callback(ctx, old_value);
 
     let cas_result = ctx.atomic_compare_and_swap(
@@ -943,10 +966,60 @@ fn generate_shared_atomic_cas_loop(
         new_value,
     );
 
-    let cas_fail = ctx.i_compare_not_equal(cas_result, old_value);
-    ctx.branch_if_true(lbl_loop_head, cas_fail);
+    // The branch is before the update of `old_value`, so that its condition can't be
+    // evaluated with the new value.
+    let cas_ok = ctx.i_compare_equal(cas_result, old_value);
+    ctx.branch_if_true(lbl_loop_end, cas_ok);
+    ctx.copy_to(old_value, cas_result);
+    ctx.branch(lbl_loop_head);
 
+    ctx.mark_label(lbl_loop_end);
     old_value
+}
+
+// ---------------------------------------------------------------------------
+// Constant buffers with a dynamic slot
+// ---------------------------------------------------------------------------
+
+fn generate_load_constant_bank(resource_manager: &mut ResourceManager, banks: u32) -> IrFunction {
+    let bindings: Vec<(i32, i32)> = (0..32)
+        .filter(|slot| banks & (1 << slot) != 0)
+        .map(|slot| (slot, resource_manager.get_constant_buffer_binding(slot)))
+        .collect();
+    let mut ctx = EmitterContext::new();
+    emit_constant_bank_search(&mut ctx, &bindings);
+    build_function(ctx, &format!("LoadConstantBank_{banks:x}"), true, 3, 0)
+}
+
+/// Returns a word from the constant buffer with the slot in argument 0, or zero if it is not
+/// in `bindings`. Those are slots in ascending order, with their bindings.
+fn emit_constant_bank_search(ctx: &mut EmitterContext, bindings: &[(i32, i32)]) {
+    let slot = argument(0);
+
+    if let &[(bank, binding)] = bindings {
+        let lbl_other = label();
+        let is_bank = ctx.i_compare_equal(slot, const_val(bank));
+        ctx.branch_if_false(lbl_other, is_bank);
+        let value = ctx.load_binding_3(
+            StorageKind::ConstantBuffer,
+            binding,
+            const_val(0),
+            argument(1),
+            argument(2),
+        );
+        ctx.return_val(value);
+        ctx.mark_label(lbl_other);
+        ctx.return_val(const_val(0));
+        return;
+    }
+
+    let (low, high) = bindings.split_at(bindings.len() / 2);
+    let lbl_high = label();
+    let is_low = ctx.i_compare_less_unsigned(slot, const_val(high[0].0));
+    ctx.branch_if_false(lbl_high, is_low);
+    emit_constant_bank_search(ctx, low);
+    ctx.mark_label(lbl_high);
+    emit_constant_bank_search(ctx, high);
 }
 
 // ---------------------------------------------------------------------------
@@ -990,7 +1063,95 @@ fn build_function_vec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::interpreter::{Values, run};
+    use crate::ir::interpreter::{Values, run, run_with_memory};
+    use crate::ir::{BasicBlock, IrNode};
+    use crate::translation::transforms::shared_store_small_int_cas;
+
+    #[test]
+    fn small_shared_stores_are_compare_and_swap_loops() {
+        for (storage_kind, name) in [
+            (StorageKind::SharedMemory8, "SharedStore8_2"),
+            (StorageKind::SharedMemory16, "SharedStore16_2"),
+        ] {
+            let mut hfm = HelperFunctionManager::new(Vec::new(), ShaderStage::Compute);
+            let mut block = BasicBlock::new();
+            block.append(IrNode::Op(Operation::with_storage(
+                Instruction::STORE,
+                storage_kind,
+                None,
+                vec![const_val(2), argument(0), argument(1)],
+            )));
+            shared_store_small_int_cas::run_pass(&mut hfm, &mut block);
+            let call = block.operations[0].as_operation().unwrap();
+            assert_eq!(call.inst, Instruction::CALL);
+
+            let functions = hfm.into_function_list();
+            assert_eq!(functions[0].name, name);
+            let atomics: Vec<(usize, Instruction)> = functions[0]
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(index, block)| block.operations.iter().map(move |node| (index, node)))
+                .filter_map(|(index, node)| Some((index, node.as_operation()?)))
+                .filter(|(_, op)| op.storage_kind == StorageKind::SharedMemory)
+                .map(|(index, op)| (index, op.inst))
+                .collect();
+            let [
+                (_, Instruction::ATOMIC_OR),
+                (attempt, Instruction::ATOMIC_COMPARE_AND_SWAP),
+            ] = atomics[..]
+            else {
+                panic!("{atomics:?}");
+            };
+            // The block after a failed attempt goes back to it.
+            let retry = functions[0].blocks[attempt].next().unwrap();
+            assert_eq!(functions[0].blocks[retry].branch(), Some(attempt));
+        }
+    }
+
+    #[test]
+    fn small_shared_stores_keep_what_other_lanes_store() {
+        for (bit_size, offset, value, others, expected) in [
+            (
+                8,
+                0,
+                0x1aa,
+                [0x4433_2211, 0x4433_9911, 0x4488_9977],
+                0x4488_99aa,
+            ),
+            (
+                8,
+                7,
+                0xbb,
+                [0x4433_2211, 0x4433_9911, 0x7788_9911],
+                0xbb88_9911,
+            ),
+            (16, 2, 0xf_abcd, [0, 0x1111, 0x3333_2222], 0xabcd_2222),
+            (16, 4, 0xabcd, [0x5555_6666; 3], 0x5555_abcd),
+        ] {
+            let mut ctx = EmitterContext::new();
+            emit_shared_store(&mut ctx, 3, bit_size);
+            let mut values = Values::from([(argument(0), offset), (argument(1), value)]);
+            // The other lanes change the word before each attempt.
+            let mut others = others.into_iter();
+            let mut memory = others.next().unwrap();
+            run_with_memory(&ctx.get_operations(), &mut values, &mut |op, src| {
+                assert_eq!(src[..2], [3, offset / 4]);
+                if op.inst == Instruction::ATOMIC_COMPARE_AND_SWAP {
+                    memory = others.next().unwrap_or(memory);
+                    let old = memory;
+                    if old == src[2] {
+                        memory = src[3];
+                    }
+                    old
+                } else {
+                    assert_eq!((op.inst, src[2]), (Instruction::ATOMIC_OR, 0));
+                    memory
+                }
+            });
+            assert_eq!(memory, expected, "{bit_size} bits at {offset}");
+        }
+    }
 
     fn to_double(value: f32) -> f64 {
         let mut ctx = EmitterContext::new();

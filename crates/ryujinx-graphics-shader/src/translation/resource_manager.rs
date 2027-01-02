@@ -916,6 +916,15 @@ fn get_descriptors(
     used: &HashMap<TextureInfo, TextureMeta>,
     include_arrays: bool,
 ) -> Vec<TextureDescriptor> {
+    // Without a format, the one of the bound texture is used, whatever its components are.
+    let descriptor_format = |format: TextureFormat| {
+        if format.is_unknown() {
+            TextureFormat::Unknown
+        } else {
+            format
+        }
+    };
+
     let mut descriptors = Vec::new();
     let mut has_any_array = false;
 
@@ -929,7 +938,7 @@ fn get_descriptors(
             meta.set,
             meta.binding,
             meta.sampler_type,
-            info.format,
+            descriptor_format(info.format),
             info.cbuf_slot,
             info.handle,
             info.array_length,
@@ -948,7 +957,7 @@ fn get_descriptors(
                 meta.set,
                 meta.binding,
                 meta.sampler_type,
-                info.format,
+                descriptor_format(info.format),
                 info.cbuf_slot,
                 info.handle,
                 info.array_length,

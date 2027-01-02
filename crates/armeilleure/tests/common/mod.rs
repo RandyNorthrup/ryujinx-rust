@@ -28,6 +28,10 @@ pub const PSTATE_Z: u32 = 30;
 pub const PSTATE_C: u32 = 29;
 pub const PSTATE_V: u32 = 28;
 
+/// Unicorn's `UC_CPU_ARM64_MAX` model: every extension QEMU implements,
+/// including `FEAT_RDM`, `FEAT_FP16`, `FEAT_DotProd` and `FEAT_PAuth`.
+const CPU_MODEL_MAX: i32 = 3;
+
 /// AArch64 emulator wrapper for instruction validation.
 pub struct UnicornAArch64<'a> {
     emu: Unicorn<'a, ()>,
@@ -36,9 +40,21 @@ pub struct UnicornAArch64<'a> {
 impl<'a> UnicornAArch64<'a> {
     /// Create a new AArch64 Unicorn emulator with code and data regions mapped.
     pub fn new() -> Self {
+        let emu = Unicorn::new(Arch::ARM64, Mode::LITTLE_ENDIAN)
+            .expect("failed to create Unicorn instance");
+        Self::with_emulator(emu)
+    }
+
+    /// Like [`Self::new`], on the CPU model with every optional extension.
+    pub fn new_max() -> Self {
         let mut emu = Unicorn::new(Arch::ARM64, Mode::LITTLE_ENDIAN)
             .expect("failed to create Unicorn instance");
+        emu.ctl_set_cpu_model(CPU_MODEL_MAX)
+            .expect("failed to select the max CPU model");
+        Self::with_emulator(emu)
+    }
 
+    fn with_emulator(mut emu: Unicorn<'a, ()>) -> Self {
         // Map code region (read + execute).
         emu.mem_map(CODE_BASE, REGION_SIZE, Prot::READ | Prot::EXEC)
             .expect("failed to map code region");
@@ -51,6 +67,14 @@ impl<'a> UnicornAArch64<'a> {
             .expect("failed to set CPACR_EL1");
 
         Self { emu }
+    }
+
+    /// Forget all translated code, as needed before running different opcodes at
+    /// an address that has already been executed.
+    pub fn flush_code(&mut self) {
+        self.emu
+            .ctl_flush_tb()
+            .expect("failed to flush translated code");
     }
 
     /// Write a 32-bit opcode at the given address.

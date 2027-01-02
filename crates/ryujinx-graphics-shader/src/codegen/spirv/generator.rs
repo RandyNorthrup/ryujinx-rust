@@ -328,7 +328,7 @@ pub fn generate(
         if img.sampler_type.is_multisample() {
             needs_storage_ms = true;
         }
-        if img.format == crate::enums::TextureFormat::Unknown {
+        if img.format.is_unknown() {
             let pair = img.set_binding_pair();
             let is_written = img.flags.contains(TextureUsageFlags::IMAGE_STORE)
                 || context.written_images.contains(&pair);
@@ -802,6 +802,8 @@ fn subgroup_capability(
         || opc == Instruction::VOTE_ANY.opcode()
     {
         spirv::Capability::GroupNonUniformVote
+    } else if opc == Instruction::SUBGROUP_REDUCE.opcode() {
+        spirv::Capability::GroupNonUniformArithmetic
     } else if opc == Instruction::SUBGROUP_BARRIER.opcode() {
         spirv::Capability::GroupNonUniform
     } else {
@@ -3009,6 +3011,60 @@ mod tests {
     }
 
     #[test]
+    fn subgroup_reductions_are_native_instructions() {
+        for (inst, expected) in [
+            (Instruction::ADD, spirv::Op::GroupNonUniformIAdd),
+            (Instruction::MINIMUM, spirv::Op::GroupNonUniformSMin),
+            (Instruction::MINIMUM_U32, spirv::Op::GroupNonUniformUMin),
+            (Instruction::MAXIMUM, spirv::Op::GroupNonUniformSMax),
+            (Instruction::MAXIMUM_U32, spirv::Op::GroupNonUniformUMax),
+            (
+                Instruction::BITWISE_AND,
+                spirv::Op::GroupNonUniformBitwiseAnd,
+            ),
+            (Instruction::BITWISE_OR, spirv::Op::GroupNonUniformBitwiseOr),
+            (
+                Instruction::BITWISE_EXCLUSIVE_OR,
+                spirv::Op::GroupNonUniformBitwiseXor,
+            ),
+        ] {
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            let value = alloc_const(&mut arena, 1);
+            let index = inst.opcode() as i32;
+            let reduce = arena.alloc_operation(
+                Instruction::SUBGROUP_REDUCE,
+                StorageKind::None,
+                false,
+                index,
+                vec![value],
+                1,
+            );
+            assign_local(&mut arena, &mut func, AggregateType::U32, reduce);
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(func);
+            let ops = gen_compute(
+                &mut info,
+                &arena,
+                &ShaderProperties::new(),
+                &HostCapabilities::default(),
+            );
+            let arithmetic = spirv::Capability::GroupNonUniformArithmetic as u32;
+            assert_eq!(subgroup_capabilities(&ops), [arithmetic]);
+            let reductions: Vec<_> = ops
+                .iter()
+                .filter(|(op, _)| *op == expected as u32)
+                .collect();
+            let &[(_, operands)] = reductions.as_slice() else {
+                panic!("{inst:?}: {reductions:?}");
+            };
+            // The type, the result, the scope, the group operation and the value.
+            assert_eq!(operands.len(), 5);
+            assert_eq!(operands[3], spirv::GroupOperation::Reduce as u32);
+        }
+    }
+
+    #[test]
     fn subgroup_built_ins_keep_their_capability() {
         for (io_variable, expected) in [
             (
@@ -3924,6 +3980,162 @@ mod tests {
             query_size_lod_count, 1,
             "axis 0 and axis 1 size queries on the same texture must coalesce to one OpImageQuerySizeLod"
         );
+    }
+
+    #[test]
+    fn images_without_a_format_have_integer_components_for_integer_textures() {
+        use crate::enums::{SamplerType, TextureFormat};
+        use crate::ir::TextureFlags;
+        use crate::structured_ir::TextureDefinition;
+
+        for (format, aggregate_type, expected_type) in [
+            (TextureFormat::R32Uint, AggregateType::U32, Some([32, 0])),
+            (TextureFormat::R32Sint, AggregateType::S32, Some([32, 1])),
+            (TextureFormat::R32Float, AggregateType::FP32, None),
+        ] {
+            let format = format.to_unknown();
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            let zero = alloc_const(&mut arena, 0);
+            let access = |arena: &mut AstArena, inst, index, sources: Vec<NodeId>| {
+                let count = sources.len();
+                arena.alloc_texture_operation(
+                    inst,
+                    SamplerType::TEXTURE_2D,
+                    format,
+                    TextureFlags::empty(),
+                    3,
+                    0,
+                    0,
+                    -1,
+                    index,
+                    sources,
+                    count,
+                )
+            };
+            let load = access(&mut arena, Instruction::IMAGE_LOAD, 1, vec![zero; 2]);
+            let store = access(&mut arena, Instruction::IMAGE_STORE, 0, vec![zero; 6]);
+            assign_local(&mut arena, &mut func, aggregate_type, load);
+            arena.block_add(func.main_block, store);
+
+            let mut props = ShaderProperties::new();
+            props.add_or_update_image(TextureDefinition::new(
+                3,
+                0,
+                1,
+                false,
+                "img".to_owned(),
+                SamplerType::TEXTURE_2D,
+                format,
+                TextureUsageFlags::IMAGE_STORE,
+            ));
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(func);
+            let ops = gen_compute(&mut info, &arena, &props, &HostCapabilities::default());
+
+            let find = |op: spirv::Op, index: usize, id: Option<u32>| {
+                ops.iter()
+                    .find(|(o, args)| *o == op as u32 && id.is_none_or(|id| args[index] == id))
+                    .map(|(_, args)| args.clone())
+            };
+            let image = find(spirv::Op::TypeImage, 0, None).expect("image type");
+            assert_eq!(image[7], spirv::ImageFormat::Unknown as u32);
+            let component_type = find(spirv::Op::TypeInt, 0, Some(image[1]));
+            assert_eq!(
+                component_type.as_ref().map(|ty| &ty[1..]),
+                expected_type.as_ref().map(|ty| &ty[..])
+            );
+            if expected_type.is_none() {
+                find(spirv::Op::TypeFloat, 0, Some(image[1])).expect("float type");
+            }
+
+            // The texels have to use the same type.
+            let load = find(spirv::Op::ImageRead, 0, None).expect("load");
+            let store = find(spirv::Op::ImageWrite, 0, None).expect("store");
+            let stored = find(spirv::Op::CompositeConstruct, 1, Some(store[2])).expect("texel");
+            for texel_type in [load[0], stored[0]] {
+                let vector = find(spirv::Op::TypeVector, 0, Some(texel_type)).expect("vector type");
+                assert_eq!(vector[1..], [image[1], 4]);
+            }
+
+            let caps = capabilities(&ops);
+            assert!(caps.contains(&(spirv::Capability::StorageImageReadWithoutFormat as u32)));
+            assert!(caps.contains(&(spirv::Capability::StorageImageWriteWithoutFormat as u32)));
+        }
+    }
+
+    #[test]
+    fn lod_queries_are_zero_outside_of_fragment_shaders() {
+        use crate::enums::{SamplerType, TextureFormat};
+        use crate::ir::TextureFlags;
+        use crate::structured_ir::TextureDefinition;
+
+        for (defs, is_queried) in [
+            (graphics_defs(ShaderStage::Fragment), true),
+            (graphics_defs(ShaderStage::Vertex), false),
+            (
+                ShaderDefinitions::compute(ShaderStage::Compute, 1, 1, 1),
+                false,
+            ),
+        ] {
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            let coord = alloc_const(&mut arena, 0.5_f32.to_bits() as i32);
+            let lod = arena.alloc_texture_operation(
+                Instruction::LOD,
+                SamplerType::TEXTURE_2D,
+                TextureFormat::Unknown,
+                TextureFlags::empty(),
+                2,
+                0,
+                0,
+                -1,
+                1,
+                vec![coord, coord],
+                2,
+            );
+            let add = Instruction::FP32 | Instruction::ADD;
+            let sum = alloc_op(&mut arena, add, StorageKind::None, vec![lod, coord]);
+            assign_local(&mut arena, &mut func, AggregateType::FP32, sum);
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(func);
+
+            let mut props = ShaderProperties::new();
+            props.add_or_update_texture(TextureDefinition::simple(
+                2,
+                0,
+                "t2d".to_owned(),
+                SamplerType::TEXTURE_2D,
+            ));
+            let params = CodeGenParameters {
+                attribute_usage: &AttributeUsage::new(),
+                definitions: &defs,
+                properties: &props,
+                host_capabilities: &HostCapabilities::default(),
+                target_api: TargetApi::Vulkan,
+            };
+            let bytes = generate(&mut info, &arena, &params);
+            validate_spirv(&bytes);
+            let ops = spirv_ops(&bytes);
+
+            let queries = ops
+                .iter()
+                .filter(|(op, _)| *op == spirv::Op::ImageQueryLod as u32)
+                .count();
+            assert_eq!(queries, usize::from(is_queried), "{:?}", defs.stage);
+            let capability = spirv::Capability::ImageQuery as u32;
+            assert_eq!(capabilities(&ops).contains(&capability), is_queried);
+
+            let mut sums = ops
+                .iter()
+                .filter(|(op, _)| *op == spirv::Op::FAdd as u32)
+                .map(|(_, args)| args[2]);
+            let lod_id = sums.next().expect("sum");
+            let is_zero = ops.iter().any(|(op, args)| {
+                *op == spirv::Op::Constant as u32 && args[1] == lod_id && args[2] == 0
+            });
+            assert_eq!(is_zero, !is_queried);
+        }
     }
 
     #[test]

@@ -137,6 +137,7 @@ impl UniformityInfo {
             if func.name == "BdaGlobalConstLoad32"
                 || func.name == "ConvertDoubleToFloat"
                 || func.name == "ConvertFloatToDouble"
+                || func.name.starts_with("LoadConstantBank")
             {
                 if let Ok(fid) = i32::try_from(idx) {
                     info.uniform_return_funcs.insert(fid);

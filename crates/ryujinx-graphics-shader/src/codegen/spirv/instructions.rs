@@ -617,6 +617,8 @@ fn dispatch(
         gen_unary_fp(ctx, inst, sources, Module::glsl_sqrt)
     } else if op == Instruction::STORE.opcode() {
         gen_load_or_store(ctx, inst, sources, sources_count, storage_kind, true)
+    } else if op == Instruction::SUBGROUP_REDUCE.opcode() {
+        gen_subgroup_reduce(ctx, sources, index)
     } else if op == Instruction::SUBTRACT.opcode() {
         gen_binary(
             ctx,
@@ -1757,6 +1759,32 @@ fn gen_shuffle(
         .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
     let r = emit(&mut ctx.module, fp32_ty, execution, value, index).expect("shuffle");
     OperationResult::new(AggregateType::FP32, r)
+}
+
+fn gen_subgroup_reduce(
+    ctx: &mut CodeGenContext<'_>,
+    sources: &[NodeId],
+    index: i32,
+) -> OperationResult {
+    let emit = match Instruction::from_bits_retain(index as u32) {
+        Instruction::ADD => Module::group_non_uniform_i_add,
+        Instruction::MINIMUM => Module::group_non_uniform_s_min,
+        Instruction::MINIMUM_U32 => Module::group_non_uniform_u_min,
+        Instruction::MAXIMUM => Module::group_non_uniform_s_max,
+        Instruction::MAXIMUM_U32 => Module::group_non_uniform_u_max,
+        Instruction::BITWISE_AND => Module::group_non_uniform_bitwise_and,
+        Instruction::BITWISE_OR => Module::group_non_uniform_bitwise_or,
+        Instruction::BITWISE_EXCLUSIVE_OR => Module::group_non_uniform_bitwise_xor,
+        inst => panic!("unhandled subgroup reduction: {inst:?}"),
+    };
+    let value = ctx.get_u32(sources[0]);
+    let u32_ty = ctx.type_u32();
+    let execution = ctx
+        .module
+        .constant_bit32(u32_ty, spirv::Scope::Subgroup as u32);
+    let reduce = spirv::GroupOperation::Reduce;
+    let r = emit(&mut ctx.module, u32_ty, execution, reduce, value).expect("reduce");
+    OperationResult::new(AggregateType::U32, r)
 }
 
 fn gen_swizzle_add(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> OperationResult {
@@ -3019,13 +3047,19 @@ fn gen_lod(
     index: i32,
     tex_data: &AstTextureOperationData,
 ) -> OperationResult {
+    let fp32_ty = ctx.type_fp32();
+    if ctx.definitions.stage != crate::enums::ShaderStage::Fragment {
+        // `OpImageQueryLod` needs the implicit derivatives of fragment shaders.
+        let zero = ctx.module.constant_bit32(fp32_ty, 0_f32.to_bits());
+        return OperationResult::new(AggregateType::FP32, zero);
+    }
+
     let mut si: usize = 0;
     let pair = SetBindingPair::new(tex_data.set, tex_data.binding);
     let declaration = ctx.samplers[&pair];
     let (image, _) = load_sampled_image(ctx, tex_data, declaration, sources, &mut si);
 
     let p_count = tex_data.sampler_type.dimensions() as usize;
-    let fp32_ty = ctx.type_fp32();
 
     let p_coords = assemble_fp_coords(ctx, sources, &mut si, p_count);
 

@@ -1622,6 +1622,13 @@ pub(crate) const fn depth_output_register(omap_targets: i32) -> i32 {
     active_targets * 4 + 1
 }
 
+/// Computes the fragment shader GPR index holding the coverage mask output
+/// (`gl_SampleMask[0]`), which is the slot between the colors and the depth.
+#[must_use]
+pub(crate) const fn sample_mask_output_register(omap_targets: i32) -> i32 {
+    depth_output_register(omap_targets) - 1
+}
+
 /// Emits the part of the passthrough vertex shader for compute that copies all
 /// outputs of the vertex at `base_offset` from the output storage buffer.
 fn emit_compute_output_passthrough(

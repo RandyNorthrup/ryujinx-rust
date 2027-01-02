@@ -34,7 +34,7 @@ use crate::instructions::arm_fp_mode::opcode_uses_host_fp_mode;
 use crate::instructions::{check_synchronization, emit_cond_branch};
 use crate::intermediate_repr::{BasicBlockFrequency, Comparison, OperandType};
 use crate::state::{Aarch32Mode, NativeContext};
-use crate::translation::cache::JitCache;
+use crate::translation::cache::{JitCache, JitCacheError};
 use crate::translation::compiler::host_architecture;
 use crate::translation::{
     ArmEmitterContext, CompilerContext, CompilerOptions, CurrOp, EmitError, GuestFunction,
@@ -236,8 +236,8 @@ impl Translator {
         // the SSE intrinsic paths honor the guest FPCR rounding / flush-to-zero.
         ctx.set_needs_fp_sync(block.op_codes.iter().any(opcode_uses_host_fp_mode));
 
-        for op in &block.op_codes {
-            ctx.curr_op = Some(CurrOp::A64(*op));
+        for index in 0..block.op_codes.len() {
+            ctx.set_curr_op_in_block(&block.op_codes, index);
             emit_instruction(&mut ctx)?;
         }
 
@@ -407,7 +407,7 @@ impl Translator {
                 {
                     emit_synchronization(&mut ctx);
                 }
-                ctx.curr_op = Some(CurrOp::A64(*op));
+                ctx.set_curr_op_in_block(&block.op_codes, index);
                 emit_instruction(&mut ctx)?;
             }
             // A block that falls through (conditional terminator, `SVC`, or a
@@ -607,7 +607,10 @@ impl Translator {
             .map_err(|e| TranslateError::CodeGen(e.to_string()))?;
 
         let code_size = u32::try_from(compiled.code().len()).unwrap_or(0);
-        let code_ptr = self.jit_cache.map(&compiled);
+        let code_ptr = self
+            .jit_cache
+            .map(&compiled)
+            .map_err(|e| TranslateError::CodeGen(e.to_string()))?;
         // SAFETY: `code_ptr` points at freshly-mapped, properly-aligned
         // executable code generated for the host architecture using the guest
         // calling convention `fn(*mut u8) -> u64`. The backing memory lives in
@@ -628,6 +631,9 @@ impl Translator {
     /// Load a batch of pre-compiled position-independent native machine code
     /// functions (from on-disk PPTC) into [`JitCache`] under a single lock
     /// acquisition for minimal warm-boot overhead.
+    ///
+    /// The result is a prefix of `items`: it is shorter if the cache has no room
+    /// for the rest, which can still be translated on demand.
     ///
     /// # Safety
     ///
@@ -660,20 +666,25 @@ impl Translator {
     ///
     /// `code` must be valid machine code previously produced by the exact same
     /// build of `armeilleure` for the host ISA and guest ABI.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JitCacheError`] if the cache has no room for the code.
     pub unsafe fn load_cached_function(
         &self,
         code: &[u8],
         guest_size: u64,
         high_cq: bool,
-    ) -> TranslatedFunction {
+    ) -> Result<TranslatedFunction, JitCacheError> {
         let code_size = u32::try_from(code.len()).unwrap_or(0);
-        let code_ptr = self.jit_cache.map_bytes(code);
+        let code_ptr = self.jit_cache.map_bytes(code)?;
         // SAFETY: Caller upholds that `code` is valid host machine code for
         // `GuestFunction`, and `self.jit_cache` keeps `code_ptr` executable.
         let func: GuestFunction =
             unsafe { std::mem::transmute::<*const u8, GuestFunction>(code_ptr) };
-        TranslatedFunction::with_code_size(func, code_ptr, code_size, guest_size, high_cq)
+        Ok(TranslatedFunction::with_code_size(
+            func, code_ptr, code_size, guest_size, high_cq,
+        ))
     }
 }
 
@@ -1753,7 +1764,8 @@ mod tests {
 
         let translator_b = Translator::new();
         // SAFETY: `raw_bytes` was just produced by the same binary's JIT for the same ABI.
-        let restored = unsafe { translator_b.load_cached_function(&raw_bytes, 8, true) };
+        let restored = unsafe { translator_b.load_cached_function(&raw_bytes, 8, true) }
+            .expect("map the cached code");
 
         let ctx = NativeContext::new();
         // SAFETY: `ctx` is live and `restored` was compiled with the same guest ABI.

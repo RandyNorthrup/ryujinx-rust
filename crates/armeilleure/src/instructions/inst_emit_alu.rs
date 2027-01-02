@@ -376,6 +376,14 @@ pub fn emit_orn(ctx: &mut ArmEmitterContext) {
 
 /// `ORR` -- bitwise OR.
 pub fn emit_orr(ctx: &mut ArmEmitterContext) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    if op.alu_rn() == RegisterConsts::ZERO_INDEX as u32 {
+        // `MOV Rd, Rm` / `MOV Rd, #bimm`: ORR with the zero register.
+        let m = get_alu_m(ctx, false);
+        set_alu_d(ctx, m);
+        return;
+    }
+
     let n = get_alu_n(ctx);
     let m = get_alu_m(ctx, false);
     let d = ctx.ctx.bitwise_or(n, m);

@@ -12,8 +12,8 @@ use crate::translation::feature_flags::FeatureFlags;
 use crate::translation::target::TargetLanguage;
 use crate::translation::transform_context::TransformContext;
 use crate::translation::transforms::{
-    draw_parameters_replace, force_precise_enable, geometry_to_compute, hmma_pass,
-    shared_atomic_signed_cas, shared_store_small_int_cas, shuffle_pass, texture_pass,
+    constant_bank_select, draw_parameters_replace, force_precise_enable, geometry_to_compute,
+    hmma_pass, shared_atomic_signed_cas, shared_store_small_int_cas, shuffle_pass, texture_pass,
     vector_component_select, vertex_to_compute,
 };
 
@@ -39,6 +39,11 @@ pub fn run_pass(ctx: &mut TransformContext<'_>) {
         for blk_index in 0..ctx.blocks.len() {
             force_precise_enable::run_pass(&mut ctx.blocks[blk_index]);
         }
+    }
+
+    // ConstantBankSelect: loads from constant buffers with a dynamic slot.
+    if constant_bank_select::is_enabled(ctx.gpu_accessor) {
+        constant_bank_select::run_pass(ctx.hfm, ctx.resource_manager, ctx.blocks);
     }
 
     // VectorComponentSelect: vector-indexing-bug workaround.

@@ -95,7 +95,7 @@ pub enum IoVariable {
     SampleId = 42,
     /// Number of workgroups (`gl_NumWorkGroups`).
     NumWorkgroups = 43,
-    /// Coverage mask of the fragment (`gl_SampleMaskIn`).
+    /// Coverage mask of the fragment (`gl_SampleMaskIn`, or `gl_SampleMask` as an output).
     SampleMask = 44,
 }
 
