@@ -697,8 +697,9 @@ unsafe fn transpose_4x4_bytes() -> __m256i {
     }
 }
 
-/// Majority-LSB p-bit (as an all-ones/all-zeros lane mask) and 7-bit channels
-/// for one RGBA8 endpoint per lane: `(quantized, p_mask)`.
+/// P-bit (as an all-ones/all-zeros lane mask) and 7-bit channels for one RGBA8
+/// endpoint per lane: `(quantized, p_mask)`. The p-bit is the majority LSB, or
+/// that of alpha if the endpoint is fully transparent or opaque.
 ///
 /// # Safety
 ///
@@ -711,7 +712,12 @@ unsafe fn quantize_endpoint(c: __m256i) -> (__m256i, __m256i) {
         let one8 = _mm256_set1_epi8(1);
         let odd = _mm256_and_si256(c, one8);
         let ones = _mm256_madd_epi16(_mm256_maddubs_epi16(odd, one8), _mm256_set1_epi16(1));
-        let p_mask = _mm256_cmpgt_epi32(ones, _mm256_set1_epi32(1));
+        let majority = _mm256_cmpgt_epi32(ones, _mm256_set1_epi32(1));
+        // Sign-extended, so 255 is -1.
+        let alpha = _mm256_srai_epi32::<24>(c);
+        let is_opaque = _mm256_cmpeq_epi32(alpha, _mm256_set1_epi32(-1));
+        let is_transparent = _mm256_cmpeq_epi32(alpha, _mm256_setzero_si256());
+        let p_mask = _mm256_andnot_si256(is_transparent, _mm256_or_si256(majority, is_opaque));
         // `(c - p + 1) >> 1` clamped to `0..=127`. The saturating subtraction only
         // differs from the signed one at `c == 0, p == 1`, where both yield 0.
         let shifted = _mm256_subs_epu8(c, _mm256_and_si256(p_mask, one8));

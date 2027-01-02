@@ -11,10 +11,10 @@
 //! knee) to a target gain, which a second moving average tracks (with a small
 //! hysteresis band). The single resulting gain is applied to every channel.
 
+use super::CHANNEL_COUNT_MAX;
 use crate::renderer::dsp::ExponentialMovingAverage;
+use crate::renderer::dsp::math::finite_or;
 
-/// The maximum channel count supported. Mirrors C# `Constants.ChannelCountMax`.
-const CHANNEL_COUNT_MAX: usize = 6;
 /// `CHANNEL_COUNT_MAX` as a float (the gain-reduction slope divisor).
 const CHANNEL_COUNT_MAX_F: f32 = 6.0;
 /// Sample normalization divisor used by the mean-square detector.
@@ -88,6 +88,24 @@ impl Default for CompressorParameters {
     }
 }
 
+impl CompressorParameters {
+    /// These parameters with the channel count capped and each non-finite value
+    /// replaced by its default.
+    pub(crate) fn sanitized(self) -> Self {
+        let default = Self::default();
+        Self {
+            channel_count: self.channel_count.min(CHANNEL_COUNT_MAX),
+            input_gain: finite_or(self.input_gain, default.input_gain),
+            ratio: finite_or(self.ratio, default.ratio),
+            threshold: finite_or(self.threshold, default.threshold),
+            attack_coefficient: finite_or(self.attack_coefficient, default.attack_coefficient),
+            release_coefficient: finite_or(self.release_coefficient, default.release_coefficient),
+            output_gain: finite_or(self.output_gain, default.output_gain),
+            makeup_gain_enabled: self.makeup_gain_enabled,
+        }
+    }
+}
+
 /// The compressor effect state and derived gains.
 #[derive(Debug, Clone)]
 pub struct CompressorEffect {
@@ -104,14 +122,11 @@ pub struct CompressorEffect {
 }
 
 impl CompressorEffect {
-    /// Creates a compressor for the given parameters.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `channel_count` exceeds `CHANNEL_COUNT_MAX`.
+    /// Creates a compressor for the given parameters. The channel count is capped
+    /// at six.
     #[must_use]
     pub fn new(params: CompressorParameters) -> Self {
-        assert!(params.channel_count <= CHANNEL_COUNT_MAX);
+        let params = params.sanitized();
         let ratio_inverse = 1.0 / params.ratio.max(1.0e-4);
         let makeup_gain = if params.makeup_gain_enabled {
             (params.threshold * 0.5).mul_add(ratio_inverse - 1.0, -3.0)
@@ -141,6 +156,7 @@ impl CompressorEffect {
     /// Dynamically updates compressor parameters while preserving live gain and
     /// level detector envelopes.
     pub fn update_parameter(&mut self, params: CompressorParameters) {
+        let params = params.sanitized();
         let ratio_inverse = 1.0 / params.ratio.max(1.0e-4);
         let makeup_gain = if params.makeup_gain_enabled {
             (params.threshold * 0.5).mul_add(ratio_inverse - 1.0, -3.0)
@@ -172,21 +188,22 @@ impl CompressorEffect {
 
     /// Processes `channels` (one buffer per channel, same length) in place. All
     /// channels are linked: one gain, derived from their combined level, is
-    /// applied to every channel.
+    /// applied to every channel. Buffers beyond the configured channel count are
+    /// left untouched.
     ///
-    /// # Panics
-    ///
-    /// Panics if `channels.len()` does not match the configured channel count.
+    /// The output is always finite, and bad samples or parameters never outlive
+    /// the block they appear in.
     pub fn process(&mut self, channels: &mut [&mut [f32]]) {
-        assert_eq!(channels.len(), self.params.channel_count);
-        let sample_count = channels.first().map_or(0, |c| c.len());
+        let channel_count = channels.len().min(self.params.channel_count);
+        let channels = &mut channels[..channel_count];
+        let sample_count = channels.iter().map(|c| c.len()).min().unwrap_or(0);
 
         let mut i = 0;
         while i < sample_count {
             // Detector: smoothed mean square of all channels -> level in dB.
             let mut frame = [0.0f32; CHANNEL_COUNT_MAX];
             for (channel, buffer) in channels.iter().enumerate() {
-                frame[channel] = buffer[i];
+                frame[channel] = finite_or(buffer[i], 0.0);
             }
             let raw_mean = mean_square(&frame[..channels.len()]);
             let mean = self.input_average.update(raw_mean, self.params.input_gain);
@@ -219,13 +236,17 @@ impl CompressorEffect {
 
             let gain = self.gain_average.update(target, alpha) * self.output_gain_linear;
             for buffer in channels.iter_mut() {
-                buffer[i] *= gain;
+                buffer[i] = finite_or(buffer[i] * gain, 0.0);
             }
 
             self.previous_gain_target = next_target;
             self.previous_alpha = alpha;
             i += 1;
         }
+
+        self.input_average.settle(0.0);
+        self.gain_average.settle(1.0);
+        self.previous_gain_target = finite_or(self.previous_gain_target, 1.0);
     }
 }
 
@@ -329,5 +350,117 @@ mod tests {
             (ratio - 2.0).abs() < 0.01,
             "linked gain preserves the 2:1 ratio: {ratio}"
         );
+    }
+
+    /// Runs one mono block.
+    fn run(comp: &mut CompressorEffect, input: &[f32]) -> Vec<f32> {
+        let mut buf = input.to_vec();
+        comp.process(&mut [&mut buf]);
+        buf
+    }
+
+    /// A compressor with slow envelopes.
+    fn smooth() -> CompressorEffect {
+        CompressorEffect::new(CompressorParameters {
+            input_gain: 0.5,
+            ratio: 4.0,
+            threshold: -20.0,
+            attack_coefficient: 0.5,
+            release_coefficient: 0.1,
+            ..CompressorParameters::default()
+        })
+    }
+
+    #[test]
+    fn mismatched_channel_counts_never_panic() {
+        for configured in [0, 1, 3, 6, 7, 255, usize::MAX] {
+            let params = CompressorParameters {
+                channel_count: configured,
+                threshold: -20.0,
+                ..CompressorParameters::default()
+            };
+            let mut comp = CompressorEffect::new(params);
+            comp.update_parameter(params);
+            let processed = configured.min(6);
+            assert_eq!(comp.channel_count(), processed);
+            let level = 0.5 * 32768.0;
+            for supplied in [0, 1, 6, 9] {
+                let mut buffers = vec![vec![level; 4]; supplied];
+                let mut views: Vec<&mut [f32]> =
+                    buffers.iter_mut().map(Vec::as_mut_slice).collect();
+                comp.process(&mut views);
+                for (channel, buffer) in buffers.iter().enumerate() {
+                    assert_eq!(buffer[3] < level, channel < processed, "{channel}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_finite_sample_is_dropped_without_poisoning_the_envelopes() {
+        let level = 0.5 * 32768.0;
+        for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            // The reference hears silence in place of the bad sample.
+            let mut silenced = [level; 32];
+            silenced[10] = 0.0;
+            let mut poisoned = silenced;
+            poisoned[10] = poison;
+
+            let (mut reference, mut comp) = (smooth(), smooth());
+            assert_eq!(run(&mut comp, &poisoned), run(&mut reference, &silenced));
+            assert_eq!(
+                run(&mut comp, &[level; 32]),
+                run(&mut reference, &[level; 32])
+            );
+        }
+    }
+
+    #[test]
+    fn an_overflowing_level_recovers_on_the_next_block() {
+        // Squaring f32::MAX overflows the detector even though it is finite.
+        let mut comp = smooth();
+        let out = run(&mut comp, &[f32::MAX; 32]);
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert_eq!(comp.input_average.read(), 0.0);
+        // A detector stuck on NaN would read as silence and stop compressing.
+        let level = 0.5 * 32768.0;
+        let out = run(&mut comp, &[level; 64]);
+        let expected = run(&mut smooth(), &[level; 64]);
+        assert!((out[63] - expected[63]).abs() < 0.1, "{}", out[63]);
+        assert!(out[63] < level * 0.5);
+    }
+
+    #[test]
+    fn extreme_parameters_stay_finite() {
+        for bad in [f32::NAN, f32::INFINITY, f32::MAX, f32::MIN, -1.0, 1.0e30] {
+            for makeup_gain_enabled in [false, true] {
+                let mut comp = CompressorEffect::new(CompressorParameters {
+                    channel_count: 1,
+                    input_gain: bad,
+                    ratio: bad,
+                    threshold: bad,
+                    attack_coefficient: bad,
+                    release_coefficient: bad,
+                    output_gain: bad,
+                    makeup_gain_enabled,
+                });
+                let out = run(&mut comp, &[1000.0; 32]);
+                assert!(out.iter().all(|s| s.is_finite()), "{bad}");
+                assert!(comp.input_average.read().is_finite(), "{bad}");
+                assert!(comp.gain_average.read().is_finite(), "{bad}");
+                assert!(comp.previous_gain_target.is_finite(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_detector_never_rests_on_a_subnormal() {
+        let mut comp = smooth();
+        run(&mut comp, &[32_767.0; 32]);
+        for _ in 0..20 {
+            run(&mut comp, &[0.0; 32]);
+            assert!(!comp.input_average.read().is_subnormal());
+        }
+        assert_eq!(comp.input_average.read(), 0.0);
     }
 }

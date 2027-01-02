@@ -14,7 +14,8 @@
 //! multi-stream parameter block and a multi-stream libopus decoder.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
@@ -309,6 +310,43 @@ struct HwOpusV2AsyncState {
     ring_header_initialized: bool,
     completion_event: ServiceEvent,
     decoders: HashMap<u32, DecoderKind>,
+    failures: DecodeFailureLog,
+}
+
+/// Logs the first failed decode of each V2 decoder slot. A guest keeps
+/// submitting to a broken stream every few milliseconds, so the rest stay quiet.
+#[derive(Default)]
+struct DecodeFailureLog(HashSet<u32>);
+
+impl DecodeFailureLog {
+    /// The number of slots tracked before going quiet.
+    const CAPACITY: usize = 64;
+
+    /// Logs the failure unless the slot already had one, and returns whether it
+    /// did.
+    fn report(
+        &mut self,
+        slot_id: u32,
+        in_size: usize,
+        out_size: usize,
+        error: impl Display,
+    ) -> bool {
+        let first = self.0.len() < Self::CAPACITY && self.0.insert(slot_id);
+        if first {
+            tracing::warn!(
+                slot_id,
+                in_size,
+                out_size,
+                "hwopus V2 decode failed, further failures of this decoder are not logged: {error}"
+            );
+        }
+        first
+    }
+
+    /// Lets a slot report again, once it holds a new decoder.
+    fn reset(&mut self, slot_id: u32) {
+        self.0.remove(&slot_id);
+    }
 }
 
 impl HwOpusV2Shared {
@@ -610,7 +648,7 @@ impl HardwareOpusDecoderManagerV2 {
             // 2 / 3 / 4: OpenHardwareOpusDecoderV2 -> HardwareOpusDecoder (single or multistream).
             2..=4 => {
                 let desc = read_v2_descriptor(self.memory.as_ref(), ctx, 0x200);
-                match create_v2_decoder_from_bytes(&desc) {
+                match open_v2_decoder(&desc, None) {
                     Ok(decoder) => {
                         self.pending.push(Box::new(HardwareOpusDecoder::new(
                             decoder,
@@ -652,6 +690,7 @@ impl HardwareOpusDecoderManagerV2 {
                     ring_header_initialized: false,
                     completion_event: event.clone(),
                     decoders: HashMap::new(),
+                    failures: DecodeFailureLog::default(),
                 };
                 self.shared_v2.register(Arc::clone(&closed));
                 self.pending_events.push(event);
@@ -698,8 +737,45 @@ impl HardwareOpusDecoderManagerV2 {
     }
 }
 
+/// Why a V2 decoder does not match what its descriptor asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum DescriptorProblem {
+    /// The multi-stream decoder could not be opened.
+    #[error("the multi-stream decoder could not be opened ({0}), using a single stream")]
+    MultiStream(CodecError),
+    /// The descriptor holds no usable sample rate and channel count.
+    #[error("the descriptor is unreadable, assuming 48 kHz stereo")]
+    Unreadable,
+}
+
+/// Opens the decoder a V2 descriptor asks for, logging one that cannot be opened
+/// or had to be guessed. `slot_id` is the session slot it is meant for, if any.
+fn open_v2_decoder(desc: &[u8], slot_id: Option<u32>) -> Result<DecoderKind, CodecError> {
+    let warn = |problem: &dyn Display| {
+        tracing::warn!(
+            ?slot_id,
+            desc_len = desc.len(),
+            desc = format_args!("{:02x?}", &desc[..desc.len().min(32)]),
+            "hwopus V2 decoder: {problem}"
+        );
+    };
+    match create_v2_decoder_from_bytes(desc) {
+        Ok((decoder, problem)) => {
+            if let Some(problem) = problem {
+                warn(&problem);
+            }
+            Ok(decoder)
+        }
+        Err(err) => {
+            warn(&err);
+            Err(err)
+        }
+    }
+}
+
 /// Parses a Switch 2 `hwopus` V2 (`nn::codec::hwacod`) `0x120`-byte unified
-/// decoder parameter descriptor into a live [`DecoderKind`].
+/// decoder parameter descriptor into a live [`DecoderKind`], and what was wrong
+/// with the descriptor if the decoder is only a best guess.
 ///
 /// Layout:
 /// - Single-stream (`mode == 1`): `[mode: u64, sample_rate: u32, channels: u32,
@@ -707,13 +783,19 @@ impl HardwareOpusDecoderManagerV2 {
 /// - Multi-stream (`mode == 2`): `[mode: u64, sample_rate: u32, channels: u32,
 ///   frame_duration_ns: u64, total_streams: u32, stereo_streams: u32, mapping[256]]`
 ///   (also tolerates legacy `total_streams` at offset 16 when `<= 255`).
-fn create_v2_decoder_from_bytes(desc: &[u8]) -> Result<DecoderKind, CodecError> {
+fn create_v2_decoder_from_bytes(
+    desc: &[u8],
+) -> Result<(DecoderKind, Option<DescriptorProblem>), CodecError> {
+    let single = |sr, ch, problem| {
+        OpusDecoder::new(sr, ch).map(|decoder| (DecoderKind::Single(decoder), problem))
+    };
+    let mut problem = None;
     if desc.len() >= 16 {
         let mode = u64::from_le_bytes(desc[0..8].try_into().unwrap_or([0; 8]));
         let sr = u32::from_le_bytes(desc[8..12].try_into().unwrap_or([0; 4]));
         let ch = u32::from_le_bytes(desc[12..16].try_into().unwrap_or([0; 4]));
         if mode == 1 && is_valid_sample_rate(sr) && is_valid_channel_count(ch) {
-            return OpusDecoder::new(sr, ch).map(DecoderKind::Single);
+            return single(sr, ch, None);
         }
         if (mode == 2 || ch > 2)
             && desc.len() >= 32
@@ -742,20 +824,21 @@ fn create_v2_decoder_from_bytes(desc: &[u8]) -> Result<DecoderKind, CodecError> 
             } else {
                 &[0u8, 1, 2, 3, 4, 5, 6, 7][..(ch as usize).min(8)]
             };
-            if let Ok(multi) = OpusMultiStreamDecoder::new(sr, ch, streams, coupled, mapping) {
-                return Ok(DecoderKind::Multi(multi));
+            match OpusMultiStreamDecoder::new(sr, ch, streams, coupled, mapping) {
+                Ok(multi) => return Ok((DecoderKind::Multi(multi), None)),
+                Err(err) => problem = Some(DescriptorProblem::MultiStream(err)),
             }
         }
         if is_valid_sample_rate(sr) && is_valid_channel_count(ch) {
-            return OpusDecoder::new(sr, ch).map(DecoderKind::Single);
+            return single(sr, ch, problem);
         }
     }
     if let Some((sr, ch)) =
         read_parameter(desc).filter(|&(s, c)| is_valid_sample_rate(s) && is_valid_channel_count(c))
     {
-        return OpusDecoder::new(sr, ch).map(DecoderKind::Single);
+        return single(sr, ch, problem);
     }
-    OpusDecoder::new(48_000, 2).map(DecoderKind::Single)
+    single(48_000, 2, problem.or(Some(DescriptorProblem::Unreadable)))
 }
 
 /// Reads a V2 parameter descriptor or request buffer from `send_data` (zero-copy
@@ -778,6 +861,10 @@ fn read_v2_descriptor<'a>(
     }
     Cow::Borrowed(ctx.input)
 }
+
+/// Reported when a request names a slot that was never initialized, or was
+/// already finalized.
+const NO_DECODER: &str = "the slot has no decoder";
 
 /// Persistent reusable scratch buffers owned by [`HardwareOpusDecoderV2Session`],
 /// eliminating per-batch packet/PCM/LE-byte heap allocations on hot `SubmitRequests`.
@@ -803,6 +890,7 @@ impl HwOpusV2Scratch {
 fn decode_hwacod_slot(
     memory: &dyn AudioMemoryManager,
     decoders: &mut HashMap<u32, DecoderKind>,
+    failures: &mut DecodeFailureLog,
     scratch: &mut HwOpusV2Scratch,
     in_va: u64,
     out_va: u64,
@@ -811,27 +899,30 @@ fn decode_hwacod_slot(
     pcm_cap: usize,
     reset: bool,
 ) -> (u32, u32) {
+    let slot_id = u32::from(instance_id);
     memory.read(in_va, &mut scratch.packet_buf[..in_size]);
-    decoders
-        .get_mut(&u32::from(instance_id))
-        .map_or((0u32, rc::OPUS_BAD_ARG), |decoder| {
-            let channels = usize::try_from(decoder.channel_count()).unwrap_or(2).max(1);
-            let max_pcm = (pcm_cap / channels) * channels;
-            match decoder.decode_interleaved(
-                &scratch.packet_buf[..in_size],
-                &mut scratch.pcm_buf[..max_pcm],
-                reset,
-            ) {
-                Ok(res) => {
-                    let written = res.samples.saturating_mul(channels).min(max_pcm);
-                    let out_bytes =
-                        write_pcm_le(&mut scratch.out_bytes, &scratch.pcm_buf[..written]);
-                    memory.write(out_va, out_bytes);
-                    (u32::try_from(out_bytes.len()).unwrap_or(0), 0u32)
-                }
-                Err(err) => (0u32, codec_result(err)),
-            }
-        })
+    let Some(decoder) = decoders.get_mut(&slot_id) else {
+        failures.report(slot_id, in_size, pcm_cap * 2, NO_DECODER);
+        return (0, rc::OPUS_BAD_ARG);
+    };
+    let channels = usize::try_from(decoder.channel_count()).unwrap_or(2).max(1);
+    let max_pcm = (pcm_cap / channels) * channels;
+    match decoder.decode_interleaved(
+        &scratch.packet_buf[..in_size],
+        &mut scratch.pcm_buf[..max_pcm],
+        reset,
+    ) {
+        Ok(res) => {
+            let written = res.samples.saturating_mul(channels).min(max_pcm);
+            let out_bytes = write_pcm_le(&mut scratch.out_bytes, &scratch.pcm_buf[..written]);
+            memory.write(out_va, out_bytes);
+            (u32::try_from(out_bytes.len()).unwrap_or(0), 0)
+        }
+        Err(err) => {
+            failures.report(slot_id, in_size, pcm_cap * 2, err);
+            (0, codec_result(err))
+        }
+    }
 }
 
 /// Executes a batch of Switch 2 `nn::codec::hwacod` 16-byte task entries:
@@ -897,6 +988,7 @@ fn decode_hwacod_16byte_batch(
             decode_hwacod_slot(
                 memory,
                 &mut st.decoders,
+                &mut st.failures,
                 scratch,
                 in_va,
                 out_va,
@@ -906,6 +998,14 @@ fn decode_hwacod_16byte_batch(
                 reset,
             )
         } else {
+            st.failures.report(
+                u32::from(instance_id),
+                in_size,
+                out_slot_usize,
+                format_args!(
+                    "the input is empty or I/O buffer {io_buf_idx} is not below {max_req}"
+                ),
+            );
             (0u32, rc::INVALID_LENGTH)
         };
         let elapsed_ns = u64::try_from(t0.elapsed().as_nanos())
@@ -1024,6 +1124,8 @@ impl HardwareOpusDecoderV2Session {
         reset: bool,
     ) {
         if in_va == 0 || in_len == 0 || out_va == 0 || out_len < 2 {
+            let error = "the input or output buffer is missing or empty";
+            self.state.failures.report(slot_id, in_len, out_len, error);
             return;
         }
         let read_len = in_len.min(1024 * 1024);
@@ -1033,6 +1135,9 @@ impl HardwareOpusDecoderV2Session {
         self.memory
             .read(in_va, &mut self.scratch.packet_buf[..read_len]);
         let Some(decoder) = self.state.decoders.get_mut(&slot_id) else {
+            self.state
+                .failures
+                .report(slot_id, in_len, out_len, NO_DECODER);
             return;
         };
         let channels = usize::try_from(decoder.channel_count()).unwrap_or(2).max(1);
@@ -1064,6 +1169,7 @@ impl HardwareOpusDecoderV2Session {
                 }
             }
             Err(err) => {
+                self.state.failures.report(slot_id, in_len, out_len, err);
                 if status_va != 0 {
                     let mut st = [0u8; 16];
                     st[0..4].copy_from_slice(&codec_result(err).to_le_bytes());
@@ -1084,9 +1190,10 @@ impl IpcService for HardwareOpusDecoderV2Session {
                     .get(0..4)
                     .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
                 let desc = read_v2_descriptor(self.memory.as_ref(), ctx, 0x200);
-                match create_v2_decoder_from_bytes(&desc) {
+                match open_v2_decoder(&desc, Some(slot_id)) {
                     Ok(decoder) => {
                         self.state.decoders.insert(slot_id, decoder);
+                        self.state.failures.reset(slot_id);
                         ServiceReply::ok_empty()
                     }
                     Err(e) => ServiceReply::err(codec_result(e)),
@@ -1176,17 +1283,25 @@ impl IpcService for HardwareOpusDecoderV2Session {
 
 #[cfg(test)]
 mod tests {
-    use super::HardwareOpusDecoderManager;
+    use super::{
+        DecodeFailureLog, DecoderKind, DescriptorProblem, HardwareOpusDecoderManager,
+        HardwareOpusDecoderV2Session, HwOpusV2AsyncState, NO_DECODER, codec_result,
+        create_v2_decoder_from_bytes, rc,
+    };
     use crate::sf::cmif::{self, CmifOutHeader};
+    use crate::sf::event::ServiceEvent;
     use crate::sf::hipc::{HipcBufferDescriptor, HipcMessage, HipcStaticDescriptor};
     use crate::sf::server::{SM_HANDLE, ServerManager, service_name};
+    use crate::sf::service::{IpcService, ServiceContext};
     use parking_lot::Mutex;
     use ryujinx_audio::codec::{
-        OpusPacketHeader, work_buffer_size, work_buffer_size_multistream,
+        CodecError, OpusPacketHeader, work_buffer_size, work_buffer_size_multistream,
         work_buffer_size_multistream_ex,
     };
     use ryujinx_audio::integration::AudioMemoryManager;
+    use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     struct FlatMemory(Mutex<Vec<u8>>);
     impl AudioMemoryManager for FlatMemory {
@@ -1724,6 +1839,166 @@ mod tests {
             assert_eq!(u32::from_le_bytes(entry[16..20].try_into().unwrap()), 0);
             assert_ne!(u32::from_le_bytes(entry[20..24].try_into().unwrap()), 0);
         }
+    }
+
+    /// A V2 descriptor: `[mode: u64, sample_rate, channels, frame_ns: u64,
+    /// total_streams, stereo_streams, mapping]`.
+    fn v2_descriptor(mode: u32, sample_rate: u32, channels: u32, streams: u32) -> Vec<u8> {
+        let words = [mode, 0, sample_rate, channels, 20_000_000, 0, streams, 0];
+        let mut desc: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        desc.resize(0x120, 0);
+        desc
+    }
+
+    /// A V2 session with one I/O ring of two slots, outside any server so its
+    /// state can be inspected.
+    fn v2_session(is_hwacod_ring: bool) -> HardwareOpusDecoderV2Session {
+        HardwareOpusDecoderV2Session::new(
+            Arc::new(FlatMemory(Mutex::new(vec![0u8; 0x1_0000]))),
+            HwOpusV2AsyncState {
+                client_va: 0x1000,
+                req_ring_offset: 0x4000,
+                in_slot_size: 0x600,
+                out_slot_size: 0xF00,
+                max_requests: 2,
+                resp_write_index: 0,
+                ring_header_initialized: false,
+                completion_event: ServiceEvent::new(),
+                decoders: HashMap::new(),
+                failures: DecodeFailureLog::default(),
+            },
+            Arc::new(AtomicBool::new(false)),
+            is_hwacod_ring,
+        )
+    }
+
+    /// A framed packet whose Opus payload claims to hold zero frames.
+    const MALFORMED_PACKET: [u8; 10] = [0, 0, 0, 2, 0, 0, 0, 0, 0x03, 0];
+
+    fn send(session: &mut HardwareOpusDecoderV2Session, command_id: u32, slot: u32, data: &[u8]) {
+        let reply = session.dispatch(&ServiceContext {
+            command_id,
+            input: &slot.to_le_bytes(),
+            request: &HipcMessage {
+                send_data: vec![data.to_vec()],
+                ..HipcMessage::default()
+            },
+        });
+        assert_eq!(reply.result, 0, "command {command_id}");
+    }
+
+    #[test]
+    fn a_failing_v2_decoder_is_reported_once_until_it_is_replaced() {
+        let mut log = DecodeFailureLog::default();
+        assert!(log.report(3, 100, 3840, CodecError::InvalidPacket));
+        assert!(!log.report(3, 100, 3840, CodecError::InvalidPacket));
+        assert!(!log.report(3, 0, 0, NO_DECODER), "one report per decoder");
+        assert!(log.report(4, 100, 3840, NO_DECODER), "slots are separate");
+        log.reset(3);
+        assert!(log.report(3, 100, 3840, CodecError::InvalidPacket));
+
+        let reported = (100..10_000)
+            .filter(|&slot| log.report(slot, 0, 0, NO_DECODER))
+            .count();
+        assert_eq!(reported, DecodeFailureLog::CAPACITY - 2);
+    }
+
+    #[test]
+    fn hwacod_ring_failures_are_reported_and_keep_their_results() {
+        let mut session = v2_session(true);
+        send(&mut session, 0, 0, &v2_descriptor(1, 48_000, 2, 0));
+        send(&mut session, 0, 1, &v2_descriptor(1, 48_000, 2, 0));
+        assert!(session.state.failures.0.is_empty());
+
+        // `[session, instance, io_buf, seq, in_size: u32, reset, signal, pad]`.
+        let task = |instance: u8, io_buf: u8, in_size: u8| {
+            let mut task = [0u8; 16];
+            (task[2], task[4], task[8]) = (instance, io_buf, in_size);
+            task
+        };
+        session.memory.write(0x1000, &MALFORMED_PACKET);
+        // A bad packet, an uninitialized slot, an I/O buffer past the ring.
+        let tasks = [task(0, 0, 10), task(7, 0, 10), task(1, 2, 10)].concat();
+        for _ in 0..2 {
+            session.state.resp_write_index = 0;
+            send(&mut session, 10, 0, &tasks);
+            for (index, want) in [
+                codec_result(CodecError::InvalidPacket),
+                rc::OPUS_BAD_ARG,
+                rc::INVALID_LENGTH,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut result = [0u8; 4];
+                let entry = 0x5000 + 0x80 + index as u64 * 0x40;
+                session.memory.read(entry + 20, &mut result);
+                assert_eq!(u32::from_le_bytes(result), want, "task {index}");
+            }
+            let mut reported: Vec<u32> = session.state.failures.0.iter().copied().collect();
+            reported.sort_unstable();
+            assert_eq!(reported, [0, 1, 7]);
+        }
+
+        // A replaced decoder gets to report again; the others stay quiet.
+        send(&mut session, 0, 0, &v2_descriptor(1, 48_000, 2, 0));
+        assert!(!session.state.failures.0.contains(&0));
+        assert!(session.state.failures.0.contains(&1));
+    }
+
+    #[test]
+    fn pointer_request_failures_are_reported() {
+        let mut session = v2_session(false);
+        send(&mut session, 0, 0, &v2_descriptor(1, 48_000, 2, 0));
+        send(&mut session, 0, 1, &v2_descriptor(1, 48_000, 2, 0));
+
+        // `[slot, flags, in_va: u64, in_size, out_size, out_va: u64, status_va: u64]`.
+        let request = |slot: u32, in_va: u32| -> Vec<u8> {
+            [slot, 0, in_va, 0, 10, 3840, 0x2000, 0, 0x3000, 0]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect()
+        };
+        session.memory.write(0x1000, &MALFORMED_PACKET);
+        send(&mut session, 10, 0, &request(0, 0x1000));
+        let mut result = [0u8; 4];
+        session.memory.read(0x3000, &mut result);
+        assert_eq!(
+            u32::from_le_bytes(result),
+            codec_result(CodecError::InvalidPacket)
+        );
+        send(&mut session, 10, 0, &request(1, 0));
+        send(&mut session, 10, 0, &request(7, 0x1000));
+        let mut reported: Vec<u32> = session.state.failures.0.iter().copied().collect();
+        reported.sort_unstable();
+        assert_eq!(reported, [0, 1, 7]);
+    }
+
+    #[test]
+    fn a_guessed_v2_decoder_says_what_was_wrong_with_the_descriptor() {
+        let open = |desc: &[u8]| create_v2_decoder_from_bytes(desc).expect("decoder");
+
+        let (decoder, problem) = open(&v2_descriptor(1, 48_000, 1, 0));
+        assert_eq!((decoder.channel_count(), problem), (1, None));
+        // The legacy `[sample_rate, channels]` block is a known layout.
+        let (decoder, problem) = open(&parameter(24_000, 1));
+        assert_eq!((decoder.channel_count(), problem), (1, None));
+        let (decoder, problem) = open(&v2_descriptor(2, 48_000, 2, 2));
+        assert!(matches!(decoder, DecoderKind::Multi(_)));
+        assert_eq!(problem, None);
+
+        for unreadable in [&[][..], &[0xFF; 0x120], &v2_descriptor(1, 12_345, 2, 0)] {
+            let (decoder, problem) = open(unreadable);
+            assert_eq!(decoder.channel_count(), 2);
+            assert_eq!(problem, Some(DescriptorProblem::Unreadable));
+        }
+
+        // One stream cannot carry the two channels this mapping asks for.
+        let mut desc = v2_descriptor(2, 48_000, 2, 1);
+        desc[33] = 9;
+        let (decoder, problem) = open(&desc);
+        assert!(matches!(decoder, DecoderKind::Single(_)));
+        assert!(matches!(problem, Some(DescriptorProblem::MultiStream(_))));
     }
 
     #[test]

@@ -29,7 +29,7 @@ use crate::structured_ir::definitions::IoDefinition;
 use crate::translation::aggregate_type::AggregateType;
 use crate::translation::emitter_context::Half2Flags;
 
-use super::bda::{self, BdaGlobalKind};
+use super::bda::{self, BdaAccess, BdaGlobalKind};
 use super::context::{CodeGenContext, FloatRange};
 use super::io_map;
 use super::operation_result::OperationResult;
@@ -81,6 +81,9 @@ pub fn generate(context: &mut CodeGenContext<'_>, node: NodeId) -> OperationResu
             }
             if inst.opcode() == Instruction::SUBGROUP_BARRIER.opcode() {
                 return gen_subgroup_barrier(context, node);
+            }
+            if inst.opcode() == Instruction::CALL.opcode() {
+                return gen_call(context, node, sources);
             }
             dispatch(
                 context,
@@ -270,7 +273,7 @@ fn dispatch(
     } else if op == Instruction::BITWISE_OR.opcode() {
         gen_binary_s32(ctx, sources, Module::bitwise_or)
     } else if op == Instruction::CALL.opcode() {
-        gen_call(ctx, sources, sources_count)
+        gen_call(ctx, NodeId::INVALID, sources)
     } else if op == Instruction::CEILING.opcode() {
         gen_unary_fp(ctx, inst, sources, Module::glsl_ceil)
     } else if op == Instruction::CLAMP.opcode() {
@@ -1355,11 +1358,7 @@ fn gen_bitfield_insert(ctx: &mut CodeGenContext<'_>, sources: &[NodeId]) -> Oper
     )
 }
 
-fn gen_call(
-    ctx: &mut CodeGenContext<'_>,
-    sources: &[NodeId],
-    _sources_count: usize,
-) -> OperationResult {
+fn gen_call(ctx: &mut CodeGenContext<'_>, node: NodeId, sources: &[NodeId]) -> OperationResult {
     let func_id_data = ctx.arena.operand(sources[0]);
     let func_index = func_id_data.value as usize;
     let (function, spv_func) = ctx.get_function(func_index).clone();
@@ -1370,7 +1369,8 @@ fn gen_call(
             .iter()
             .map(|&source| ctx.get_u32(source))
             .collect();
-        return bda::gen_call(ctx, kind, &args);
+        let is_coherent = ctx.bda_coherency.is_coherent(kind, &function.name, node);
+        return bda::gen_call(ctx, BdaAccess { kind, is_coherent }, &args);
     }
     let total_args = (in_count + function.out_arguments.len()).min(sources.len().saturating_sub(1));
     let mut args: Vec<Word> = Vec::with_capacity(total_args);
@@ -1894,7 +1894,7 @@ fn gen_shared_mem_bda_ptr(ctx: &mut CodeGenContext<'_>, binding_id: i32, word_id
         .current_shared_mem_bda_base
         .expect("shared_mem_bda_base");
     let (base_off, word_count) = ctx.shared_mem_bda_layout[&binding_id];
-    let (u32_block_ptr, u32_field_ptr) = ctx.ensure_smem_bda_pointer_types();
+    let (u32_block_ptr, u32_field_ptr) = ctx.ensure_bda_word_pointer_types(1, true);
     let u32_ty = ctx.type_u32();
     let s32_ty = ctx.type_s32();
     let u64_ty = ctx.module.type_int(64, 0);
@@ -2296,7 +2296,8 @@ fn get_storage_pointer(
                     .get_fragment_output_color_type(location as usize);
                 actual_io_variable = io_variable;
             } else if let Some((_, built_in_type)) = io_map::get_spirv_built_in(io_variable) {
-                if io_map::is_per_vertex_built_in(io_variable) {
+                // Fragment shaders have no gl_PerVertex block, only separate variables.
+                if ctx.definitions.stage.is_vtg() && io_map::is_per_vertex_built_in(io_variable) {
                     per_vertex_built_in = Some(io_variable);
                     actual_io_variable = IoVariable::Position;
                 } else {

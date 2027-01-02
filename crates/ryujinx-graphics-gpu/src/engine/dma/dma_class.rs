@@ -18,6 +18,7 @@ use ryujinx_graphics_texture::layout_converter;
 use ryujinx_graphics_texture::offset_calculator::OffsetCalculator;
 use ryujinx_graphics_texture::size_calculator::get_mip_gob_block_sizes;
 use ryujinx_graphics_texture::size_info::SizeInfo;
+use ryujinx_graphics_texture::{GOB_HEIGHT, GOB_SIZE, GOB_STRIDE};
 use ryujinx_memory::range::{AddressRange, MultiRange};
 
 use super::DmaTexture;
@@ -43,6 +44,11 @@ pub const LAUNCH_DMA_OFFSET: i32 = 0x300;
 const MIN_DMA_SCRATCH_BYTES: usize = 256 * 1024;
 /// Maximum per-thread DMA scratch buffer size retained for reuse (16 MiB).
 const MAX_DMA_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Most bytes that a copy may write, or a slice of a surface have (safety guard, 1 GiB).
+/// Only malformed commands ask for more.
+const MAX_COPY_BYTES: u64 = 1 << 30;
+/// Most GOBs that a block has in a direction.
+const MAX_GOB_BLOCKS: u64 = 32;
 
 thread_local! {
     /// Reusable per-thread scratch buffer for 2D DMA source reads up to 16 MiB
@@ -135,6 +141,91 @@ struct UInt24 {
     byte0: u8,
     byte1: u8,
     byte2: u8,
+}
+
+/// A surface as the guest describes it, and the rectangle of it that is copied.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CopySurface {
+    /// Whether it has rows that are `stride` bytes apart, instead of GOBs. The size, the
+    /// layer and the blocks are not used then, and may be anything.
+    pub(crate) is_linear: bool,
+    pub(crate) stride: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) gob_blocks_in_y: i32,
+    pub(crate) gob_blocks_in_z: i32,
+    pub(crate) bytes_per_pixel: i32,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) layer: i32,
+    pub(crate) x_count: i32,
+    pub(crate) y_count: i32,
+}
+
+impl CopySurface {
+    /// Whether [`OffsetCalculator`], which only has 32 bits, can tell where everything in
+    /// the rectangle is, and whether the copy has a reasonable size.
+    pub(crate) fn is_valid(&self) -> bool {
+        self.size().is_some()
+    }
+
+    /// Returns the size up to the last slice that is copied, or `None` if it is invalid.
+    fn size(&self) -> Option<u64> {
+        let unsigned = |value: i32| u64::try_from(value).ok();
+        let bytes_per_pixel = unsigned(self.bytes_per_pixel)?;
+        let row_bytes = unsigned(self.x_count)?.checked_mul(bytes_per_pixel)?;
+        let copied = row_bytes.checked_mul(unsigned(self.y_count)?)?;
+        let x_end = unsigned(self.x)?
+            .checked_mul(bytes_per_pixel)?
+            .checked_add(row_bytes)?;
+        let y_end = unsigned(self.y)?.checked_add(unsigned(self.y_count)?)?;
+
+        let (slice_size, slices) = if self.is_linear {
+            // The last row does not have to have a whole stride.
+            let stride = unsigned(self.stride.checked_abs()?)?;
+            let size = stride
+                .checked_mul(y_end.saturating_sub(1))?
+                .checked_add(x_end)?;
+            (size, 1)
+        } else {
+            let gob_blocks =
+                |value| unsigned(value).filter(|count| (1..=MAX_GOB_BLOCKS).contains(count));
+            let gob_blocks_in_y = gob_blocks(self.gob_blocks_in_y)?;
+            let gob_blocks_in_z = gob_blocks(self.gob_blocks_in_z)?;
+            // The rectangle may be outside of the surface.
+            let width = unsigned(self.width)?
+                .checked_mul(bytes_per_pixel)?
+                .max(x_end);
+            let height = unsigned(self.height)?.max(y_end);
+            let size = (GOB_SIZE as u64 * gob_blocks_in_y * gob_blocks_in_z)
+                .checked_mul(width.div_ceil(GOB_STRIDE as u64))?
+                .checked_mul(height.div_ceil(GOB_HEIGHT as u64 * gob_blocks_in_y))?;
+            (size, unsigned(self.layer)? / gob_blocks_in_z + 1)
+        };
+        if slice_size.max(copied) > MAX_COPY_BYTES {
+            return None;
+        }
+        slice_size
+            .checked_mul(slices)
+            .filter(|&size| i32::try_from(size).is_ok())
+    }
+
+    /// Returns what computes the offsets in the surface, if it is valid.
+    pub(crate) fn offset_calculator(&self, ampere_gob: bool) -> Option<OffsetCalculator> {
+        self.is_valid().then(|| {
+            OffsetCalculator::new_with_order(
+                // That of a linear surface may still be anything, and is aligned.
+                self.width.min(MAX_COPY_BYTES as i32),
+                self.height,
+                self.stride,
+                self.is_linear,
+                self.gob_blocks_in_y,
+                self.gob_blocks_in_z,
+                self.bytes_per_pixel,
+                ampere_gob,
+            )
+        })
+    }
 }
 
 /// Texture parameters for copy.
@@ -636,6 +727,9 @@ impl<R: Renderer + 'static> DmaClass<R> {
         remap: bool,
         mut caches: Option<(&mut BufferCache, &mut TextureCache<R>)>,
     ) {
+        if y_count == 0 {
+            return;
+        }
         let state = self.state.state();
 
         let component_size = state.set_remap_components_component_size() as i32 + 1;
@@ -684,16 +778,45 @@ impl<R: Renderer + 'static> DmaClass<R> {
         let dst_gob_z = dst.memory_layout.unpack_gob_blocks_in_z() as i32;
 
         let ampere_gob = self.context.is_ampere();
-        let mut src_calculator = OffsetCalculator::new_with_order(
-            src.width, src.height, src_stride, src_linear, src_gob_y, src_gob_z, src_bpp,
-            ampere_gob,
-        );
+        let src_surface = CopySurface {
+            is_linear: src_linear,
+            stride: src_stride,
+            width: src.width,
+            height: src.height,
+            gob_blocks_in_y: src_gob_y,
+            gob_blocks_in_z: src_gob_z,
+            bytes_per_pixel: src_bpp,
+            x: src_region_x,
+            y: src_region_y,
+            layer: src_region_z,
+            x_count,
+            y_count,
+        };
+        let dst_surface = CopySurface {
+            is_linear: dst_linear,
+            stride: dst_stride,
+            width: dst.width,
+            height: dst.height,
+            gob_blocks_in_y: dst_gob_y,
+            gob_blocks_in_z: dst_gob_z,
+            bytes_per_pixel: dst_bpp,
+            x: dst_region_x,
+            y: dst_region_y,
+            layer: dst_region_z,
+            x_count,
+            y_count,
+        };
+        let (Some(mut src_calculator), Some(mut dst_calculator)) = (
+            src_surface.offset_calculator(ampere_gob),
+            dst_surface.offset_calculator(ampere_gob),
+        ) else {
+            tracing::warn!(
+                target: "gpu",
+                "ignored DMA copy from {src_gpu_va:#x} ({src_surface:?}) to {dst_gpu_va:#x} ({dst_surface:?})"
+            );
+            return;
+        };
         src_calculator.set_z(src_region_z);
-
-        let mut dst_calculator = OffsetCalculator::new_with_order(
-            dst.width, dst.height, dst_stride, dst_linear, dst_gob_y, dst_gob_z, dst_bpp,
-            ampere_gob,
-        );
         dst_calculator.set_z(dst_region_z);
 
         let (mut src_base_offset, src_size) = src_calculator.get_rectangle_range_z(
@@ -1855,7 +1978,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
     ) {
         let state = self.state.state();
 
-        if remap
+        let is_clear = remap
             && state.set_remap_components_dst_x() == SetRemapComponentsDst::ConstA
             && state.set_remap_components_dst_y() == SetRemapComponentsDst::ConstA
             && state.set_remap_components_dst_z() == SetRemapComponentsDst::ConstA
@@ -1864,23 +1987,30 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 == SetRemapComponentsNumComponents::One
             && state.set_remap_components_num_dst_components()
                 == SetRemapComponentsNumComponents::One
-            && state.set_remap_components_component_size() == SetRemapComponentsComponentSize::Four
-        {
+            && state.set_remap_components_component_size() == SetRemapComponentsComponentSize::Four;
+        let written_bytes = if is_clear { size * 4 } else { size };
+        if written_bytes > MAX_COPY_BYTES {
+            tracing::warn!(
+                target: "gpu",
+                "ignored DMA copy of {written_bytes:#x} bytes from {src_gpu_va:#x} to {dst_gpu_va:#x}"
+            );
+            return;
+        }
+
+        if is_clear {
             // Fast path for clears: fill destination with constant A.
             let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
                 .then(std::time::Instant::now);
             let fill_value = state.set_remap_const_a;
-            let clear_bytes = size * 4;
             if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
-                buffer_cache.clear_buffer_gpu_va(mm, dst_gpu_va, clear_bytes, fill_value);
-                texture_cache.invalidate_sparse_va_range(dst_gpu_va, clear_bytes);
-                invalidate_texture_range(
-                    &translate_range(mm, dst_gpu_va, clear_bytes),
-                    texture_cache,
-                );
+                let dst_range = translate_range(mm, dst_gpu_va, written_bytes);
+                flush_partial_textures(&dst_range, texture_cache);
+                buffer_cache.clear_buffer_gpu_va(mm, dst_gpu_va, written_bytes, fill_value);
+                texture_cache.invalidate_sparse_va_range(dst_gpu_va, written_bytes);
+                invalidate_texture_range(&dst_range, texture_cache);
             } else {
                 let fill_bytes = fill_value.to_ne_bytes();
-                let mut buf = vec![0u8; clear_bytes as usize];
+                let mut buf = vec![0u8; written_bytes as usize];
                 for chunk in buf.chunks_exact_mut(4) {
                     chunk.copy_from_slice(&fill_bytes);
                 }
@@ -1911,6 +2041,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
                         buffer_cache,
                         texture_cache,
                     );
+                    flush_partial_textures(&translate_range(mm, dst_gpu_va, size), texture_cache);
                 }
                 copy_gob_block_linear_to_linear(
                     mm,
@@ -1938,8 +2069,22 @@ impl<R: Renderer + 'static> DmaClass<R> {
             } else if src_is_pitch && !dst_is_pitch {
                 let t0 = ryujinx_common::performance_counter::perf_prof::enabled()
                     .then(std::time::Instant::now);
+                // The first and last GOB are written whole.
+                let dst_end = dst_gpu_va.saturating_add(size);
+                let gob_start = dst_gpu_va & !0x1ff;
+                let gob_end = dst_end.saturating_add(0x1ff) & !0x1ff;
                 if let Some((ref buffer_cache, ref texture_cache)) = caches {
                     flush_gpu_va_caches(mm, src_gpu_va, size, buffer_cache, texture_cache);
+                    let gobs = translate_range(mm, gob_start, gob_end - gob_start);
+                    flush_partial_textures(&gobs, texture_cache);
+                    // What is around the copy is read from guest memory.
+                    if gob_start != dst_gpu_va {
+                        flush_gpu_va_caches(mm, gob_start, 0x200, buffer_cache, texture_cache);
+                    }
+                    if gob_end != dst_end {
+                        let last_gob = gob_end - 0x200;
+                        flush_gpu_va_caches(mm, last_gob, 0x200, buffer_cache, texture_cache);
+                    }
                 }
                 copy_gob_linear_to_block_linear(
                     mm,
@@ -1952,17 +2097,12 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 if let Some((ref mut buffer_cache, ref texture_cache)) = caches {
                     invalidate_gpu_va_caches(
                         mm,
-                        dst_gpu_va,
-                        size,
+                        gob_start,
+                        gob_end - gob_start,
                         buffer_cache,
                         texture_cache,
                         &self.guest_writes,
                     );
-                    // The first and last GOB are written whole.
-                    let gob_start = dst_gpu_va & !0x1ff;
-                    let gob_end = dst_gpu_va.saturating_add(size).saturating_add(0x1ff) & !0x1ff;
-                    self.guest_writes
-                        .record_gpu_va(mm, gob_start, gob_end - gob_start);
                 }
                 if let Some(t) = t0 {
                     ryujinx_common::performance_counter::perf_prof::record_dma_1d_gob(
@@ -1975,6 +2115,7 @@ impl<R: Renderer + 'static> DmaClass<R> {
                 let src_range = translate_range(mm, src_gpu_va, size);
                 let dst_range = translate_range(mm, dst_gpu_va, size);
                 flush_texture_range(&src_range, texture_cache);
+                flush_partial_textures(&dst_range, texture_cache);
                 let cur_frame = self.context.frame_number();
                 let dst_urgency = if src_gpu_va != 0 && dst_gpu_va != 0 {
                     copy_buffer_ranges(buffer_cache, &src_range, &dst_range, cur_frame)
@@ -2551,6 +2692,18 @@ fn flush_texture_range<R: Renderer>(range: &MultiRange, texture_cache: &TextureC
         let sub = range.get_sub_range(i);
         if sub.address() != PTE_UNMAPPED {
             texture_cache.flush_overlapping_range(sub.address(), sub.size());
+        }
+    }
+}
+
+/// Flush only the GPU-modified textures that a translated range overlaps in part, ahead of
+/// writing to all of it. They are invalidated as a whole afterwards, which would lose what
+/// the GPU drew outside of the range.
+fn flush_partial_textures<R: Renderer>(range: &MultiRange, texture_cache: &TextureCache<R>) {
+    for i in 0..range.count() {
+        let sub = range.get_sub_range(i);
+        if sub.address() != PTE_UNMAPPED {
+            texture_cache.flush_partially_overlapping_range(sub.address(), sub.size());
         }
     }
 }
@@ -3269,6 +3422,111 @@ mod tests {
         // x_count = 64, y_count = 64
         // AlignUp(64, 16) = 64 == tex.width(64), tex.height(64) == y_count(64)
         assert!(is_texture_copy_complete(&tex, false, 4, 0, 64, 64));
+    }
+
+    /// A whole surface of 64x16 pixels, each of four bytes.
+    fn copy_surface(is_linear: bool) -> CopySurface {
+        CopySurface {
+            is_linear,
+            stride: 256,
+            width: 64,
+            height: 16,
+            gob_blocks_in_y: 2,
+            gob_blocks_in_z: 1,
+            bytes_per_pixel: 4,
+            x: 0,
+            y: 0,
+            layer: 0,
+            x_count: 64,
+            y_count: 16,
+        }
+    }
+
+    #[test]
+    fn surfaces_with_malformed_values_are_invalid() {
+        for is_linear in [false, true] {
+            let surface = copy_surface(is_linear);
+            assert_eq!(surface.size(), Some(64 * 16 * 4));
+            for negative in [-1, i32::MIN] {
+                let mut surfaces = [surface; 4];
+                surfaces[0].x_count = negative;
+                surfaces[1].y_count = negative;
+                surfaces[2].x = negative;
+                surfaces[3].y = negative;
+                assert!(surfaces.iter().all(|surface| !surface.is_valid()));
+            }
+            for (x_count, y_count) in [(i32::MAX, 1), (1, i32::MAX), (i32::MAX, i32::MAX)] {
+                let surface = CopySurface {
+                    x_count,
+                    y_count,
+                    ..surface
+                };
+                assert!(!surface.is_valid(), "{surface:?}");
+            }
+        }
+
+        // Linear surfaces do not have blocks, and only they have a stride.
+        for blocks in [i32::MIN, -1, 0, 33, i32::MAX] {
+            for is_linear in [false, true] {
+                let mut surfaces = [copy_surface(is_linear); 2];
+                surfaces[0].gob_blocks_in_y = blocks;
+                surfaces[1].gob_blocks_in_z = blocks;
+                for surface in surfaces {
+                    assert_eq!(surface.is_valid(), is_linear, "{surface:?}");
+                }
+            }
+        }
+        for stride in [i32::MIN, i32::MIN + 1, i32::MAX] {
+            for (is_linear, y_count, is_valid) in [
+                (false, 16, true),
+                (true, 16, false),
+                (true, 1, stride != i32::MIN),
+            ] {
+                let surface = CopySurface {
+                    stride,
+                    y_count,
+                    ..copy_surface(is_linear)
+                };
+                assert_eq!(surface.is_valid(), is_valid, "{surface:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sizes_of_surfaces_cover_their_rectangles() {
+        let mut checked = 0;
+        for is_linear in [false, true] {
+            for (gob_blocks_in_y, gob_blocks_in_z) in [(1, 1), (2, 4), (16, 1), (32, 32)] {
+                for (width, height) in [(1, 1), (64, 16), (100, 300), (16384, 16384)] {
+                    for (x, y, layer) in [(0, 0, 0), (3, 9, 1), (70, 200, 5), (0, 0, 2047)] {
+                        let surface = CopySurface {
+                            is_linear,
+                            stride: width * 4,
+                            width,
+                            height,
+                            gob_blocks_in_y,
+                            gob_blocks_in_z,
+                            bytes_per_pixel: 4,
+                            x,
+                            y,
+                            layer,
+                            x_count: width,
+                            y_count: height,
+                        };
+                        let Some(size) = surface.size() else {
+                            continue;
+                        };
+                        let calculator = surface.offset_calculator(false).expect("is valid");
+                        let (start, covered) =
+                            calculator.get_rectangle_range_z(x, y, layer, width, height);
+                        let end = u64::try_from(start + covered).expect("end");
+                        assert!(start >= 0 && end <= size, "{end:#x} {size:#x} {surface:?}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 64, "only {checked} were valid");
     }
 
     #[test]
@@ -4636,6 +4894,289 @@ mod tests {
             assert!(!f.buffers.is_range_modified(DST, SIZE as u64));
         }
 
+        /// What a copy of a single line does.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Line {
+            Plain,
+            Clear,
+            FromBlocks,
+            ToBlocks,
+        }
+
+        impl Line {
+            const ALL: [Self; 4] = [Self::Plain, Self::Clear, Self::FromBlocks, Self::ToBlocks];
+            const CLEAR_VALUE: u32 = 0xA1B2_C3D4;
+
+            /// Returns a fixture with only the page mapped as blocks that `self` needs, and
+            /// what is copied in guest memory.
+            fn fixture(self) -> Fixture {
+                let f = Fixture::new();
+                let blocks = match self {
+                    Self::Plain | Self::Clear => None,
+                    Self::FromBlocks => Some(SRC),
+                    Self::ToBlocks => Some(DST),
+                };
+                if let Some(address) = blocks {
+                    let page = address & !0xFFF;
+                    let mm = f.engine.channel.memory_manager().expect("memory");
+                    mm.map(page, page, 0x1000, PteKind::Generic16Bx2);
+                }
+                f.memory.phys.write_untracked(SRC, &Self::source());
+                f
+            }
+
+            /// Differs from the [`picture`] everywhere.
+            fn source() -> Vec<u8> {
+                picture(SIZE).iter().map(|byte| !byte).collect()
+            }
+
+            /// Copies `size` bytes from [`SRC`] to `dst`.
+            fn launch(self, f: &mut Fixture, dst: u64, size: u64) {
+                let state = f.engine.state.state_mut();
+                state.offset_in_lower = SRC as u32;
+                state.offset_out_lower = dst as u32;
+                let mut flags = CopyFlags::empty();
+                if self == Self::Clear {
+                    flags |= CopyFlags::REMAP_ENABLE;
+                    state.line_length_in = (size / 4) as u32;
+                    // One component of four bytes, which is constant A.
+                    state.set_remap_components = 0x3_4444;
+                    state.set_remap_const_a = Self::CLEAR_VALUE;
+                } else {
+                    state.line_length_in = size as u32;
+                }
+                f.engine.dma_copy(
+                    2 | flags.bits() as i32,
+                    Some((&mut f.buffers, &mut f.textures)),
+                );
+            }
+
+            /// Applies what [`Self::launch`] does to `target`, the memory at [`DST`].
+            fn apply(self, target: &mut [u8], dst: u64, size: u64) {
+                let in_blocks =
+                    |address| convert_gob_linear_to_block_linear_address(address, false) as usize;
+                let source = Self::source();
+                for i in 0..size {
+                    let byte = match self {
+                        Self::Clear => Self::CLEAR_VALUE.to_ne_bytes()[i as usize % 4],
+                        Self::FromBlocks => source[in_blocks(SRC + i) - SRC as usize],
+                        Self::Plain | Self::ToBlocks => source[i as usize],
+                    };
+                    let address = match self {
+                        Self::ToBlocks => in_blocks(dst + i),
+                        _ => (dst + i) as usize,
+                    };
+                    target[address - DST as usize] = byte;
+                }
+            }
+        }
+
+        impl Fixture {
+            /// Adds a texture at [`DST`] whose contents guest memory does not have.
+            fn add_drawn_texture(&mut self, height: i32) -> Arc<Texture<RecordingRenderer>> {
+                let texture = self.add_texture(info(DST, WIDTH, height, r8()));
+                let drawn = picture((WIDTH * height) as usize);
+                texture.with_host_texture(|host| host.expect("host").set_data(drawn));
+                texture.signal_modified();
+                texture
+            }
+
+            fn bytes_read(&self) -> u64 {
+                self.memory.bytes_read.load(Ordering::Relaxed)
+            }
+        }
+
+        #[test]
+        fn lines_keep_what_the_gpu_drew_around_them() {
+            // Across both GOBs of a texture, within one of them, and within its only one.
+            for (height, dst, size) in [
+                (HEIGHT, DST + 0x180, 0x140),
+                (HEIGHT, DST + 0x40, 0x80),
+                (HEIGHT, DST + 0x200, 0x200),
+                (8, DST + 0x80, 0x100),
+            ] {
+                let bytes = (WIDTH * height) as usize;
+                let drawn = {
+                    let mut f = Fixture::new();
+                    f.add_drawn_texture(height);
+                    f.textures.flush_overlapping_range(DST, bytes as u64);
+                    f.guest_data(DST, bytes)
+                };
+                assert_ne!(drawn, vec![0; bytes]);
+
+                for line in Line::ALL {
+                    let mut f = line.fixture();
+                    let texture = f.add_drawn_texture(height);
+                    line.launch(&mut f, dst, size);
+                    assert!(!texture.is_gpu_modified(), "{line:?} has newer data");
+                    f.buffers.flush_range(DST, bytes as u64);
+
+                    let mut expected = drawn.clone();
+                    line.apply(&mut expected, dst, size);
+                    let what = format!("{line:?} of {size:#x} bytes to {dst:#x}");
+                    assert!(f.guest_data(DST, bytes) == expected, "{what}");
+                }
+            }
+        }
+
+        #[test]
+        fn lines_keep_what_the_gpu_wrote_to_the_rest_of_their_blocks() {
+            let (dst, size) = (DST + 0x90, 0x2A0);
+            let mut f = Line::ToBlocks.fixture();
+            f.write_on_gpu(DST, &picture(SIZE));
+            Line::ToBlocks.launch(&mut f, dst, size);
+
+            let mut expected = picture(SIZE);
+            Line::ToBlocks.apply(&mut expected, dst, size);
+            assert!(f.guest_data(DST, SIZE) == expected);
+            assert!(!f.buffers.is_range_modified(DST, SIZE as u64));
+        }
+
+        /// Reading it back would be for nothing.
+        #[test]
+        fn lines_replace_a_whole_texture_without_a_flush() {
+            let reads = |texture: &Texture<RecordingRenderer>| {
+                texture.with_host_texture(|host| host.expect("host").reads())
+            };
+            for line in Line::ALL {
+                for (size, flushes) in [(SIZE, 0), (SIZE - 0x10, 1)] {
+                    let mut f = line.fixture();
+                    let texture = f.add_drawn_texture(HEIGHT);
+                    line.launch(&mut f, DST, size as u64);
+                    assert!(!texture.is_gpu_modified());
+                    assert_eq!(reads(&texture), flushes, "{line:?} of {size:#x} bytes");
+
+                    f.buffers.flush_range(DST, SIZE as u64);
+                    let mut expected = f.guest_data(DST, SIZE);
+                    line.apply(&mut expected, DST, size as u64);
+                    assert!(f.guest_data(DST, SIZE) == expected, "{line:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn lines_of_an_excessive_size_are_ignored() {
+            for (line, size) in [
+                (Line::Plain, MAX_COPY_BYTES + 1),
+                (Line::Plain, u64::from(u32::MAX)),
+                (Line::Clear, MAX_COPY_BYTES + 4),
+                // The number of bytes does not fit in the register.
+                (Line::Clear, u64::from(u32::MAX) * 4),
+                (Line::FromBlocks, u64::from(u32::MAX)),
+                (Line::ToBlocks, u64::from(u32::MAX)),
+            ] {
+                let mut f = line.fixture();
+                let texture = f.add_drawn_texture(HEIGHT);
+                let bytes_read = f.bytes_read();
+                line.launch(&mut f, DST, size);
+                assert!(texture.is_gpu_modified(), "{line:?}");
+                assert!(!f.buffers.is_range_modified(DST, SIZE as u64));
+                assert_eq!(f.guest_data(DST, SIZE), vec![0; SIZE]);
+                assert_eq!(f.bytes_read(), bytes_read);
+            }
+        }
+
+        #[test]
+        fn malformed_surfaces_are_ignored() {
+            type Change = fn(&mut DmaClassState);
+            const COUNTS: [Change; 7] = [
+                |s| s.line_length_in = u32::MAX,
+                |s| s.line_length_in = 1 << 31,
+                |s| s.line_length_in = 1 << 30,
+                |s| s.line_count = u32::MAX,
+                |s| s.line_count = 1 << 31,
+                |s| s.line_count = i32::MAX as u32,
+                |s| (s.line_length_in, s.line_count) = (1 << 16, 1 << 16),
+            ];
+            const TO_SURFACE: [Change; 10] = [
+                |s| s.pitch_in = 1 << 31,
+                |s| s.pitch_in = (1 << 31) + 1,
+                |s| s.pitch_in = i32::MAX as u32,
+                |s| s.set_dst_width = u32::MAX,
+                |s| s.set_dst_width = i32::MAX as u32,
+                |s| s.set_dst_height = 1 << 31,
+                |s| s.set_dst_height = i32::MAX as u32,
+                |s| s.set_dst_layer = u32::MAX,
+                |s| s.set_dst_layer = i32::MAX as u32,
+                |s| s.set_dst_block_size = 0xFF0,
+            ];
+            const TO_ROWS: [Change; 10] = [
+                |s| s.pitch_out = 1 << 31,
+                |s| s.pitch_out = (1 << 31) + 1,
+                |s| s.pitch_out = i32::MAX as u32,
+                |s| s.set_src_width = u32::MAX,
+                |s| s.set_src_width = i32::MAX as u32,
+                |s| s.set_src_height = 1 << 31,
+                |s| s.set_src_height = i32::MAX as u32,
+                |s| s.set_src_layer = u32::MAX,
+                |s| s.set_src_layer = i32::MAX as u32,
+                |s| s.set_src_block_size = 0xFF0,
+            ];
+
+            let check = |flags: CopyFlags, changes: &[Change]| {
+                let mut f = Fixture::new();
+                f.memory.phys.write_untracked(SRC, &picture(SIZE));
+                if flags.contains(CopyFlags::SRC_LINEAR) {
+                    f.copy_to_surface(DST, WIDTH, HEIGHT, WIDTH);
+                } else {
+                    f.copy_to_rows();
+                }
+                let copied = f.guest_data(DST, SIZE);
+                assert_ne!(copied, vec![0; SIZE]);
+                f.memory.phys.write_untracked(DST, &[0; SIZE]);
+
+                let valid = *f.engine.state.state();
+                let bytes_read = f.bytes_read();
+                for (i, change) in COUNTS.iter().chain(changes).enumerate() {
+                    change(f.engine.state.state_mut());
+                    f.launch(flags);
+                    assert_eq!(f.guest_data(DST, SIZE), vec![0; SIZE], "{i}");
+                    assert_eq!(f.bytes_read(), bytes_read, "{i}");
+                    *f.engine.state.state_mut() = valid;
+                }
+                // Only too much because there are 16 bytes per pixel.
+                let state = f.engine.state.state_mut();
+                (state.line_length_in, state.line_count) = (1 << 26, 2);
+                state.set_remap_components = 0x0333_3210;
+                f.launch(flags | CopyFlags::REMAP_ENABLE);
+                assert_eq!(f.bytes_read(), bytes_read);
+
+                *f.engine.state.state_mut() = valid;
+                f.launch(flags);
+                assert_eq!(f.guest_data(DST, SIZE), copied, "is not affected");
+            };
+            check(CopyFlags::SRC_LINEAR, &TO_SURFACE);
+            check(CopyFlags::DST_LINEAR, &TO_ROWS);
+        }
+
+        /// The registers may still have what an earlier copy needed.
+        #[test]
+        fn rows_are_copied_whatever_the_unused_registers_hold() {
+            for (rows, pitch) in [(HEIGHT, WIDTH), (1, i32::MAX), (1, i32::MIN + 1)] {
+                for garbage in [i32::MAX as u32, 1 << 31, u32::MAX] {
+                    let mut f = Fixture::new();
+                    let size = (WIDTH * rows) as usize;
+                    f.memory.phys.write_untracked(SRC, &picture(size));
+                    let state = f.engine.state.state_mut();
+                    state.offset_in_lower = SRC as u32;
+                    state.offset_out_lower = DST as u32;
+                    (state.pitch_in, state.pitch_out) = (pitch as u32, pitch as u32);
+                    (state.line_length_in, state.line_count) = (WIDTH as u32, rows as u32);
+                    state.set_src_width = garbage;
+                    state.set_src_height = garbage;
+                    state.set_src_layer = garbage;
+                    state.set_src_block_size = garbage;
+                    state.set_dst_width = garbage;
+                    state.set_dst_height = garbage;
+                    state.set_dst_layer = garbage;
+                    state.set_dst_block_size = garbage;
+                    f.launch(CopyFlags::SRC_LINEAR | CopyFlags::DST_LINEAR);
+                    f.buffers.flush_range(DST, size as u64);
+                    assert_eq!(f.guest_data(DST, size), picture(size), "{rows} {pitch}");
+                }
+            }
+        }
+
         /// The texture does not have that yet, and must not replace it with older data.
         #[test]
         fn a_part_is_not_uploaded_directly_if_a_buffer_has_the_rest() {
@@ -4906,6 +5447,8 @@ mod tests {
             struct Contents {
                 data: Vec<u8>,
                 calls: Vec<DataCall>,
+                /// How often the data was read back.
+                reads: usize,
             }
 
             pub struct RecordingTexture {
@@ -4919,6 +5462,10 @@ mod tests {
                 /// The calls since the last time.
                 pub fn take_calls(&self) -> Vec<DataCall> {
                     std::mem::take(&mut self.contents.lock().unwrap().calls)
+                }
+
+                pub fn reads(&self) -> usize {
+                    self.contents.lock().unwrap().reads
                 }
 
                 fn record(&self, call: DataCall) {
@@ -4987,7 +5534,9 @@ mod tests {
                     }
                 }
                 fn get_data(&self) -> Vec<u8> {
-                    self.contents.lock().unwrap().data.clone()
+                    let mut contents = self.contents.lock().unwrap();
+                    contents.reads += 1;
+                    contents.data.clone()
                 }
                 fn get_data_layer_level(&self, _layer: i32, _level: i32) -> Vec<u8> {
                     self.get_data()

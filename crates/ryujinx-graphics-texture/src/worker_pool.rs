@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::{io, thread};
 
 struct JobState {
     generation: u64,
@@ -23,7 +24,9 @@ struct JobState {
 unsafe impl Send for JobState {}
 
 struct PersistentPool {
-    worker_count: usize,
+    /// Number of workers that every job waits for. This is the intended number
+    /// until [`Self::spawn_workers`] returns, and the number of running ones then.
+    worker_count: AtomicUsize,
     /// Serializes concurrent `parallel_for` callers onto the shared worker pool.
     submit_lock: Mutex<()>,
     /// Lock-free work-stealing index shared by the caller and all workers.
@@ -35,7 +38,7 @@ struct PersistentPool {
 
 impl PersistentPool {
     fn new() -> Self {
-        let n = std::thread::available_parallelism()
+        let n = thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
         let total_threads = if n <= 6 {
@@ -45,10 +48,12 @@ impl PersistentPool {
         } else {
             (n / 2).clamp(2, 8)
         };
-        let worker_count = total_threads.saturating_sub(1);
+        Self::with_worker_count(total_threads.saturating_sub(1))
+    }
 
+    fn with_worker_count(worker_count: usize) -> Self {
         Self {
-            worker_count,
+            worker_count: AtomicUsize::new(worker_count),
             submit_lock: Mutex::new(()),
             next_item: AtomicUsize::new(0),
             state: Mutex::new(JobState {
@@ -62,12 +67,25 @@ impl PersistentPool {
         }
     }
 
-    fn spawn_workers(pool: &'static Self) {
-        for idx in 0..pool.worker_count {
-            let _ = std::thread::Builder::new()
-                .name(format!("tex-worker-{idx}"))
-                .spawn(move || pool.worker_loop());
+    /// Spawns the workers, using `spawn` to create the thread with the given index.
+    ///
+    /// Jobs wait for all workers, so those that could not be spawned must not be counted.
+    fn spawn_workers(
+        pool: &'static Self,
+        spawn: impl Fn(usize) -> io::Result<thread::JoinHandle<()>>,
+    ) {
+        let mut spawned = 0;
+        for idx in 0..pool.worker_count() {
+            match spawn(idx) {
+                Ok(_) => spawned += 1,
+                Err(err) => tracing::warn!("Failed to spawn texture worker {idx}: {err}"),
+            }
         }
+        pool.worker_count.store(spawned, Ordering::Release);
+    }
+
+    fn worker_count(&self) -> usize {
+        self.worker_count.load(Ordering::Acquire)
     }
 
     fn worker_loop(&'static self) {
@@ -117,7 +135,8 @@ impl PersistentPool {
     }
 
     fn parallel_for(&'static self, item_count: usize, f: &(dyn Fn(usize) + Sync)) {
-        if item_count <= 1 || self.worker_count == 0 {
+        let worker_count = self.worker_count();
+        if item_count <= 1 || worker_count == 0 {
             for idx in 0..item_count {
                 f(idx);
             }
@@ -140,7 +159,7 @@ impl PersistentPool {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.item_count = item_count;
             st.task_fn = Some(fn_ptr);
-            st.active_workers = self.worker_count;
+            st.active_workers = worker_count;
             st.generation = st.generation.wrapping_add(1);
         }
         self.wake_workers.notify_all();
@@ -177,7 +196,11 @@ fn ensure_pool_started() -> &'static PersistentPool {
     static STARTED: OnceLock<()> = OnceLock::new();
     let pool = global_pool();
     STARTED.get_or_init(|| {
-        PersistentPool::spawn_workers(pool);
+        PersistentPool::spawn_workers(pool, |idx| {
+            thread::Builder::new()
+                .name(format!("tex-worker-{idx}"))
+                .spawn(move || pool.worker_loop())
+        });
     });
     pool
 }
@@ -185,7 +208,7 @@ fn ensure_pool_started() -> &'static PersistentPool {
 /// Number of total parallel threads (persistent workers + calling thread).
 #[inline]
 pub(crate) fn worker_threads() -> usize {
-    global_pool().worker_count + 1
+    global_pool().worker_count() + 1
 }
 
 /// Execute `f(idx)` for every `idx` in `0..item_count` across the persistent
@@ -194,11 +217,48 @@ pub(crate) fn parallel_for<F>(item_count: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    if item_count <= 1 || global_pool().worker_count == 0 {
+    if item_count <= 1 || global_pool().worker_count() == 0 {
         for idx in 0..item_count {
             f(idx);
         }
         return;
     }
     ensure_pool_started().parallel_for(item_count, &f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn jobs_do_not_wait_for_workers_that_failed_to_spawn() {
+        for spawnable in [0, 1, 3] {
+            let pool: &'static _ = Box::leak(Box::new(PersistentPool::with_worker_count(3)));
+            PersistentPool::spawn_workers(pool, |idx| {
+                if idx < spawnable {
+                    thread::Builder::new().spawn(move || pool.worker_loop())
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            });
+            assert_eq!(pool.worker_count(), spawnable);
+
+            // On another thread, so that a deadlock fails the test.
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    let sum = AtomicUsize::new(0);
+                    pool.parallel_for(100, &|idx| {
+                        sum.fetch_add(idx, Ordering::Relaxed);
+                    });
+                    tx.send(sum.into_inner()).unwrap();
+                }
+            });
+            for _ in 0..2 {
+                assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(4950));
+            }
+        }
+    }
 }
