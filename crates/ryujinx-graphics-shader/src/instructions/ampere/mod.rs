@@ -32,7 +32,7 @@ use crate::decoders::inst_op::InstOp;
 use crate::decoders::inst_props::InstProps;
 use crate::ir::{Instruction, Operand, RegisterType, register_consts};
 use crate::translation::emitter_context::{
-    self, EmitterContext, IR_FALSE, IR_TRUE, const_val, label, register,
+    self, BindlessConstantBase, EmitterContext, IR_FALSE, IR_TRUE, const_val, label, register,
 };
 
 /// Well-known 12-bit Ampere opcodes shared between the decoder and emitters.
@@ -677,8 +677,23 @@ pub(crate) fn a_bindless_constant(
     index: Operand,
     offset: i32,
 ) -> Operand {
+    let base = a_bindless_constant_base(context, ur);
+    a_load_bindless_constant(context, base, index, offset)
+}
+
+/// Returns the range of the constant buffer with the handle in `URb`, or `None` for `URZ`.
+///
+/// A handle has the address in its low 45 bits and the size in the other ones, both in
+/// units of 16 bytes.
+pub(crate) fn a_bindless_constant_base(
+    context: &mut EmitterContext,
+    ur: i32,
+) -> Option<BindlessConstantBase> {
     if ur >= register_consts::UNIFORM_ZERO_INDEX {
-        return const_val(0);
+        return None;
+    }
+    if let Some(base) = context.bindless_constant_base(ur) {
+        return Some(base);
     }
 
     let lo = register(ur, RegisterType::Uniform);
@@ -689,14 +704,39 @@ pub(crate) fn a_bindless_constant(
     let lo_hi = context.shift_right_u32(lo, const_val(28));
     let base_hi_raw = context.bitwise_or(hi_sh, lo_hi);
     let base_hi = context.bitwise_and(base_hi_raw, const_val(0x1_ffff));
+    let size_units = context.shift_right_u32(hi, const_val(13));
+    let size = context.shift_left(size_units, const_val(4));
+
+    let base = BindlessConstantBase {
+        lo: base_lo,
+        hi: base_hi,
+        size,
+    };
+    context.set_bindless_constant_base(ur, base);
+    Some(base)
+}
+
+/// Loads the word at `index + offset` of a bindless constant buffer. Like on the hardware,
+/// this is zero past the end of the buffer.
+pub(crate) fn a_load_bindless_constant(
+    context: &mut EmitterContext,
+    base: Option<BindlessConstantBase>,
+    index: Operand,
+    offset: i32,
+) -> Operand {
+    let Some(base) = base else {
+        return const_val(0);
+    };
 
     let add = context.i_add(index, const_val(offset));
-    let sum = context.i_add(base_lo, add);
-    let lt = context.i_compare_less_unsigned(sum, base_lo);
+    let sum = context.i_add(base.lo, add);
+    let lt = context.i_compare_less_unsigned(sum, base.lo);
     let carry = context.conditional_select(lt, const_val(1), const_val(0));
-    let addr_hi = context.i_add(base_hi, carry);
+    let addr_hi = context.i_add(base.hi, carry);
+    let value = context.load_global_const(sum, addr_hi);
 
-    context.load_global_const(sum, addr_hi)
+    let in_bounds = context.i_compare_less_unsigned(add, base.size);
+    context.conditional_select(in_bounds, value, const_val(0))
 }
 
 pub(crate) fn a_float(context: &mut EmitterContext, s: ASrc, fp_type: Instruction) -> Operand {
@@ -993,6 +1033,164 @@ pub(crate) const fn const_bool(v: bool) -> Operand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::interpreter::{self, Values};
+    use crate::ir::{IrNode, StorageKind};
+    use crate::translation::emitter_context::local;
+
+    /// Uniform register with the low half of the constant buffer handle of the tests.
+    const HANDLE: i32 = 4;
+
+    /// `LDC rd, cx[UR4][rb + offset]` of 32 bits, or 64 bits if `wide`.
+    fn ldc_bindless(rd: u128, rb: u128, offset: u128, wide: bool) -> u128 {
+        let size = if wide { 5 } else { 4 };
+        0x582
+            | (rd << 16)
+            | ((HANDLE as u128) << 24)
+            | (offset << 38)
+            | (rb << 64)
+            | (size << 73)
+            | (1 << 91)
+    }
+
+    /// `ULDC.64 rd, cx[UR4][offset]`.
+    fn uldc64_bindless(rd: u128, offset: u128) -> u128 {
+        0xab9 | (rd << 16) | ((HANDLE as u128) << 24) | (offset << 38) | (5 << 73) | (1 << 91)
+    }
+
+    fn emit(context: &mut EmitterContext, inst: u128) {
+        context.curr_op = get_op(0, inst as u64, (inst >> 64) as u64);
+        (lookup(inst as u16 & 0xfff).expect("opcode").emitter)(context);
+    }
+
+    fn uniform(index: i32) -> Operand {
+        register(index, RegisterType::Uniform)
+    }
+
+    /// The number of operations with `inst`.
+    fn count(nodes: &[IrNode], inst: Instruction) -> usize {
+        nodes
+            .iter()
+            .filter(|node| node.as_operation().is_some_and(|op| op.inst == inst))
+            .count()
+    }
+
+    /// Runs `nodes` with a constant buffer of `size` bytes at `ADDRESS`. Every word in memory
+    /// has its distance to the start of the buffer, plus one.
+    fn run_bindless(nodes: &[IrNode], size: u64, index: u32) -> Values {
+        const ADDRESS: u64 = 0x12_ffff_fff0;
+        let handle = (ADDRESS >> 4) | ((size >> 4) << 45);
+        let mut values = Values::from([
+            (uniform(HANDLE), handle as u32),
+            (uniform(HANDLE + 1), (handle >> 32) as u32),
+            (register(0, RegisterType::Gpr), index),
+        ]);
+        interpreter::run_with_memory(nodes, &mut values, &mut |op, src| {
+            assert_eq!(
+                (op.inst, op.storage_kind),
+                (Instruction::LOAD, StorageKind::GlobalMemory)
+            );
+            let address = u64::from(src[0]) | (u64::from(src[1]) << 32);
+            (address.wrapping_sub(ADDRESS) as u32).wrapping_add(1)
+        });
+        values
+    }
+
+    #[test]
+    fn bindless_constant_loads_of_a_block_share_their_base() {
+        // Every base has a single shift by 28.
+        let bases = |context: &EmitterContext| {
+            context
+                .operations_slice(0..context.operations_count())
+                .iter()
+                .filter_map(IrNode::as_operation)
+                .filter(|op| {
+                    op.inst == Instruction::SHIFT_RIGHT_U32 && *op.source(1) == const_val(28)
+                })
+                .count()
+        };
+
+        let mut context = EmitterContext::new();
+        emit(&mut context, ldc_bindless(1, 0, 0, false));
+        let first = context.operations_count();
+        for rd in 2..10 {
+            let before = context.operations_count();
+            emit(&mut context, ldc_bindless(rd, 0, 16 * rd, false));
+            assert_eq!(context.operations_count() - before, first - 7);
+        }
+        assert_eq!(bases(&context), 1);
+
+        // Writes of other registers keep the base, those of both halves do not.
+        for (index, expected) in [
+            (HANDLE - 1, 1),
+            (HANDLE + 2, 1),
+            (HANDLE, 2),
+            (HANDLE + 1, 3),
+        ] {
+            context.copy_to(uniform(index), const_val(0));
+            emit(&mut context, ldc_bindless(1, 0, 0, false));
+            emit(&mut context, ldc_bindless(2, 0, 4, false));
+            assert_eq!(bases(&context), expected, "{index}");
+        }
+
+        // The base of another block might not have been computed on the way to this one.
+        context.mark_label(label());
+        emit(&mut context, ldc_bindless(1, 0, 0, false));
+        emit(&mut context, ldc_bindless(2, 0, 4, false));
+        assert_eq!(bases(&context), 4);
+
+        // Writes whose commit is delayed are renamed after the instruction was emitted.
+        let start = context.operations_count();
+        context.copy_to(uniform(HANDLE), const_val(0));
+        emit(&mut context, ldc_bindless(1, 0, 0, false));
+        assert_eq!(bases(&context), 5);
+        let end = context.operations_count();
+        if let Some(op) = context.operations_slice_mut(start..end)[0].as_operation_mut() {
+            op.dests[0] = local();
+        }
+        emit(&mut context, ldc_bindless(1, 0, 0, false));
+        assert_eq!(bases(&context), 6);
+    }
+
+    #[test]
+    fn bindless_constant_loads_past_the_end_are_zero() {
+        let mut context = EmitterContext::new();
+        emit(&mut context, ldc_bindless(2, 0, 8, true));
+        let nodes = context.get_operations();
+        assert_eq!(count(&nodes, Instruction::LOAD), 2);
+
+        let word = |offset: u32, size: u32| if offset < size { offset + 1 } else { 0 };
+        for size in [0, 16, 64, 0x1_0000] {
+            for index in [
+                0,
+                4,
+                40,
+                48,
+                52,
+                56,
+                0xfff0,
+                0xfff4,
+                0x10_0000,
+                -8_i32 as u32,
+                !15,
+            ] {
+                let values = run_bindless(&nodes, size, index);
+                let offset = index.wrapping_add(8);
+                let loaded = [2, 3].map(|index| values[&register(index, RegisterType::Gpr)]);
+                let expected = [offset, offset.wrapping_add(4)]
+                    .map(|word_offset| word(word_offset, size as u32));
+                assert_eq!(loaded, expected, "{index:#x} of {size:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn bindless_constant_loads_can_replace_their_handle() {
+        let mut context = EmitterContext::new();
+        emit(&mut context, uldc64_bindless(HANDLE as u128, 32));
+        let values = run_bindless(&context.get_operations(), 64, 0);
+        let loaded = [HANDLE, HANDLE + 1].map(|index| values[&uniform(index)]);
+        assert_eq!(loaded, [33, 37]);
+    }
 
     #[test]
     fn ampere_nanosleep_0x95c_decodes_as_nop() {

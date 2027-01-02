@@ -199,6 +199,11 @@ pub trait GpuAccessor {
     fn query_host_supports_subgroup_quad(&self) -> bool {
         false
     }
+    /// Subgroup arithmetic (`GroupNonUniformArithmetic`) support, in all stages that have
+    /// subgroup operations.
+    fn query_host_supports_subgroup_arithmetic(&self) -> bool {
+        false
+    }
     /// Vulkan 1.2 `bufferDeviceAddress` (`PhysicalStorageBuffer64`) support.
     fn query_host_supports_buffer_device_address(&self) -> bool {
         false

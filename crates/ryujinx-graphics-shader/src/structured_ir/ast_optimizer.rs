@@ -86,7 +86,7 @@ fn visit_blocks_for_propagation(
 
             let is_worth = use_count == 1 || is_worth_propagating(arena, source);
 
-            if def_count == 1 && is_worth {
+            if def_count == 1 && is_worth && !reads_other_lanes(arena, source) {
                 propagate_expression(arena, destination, source);
                 // Re-check after propagation: only remove a single-def local once
                 // every recorded use was actually substituted so out-dest operands
@@ -99,6 +99,28 @@ fn visit_blocks_for_propagation(
             }
         }
     }
+}
+
+/// Returns `true` for subgroup operations. Their result depends on the lanes that are active,
+/// which can be others where it is used.
+fn reads_other_lanes(arena: &AstArena, source: NodeId) -> bool {
+    let AstNodeData::Operation { inst, .. } = arena.get(source) else {
+        return false;
+    };
+    matches!(
+        *inst,
+        Instruction::BALLOT
+            | Instruction::SHUFFLE
+            | Instruction::SHUFFLE_DOWN
+            | Instruction::SHUFFLE_UP
+            | Instruction::SHUFFLE_XOR
+            | Instruction::SHUFFLE_QUAD_BROADCAST
+            | Instruction::SHUFFLE_QUAD_SWAP
+            | Instruction::SUBGROUP_REDUCE
+            | Instruction::VOTE_ALL
+            | Instruction::VOTE_ALL_EQUAL
+            | Instruction::VOTE_ANY
+    )
 }
 
 fn is_worth_propagating(arena: &AstArena, source: NodeId) -> bool {
@@ -289,6 +311,54 @@ mod tests {
             vec![],
         );
         (arena, func)
+    }
+
+    #[test]
+    fn subgroup_operations_stay_where_all_lanes_run_them() {
+        for (inst, is_moved) in [
+            (Instruction::BITWISE_NOT, true),
+            (Instruction::BALLOT, false),
+            (Instruction::SHUFFLE, false),
+            (Instruction::SUBGROUP_REDUCE, false),
+            (Instruction::VOTE_ANY, false),
+        ] {
+            let mut arena = AstArena::new();
+            let main_block = arena.alloc_block(AstBlockType::Main, None);
+            let value = arena.alloc_operand(OperandType::Constant, 1);
+            let result = arena.alloc_local(AggregateType::U32);
+            let op = arena.alloc_operation(inst, StorageKind::None, false, 0, vec![value; 2], 2);
+            let assignment = arena.alloc_assignment(result, op);
+            arena.block_add(main_block, assignment);
+
+            // Only some of the lanes use the result.
+            let condition = arena.alloc_local(AggregateType::BOOL);
+            let if_block = arena.alloc_block(AstBlockType::If, Some(condition));
+            let user = arena.alloc_operation(
+                Instruction::RETURN,
+                StorageKind::None,
+                false,
+                0,
+                vec![result],
+                1,
+            );
+            arena.block_add(if_block, user);
+            arena.block_add(main_block, if_block);
+
+            let mut func = StructuredFunction::new(
+                main_block,
+                "main".to_string(),
+                AggregateType::VOID,
+                vec![],
+                vec![],
+            );
+            func.locals.insert(result);
+            optimize(&mut arena, &mut func, false, false);
+            let AstNodeData::Operation { sources, .. } = arena.get(user) else {
+                panic!("{:?}", arena.get(user));
+            };
+            assert_eq!(sources[0], if is_moved { op } else { result }, "{inst:?}");
+            assert_eq!(func.locals.contains(&result), !is_moved);
+        }
     }
 
     #[test]

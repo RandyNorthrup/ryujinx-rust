@@ -6,6 +6,7 @@
 //! Transforms modify the IR to lower or rewrite specific patterns before
 //! code generation.
 
+pub mod constant_bank_select;
 pub mod draw_parameters_replace;
 pub mod force_precise_enable;
 pub mod geometry_to_compute;

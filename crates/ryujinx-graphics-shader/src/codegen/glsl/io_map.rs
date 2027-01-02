@@ -90,7 +90,11 @@ pub fn get_glsl_variable(
         IoVariable::PrimitiveId => get_primitive_id_variable_name(definitions.stage, is_output),
         IoVariable::SampleId => ("gl_SampleID".to_owned(), AggregateType::S32),
         IoVariable::SampleMask => (
-            "gl_SampleMaskIn".to_owned(),
+            if is_output {
+                "gl_SampleMask".to_owned()
+            } else {
+                "gl_SampleMaskIn".to_owned()
+            },
             AggregateType::ARRAY | AggregateType::S32,
         ),
         IoVariable::SubgroupEqMask => {

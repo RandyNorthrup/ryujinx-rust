@@ -162,19 +162,20 @@ impl ShaderProperties {
 
     /// Determines the texture format for an image load/store.
     ///
-    /// When the host supports formatted loads, returns `Unknown` so the
-    /// backend can omit the format qualifier.
+    /// When the host supports formatted loads, returns an unknown format so the
+    /// backend can omit the format qualifier. It still has the component type, as
+    /// that has to match the image.
     #[must_use]
     pub fn get_texture_format(
         gpu_accessor: &dyn GpuAccessor,
         handle: i32,
         cbuf_slot: i32,
     ) -> TextureFormat {
+        let format = gpu_accessor.query_texture_format(handle, cbuf_slot);
         if gpu_accessor.query_host_supports_image_load_formatted() {
-            return TextureFormat::Unknown;
+            return format.to_unknown();
         }
 
-        let format = gpu_accessor.query_texture_format(handle, cbuf_slot);
         if format == TextureFormat::Unknown {
             tracing::warn!("Unknown format for texture {handle}.");
             return TextureFormat::R8G8B8A8Unorm;
@@ -184,20 +185,21 @@ impl ShaderProperties {
 
     /// Determines the texture format for an image store (`SUST`).
     ///
-    /// Keeps `Unknown` whenever the host supports
-    /// `shaderStorageImageWriteWithoutFormat` (separate from formatted loads)
-    /// rather than baking a fallback `R8G8B8A8Unorm` on write-only images.
+    /// Returns an unknown format with the component type of the image whenever
+    /// the host supports `shaderStorageImageWriteWithoutFormat` (separate from
+    /// formatted loads) rather than baking a fallback `R8G8B8A8Unorm` on
+    /// write-only images.
     #[must_use]
     pub fn get_texture_format_for_store(
         gpu_accessor: &dyn GpuAccessor,
         handle: i32,
         cbuf_slot: i32,
     ) -> TextureFormat {
+        let format = gpu_accessor.query_texture_format(handle, cbuf_slot);
         if gpu_accessor.query_host_supports_image_store_without_format() {
-            return TextureFormat::Unknown;
+            return format.to_unknown();
         }
 
-        let format = gpu_accessor.query_texture_format(handle, cbuf_slot);
         if format == TextureFormat::Unknown {
             tracing::warn!("Unknown format for texture {handle}.");
             return TextureFormat::R8G8B8A8Unorm;
@@ -234,7 +236,7 @@ impl Default for ShaderProperties {
 mod tests {
     use super::*;
 
-    struct WriteOnlyWithoutFormatAccessor;
+    struct WriteOnlyWithoutFormatAccessor(TextureFormat);
 
     impl GpuAccessor for WriteOnlyWithoutFormatAccessor {
         fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
@@ -266,7 +268,7 @@ mod tests {
         }
 
         fn query_texture_format(&self, _handle: i32, _cbuf_slot: i32) -> TextureFormat {
-            TextureFormat::Unknown
+            self.0
         }
 
         fn query_sampler_array_length_from_pool(&self) -> i32 {
@@ -284,7 +286,7 @@ mod tests {
 
     #[test]
     fn image_store_keeps_unknown_format_when_write_without_format_supported() {
-        let gpu = WriteOnlyWithoutFormatAccessor;
+        let gpu = WriteOnlyWithoutFormatAccessor(TextureFormat::Unknown);
         assert_eq!(
             ShaderProperties::get_texture_format_for_store(&gpu, 8, 0),
             TextureFormat::Unknown,
@@ -293,5 +295,23 @@ mod tests {
             ShaderProperties::get_texture_format(&gpu, 8, 0),
             TextureFormat::R8G8B8A8Unorm,
         );
+    }
+
+    #[test]
+    fn image_store_keeps_component_type_when_write_without_format_supported() {
+        for (format, expected) in [
+            (TextureFormat::R32Uint, TextureFormat::UnknownUint),
+            (TextureFormat::R10G10B10A2Uint, TextureFormat::UnknownUint),
+            (TextureFormat::R8G8B8A8Sint, TextureFormat::UnknownSint),
+            (TextureFormat::R8G8B8A8Unorm, TextureFormat::Unknown),
+            (TextureFormat::R16G16B16A16Float, TextureFormat::Unknown),
+        ] {
+            let gpu = WriteOnlyWithoutFormatAccessor(format);
+            let unknown = ShaderProperties::get_texture_format_for_store(&gpu, 8, 0);
+            assert_eq!(unknown, expected);
+            assert!(unknown.is_unknown());
+            assert_eq!(unknown.component_type(), format.component_type());
+            assert_eq!(ShaderProperties::get_texture_format(&gpu, 8, 0), format);
+        }
     }
 }

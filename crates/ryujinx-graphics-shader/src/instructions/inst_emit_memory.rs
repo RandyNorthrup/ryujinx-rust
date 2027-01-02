@@ -456,21 +456,8 @@ fn emit_load_constant(context: &mut EmitterContext, slot: Operand, offset: Opera
 /// already emitted in `context`, so a pre-SSA software CAS loop carries its
 /// loop-header value through an SSA phi node without colliding with live
 /// deferred Ampere scoreboard writes in the current basic block.
-pub(crate) fn fresh_cas_shadow_reg(context: &EmitterContext) -> Operand {
-    let mut next_idx = 0i32;
-    for node in context.operations_slice(0..context.operations_count()) {
-        if let Some(op) = node.as_operation() {
-            for &operand in op.dests.iter().chain(op.sources.iter()) {
-                if operand.op_type == OperandType::Register {
-                    let reg = operand.register();
-                    if reg.reg_type == RegisterType::Shadow {
-                        next_idx = next_idx.max(reg.index + 1);
-                    }
-                }
-            }
-        }
-    }
-    emitter_context::register(next_idx, RegisterType::Shadow)
+pub(crate) fn fresh_cas_shadow_reg(context: &mut EmitterContext) -> Operand {
+    context.next_shadow_register()
 }
 
 fn emit_atomic_f32_cas(

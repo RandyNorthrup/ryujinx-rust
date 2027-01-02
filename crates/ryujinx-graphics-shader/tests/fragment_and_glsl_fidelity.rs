@@ -340,6 +340,73 @@ fn fragment_shader_emits_depth_alpha_test_and_a2c_dither() {
     validate_spirv(&spv);
 }
 
+#[test]
+fn fragment_shader_stores_the_sample_mask_from_the_register_after_the_colors() {
+    const OP_STORE: u32 = 62;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_DECORATE: u32 = 71;
+    const OP_VARIABLE: u32 = 59;
+    const DECORATION_BUILT_IN: u32 = 11;
+    const BUILT_IN_SAMPLE_MASK: u32 = 20;
+    const STORAGE_CLASS_OUTPUT: u32 = 3;
+
+    for (has_sample_mask, has_depth) in [(false, true), (true, false), (true, true)] {
+        // RT0 and RT2, so the sample mask is in R8 and the depth in R9.
+        let mut code = build_fragment_shader(
+            0xF0F,
+            has_depth,
+            &[
+                mov32i(7, 0.25),
+                mov32i(8, f32::from_bits(0x5)),
+                mov32i(9, 0.5),
+                exit_inst(),
+            ],
+        );
+        if has_sample_mask {
+            code[9] |= 1 << 32; // Bit 0 of the last header word.
+        }
+
+        let insts = translate_spirv(code.clone(), TranslationFlags::NONE, false);
+        let variable = operands_of(&insts, OP_DECORATE)
+            .into_iter()
+            .find(|args| args[1..] == [DECORATION_BUILT_IN, BUILT_IN_SAMPLE_MASK])
+            .map(|args| args[0]);
+        assert_eq!(variable.is_some(), has_sample_mask);
+        if let Some(variable) = variable {
+            let constant = |id: u32| {
+                let constants = operands_of(&insts, OP_CONSTANT);
+                let mut matching = constants.iter().filter(|args| args[1] == id);
+                matching.next().expect("constant")[2]
+            };
+            let is_output = |args: &&[u32]| args[1..] == [variable, STORAGE_CLASS_OUTPUT];
+            assert!(operands_of(&insts, OP_VARIABLE).iter().any(is_output));
+
+            let chains = operands_of(&insts, OP_ACCESS_CHAIN);
+            let elements: Vec<_> = chains.iter().filter(|args| args[2] == variable).collect();
+            assert_eq!(elements.len(), 1);
+            assert_eq!(constant(elements[0][3]), 0);
+            let stores = operands_of(&insts, OP_STORE);
+            let values: Vec<_> = stores
+                .iter()
+                .filter(|args| args[0] == elements[0][1])
+                .map(|args| constant(args[1]))
+                .collect();
+            assert_eq!(values, [0x5]);
+        }
+
+        let accessor = SliceGpuAccessor::new(code, GpuGraphicsState::default());
+        let mut ctx = translator::create_context(0, Box::new(accessor), glsl_opts());
+        let glsl = ctx.translate(false).code.expect("GLSL");
+        assert_eq!(
+            glsl.contains("gl_SampleMask[0] ="),
+            has_sample_mask,
+            "{glsl}"
+        );
+        assert_eq!(glsl.contains("gl_FragDepth ="), has_depth, "{glsl}");
+        validate_glsl(&glsl, "frag");
+    }
+}
+
 /// Opcodes of a SPIR-V module, in order.
 fn spirv_opcodes(bytes: &[u8]) -> Vec<u32> {
     let words: Vec<u32> = bytes

@@ -44,9 +44,10 @@ use crate::translation::emitter_context::{
 };
 
 use super::{
-    AKind, ASrc, a_alu_srcs, a_bindless_constant, a_dest_reg, a_double, a_fail, a_float, a_get,
-    a_get_high, a_int, a_map_c0, a_one, a_pred, a_pred_reg, a_push_block, a_rd, a_second, a_set,
-    a_set_pred, a_set_pred_pair, a_uniform, reads_constant_bank,
+    AKind, ASrc, a_alu_srcs, a_bindless_constant_base, a_dest_reg, a_double, a_fail, a_float,
+    a_get, a_get_high, a_int, a_load_bindless_constant, a_map_c0, a_one, a_pred, a_pred_reg,
+    a_push_block, a_rd, a_second, a_set, a_set_pred, a_set_pred_pair, a_uniform,
+    reads_constant_bank,
 };
 
 // ===========================================================================
@@ -1526,21 +1527,27 @@ fn a_indexed_bank(bank: i32, offset: i32) -> (i32, i32) {
     }
 }
 
-fn a_runtime_banks(context: &EmitterContext, bank: i32) -> u32 {
-    let mut banks = (1u32 << 1) | (1u32 << (bank & 31));
-    let ops_snapshot: Vec<AmpereOp> = context
+fn a_runtime_banks(context: &mut EmitterContext, bank: i32) -> u32 {
+    let function_banks = context.function_constant_banks().unwrap_or_else(|| {
+        let banks = a_function_banks(context);
+        context.set_function_constant_banks(banks);
+        banks
+    });
+    (function_banks | (1u32 << 1) | (1u32 << (bank & 31))) & !1u32
+}
+
+/// Constant buffers that the instructions of the current function name.
+fn a_function_banks(context: &EmitterContext) -> u32 {
+    context
         .function_blocks()
         .iter()
         .flat_map(|b| b.op_codes.iter())
         .map(AmpereOp::from_inst)
-        .collect();
-    for y in ops_snapshot {
-        if reads_constant_bank(y) && !y.bit(91) {
-            let (mapped_bank, _) = a_map_c0(context, y.bits(54, 59), y.signed_field(38, 54) as i32);
-            banks |= 1u32 << (mapped_bank & 31);
-        }
-    }
-    banks & !1u32
+        .filter(|&y| reads_constant_bank(y) && !y.bit(91))
+        .fold(0, |banks, y| {
+            let (bank, _) = a_map_c0(context, y.bits(54, 59), y.signed_field(38, 54) as i32);
+            banks | (1u32 << (bank & 31))
+        })
 }
 
 fn a_load_constant(
@@ -1594,12 +1601,14 @@ pub fn a_uldc(context: &mut EmitterContext) {
         let offset = x.signed_field(38, 54) as i32;
         let rd = a_rd(x, true);
         let count = if size == 5 { 2 } else { 1 };
+        // The first word might replace the handle.
+        let base = a_bindless_constant_base(context, x.bits(24, 30));
         for k in 0..count {
             if rd + k >= register_consts::UNIFORM_ZERO_INDEX {
                 break;
             }
             let mut value =
-                a_bindless_constant(context, x.bits(24, 30), const_val(0), (offset & !3) + 4 * k);
+                a_load_bindless_constant(context, base, const_val(0), (offset & !3) + 4 * k);
             if size < 4 {
                 value = extract_small_int(context, size as u8, const_val((offset & 3) * 8), value);
             }
@@ -1650,13 +1659,13 @@ pub fn a_ldc_bindless(context: &mut EmitterContext) {
     let addr = context.i_add(index, const_val(x.signed_field(38, 54) as i32));
     let word = context.bitwise_and(addr, const_val(!3));
     let count = if size == 5 { 2 } else { 1 };
+    let base = a_bindless_constant_base(context, x.bits(24, 30));
 
     for k in 0..count {
         if x.rd() + k >= register_consts::REGISTER_ZERO_INDEX {
             break;
         }
-        let off = context.i_add(word, const_val(4 * k));
-        let mut value = a_bindless_constant(context, x.bits(24, 30), off, 0);
+        let mut value = a_load_bindless_constant(context, base, word, 4 * k);
         if size < 4 {
             let bit_off = get_bit_offset(context, addr);
             value = extract_small_int(context, size as u8, bit_off, value);
@@ -2624,6 +2633,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::decoders::block::Block;
     use crate::descriptors::SetBindingPair;
     use crate::gpu_accessor::{GpuAccessor, NullGpuAccessor};
     use crate::ir::IrNode;
@@ -2665,6 +2675,10 @@ mod tests {
     /// The guard `PT` and no write barrier, which would delay the result.
     const ALWAYS: u128 = (7 << 12) | (7 << 110);
 
+    /// Stores `R3` in shared memory.
+    const STS_R3: u128 = 0x388 | ALWAYS | (255 << 24) | (3 << 32) | (4 << 73);
+    const EXIT: u128 = 0x94d | ALWAYS | (7 << 87);
+
     /// Modifiers of `A`, `B` and the result.
     const MODIFIERS: [u128; 11] = [
         0,
@@ -2693,12 +2707,20 @@ mod tests {
 
     const OP_EXT_INST: u32 = 12;
     const OP_CAPABILITY: u32 = 17;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_CALL: u32 = 57;
+    const OP_ACCESS_CHAIN: u32 = 65;
     const OP_VECTOR_SHUFFLE: u32 = 79;
     const OP_BITCAST: u32 = 124;
     const OP_F_NEGATE: u32 = 127;
     const OP_F_ADD: u32 = 129;
     const OP_F_MUL: u32 = 133;
     const OP_SELECT: u32 = 169;
+    const OP_LOOP_MERGE: u32 = 246;
+    const OP_GROUP_NON_UNIFORM_BROADCAST: u32 = 337;
+    const OP_GROUP_NON_UNIFORM_BALLOT: u32 = 339;
+    const OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;
+    const OP_GROUP_NON_UNIFORM_I_ADD: u32 = 349;
     const CAPABILITY_FLOAT16: u32 = 9;
 
     const GLSL_F_ABS: u32 = 4;
@@ -2720,6 +2742,10 @@ mod tests {
 
         fn query_host_supports_shader_float16(&self) -> bool {
             self.float16
+        }
+
+        fn query_host_supports_subgroup_arithmetic(&self) -> bool {
+            true
         }
 
         fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
@@ -2760,10 +2786,12 @@ mod tests {
     /// stores the result in shared memory.
     fn compile(inst: u128, float16: bool) -> SpirvModule {
         let mov = |rd: u128| 0xa02 | ALWAYS | (rd << 16) | ((rd * 4) << 38) | (1 << 54);
-        let sts = 0x388 | ALWAYS | (255 << 24) | (3 << 32) | (4 << 73);
-        let exit = 0x94d | ALWAYS | (7 << 87);
-        let insts: [u128; 6] = [mov(0), mov(1), mov(2), on_registers(inst), sts, exit];
+        let insts = [mov(0), mov(1), mov(2), on_registers(inst), STS_R3, EXIT];
+        compile_all(&insts, float16)
+    }
 
+    /// Compiles a compute shader with the instructions `insts`.
+    fn compile_all(insts: &[u128], float16: bool) -> SpirvModule {
         let accessor = HalfAccessor {
             code: insts
                 .iter()
@@ -2777,6 +2805,88 @@ mod tests {
         };
         let program = translator::create_context(0, Box::new(accessor), options).translate(false);
         SpirvModule::new(&program.binary_code.expect("spirv"))
+    }
+
+    #[test]
+    fn constant_banks_are_collected_once_per_function() {
+        // `LDC R3, c[bank][0]`.
+        let block = |banks: &[u128]| {
+            let mut block = Block::new(0);
+            block.op_codes.extend(banks.iter().map(|bank| {
+                let inst = 0xb82 | ALWAYS | (3 << 16) | (255 << 24) | (bank << 54) | (4 << 73);
+                super::super::get_op(0, inst as u64, (inst >> 64) as u64)
+            }));
+            block
+        };
+
+        let mut context = EmitterContext::new();
+        context.set_gpu_accessor(Arc::new(NullGpuAccessor));
+        context.set_function_blocks(vec![block(&[0, 3]), block(&[5, 3])]);
+        assert_eq!(context.function_constant_banks(), None);
+        for bank in [3, 7, 0, 3] {
+            // `c[0]` is not in the mask, and `c[1]` always is.
+            let expected = (1 << 1) | (1 << 3) | (1 << 5) | ((1 << bank) & !1);
+            assert_eq!(a_runtime_banks(&mut context, bank), expected);
+            // The bank of one instruction is not used for the other ones.
+            let cached = context.function_constant_banks();
+            assert_eq!(cached, Some((1 << 0) | (1 << 3) | (1 << 5)));
+            assert_eq!(cached, Some(a_function_banks(&context)));
+        }
+
+        context.set_function_blocks(vec![block(&[9])]);
+        assert_eq!(
+            a_runtime_banks(&mut context, 2),
+            (1 << 1) | (1 << 2) | (1 << 9)
+        );
+    }
+
+    #[test]
+    fn dynamic_banks_are_loaded_by_a_shared_function() {
+        // `LDC R3, c[bank][0]`, and `LDC.IS.64 R4, c[1][R3]` with the bank in the high half.
+        let ldc = |bank: u128| 0xb82 | ALWAYS | (3 << 16) | (255 << 24) | (bank << 54) | (4 << 73);
+        let ldc_is = 0xb82 | ALWAYS | (4 << 16) | (3 << 24) | (1 << 54) | (5 << 73) | (2 << 78);
+        // Uses both words.
+        let iadd3 = 0x210 | ALWAYS | (3 << 16) | (4 << 24) | (5 << 32) | (255 << 64) | (63 << 81);
+        let mut insts: Vec<u128> = (2..10).map(ldc).collect();
+        insts.extend([ldc_is, iadd3, STS_R3, EXIT]);
+        let module = compile_all(&insts, false);
+
+        let functions = module.opcodes_by_function();
+        let count = |function: &[u32], opcode| function.iter().filter(|&&o| o == opcode).count();
+        let (main, helpers): (Vec<_>, Vec<_>) = functions
+            .iter()
+            .partition(|function| count(function, OP_FUNCTION_CALL) > 0);
+        assert_eq!((main.len(), helpers.len()), (1, 1));
+        assert_eq!(count(main[0], OP_FUNCTION_CALL), 2);
+        // The only other load is the slot.
+        assert_eq!(count(main[0], OP_ACCESS_CHAIN), 2);
+        assert_eq!(count(main[0], OP_SELECT), 0);
+        // `c[1]` to `c[9]`.
+        assert_eq!(count(helpers[0], OP_ACCESS_CHAIN), 9);
+        assert_eq!(count(helpers[0], OP_SELECT), 0);
+    }
+
+    #[test]
+    fn warp_reductions_and_matches_are_subgroup_operations() {
+        // `S2R R3, SR_LANEID`, `MATCH.ANY R3, R3`, `REDUX.SUM UR5, R3` and `MOV R3, UR5`.
+        let s2r = 0x919 | ALWAYS | (3 << 16);
+        let match_any = 0x3a1 | ALWAYS | (3 << 16) | (3 << 24) | (1 << 79) | (7 << 81);
+        let redux = 0x3c4 | ALWAYS | (5 << 16) | (3 << 24) | (3 << 78);
+        let mov = 0xc02 | ALWAYS | (3 << 16) | (5 << 32) | (0xf << 72);
+        let module = compile_all(&[s2r, match_any, redux, mov, STS_R3, EXIT], false);
+
+        let functions = module.opcodes_by_function();
+        assert_eq!(functions.len(), 1);
+        for (opcode, expected) in [
+            (OP_LOOP_MERGE, 1),
+            (OP_GROUP_NON_UNIFORM_SHUFFLE, 1),
+            (OP_GROUP_NON_UNIFORM_BROADCAST, 0),
+            (OP_GROUP_NON_UNIFORM_BALLOT, 2),
+            (OP_GROUP_NON_UNIFORM_I_ADD, 1),
+        ] {
+            let count = functions[0].iter().filter(|&&o| o == opcode).count();
+            assert_eq!(count, expected, "opcode {opcode}");
+        }
     }
 
     type Emitter = fn(&mut EmitterContext);
@@ -2951,6 +3061,16 @@ mod tests {
                 rest = next;
             }
             Self { insts, types }
+        }
+
+        /// The opcodes of the instructions in each function.
+        fn opcodes_by_function(&self) -> Vec<Vec<u32>> {
+            let opcodes: Vec<u32> = self.insts.iter().map(|inst| inst[0]).collect();
+            opcodes
+                .split(|&opcode| opcode == OP_FUNCTION)
+                .skip(1)
+                .map(<[u32]>::to_vec)
+                .collect()
         }
 
         /// Counts the instructions with an opcode and a result type.
@@ -3423,10 +3543,17 @@ mod tests {
                 let inst = (inst & !0xe00) | 0x800;
                 (inst | (u128::from(value) << 32)) & !(1 << 32)
             };
-            let two = with_immediate(2.0_f32.to_bits());
             let opcodes = |inst| emitted(emitter, inst, TargetLanguage::Spirv);
-            assert_eq!(opcodes(two | FMZ), opcodes(two));
-            assert_ne!(opcodes(with_immediate(0) | FMZ), opcodes(with_immediate(0)));
+            for value in [2.0, -0.75, f32::MIN_POSITIVE, f32::MAX] {
+                let inst = with_immediate(value.to_bits());
+                assert_eq!(opcodes(inst | FMZ), opcodes(inst), "{value:e}");
+            }
+            // Hosts might flush subnormals to zero, and infinity times zero is not zero.
+            for value in [0, 1 << 31, 1, infinity] {
+                let inst = with_immediate(value);
+                assert_eq!(opcodes(inst | FMZ).len(), opcodes(inst).len() + 4);
+                assert_eq!(run_emitted(emitter, inst | FMZ, [0, 0, three]), expected);
+            }
         }
     }
 
