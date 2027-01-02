@@ -123,7 +123,19 @@ impl Host1xDevice {
         for &value in buffer {
             self.step(value);
         }
+        self.finish_buffer();
+    }
 
+    /// Process a single 32-bit Host1x command word from an in-progress command
+    /// buffer. Call [`Self::finish_buffer`] once the buffer completes so any
+    /// truncated trailing command cannot corrupt the next submission.
+    pub fn step_word(&mut self, value: i32) {
+        self.step(value);
+    }
+
+    /// Drop any incomplete multi-word command left at the end of a command
+    /// buffer so the first words of the next buffer are never misread as data.
+    pub fn finish_buffer(&mut self) {
         // Otherwise the first commands of the next buffer would be used as data.
         let missing = self.count + self.mask.count_ones() as i32;
         if missing != 0 {
@@ -146,10 +158,11 @@ impl Host1xDevice {
         // If we have a pending count (Incr/NonIncr), handle it.
         if self.count != 0 {
             self.count -= 1;
-            self.device_write(self.offset, value);
+            let offset = self.offset;
             if self.incrementing {
                 self.offset += 1;
             }
+            self.device_write(offset, value);
             return;
         }
 

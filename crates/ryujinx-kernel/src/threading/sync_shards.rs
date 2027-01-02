@@ -416,6 +416,28 @@ impl CondVarWaitOutcome {
     }
 }
 
+/// Result of a sharded `svcArbitrateLock` (`0x1A`) call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MutexWaitOutcome {
+    /// Raw Horizon `Result` code to write to `X0` (`0` when blocked or when the
+    /// owner changed meanwhile, `INVALID_ADDRESS` / `INVALID_MEM_STATE` on
+    /// unaligned / unmapped addresses, `INVALID_HANDLE` when the owner handle does
+    /// not name a thread).
+    pub result_x0: u64,
+    /// `true` iff the calling thread was blocked and must park until woken.
+    pub blocked: bool,
+}
+
+impl MutexWaitOutcome {
+    #[inline]
+    const fn new(result: u32, blocked: bool) -> Self {
+        Self {
+            result_x0: result as u64,
+            blocked,
+        }
+    }
+}
+
 /// Parameters for [`SyncTable::arbiter_wait`] (`svcWaitForAddress`).
 #[derive(Debug, Clone, Copy)]
 pub struct ArbiterWaitRequest {
@@ -1071,6 +1093,14 @@ const fn invalid_address_code() -> u32 {
     )
 }
 
+const fn invalid_mem_state_code() -> u32 {
+    u32::from_ne_bytes(
+        ryujinx_horizon_common::kernel_result::INVALID_MEM_STATE
+            .error_code()
+            .to_ne_bytes(),
+    )
+}
+
 const fn invalid_state_code() -> u32 {
     u32::from_ne_bytes(
         ryujinx_horizon_common::kernel_result::INVALID_STATE
@@ -1378,6 +1408,37 @@ impl SyncTable {
         }
     }
 
+    /// [`mutex_wait`](Self::mutex_wait) for callers that report success to the
+    /// guest in any case: a rejected wait makes it retry instead of parking it
+    /// forever. Returns `true` if `tid` was blocked.
+    pub fn arbitrate_lock<G: GuestContext, H: KernelSyncHooks>(
+        &self,
+        guest: &G,
+        hooks: &mut H,
+        tid: ThreadId,
+        owner_handle: u32,
+        address: u64,
+        requester_tag: u32,
+    ) -> bool {
+        static REJECTED: AtomicU64 = AtomicU64::new(0);
+
+        let outcome = self.mutex_wait(guest, hooks, tid, owner_handle, address, requester_tag);
+        if outcome.result_x0 != 0 {
+            let rejected = REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+            if rejected.is_power_of_two() {
+                tracing::warn!(
+                    tid,
+                    owner_handle,
+                    address,
+                    result = outcome.result_x0,
+                    rejected,
+                    "ArbitrateLock: invalid wait ignored"
+                );
+            }
+        }
+        outcome.blocked
+    }
+
     /// Sharded `svcArbitrateLock` (`0x1A`): checks `*address` under the address's
     /// shard lock and only acquires `KernelContext` when the thread must block.
     ///
@@ -1388,8 +1449,7 @@ impl SyncTable {
     /// `KernelContext` PI check with `pop_mutex_handoff` via a Dekker
     /// `fence(SeqCst)` so stale mirrored priorities and concurrent unlocks
     /// never lose a boost or leave an unlocked owner permanently boosted.
-    /// Returns `true` if `tid` was blocked.
-    pub fn arbitrate_lock<G: GuestContext, H: KernelSyncHooks>(
+    pub fn mutex_wait<G: GuestContext, H: KernelSyncHooks>(
         &self,
         guest: &G,
         hooks: &mut H,
@@ -1397,37 +1457,43 @@ impl SyncTable {
         owner_handle: u32,
         address: u64,
         requester_tag: u32,
-    ) -> bool {
+    ) -> MutexWaitOutcome {
+        if (address & 3) != 0 {
+            return MutexWaitOutcome::new(invalid_address_code(), false);
+        }
         let slot = self.slot(tid);
         slot.user_mutex_tag.store(requester_tag, Ordering::Release);
 
         let shard_idx = sync_shard_index(address);
         let mut shard = self.shards[shard_idx].lock();
-        let mutex_value = guest.atomic_load_u32(address).unwrap_or(0);
+        let Some(mutex_value) = guest.atomic_load_u32(address) else {
+            drop(shard);
+            return MutexWaitOutcome::new(invalid_mem_state_code(), false);
+        };
         if mutex_value != (owner_handle | MUTEX_HAS_LISTENERS_MASK) {
             drop(shard);
-            return false;
+            return MutexWaitOutcome::new(0, false);
         }
 
-        let owner_tid = self.resolve_thread_handle(owner_handle);
+        // Nobody would ever unlock the mutex of a closed handle.
+        let Some(owner) = self.resolve_thread_handle(owner_handle) else {
+            drop(shard);
+            return MutexWaitOutcome::new(invalid_handle_code(), false);
+        };
         let wait_gen = self.advance_wake_gen(tid);
 
-        let mut deboost_old_owner = None;
         let lock = shard.mutexes.get_or_insert_default(address);
-        if let Some(owner) = owner_tid {
-            deboost_old_owner = self.assign_mutex_pi_owner(address, lock, owner);
-            self.slot(owner).add_held_waiter(address, tid);
-            slot.waiting_owner.store(owner, Ordering::Release);
-        }
+        let deboost_old_owner = self.assign_mutex_pi_owner(address, lock, owner);
+        self.slot(owner).add_held_waiter(address, tid);
+        slot.waiting_owner.store(owner, Ordering::Release);
         lock.waiters.push(tid);
         slot.wait_has_timeout.store(false, Ordering::Release);
         slot.wait_addr.store(address, Ordering::Release);
         slot.wait_state.store(WAIT_STATE_MUTEX, Ordering::Release);
 
         let waiter_prio = slot.priority_acquire();
-        let owner_prios =
-            owner_tid.map(|owner| self.slot(owner).load_priorities(Ordering::Acquire));
-        let mirrored_need_pi = owner_prios.is_some_and(|(owner_prio, _)| waiter_prio < owner_prio);
+        let (owner_prio, owner_base) = self.slot(owner).load_priorities(Ordering::Acquire);
+        let mirrored_need_pi = waiter_prio < owner_prio;
 
         if mirrored_need_pi || deboost_old_owner.is_some() {
             // Strict lock order: `SyncShard` -> `KernelContext`. Hold `shard`
@@ -1443,28 +1509,24 @@ impl SyncTable {
                 if let Some(old_owner) = deboost_old_owner {
                     kernel.update_priority_inheritance_pub(old_owner, None);
                 }
-                if let Some(owner) = owner_tid {
-                    let need_pi = mirrored_need_pi
-                        || kernel
-                            .thread(tid)
-                            .zip(kernel.thread(owner))
-                            .is_some_and(|(w, o)| w.priority < o.priority);
-                    if need_pi {
-                        kernel.update_priority_inheritance_pub(owner, None);
-                    }
+                let need_pi = mirrored_need_pi
+                    || kernel
+                        .thread(tid)
+                        .zip(kernel.thread(owner))
+                        .is_some_and(|(w, o)| w.priority < o.priority);
+                if need_pi {
+                    kernel.update_priority_inheritance_pub(owner, None);
                 }
             });
             drop(shard);
-            return blocked;
+            return MutexWaitOutcome::new(0, blocked);
         }
 
         // Unboosted path: publish `BS_PRE_BLOCK` and drop `shard` BEFORE
         // spinning, direct shard-parking, or acquiring `KernelContext` so
         // concurrent `0x1B` unlocks never convoy behind `kernel.lock()` and
         // can hand off lock-free.
-        let allow_shard_park = owner_prios.is_some_and(|(owner_prio, owner_base)| {
-            waiter_prio >= owner_prio && owner_base != u8::MAX
-        });
+        let allow_shard_park = owner_base != u8::MAX;
         slot.block_state
             .store(pack_block_state(wait_gen, BS_PRE_BLOCK), Ordering::Release);
         drop(shard);
@@ -1479,10 +1541,10 @@ impl SyncTable {
             .try_finish_pre_kernel_wait(self, hooks, tid, wait_gen, opts)
             .is_some()
         {
-            return false;
+            return MutexWaitOutcome::new(0, false);
         }
         if self.current_wake_gen(tid) != wait_gen {
-            return false;
+            return MutexWaitOutcome::new(0, false);
         }
 
         let mut blocked = false;
@@ -1492,7 +1554,7 @@ impl SyncTable {
                 self.reconcile_unboosted_lock_pi(kernel, tid, wait_gen);
             }
         });
-        blocked
+        MutexWaitOutcome::new(0, blocked)
     }
 
     /// Authoritative `KernelContext` PI check for unboosted `arbitrate_lock`
@@ -2693,9 +2755,10 @@ mod tests {
 
     use super::{
         ARBITER_BUCKETS, ArbiterWaitOutcome, ArbiterWaitRequest, CondVarWaitRequest,
-        KernelSyncHooks, SENTINEL_INFINITE_TIMEOUT_NS, SLOT_CHUNK_SIZE, SLOT_CHUNKS, SyncTable,
-        arbiter_bucket_index, boxed_array, invalid_address_code, invalid_enum_value_code,
-        invalid_state_code, sync_shard_index, timed_out_code,
+        KernelSyncHooks, MutexWaitOutcome, SENTINEL_INFINITE_TIMEOUT_NS, SLOT_CHUNK_SIZE,
+        SLOT_CHUNKS, SyncTable, arbiter_bucket_index, boxed_array, invalid_address_code,
+        invalid_enum_value_code, invalid_handle_code, invalid_mem_state_code, invalid_state_code,
+        sync_shard_index, timed_out_code,
     };
     use crate::kernel::{GuestContext, KernelContext, MUTEX_HAS_LISTENERS_MASK};
     use crate::process::KProcessCapabilities;
@@ -2926,6 +2989,86 @@ mod tests {
             u64::from(invalid_state_code())
         );
         assert_eq!(guest.word, 5);
+    }
+
+    #[test]
+    fn mutex_wait_rejects_dead_owners_and_invalid_addresses() {
+        struct SimpleHooks<'a>(&'a mut KernelContext, u32);
+        impl KernelSyncHooks for SimpleHooks<'_> {
+            fn with_kernel(&mut self, f: impl FnOnce(&mut KernelContext)) {
+                self.1 += 1;
+                f(self.0);
+            }
+        }
+        struct UnmappedGuest;
+        impl GuestContext for UnmappedGuest {
+            fn read_register(&self, _index: usize) -> u64 {
+                0
+            }
+            fn write_register(&mut self, _index: usize, _value: u64) {}
+            fn read_memory(&self, _address: u64, _len: usize) -> Vec<u8> {
+                Vec::new()
+            }
+            fn write_memory(&mut self, _address: u64, _data: &[u8]) {}
+        }
+
+        let mut kernel = KernelContext::new(4);
+        let pid = kernel
+            .create_process(1, "dead_owner", KProcessCapabilities::default())
+            .unwrap();
+        let owner = kernel.create_thread(pid, "owner", 0, 0, 0, 40, 0);
+        let waiter = kernel.create_thread(pid, "waiter", 0, 0, 0, 44, 1);
+        kernel.start_thread(owner);
+        kernel.start_thread(waiter);
+        let [closed, open] = [(); 2].map(|()| kernel.generate_thread_handle(pid, owner).unwrap());
+        assert!(kernel.close_handle(pid, closed));
+        let tag = |handle: i32| u32::from_ne_bytes(handle.to_ne_bytes());
+        let table = kernel.sync_table();
+        let addr = 0x1000u64;
+        let guest_with_owner = |tag: u32, base: u64| WordGuest {
+            word: u64::from(tag | MUTEX_HAS_LISTENERS_MASK),
+            base,
+        };
+        let mut hooks = SimpleHooks(&mut kernel, 0);
+
+        let guest = guest_with_owner(tag(open), addr + 2);
+        assert_eq!(
+            table.mutex_wait(&guest, &mut hooks, waiter, tag(open), addr + 2, 1),
+            MutexWaitOutcome::new(invalid_address_code(), false)
+        );
+        assert_eq!(
+            table.mutex_wait(&UnmappedGuest, &mut hooks, waiter, tag(open), addr, 1),
+            MutexWaitOutcome::new(invalid_mem_state_code(), false)
+        );
+        // A closed handle, none at all, and one that was never given out.
+        for dead in [tag(closed), 0, 0x1234_8000] {
+            let guest = guest_with_owner(dead, addr);
+            assert_eq!(
+                table.mutex_wait(&guest, &mut hooks, waiter, dead, addr, 1),
+                MutexWaitOutcome::new(invalid_handle_code(), false),
+                "{dead:#x}"
+            );
+            assert!(!table.arbitrate_lock(&guest, &mut hooks, waiter, dead, addr, 1));
+        }
+        assert_eq!(hooks.1, 0);
+        assert!(hooks.0.thread(waiter).unwrap().is_runnable());
+        assert!(table.describe_wait(waiter).is_none());
+
+        // Not an error: the owner changed before the lock was taken.
+        let mut guest = guest_with_owner(tag(open), addr);
+        assert_eq!(
+            table.mutex_wait(&guest, &mut hooks, waiter, tag(closed), addr, 1),
+            MutexWaitOutcome::new(0, false)
+        );
+        // None of the rejected waits is left in the queue.
+        assert_eq!(
+            table.mutex_wait(&guest, &mut hooks, waiter, tag(open), addr, 1),
+            MutexWaitOutcome::new(0, true)
+        );
+        assert!(!hooks.0.thread(waiter).unwrap().is_runnable());
+        table.arbitrate_unlock(&mut guest, &mut hooks, owner, addr);
+        assert!(hooks.0.thread(waiter).unwrap().is_runnable());
+        assert_eq!(guest.atomic_load_u32(addr), Some(1));
     }
 
     #[test]

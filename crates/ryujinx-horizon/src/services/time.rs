@@ -15,7 +15,7 @@
 //! the system clocks so their `SteadyClockTimePoint`s compare.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering, fence};
 use std::time::Instant;
 
 use crate::services::time_zone;
@@ -121,6 +121,11 @@ pub mod command {
 pub trait Clock: Send + Sync {
     /// Current time in POSIX seconds.
     fn posix(&self) -> u64;
+
+    /// Whether the clock stands still instead of advancing with real time.
+    fn is_paused(&self) -> bool {
+        false
+    }
 }
 
 /// A clock fixed at a given POSIX time (deterministic; for tests / a paused
@@ -130,6 +135,10 @@ pub struct FixedClock(pub u64);
 impl Clock for FixedClock {
     fn posix(&self) -> u64 {
         self.0
+    }
+
+    fn is_paused(&self) -> bool {
+        true
     }
 }
 
@@ -157,6 +166,30 @@ const CLOCK_SNAPSHOT_SIZE: usize = 0xD0;
 /// Nanoseconds per second for `nn::TimeSpanType`.
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
+/// How far (in seconds) the backing clock may drift from the captured system
+/// clock before it is captured again. Two whole-second counters that tick at
+/// different moments already disagree by one; more means the host clock was set.
+const MAX_CLOCK_DRIFT_SECS: u64 = 2;
+
+/// The system clock as captured at boot or when it was last set (C#
+/// `SystemClockContext`): POSIX time = `offset` + steady time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SystemClockContext {
+    offset: i64,
+    /// The steady time point (seconds) of the capture.
+    steady_point: i64,
+}
+
+impl SystemClockContext {
+    const fn posix_at(self, steady: i64) -> i64 {
+        self.offset.saturating_add(steady)
+    }
+
+    fn to_bytes(self) -> [u8; 32] {
+        system_clock_context_bytes(self.offset, self.steady_point)
+    }
+}
+
 /// The shared time state every `time` port and clock sub-object reads.
 pub struct TimeShared {
     clock: Box<dyn Clock>,
@@ -170,6 +203,8 @@ pub struct TimeShared {
     /// Signed custom RTC offset (in seconds) added on top of the backing clock
     /// (`0` = match host system time).
     clock_offset_secs: AtomicI64,
+    /// The captured system clock every reader derives its time from.
+    system_clock: parking_lot::Mutex<SystemClockContext>,
     /// Device time-zone state (C# `TimeZoneManager` + the `TimeZoneContentManager`
     /// location cache).
     time_zone: parking_lot::Mutex<TimeZoneState>,
@@ -185,6 +220,7 @@ struct TimeZoneState {
     rule: time_zone::TimeZoneRule,
     location_names: Vec<String>,
     blobs: Vec<(String, Vec<u8>)>,
+    operation_events: Vec<ServiceEvent>,
 }
 
 impl Default for TimeZoneState {
@@ -194,6 +230,7 @@ impl Default for TimeZoneState {
             rule: time_zone::TimeZoneRule::new(),
             location_names: Vec::new(),
             blobs: Vec::new(),
+            operation_events: Vec::new(),
         }
     }
 }
@@ -202,20 +239,28 @@ impl TimeShared {
     /// Build the shared state over `clock`, anchoring the steady clock at now.
     #[must_use]
     pub fn new(clock: Box<dyn Clock>) -> Self {
-        Self {
+        let shared = Self {
             clock,
             steady_origin: Instant::now(),
             automatic_correction_enabled: AtomicBool::new(false),
             automatic_correction_updated_time: AtomicI64::new(0),
             clock_offset_secs: AtomicI64::new(0),
+            system_clock: parking_lot::Mutex::new(SystemClockContext {
+                offset: 0,
+                steady_point: 0,
+            }),
             time_zone: parking_lot::Mutex::new(TimeZoneState::default()),
-        }
+        };
+        *shared.system_clock.lock() = shared.capture_system_clock(0);
+        shared
     }
 
     /// Sets the signed custom RTC offset (in seconds) applied to all system,
     /// local, network, and RTC clocks (`0` = match host system time).
     pub fn set_clock_offset_secs(&self, offset_secs: i64) {
+        let mut system_clock = self.system_clock.lock();
         self.clock_offset_secs.store(offset_secs, Ordering::Release);
+        *system_clock = self.capture_system_clock(self.steady_seconds());
     }
 
     /// Returns the active signed custom RTC offset in seconds.
@@ -260,9 +305,35 @@ impl TimeShared {
     /// The current POSIX time, as the signed seconds the protocol uses,
     /// shifted by the configured custom RTC offset.
     fn posix(&self) -> i64 {
+        let steady = self.steady_seconds();
+        self.system_clock(steady).posix_at(steady)
+    }
+
+    /// The system clock in effect at steady time `steady`.
+    ///
+    /// The guest adds its own steady time to the context's offset, so the offset
+    /// must hold still: recomputing it from the whole-second host and steady
+    /// counters makes it flip by one between their ticks. It is only captured
+    /// again when the backing clock itself was set (or is paused).
+    fn system_clock(&self, steady: i64) -> SystemClockContext {
+        let mut system_clock = self.system_clock.lock();
+        let current = self.capture_system_clock(steady);
+        let drift = system_clock.offset.abs_diff(current.offset);
+        if drift > MAX_CLOCK_DRIFT_SECS || (drift != 0 && self.clock.is_paused()) {
+            *system_clock = current;
+        }
+        *system_clock
+    }
+
+    /// Read the backing clock (plus the custom RTC offset) at steady time
+    /// `steady`.
+    fn capture_system_clock(&self, steady: i64) -> SystemClockContext {
         let base = i64::try_from(self.clock.posix()).unwrap_or(i64::MAX);
         let offset = self.clock_offset_secs.load(Ordering::Acquire);
-        base.saturating_add(offset).max(0)
+        SystemClockContext {
+            offset: base.saturating_add(offset).max(0) - steady,
+            steady_point: steady,
+        }
     }
 
     /// The steady-clock current time point in seconds (host-monotonic since the
@@ -289,11 +360,6 @@ fn system_clock_context_bytes(offset: i64, steady_point: i64) -> [u8; 32] {
     bytes
 }
 
-/// [`system_clock_context_bytes`] as an IPC reply payload.
-fn system_clock_context(offset: i64, steady_point: i64) -> Vec<u8> {
-    system_clock_context_bytes(offset, steady_point).to_vec()
-}
-
 /// Assemble the 0xD0-byte `nn::time::sf::ClockSnapshot` (C# `ClockSnapshot` /
 /// `GetClockSnapshotFromSystemClockContextInternal`): both 32-byte
 /// `SystemClockContext`s, each clock's POSIX time and UTC calendar breakdown,
@@ -318,7 +384,7 @@ fn clock_snapshot(
     let context_time = |context: &[u8]| -> Option<i64> {
         let offset = i64::from_le_bytes(context[0..8].try_into().expect("8-byte slice"));
         let source = u128::from_le_bytes(context[16..32].try_into().expect("16-byte slice"));
-        (source == CLOCK_SOURCE_ID).then(|| steady_now + offset)
+        (source == CLOCK_SOURCE_ID).then(|| steady_now.wrapping_add(offset))
     };
     let user_time = context_time(user_context).ok_or(rc::TIME_MISMATCH)?;
     let network_time = context_time(network_context).unwrap_or(0);
@@ -429,8 +495,8 @@ const TIME_SHARED_MEMORY_SIZE: usize = 0x1000;
 
 /// Field offsets in the time shared memory (port of C# `TimeSharedMemory`). Each
 /// field is laid out as `{ u32 index; <padding>; T slot0; T slot1 }`; a reader
-/// takes `index & 1` to pick the live slot. We publish slot 0 and leave the index
-/// word zero so the reader always selects it.
+/// takes `index & 1` to pick the live slot, and reads again if the index moved
+/// meanwhile.
 mod shm {
     /// `SteadyClockContext` (padding 4).
     pub const STEADY_CLOCK_CONTEXT: usize = 0x00;
@@ -442,16 +508,31 @@ mod shm {
     pub const AUTOMATIC_CORRECTION_ENABLED: usize = 0xC8;
     /// `ContinuousAdjustmentTimePoint` (padding 4).
     pub const CONTINUOUS_ADJUSTMENT_TIME_POINT: usize = 0xD0;
-    /// End of the last slot we publish; the rest of the region stays zero.
-    pub const PUBLISHED_END: usize = CONTINUOUS_ADJUSTMENT_TIME_POINT + 8 + 56;
+    /// End of the last field we publish; the rest of the region stays zero.
+    pub const PUBLISHED_END: usize = CONTINUOUS_ADJUSTMENT_TIME_POINT + 8 + 2 * 56;
 }
 
-/// Write `value` into the slot-0 position (`base + 4 + padding`) of a
-/// double-buffered field, leaving the index word at `base` zero so a reader
-/// selects slot 0.
-fn write_slot0(mem: &mut [u8], base: usize, padding: usize, value: &[u8]) {
-    let off = base + 4 + padding;
-    mem[off..off + value.len()].copy_from_slice(value);
+/// The index word of the double-buffered field at `base` and the bytes of the
+/// `len`-byte slot `index` selects.
+const fn field_slot(base: usize, padding: usize, len: usize, index: u32) -> std::ops::Range<usize> {
+    let start = base + 4 + padding + if index & 1 == 0 { 0 } else { len };
+    start..start + len
+}
+
+/// Publish `value` into the double-buffered field at `base` of a live mapping
+/// (C# `UpdateSharedMemoryObject`): fill the slot no reader is on, then move the
+/// index to it. A field that already holds `value` is left alone.
+fn publish_field(mem: &mut [u8], base: usize, padding: usize, value: &[u8]) {
+    let index_bytes = base..base + 4;
+    let index = u32::from_le_bytes(mem[index_bytes.clone()].try_into().expect("4-byte slice"));
+    if mem[field_slot(base, padding, value.len(), index)] == *value {
+        return;
+    }
+    let next = index.wrapping_add(1);
+    mem[field_slot(base, padding, value.len(), next)].copy_from_slice(value);
+    // The guest must not see the new index before the slot it selects.
+    fence(Ordering::Release);
+    mem[index_bytes].copy_from_slice(&next.to_le_bytes());
 }
 
 /// The time shared memory region (port of C# `TimeSharedMemory`): the guest reads
@@ -462,28 +543,26 @@ struct TimeSharedMemory {
 }
 
 impl TimeSharedMemory {
-    /// The region's leading bytes, up to the last slot we publish.
-    fn snapshot(&self) -> [u8; shm::PUBLISHED_END] {
-        let mut mem = [0u8; shm::PUBLISHED_END];
-        let steady = self.shared.steady_seconds();
-        let offset = self.shared.posix() - steady;
-
+    /// Hand every field's base offset, padding and current value to `publish`.
+    fn for_each_field(&self, mut publish: impl FnMut(usize, usize, &[u8])) {
         // SteadyClockContext { u64 InternalOffset = 0, u128 ClockSourceId }: the
         // steady clock is host-monotonic with no internal offset, so the guest's
         // steady time tracks its own tick counter.
         let mut steady_ctx = [0u8; 24];
         steady_ctx[8..24].copy_from_slice(&CLOCK_SOURCE_ID.to_le_bytes());
-        write_slot0(&mut mem, shm::STEADY_CLOCK_CONTEXT, 4, &steady_ctx);
+        publish(shm::STEADY_CLOCK_CONTEXT, 4, &steady_ctx);
 
         // Local / network SystemClockContext { i64 Offset, SteadyClockTimePoint }:
         // current POSIX time = Offset + steady_now.
-        let sys_ctx = system_clock_context_bytes(offset, steady);
-        write_slot0(&mut mem, shm::LOCAL_SYSTEM_CLOCK_CONTEXT, 4, &sys_ctx);
-        write_slot0(&mut mem, shm::NETWORK_SYSTEM_CLOCK_CONTEXT, 4, &sys_ctx);
+        let sys_ctx = self
+            .shared
+            .system_clock(self.shared.steady_seconds())
+            .to_bytes();
+        publish(shm::LOCAL_SYSTEM_CLOCK_CONTEXT, 4, &sys_ctx);
+        publish(shm::NETWORK_SYSTEM_CLOCK_CONTEXT, 4, &sys_ctx);
 
         // AutomaticCorrectionEnabled (u8).
-        write_slot0(
-            &mut mem,
+        publish(
             shm::AUTOMATIC_CORRECTION_ENABLED,
             0,
             &[u8::from(
@@ -499,34 +578,29 @@ impl TimeSharedMemory {
         let mut adjustment = [0u8; 56];
         adjustment[8..16].copy_from_slice(&1i64.to_le_bytes());
         adjustment[24..56].copy_from_slice(&system_clock_context_bytes(0, 0));
-        write_slot0(
-            &mut mem,
-            shm::CONTINUOUS_ADJUSTMENT_TIME_POINT,
-            4,
-            &adjustment,
-        );
-
-        mem
+        publish(shm::CONTINUOUS_ADJUSTMENT_TIME_POINT, 4, &adjustment);
     }
 }
 
 impl MemorySource for TimeSharedMemory {
     fn read(&self) -> Vec<u8> {
         let mut mem = vec![0u8; TIME_SHARED_MEMORY_SIZE];
-        mem[..shm::PUBLISHED_END].copy_from_slice(&self.snapshot());
+        // Nobody reads this copy yet, so every index can stay on slot 0.
+        self.for_each_field(|base, padding, value| {
+            mem[field_slot(base, padding, value.len(), 0)].copy_from_slice(value);
+        });
         mem
     }
 
     fn copy_into(&self, dst: &mut [u8]) {
-        let snapshot = self.snapshot();
         let len = dst.len().min(TIME_SHARED_MEMORY_SIZE);
-        let (published, rest) = dst[..len].split_at_mut(len.min(shm::PUBLISHED_END));
-        // `dst` is live guest memory and the clock state changes once a second
-        // at most, so leave bytes that are already right alone.
-        let current = &snapshot[..published.len()];
-        if *published != *current {
-            published.copy_from_slice(current);
-        }
+        let Some((published, rest)) = dst[..len].split_at_mut_checked(shm::PUBLISHED_END) else {
+            return;
+        };
+        // `dst` is live guest memory that a reader may be in the middle of.
+        self.for_each_field(|base, padding, value| {
+            publish_field(published, base, padding, value);
+        });
         if rest.iter().any(|&byte| byte != 0) {
             rest.fill(0);
         }
@@ -663,7 +737,7 @@ impl IpcService for TimeService {
                 return ServiceReply::err(crate::services::INVALID_REQUEST);
             };
             let steady = self.shared.steady_seconds();
-            let context = system_clock_context(self.shared.posix() - steady, steady);
+            let context = self.shared.system_clock(steady).to_bytes();
             return match clock_snapshot(&self.shared, &context, &context, steady, snapshot_type) {
                 Ok(snapshot) => ServiceReply {
                     recv_data: snapshot,
@@ -789,8 +863,7 @@ impl IpcService for ISystemClock {
             // GetSystemClockContext() -> nn::time::SystemClockContext.
             2 => {
                 let steady = self.shared.steady_seconds();
-                let offset = self.shared.posix() - steady;
-                ServiceReply::ok(system_clock_context(offset, steady))
+                ServiceReply::ok(self.shared.system_clock(steady).to_bytes().to_vec())
             }
             // GetOperationEventReadableHandle() -> handle<copy>: a clock-update
             // event (never signalled here -- the host clock does not jump).
@@ -851,6 +924,9 @@ const LOCATION_NAME_LEN: usize = 0x24;
 struct ITimeZoneService {
     shared: Arc<TimeShared>,
     write_permission: bool,
+    /// The location-name update event, created on first request (as upstream).
+    operation_event: Option<ServiceEvent>,
+    pending_events: Vec<ServiceEvent>,
 }
 
 impl ITimeZoneService {
@@ -858,6 +934,8 @@ impl ITimeZoneService {
         Self {
             shared,
             write_permission,
+            operation_event: None,
+            pending_events: Vec::new(),
         }
     }
 }
@@ -1076,7 +1154,11 @@ impl IpcService for ITimeZoneService {
                 }
                 state.rule = rule;
                 state.location = name;
+                let events = state.operation_events.clone();
                 drop(state);
+                for event in &events {
+                    event.signal();
+                }
                 ServiceReply::ok(vec![])
             }
             1 => ServiceReply::err(rc::PERMISSION_DENIED),
@@ -1116,14 +1198,34 @@ impl IpcService for ITimeZoneService {
                     ..ServiceReply::ok(vec![])
                 }
             }
-            // GetDeviceLocationNameOperationEventReadableHandle(9) -> unsignalled event copy handle.
-            9 => ServiceReply::ok(vec![]),
+            // GetDeviceLocationNameOperationEventReadableHandle(9) -> handle<copy>:
+            // signalled whenever any session updates the shared device location.
+            9 => {
+                let event = self
+                    .operation_event
+                    .get_or_insert_with(|| {
+                        let event = ServiceEvent::new();
+                        self.shared
+                            .time_zone
+                            .lock()
+                            .operation_events
+                            .push(event.clone());
+                        event
+                    })
+                    .clone();
+                self.pending_events.push(event);
+                ServiceReply::ok(vec![])
+            }
             100 => self.to_calendar(ctx, false),
             101 => self.to_calendar(ctx, true),
             201 => self.to_posix(ctx, false),
             202 => self.to_posix(ctx, true),
             _ => ServiceReply::err(rc::UNKNOWN_COMMAND),
         }
+    }
+
+    fn take_pending_events(&mut self) -> Vec<ServiceEvent> {
+        std::mem::take(&mut self.pending_events)
     }
 }
 
@@ -1188,9 +1290,11 @@ fn decode_calendar_time(input: &[u8]) -> time_zone::CalendarTimeInternal {
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, Clock, FixedClock, TimeService, TimeShared, command, permission, steady_time_point,
-        system_clock_context,
+        Arc, Clock, FixedClock, MemorySource, TimeService, TimeShared, TimeSharedMemory, command,
+        permission, shm, steady_time_point, system_clock_context_bytes,
     };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use crate::sf::hipc::HipcMessage;
     use crate::sf::service::{IpcService, ServiceContext};
 
@@ -1261,7 +1365,7 @@ mod tests {
     fn steady_clock_and_context_share_the_clock_source_id() {
         let point = steady_time_point(5);
         assert_eq!(point.len(), 24);
-        let context = system_clock_context(7, 5);
+        let context = system_clock_context_bytes(7, 5);
         assert_eq!(context.len(), 32);
         // The context's steady time point (bytes 8..32) matches a standalone one.
         assert_eq!(&context[8..32], &point);
@@ -1397,7 +1501,6 @@ mod tests {
     /// adjustment so the guest's steady clock tracks its own tick counter.
     #[test]
     fn vends_the_time_shared_memory() {
-        use super::shm;
         let mut svc = TimeService::new(shared(), permission::ADMIN);
         assert_eq!(
             call(&mut svc, command::GET_SHARED_MEMORY_NATIVE_HANDLE, &[]).result,
@@ -1470,7 +1573,7 @@ mod tests {
     fn monotonic_base_time_point_rejects_foreign_or_short_contexts() {
         let mut svc = TimeService::new(shared(), permission::USER);
 
-        let mut foreign = super::system_clock_context(123, 0);
+        let mut foreign = system_clock_context_bytes(123, 0);
         foreign[16..32].copy_from_slice(&0xDEAD_BEEFu128.to_le_bytes());
         let reply = call(
             &mut svc,
@@ -1531,8 +1634,8 @@ mod tests {
     #[test]
     fn get_clock_snapshot_from_contexts_handles_foreign_sources() {
         let mut svc = TimeService::new(shared(), permission::USER);
-        let good = super::system_clock_context(100, 0);
-        let mut foreign = good.clone();
+        let good = system_clock_context_bytes(100, 0);
+        let mut foreign = good;
         foreign[16..32].copy_from_slice(&0xDEAD_BEEFu128.to_le_bytes());
 
         let mut input = vec![2u8, 0, 0, 0, 0, 0, 0, 0];
@@ -1698,5 +1801,214 @@ mod tests {
         // Negative offsets are supported too (e.g. Animal Crossing time travel).
         ts.set_clock_offset_secs(-day);
         assert_eq!(ts.posix(), base_posix - day);
+    }
+
+    /// A running clock the test moves by hand.
+    struct ManualClock(Arc<AtomicU64>);
+
+    impl Clock for ManualClock {
+        fn posix(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    fn manual(posix: u64) -> (Arc<AtomicU64>, TimeShared) {
+        let now = Arc::new(AtomicU64::new(posix));
+        let shared = TimeShared::new(Box::new(ManualClock(Arc::clone(&now))));
+        (now, shared)
+    }
+
+    /// The host and steady counters tick 3/4 s apart, so their difference flips
+    /// by one every second. The captured context does not.
+    #[test]
+    fn system_clock_context_ignores_the_phase_between_the_counters() {
+        let (now, shared) = manual(1_700_000_000);
+        let captured = shared.system_clock(0);
+        assert_eq!(captured.offset, 1_700_000_000);
+
+        let mut differences = std::collections::BTreeSet::new();
+        for quarter in 0..400u64 {
+            let (posix, steady) = (1_700_000_000 + quarter.div_ceil(4), quarter / 4);
+            now.store(posix, Ordering::Relaxed);
+            differences.insert(posix - steady);
+            let context = shared.system_clock(i64::try_from(steady).unwrap());
+            assert_eq!(context, captured);
+        }
+        assert_eq!(differences.len(), 2, "recomputing would have jittered");
+    }
+
+    /// Setting the host clock is followed, in either direction.
+    #[test]
+    fn system_clock_follows_a_host_clock_change() {
+        let (now, shared) = manual(1_700_000_000);
+        for posix in [1_700_003_600u32, 1_600_000_000] {
+            now.store(posix.into(), Ordering::Relaxed);
+            let context = shared.system_clock(50);
+            assert_eq!(context.posix_at(50), i64::from(posix));
+            assert_eq!(context.steady_point, 50);
+        }
+    }
+
+    /// A paused clock reads the same however much steady time has passed.
+    #[test]
+    fn paused_clock_stays_put() {
+        let shared = shared();
+        for steady in [0, 1, 2, 3, 1000] {
+            assert_eq!(
+                shared.system_clock(steady).posix_at(steady),
+                1_700_000_000,
+                "at {steady}"
+            );
+        }
+    }
+
+    /// A live field's index word and the value in the slot it selects.
+    fn live_context(mem: &[u8], base: usize) -> (u32, i64) {
+        let index = u32::from_le_bytes(mem[base..base + 4].try_into().unwrap());
+        let slot = super::field_slot(base, 4, 32, index);
+        let offset = i64::from_le_bytes(mem[slot][..8].try_into().unwrap());
+        (index, offset)
+    }
+
+    /// An update goes to the slot no reader is on and then moves the index; the
+    /// slot a reader may still be copying keeps its bytes.
+    #[test]
+    fn shared_memory_updates_alternate_slots() {
+        let shared = shared();
+        let memory = TimeSharedMemory {
+            shared: Arc::clone(&shared),
+        };
+        let mut mem = vec![0u8; super::TIME_SHARED_MEMORY_SIZE];
+        memory.copy_into(&mut mem);
+        let base = shm::LOCAL_SYSTEM_CLOCK_CONTEXT;
+        let (mut index, mut offset) = live_context(&mem, base);
+        assert!((offset - 1_700_000_000).abs() <= 2);
+
+        for step in 1..=4i64 {
+            let before = mem.clone();
+            shared.set_clock_offset_secs(step * 1000);
+            memory.copy_into(&mut mem);
+            let (next_index, next_offset) = live_context(&mem, base);
+            assert_eq!(next_index, index + 1, "one update moves the index once");
+            assert!((next_offset - offset - 1000).abs() <= 2);
+            let old_slot = super::field_slot(base, 4, 32, index);
+            assert_eq!(mem[old_slot.clone()], before[old_slot], "old slot intact");
+            (index, offset) = (next_index, next_offset);
+        }
+        // Fields that did not change were not touched: their first publication
+        // is the only one.
+        for base in [
+            shm::STEADY_CLOCK_CONTEXT,
+            shm::CONTINUOUS_ADJUSTMENT_TIME_POINT,
+        ] {
+            assert_eq!(mem[base..base + 4], 1u32.to_le_bytes());
+        }
+        assert_eq!(mem[shm::AUTOMATIC_CORRECTION_ENABLED..][..6], [0; 6]);
+    }
+
+    /// Command 9 hands out its event, and setting the location signals it.
+    #[test]
+    fn location_name_operation_event_is_returned() {
+        let mut tz = super::ITimeZoneService::new(shared(), true);
+        assert_eq!(call(&mut tz, 9, &[]).result, 0);
+        let event = tz.take_pending_events().pop().expect("event handle");
+        assert!(!event.is_signaled());
+        assert_eq!(tz.take_pending_events().len(), 0);
+
+        // An unknown location changes nothing.
+        let unknown = call(&mut tz, 1, &super::location_name("Nowhere"));
+        assert_ne!(unknown.result, 0);
+        assert!(!event.is_signaled());
+
+        let mut utc = b"TZif2".to_vec();
+        utc.resize(0x14, 0);
+        for count in [0u32, 0, 0, 0, 1, 4] {
+            utc.extend_from_slice(&count.to_be_bytes());
+        }
+        utc.extend_from_slice(b"\0\0\0\0\0\0UTC\0");
+        assert!(tz.shared.set_time_zone_database(
+            vec!["UTC".to_owned()],
+            vec![("UTC".to_owned(), utc)],
+            "UTC"
+        ));
+        assert_eq!(call(&mut tz, 1, &super::location_name("UTC")).result, 0);
+        assert!(event.is_signaled());
+    }
+
+    /// Changing the device location through one session (e.g. `time:a`) wakes
+    /// read-only subscribers opened on another session (e.g. `time:u`).
+    #[test]
+    fn location_name_change_notifies_other_time_zone_sessions() {
+        let shared = shared();
+        let mut utc = b"TZif2".to_vec();
+        utc.resize(0x14, 0);
+        for count in [0u32, 0, 0, 0, 1, 4] {
+            utc.extend_from_slice(&count.to_be_bytes());
+        }
+        utc.extend_from_slice(b"\0\0\0\0\0\0UTC\0");
+        assert!(shared.set_time_zone_database(
+            vec!["UTC".to_owned()],
+            vec![("UTC".to_owned(), utc)],
+            "UTC"
+        ));
+
+        let mut reader = super::ITimeZoneService::new(Arc::clone(&shared), false);
+        let mut admin = super::ITimeZoneService::new(shared, true);
+        assert_eq!(call(&mut reader, 9, &[]).result, 0);
+        let reader_event = reader.take_pending_events().pop().expect("reader event");
+        assert!(!reader_event.is_signaled());
+
+        // Read-only session cannot change the location itself.
+        assert_ne!(call(&mut reader, 1, &super::location_name("UTC")).result, 0);
+        assert!(!reader_event.is_signaled());
+
+        // Admin session updates the shared device location -> reader event wakes.
+        assert_eq!(call(&mut admin, 1, &super::location_name("UTC")).result, 0);
+        assert!(reader_event.is_signaled());
+    }
+
+    /// Malformed rules and files from the guest answer
+    /// `TimeZoneConversionFailed`.
+    #[test]
+    fn malformed_guest_time_zone_data_fails_cleanly() {
+        let mut tz = super::ITimeZoneService::new(shared(), false);
+        let mut send = |command_id: u32, input: &[u8], data: Vec<u8>| {
+            let request = HipcMessage {
+                send_data: vec![data],
+                ..HipcMessage::default()
+            };
+            tz.dispatch(&ServiceContext {
+                command_id,
+                input,
+                request: &request,
+            })
+            .result
+        };
+        let failed = crate::services::time_zone::time_rc::TIME_ZONE_CONVERSION_FAILED;
+        let size = crate::services::time_zone::TIME_ZONE_RULE_SIZE;
+        for command_id in [100, 201] {
+            assert_eq!(send(command_id, &[0; 8], vec![0xFF; size]), failed);
+            assert_eq!(send(command_id, &[0; 8], vec![0; size - 1]), failed);
+        }
+        // ParseTimeZoneBinary: no data, and a trailer longer than 256 bytes.
+        assert_eq!(send(8, &[], vec![]), failed);
+        let mut long = b"TZif2".to_vec();
+        long.resize(0x14, 0);
+        for count in [0u32, 0, 0, 0, 1, 4] {
+            long.extend_from_slice(&count.to_be_bytes());
+        }
+        long.extend_from_slice(b"\0\0\0\0\0\0UTC\0");
+        long.resize(long.len() + 300, b'\n');
+        assert_eq!(send(8, &[], long), failed);
+    }
+
+    /// A caller-supplied context can hold any offset.
+    #[test]
+    fn clock_snapshot_accepts_extreme_offsets() {
+        let shared = shared();
+        for offset in [i64::MIN, i64::MAX] {
+            let context = system_clock_context_bytes(offset, 0);
+            assert!(super::clock_snapshot(&shared, &context, &context, 1000, 0).is_ok());
+        }
     }
 }
