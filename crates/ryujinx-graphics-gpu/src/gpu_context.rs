@@ -752,8 +752,20 @@ pub struct GpuContext<R: Renderer> {
 }
 
 impl<R: Renderer> GpuContext<R> {
-    /// Creates a new GPU emulation context.
+    /// Creates a new GPU emulation context taking ownership of `renderer`.
     pub fn new(renderer: R, config: GraphicsConfig, dirty_hacks: DirtyHacks) -> Self {
+        Self::from_shared_renderer(Arc::new(renderer), config, dirty_hacks)
+    }
+
+    /// Creates a new GPU emulation context backed by a shared `renderer`.
+    ///
+    /// Used by offline multi-title shader pre-compilation so a single headless
+    /// Vulkan device/renderer can be reused cleanly across titles.
+    pub fn from_shared_renderer(
+        renderer: Arc<R>,
+        config: GraphicsConfig,
+        dirty_hacks: DirtyHacks,
+    ) -> Self {
         let first_timestamp =
             convert_nanoseconds_to_ticks(PerformanceCounter::elapsed_nanoseconds());
         let fast_gpu_time = std::env::var("RYUJINX_FAST_GPU_TIME")
@@ -776,7 +788,7 @@ impl<R: Renderer> GpuContext<R> {
             || hw_model.contains("swiftshader");
         auto_perf.set_integrated_gpu(is_igpu);
         Self {
-            renderer: Arc::new(renderer),
+            renderer,
             synchronization: Arc::new(SynchronizationManager::new()),
             sequence: AtomicU64::new(0),
             sync_number: AtomicU64::new(0),

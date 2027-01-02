@@ -25,13 +25,14 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::Result;
 use iced::widget::{
-    button, checkbox, column, container, image, pick_list, row, scrollable, slider, text,
-    text_input,
+    button, checkbox, column, container, image, pick_list, progress_bar, row, scrollable, slider,
+    text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
 use ryujinx_common::configuration::{
@@ -68,6 +69,12 @@ use crate::save_manager::{
     detect_external_emulators, find_external_title_save, import_keys_and_firmware,
     import_title_save_from_external, restore_title_save_from_zip, save_backups_dir, save_dir_stats,
     title_save_payload_dir,
+};
+use crate::shader_precompile::{
+    CacheClassification, HostShaderEnvironment, NO_CACHE_EXPLANATION, PrecompileBatchSummary,
+    PrecompileProgress, PrecompileTarget, StaleReason, classify_title_cache,
+    discover_precompile_targets, export_portable_shader_cache, import_portable_shader_cache,
+    inspect_title_portable_stats, precompile_titles,
 };
 use crate::test_harness::{
     RECORD_CONTROL_ENV, RecordControlCommand, default_replay_filename, replays_dir,
@@ -616,6 +623,15 @@ enum Message {
     InstallFirmwareZip,
     InstallKeysFile,
     PurgeAllPptc,
+    PrecompileAllShaders { force: bool },
+    PrecompileStaleShaders,
+    PrecompileTitleShaders(u64, bool),
+    CancelShaderPrecompile,
+    DismissPrecompileSummary,
+    DismissStaleShaderBanner,
+    ExportTitleShaders(u64),
+    ImportTitleShaders(u64),
+    PollShaderPrecompile,
     SaveConfig,
     ResetDefaults,
     // Input
@@ -756,6 +772,24 @@ struct RunningGameProcess {
 struct StartupProbeResult {
     audio_output_devices: Vec<String>,
     external_emulators: Vec<ExternalEmulatorInstall>,
+    shader_env: Option<HostShaderEnvironment>,
+}
+
+enum PrecompileEvent {
+    Progress(PrecompileProgress),
+    Done(PrecompileBatchSummary),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+enum GuiPrecompileState {
+    Idle,
+    Running {
+        progress: PrecompileProgress,
+        cancel_requested: bool,
+    },
+    Finished(PrecompileBatchSummary),
+    Failed(String),
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -814,6 +848,13 @@ struct SwitchEmuGui {
     library_scanning: bool,
     library_scan_rx: Option<mpsc::Receiver<Vec<LibraryEntry>>>,
     startup_probe_rx: Option<mpsc::Receiver<StartupProbeResult>>,
+    // Offline shader pre-compiler & stale driver cache detection state
+    shader_env: Option<HostShaderEnvironment>,
+    stale_shader_titles: Vec<(PrecompileTarget, StaleReason)>,
+    stale_banner_dismissed: bool,
+    precompile_state: GuiPrecompileState,
+    precompile_cancel: Option<Arc<AtomicBool>>,
+    precompile_rx: Option<mpsc::Receiver<PrecompileEvent>>,
     status: String,
 }
 
@@ -892,6 +933,12 @@ impl SwitchEmuGui {
             library_scanning: false,
             library_scan_rx: None,
             startup_probe_rx: None,
+            shader_env: None,
+            stale_shader_titles: Vec::new(),
+            stale_banner_dismissed: false,
+            precompile_state: GuiPrecompileState::Idle,
+            precompile_cancel: None,
+            precompile_rx: None,
             status: "Ready".to_owned(),
         };
         gui.refresh_gamepads();
@@ -929,11 +976,18 @@ impl SwitchEmuGui {
                 iced::time::every(Duration::from_millis(100)).map(|_| Message::PollBackgroundTasks),
             );
         }
+        if self.precompile_rx.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_millis(100))
+                    .map(|_| Message::PollShaderPrecompile),
+            );
+        }
         Subscription::batch(subs)
     }
 
     fn start_startup_probe(&mut self) {
         let data_dir = self.data_dir.clone();
+        let probe_vulkan = self.config.graphics_backend == GraphicsBackend::Vulkan;
         let (tx, rx) = mpsc::channel();
         if std::thread::Builder::new()
             .name("switchemu-startup-probe".to_owned())
@@ -947,9 +1001,15 @@ impl SwitchEmuGui {
                     }
                 }
                 let external_emulators = detect_external_emulators(&data_dir);
+                let shader_env = if probe_vulkan {
+                    HostShaderEnvironment::probe_vulkan().ok()
+                } else {
+                    None
+                };
                 let _ = tx.send(StartupProbeResult {
                     audio_output_devices,
                     external_emulators,
+                    shader_env,
                 });
             })
             .is_ok()
@@ -1021,6 +1081,179 @@ impl SwitchEmuGui {
         if self.big_picture_mode {
             self.big_picture.banner = Some(self.status.clone());
         }
+        self.refresh_stale_shader_status();
+    }
+
+    fn refresh_stale_shader_status(&mut self) {
+        let Some(ref env) = self.shader_env else {
+            self.stale_shader_titles.clear();
+            return;
+        };
+        let targets = discover_precompile_targets(
+            &self.data_dir,
+            &self.config.game_dirs,
+            None,
+            Some(&self.games),
+        );
+        let mut stale = Vec::new();
+        for target in targets {
+            if let CacheClassification::NeedsCompile { reason, .. } =
+                classify_title_cache(&self.data_dir, target.title_id, env, false)
+            {
+                stale.push((target, reason));
+            }
+        }
+        self.stale_shader_titles = stale;
+    }
+
+    fn start_precompile_targets(&mut self, targets: Vec<PrecompileTarget>, force: bool) {
+        if self.precompile_rx.is_some() {
+            "Shader pre-compilation is already in progress".clone_into(&mut self.status);
+            self.big_picture.banner = Some(self.status.clone());
+            return;
+        }
+        self.poll_running_game();
+        if self.running_game.is_some() {
+            let msg = "Close the running game before pre-compiling shader caches";
+            msg.clone_into(&mut self.status);
+            self.big_picture.banner = Some(msg.to_owned());
+            return;
+        }
+        if targets.is_empty() {
+            let msg = "No titles discovered to pre-compile";
+            msg.clone_into(&mut self.status);
+            self.big_picture.banner = Some(msg.to_owned());
+            return;
+        }
+
+        let initial_progress = PrecompileProgress {
+            game_idx: 1,
+            total_games: targets.len(),
+            title_id: targets[0].title_id,
+            title_name: targets[0].title_name.clone(),
+            compiled: 0,
+            total_shaders: 0,
+            stage_label: "Initializing headless Vulkan pre-compiler...".to_owned(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let data_dir = self.data_dir.clone();
+        let config = self.config.clone();
+        let thread_cancel = Arc::clone(&cancel);
+
+        match std::thread::Builder::new()
+            .name("switchemu-shader-precompile".to_owned())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let res = precompile_titles(
+                    &data_dir,
+                    &config,
+                    &targets,
+                    force,
+                    &thread_cancel,
+                    move |p| {
+                        let _ = tx_prog.send(PrecompileEvent::Progress(p));
+                    },
+                );
+                match res {
+                    Ok(summary) => {
+                        let _ = tx.send(PrecompileEvent::Done(summary));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(PrecompileEvent::Failed(format!("{err:#}")));
+                    }
+                }
+            }) {
+            Ok(_) => {
+                self.precompile_state = GuiPrecompileState::Running {
+                    progress: initial_progress,
+                    cancel_requested: false,
+                };
+                self.precompile_cancel = Some(cancel);
+                self.precompile_rx = Some(rx);
+                "Pre-compiling Vulkan shader caches...".clone_into(&mut self.status);
+                self.big_picture.banner = Some(self.status.clone());
+            }
+            Err(err) => {
+                let msg = format!("Failed to launch shader pre-compiler thread: {err}");
+                self.precompile_state = GuiPrecompileState::Failed(msg.clone());
+                self.status.clone_from(&msg);
+                self.big_picture.banner = Some(msg);
+            }
+        }
+    }
+
+    fn poll_shader_precompile(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(ref rx) = self.precompile_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.precompile_rx = None;
+            self.precompile_cancel = None;
+        }
+
+        for ev in events {
+            match ev {
+                PrecompileEvent::Progress(progress) => {
+                    let cancel_requested = matches!(
+                        self.precompile_state,
+                        GuiPrecompileState::Running {
+                            cancel_requested: true,
+                            ..
+                        }
+                    );
+                    let status = format!(
+                        "Pre-compiling [{}/{}] {}: {} ({}/{})",
+                        progress.game_idx,
+                        progress.total_games,
+                        progress.title_name,
+                        progress.stage_label,
+                        progress.compiled,
+                        progress.total_shaders,
+                    );
+                    self.status.clone_from(&status);
+                    self.big_picture.banner = Some(status);
+                    self.precompile_state = GuiPrecompileState::Running {
+                        progress,
+                        cancel_requested,
+                    };
+                }
+                PrecompileEvent::Done(summary) => {
+                    self.precompile_rx = None;
+                    self.precompile_cancel = None;
+                    let msg = format!(
+                        "Shader pre-compile finished ({:.1}s): {} compiled, {} up to date, {} no cache yet",
+                        Duration::from_millis(summary.elapsed_ms).as_secs_f64(),
+                        summary.compiled,
+                        summary.up_to_date,
+                        summary.no_cache,
+                    );
+                    self.status.clone_from(&msg);
+                    self.big_picture.banner = Some(msg);
+                    self.precompile_state = GuiPrecompileState::Finished(summary);
+                    self.refresh_stale_shader_status();
+                }
+                PrecompileEvent::Failed(err) => {
+                    self.precompile_rx = None;
+                    self.precompile_cancel = None;
+                    let msg = format!("Shader pre-compile failed: {err}");
+                    self.status.clone_from(&msg);
+                    self.big_picture.banner = Some(msg);
+                    self.precompile_state = GuiPrecompileState::Failed(err);
+                }
+            }
+        }
     }
 
     fn poll_background_tasks(&mut self) {
@@ -1043,6 +1276,8 @@ impl SwitchEmuGui {
                     self.startup_probe_rx = None;
                     self.audio_output_devices = probe.audio_output_devices;
                     self.external_emulators = probe.external_emulators;
+                    self.shader_env = probe.shader_env;
+                    self.refresh_stale_shader_status();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -1879,6 +2114,140 @@ impl SwitchEmuGui {
                 }
                 self.status = format!("Purged PPTC cache for {purged} title(s)");
             }
+            Message::PrecompileAllShaders { force } => {
+                let targets = discover_precompile_targets(
+                    &self.data_dir,
+                    &self.config.game_dirs,
+                    None,
+                    Some(&self.games),
+                );
+                self.start_precompile_targets(targets, force);
+            }
+            Message::PrecompileStaleShaders => {
+                let targets: Vec<PrecompileTarget> = self
+                    .stale_shader_titles
+                    .iter()
+                    .map(|(target, _)| target.clone())
+                    .collect();
+                self.start_precompile_targets(targets, false);
+            }
+            Message::PrecompileTitleShaders(tid, force) => {
+                let (title_name, rom_path) = self
+                    .games
+                    .iter()
+                    .find(|g| g.meta.title_id == tid)
+                    .map_or_else(
+                        || (format!("Title {tid:016x}"), None),
+                        |g| (g.meta.name.clone(), Some(g.path.clone())),
+                    );
+                self.start_precompile_targets(
+                    vec![PrecompileTarget {
+                        title_id: tid,
+                        title_name,
+                        rom_path,
+                    }],
+                    force,
+                );
+            }
+            Message::CancelShaderPrecompile => {
+                if let Some(ref cancel) = self.precompile_cancel {
+                    cancel.store(true, Ordering::Release);
+                }
+                if let GuiPrecompileState::Running {
+                    ref mut cancel_requested,
+                    ..
+                } = self.precompile_state
+                {
+                    *cancel_requested = true;
+                }
+                "Cancelling shader pre-compilation (saving partial progress)..."
+                    .clone_into(&mut self.status);
+            }
+            Message::DismissPrecompileSummary => {
+                if !matches!(self.precompile_state, GuiPrecompileState::Running { .. }) {
+                    self.precompile_state = GuiPrecompileState::Idle;
+                }
+            }
+            Message::DismissStaleShaderBanner => {
+                self.stale_banner_dismissed = true;
+            }
+            Message::ExportTitleShaders(tid) => {
+                let title_name = self
+                    .games
+                    .iter()
+                    .find(|g| g.meta.title_id == tid)
+                    .map(|g| g.meta.name.clone());
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_title("Export Portable SwitchEmu Shader Cache")
+                    .set_file_name(format!("{tid:016x}_shaders.zip"))
+                    .add_filter("Portable Shader Cache ZIP", &["zip"])
+                    .save_file()
+                {
+                    match export_portable_shader_cache(
+                        &self.data_dir,
+                        tid,
+                        title_name.as_deref(),
+                        &dest,
+                    ) {
+                        Ok(rep) => {
+                            self.status = format!(
+                                "Exported {} portable shader(s) ({}) to {}",
+                                rep.program_count,
+                                format_bytes(rep.bytes_written),
+                                rep.dest_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status = format!("Shader cache export failed: {err:#}");
+                        }
+                    }
+                }
+            }
+            Message::ImportTitleShaders(tid) => {
+                let (title_name, rom_path) = self
+                    .games
+                    .iter()
+                    .find(|g| g.meta.title_id == tid)
+                    .map_or_else(
+                        || (format!("Title {tid:016x}"), None),
+                        |g| (g.meta.name.clone(), Some(g.path.clone())),
+                    );
+                if let Some(src) = rfd::FileDialog::new()
+                    .set_title("Import Portable SwitchEmu Shader Cache")
+                    .add_filter("Portable Shader Cache ZIP", &["zip"])
+                    .pick_file()
+                {
+                    match import_portable_shader_cache(&self.data_dir, tid, &src) {
+                        Ok(rep) => {
+                            self.refresh_stale_shader_status();
+                            self.status = format!(
+                                "Imported {} portable shader(s) ({}) for {title_name} — starting GPU pre-compile...",
+                                rep.program_count,
+                                format_bytes(rep.bytes_imported)
+                            );
+                            if self.config.graphics_backend == GraphicsBackend::Vulkan
+                                && self.precompile_rx.is_none()
+                                && self.running_game.is_none()
+                            {
+                                self.start_precompile_targets(
+                                    vec![PrecompileTarget {
+                                        title_id: tid,
+                                        title_name,
+                                        rom_path,
+                                    }],
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.status = format!("Shader cache import failed: {err:#}");
+                        }
+                    }
+                }
+            }
+            Message::PollShaderPrecompile => {
+                self.poll_shader_precompile();
+            }
             Message::SaveConfig => match self.config.save(&self.data_dir) {
                 Ok(()) => {
                     self.status = format!("Saved {}", self.data_dir.join("Config.json").display());
@@ -2229,9 +2598,12 @@ impl SwitchEmuGui {
                 }
             }
             Message::PurgeTitleShaders(tid) => {
-                let dir = self.data_dir.join(format!("games/{tid:016x}/cache/shader"));
+                let dir = EmulatorConfig::title_shader_cache_dir(&self.data_dir, tid);
                 match std::fs::remove_dir_all(&dir) {
-                    Ok(()) => self.status = format!("Purged shader cache for {tid:016x}"),
+                    Ok(()) => {
+                        self.status = format!("Purged shader cache for {tid:016x}");
+                        self.refresh_stale_shader_status();
+                    }
                     Err(_) => self.status = format!("No shader cache present for {tid:016x}"),
                 }
             }
@@ -2801,6 +3173,27 @@ impl SwitchEmuGui {
                     self.tab = Tab::Content;
                 }
             }
+            BigPictureCommand::PrecompileTitleShaders(idx) => {
+                if let Some(entry) = self.games.get(idx) {
+                    self.start_precompile_targets(
+                        vec![PrecompileTarget {
+                            title_id: entry.meta.title_id,
+                            title_name: entry.meta.name.clone(),
+                            rom_path: Some(entry.path.clone()),
+                        }],
+                        false,
+                    );
+                }
+            }
+            BigPictureCommand::PrecompileAllShaders => {
+                let targets = discover_precompile_targets(
+                    &self.data_dir,
+                    &self.config.game_dirs,
+                    None,
+                    Some(&self.games),
+                );
+                self.start_precompile_targets(targets, false);
+            }
             BigPictureCommand::ToggleCheat(tid_hex, cheat_name) => {
                 let list = self.config.enabled_cheats.entry(tid_hex).or_default();
                 let now_on = if let Some(pos) = list.iter().position(|c| c == &cheat_name) {
@@ -3102,6 +3495,199 @@ impl SwitchEmuGui {
         }
     }
 
+    fn view_stale_shader_banner(&self) -> Option<Element<'_, Message>> {
+        if self.stale_shader_titles.is_empty()
+            || self.stale_banner_dismissed
+            || !matches!(self.precompile_state, GuiPrecompileState::Idle)
+        {
+            return None;
+        }
+        let gpu_name = self
+            .shader_env
+            .as_ref()
+            .map_or("your GPU", |env| env.device_name.as_str());
+        let driver_changed = self
+            .stale_shader_titles
+            .iter()
+            .any(|(_, r)| *r == StaleReason::DriverChanged);
+        let headline = if driver_changed {
+            format!(
+                "GPU driver changed ({gpu_name}) — {} game shader cache(s) need rebuilding (portable guest shaders preserved)",
+                self.stale_shader_titles.len()
+            )
+        } else {
+            format!(
+                "{} game shader cache(s) need pre-compiling/warming for {gpu_name}",
+                self.stale_shader_titles.len()
+            )
+        };
+        Some(
+            container(
+                row![
+                    text(headline).size(13).width(Length::Fill),
+                    button(text("Pre-compile Now").size(12))
+                        .style(button::primary)
+                        .on_press(Message::PrecompileStaleShaders),
+                    button(text("Dismiss").size(12))
+                        .style(button::secondary)
+                        .on_press(Message::DismissStaleShaderBanner),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .width(Length::Fill)
+            .style(Self::badge_style)
+            .into(),
+        )
+    }
+
+    fn view_precompile_panel(&self) -> Option<Element<'_, Message>> {
+        match &self.precompile_state {
+            GuiPrecompileState::Idle => None,
+            GuiPrecompileState::Running {
+                progress,
+                cancel_requested,
+            } => {
+                let game_frac = ratio_f32(progress.compiled, progress.total_shaders);
+                let completed_games = progress.game_idx.saturating_sub(1);
+                let batch_frac = if progress.total_games > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let num = (completed_games as f32) + game_frac;
+                    #[allow(clippy::cast_precision_loss)]
+                    let den = progress.total_games as f32;
+                    (num / den).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cancel_btn = if *cancel_requested {
+                    button(text("Cancelling...").size(12)).style(button::secondary)
+                } else {
+                    button(text("Cancel").size(12))
+                        .style(button::danger)
+                        .on_press(Message::CancelShaderPrecompile)
+                };
+                Some(
+                    container(
+                        column![
+                            row![
+                                text(format!(
+                                    "Pre-compiling Shader Caches — Game {} / {}",
+                                    progress.game_idx, progress.total_games
+                                ))
+                                .size(13)
+                                .width(Length::Fill),
+                                cancel_btn,
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                            text(format!(
+                                "{} ({:016x}) — {}",
+                                progress.title_name, progress.title_id, progress.stage_label
+                            ))
+                            .size(12)
+                            .color(self.muted_text_color()),
+                            row![
+                                text(format!(
+                                    "Current Game ({} / {} shaders):",
+                                    progress.compiled, progress.total_shaders
+                                ))
+                                .size(11)
+                                .width(210),
+                                progress_bar(0.0..=1.0, game_frac).girth(8),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                            row![
+                                text(format!(
+                                    "Overall Batch ({} / {} games):",
+                                    progress.game_idx, progress.total_games
+                                ))
+                                .size(11)
+                                .width(210),
+                                progress_bar(0.0..=1.0, batch_frac).girth(8),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(6),
+                    )
+                    .padding([10, 14])
+                    .width(Length::Fill)
+                    .style(Self::card_style)
+                    .into(),
+                )
+            }
+            GuiPrecompileState::Finished(summary) => {
+                let mut parts = vec![
+                    format!("Compiled: {}", summary.compiled),
+                    format!("Up to Date: {}", summary.up_to_date),
+                    format!("No Cache Yet — Play to Build: {}", summary.no_cache),
+                ];
+                if summary.cancelled > 0 {
+                    parts.push(format!("Cancelled: {}", summary.cancelled));
+                }
+                if summary.failed > 0 {
+                    parts.push(format!("Failed: {}", summary.failed));
+                }
+                let elapsed = Duration::from_millis(summary.elapsed_ms).as_secs_f64();
+                let mut col = column![
+                    row![
+                        text(format!(
+                            "Shader Pre-compile Complete ({elapsed:.1}s)  •  {}",
+                            parts.join("  •  ")
+                        ))
+                        .size(13)
+                        .width(Length::Fill),
+                        button(text("Dismiss").size(12))
+                            .style(button::secondary)
+                            .on_press(Message::DismissPrecompileSummary),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(4);
+                if summary.no_cache > 0 {
+                    col = col.push(
+                        text(NO_CACHE_EXPLANATION)
+                            .size(11)
+                            .color(self.muted_text_color()),
+                    );
+                }
+                let style = if summary.failed > 0 || summary.cancelled > 0 {
+                    Self::warn_badge_style
+                } else {
+                    Self::ok_badge_style
+                };
+                Some(
+                    container(col)
+                        .padding([8, 14])
+                        .width(Length::Fill)
+                        .style(style)
+                        .into(),
+                )
+            }
+            GuiPrecompileState::Failed(err) => Some(
+                container(
+                    row![
+                        text(format!("Shader pre-compile failed: {err}"))
+                            .size(13)
+                            .width(Length::Fill),
+                        button(text("Dismiss").size(12))
+                            .style(button::secondary)
+                            .on_press(Message::DismissPrecompileSummary),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .width(Length::Fill)
+                .style(Self::warn_badge_style)
+                .into(),
+            ),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn view(&self) -> Element<'_, Message> {
         if self.big_picture_mode {
@@ -3290,6 +3876,14 @@ impl SwitchEmuGui {
             root_col = root_col.push(update_banner);
         }
 
+        if let Some(stale_banner) = self.view_stale_shader_banner() {
+            root_col = root_col.push(stale_banner);
+        }
+
+        if let Some(precompile_panel) = self.view_precompile_panel() {
+            root_col = root_col.push(precompile_panel);
+        }
+
         if let Some((_, ref crash)) = self.pending_crash {
             let crash_banner = container(
                 row![
@@ -3424,6 +4018,9 @@ impl SwitchEmuGui {
             fav_btn,
             view_btn,
             rec_btn,
+            button(text("Pre-compile Shaders").size(13))
+                .style(button::secondary)
+                .on_press(Message::PrecompileAllShaders { force: false }),
             button(text("Add Folder").size(13))
                 .style(button::secondary)
                 .on_press(Message::AddGameDir),
@@ -3547,6 +4144,17 @@ impl SwitchEmuGui {
                 container(text("CUSTOM").size(11))
                     .padding([2, 6])
                     .style(Self::ok_badge_style),
+            );
+        }
+        if let Some((_, reason)) = self
+            .stale_shader_titles
+            .iter()
+            .find(|(t, _)| t.title_id == entry.meta.title_id)
+        {
+            badges = badges.push(
+                container(text(reason.badge_label()).size(11))
+                    .padding([2, 6])
+                    .style(Self::warn_badge_style),
             );
         }
 
@@ -3861,9 +4469,18 @@ impl SwitchEmuGui {
                 text("PPTC caches compiled native x86_64 blocks per title under games/<tid>/cache/cpu/pptc.bin for instant warm boots.")
                     .size(12)
                     .color(self.muted_text_color()),
-                button(text("Purge All PPTC Caches").size(13))
-                    .style(button::danger)
-                    .on_press(Message::PurgeAllPptc),
+                row![
+                    button(text("Purge All PPTC Caches").size(13))
+                        .style(button::danger)
+                        .on_press(Message::PurgeAllPptc),
+                    button(text("Pre-compile All Shader Caches").size(13))
+                        .style(button::primary)
+                        .on_press(Message::PrecompileAllShaders { force: false }),
+                    button(text("Force Re-compile All").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::PrecompileAllShaders { force: true }),
+                ]
+                .spacing(10),
             ]
             .spacing(12)
             .into(),
@@ -4058,6 +4675,29 @@ impl SwitchEmuGui {
                     checkbox(self.config.enable_shader_cache)
                         .label("Enable Persistent Disk Shader Cache")
                         .on_toggle(Message::ToggleShaderCache),
+                    row![
+                        button(text("Pre-compile All Shader Caches").size(13))
+                            .style(button::primary)
+                            .on_press(Message::PrecompileAllShaders { force: false }),
+                        button(text("Force Re-compile All").size(13))
+                            .style(button::secondary)
+                            .on_press(Message::PrecompileAllShaders { force: true }),
+                        text(self.shader_env.as_ref().map_or_else(
+                            || "Vulkan GPU status: probing...".to_owned(),
+                            |env| format!(
+                                "GPU: {} • {} title(s) need shader warming",
+                                env.device_name,
+                                self.stale_shader_titles.len()
+                            ),
+                        ))
+                        .size(12)
+                        .color(self.muted_text_color()),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    text(NO_CACHE_EXPLANATION)
+                        .size(12)
+                        .color(self.muted_text_color()),
                     checkbox(self.config.enable_async_shader_compile)
                         .label("Enable Async / Background Shader & GPL Pipeline Compilation")
                         .on_toggle(Message::ToggleAsyncShaders),
@@ -4769,6 +5409,57 @@ impl SwitchEmuGui {
             .data_dir
             .join(format!("games/{tid:016x}/cache/cpu/pptc.bin"));
         let pptc_size = std::fs::metadata(&pptc_file).map_or(0, |m| m.len());
+        let (shader_status_line, shader_needs_hint) = self.shader_env.as_ref().map_or_else(
+            || {
+                inspect_title_portable_stats(&self.data_dir, tid).map_or_else(
+                    || {
+                        (
+                            "No Cache Yet — Play to Build or Import Portable Archive (.zip)"
+                                .to_owned(),
+                            true,
+                        )
+                    },
+                    |(program_count, total_bytes)| {
+                        (
+                            format!(
+                                "{program_count} portable shader(s) ({})",
+                                format_bytes(total_bytes)
+                            ),
+                            false,
+                        )
+                    },
+                )
+            },
+            |env| match classify_title_cache(&self.data_dir, tid, env, false) {
+                CacheClassification::NoCache => (
+                    "No Cache Yet — Play to Build or Import Portable Archive (.zip)".to_owned(),
+                    true,
+                ),
+                CacheClassification::UpToDate {
+                    program_count,
+                    total_bytes,
+                } => (
+                    format!(
+                        "{program_count} shader(s) ({}) — Up to Date for {}",
+                        format_bytes(total_bytes),
+                        env.device_name
+                    ),
+                    false,
+                ),
+                CacheClassification::NeedsCompile {
+                    program_count,
+                    total_bytes,
+                    reason,
+                } => (
+                    format!(
+                        "{program_count} shader(s) ({}) — {}",
+                        format_bytes(total_bytes),
+                        reason.label()
+                    ),
+                    false,
+                ),
+            },
+        );
         let mut ext_import_row = row![].spacing(8);
         for (ext_idx, ext) in self.external_emulators.iter().enumerate() {
             if find_external_title_save(ext, tid).is_some() {
@@ -4779,57 +5470,86 @@ impl SwitchEmuGui {
                 );
             }
         }
+        let mut cache_col = column![
+            text("Save Manager (.zip Backup/Restore) & Per-Title Caches").size(16),
+            text(format!(
+                "Save Data: {} ({} file(s), {})",
+                saves_dir.display(),
+                save_files,
+                format_bytes(save_bytes)
+            ))
+            .size(12)
+            .color(self.muted_text_color()),
+            text(format!(
+                "PPTC Cache: {}",
+                if pptc_size > 0 {
+                    format_bytes(pptc_size)
+                } else {
+                    "Not generated yet".to_owned()
+                }
+            ))
+            .size(12)
+            .color(self.muted_text_color()),
+            text(format!("Shader Cache: {shader_status_line}"))
+                .size(12)
+                .color(self.muted_text_color()),
+        ]
+        .spacing(8);
+        if shader_needs_hint {
+            cache_col = cache_col.push(
+                text(NO_CACHE_EXPLANATION)
+                    .size(11)
+                    .color(self.muted_text_color()),
+            );
+        }
         let cache_card = container(
-            column![
-                text("Save Manager (.zip Backup/Restore) & Per-Title Caches").size(16),
-                text(format!(
-                    "Save Data: {} ({} file(s), {})",
-                    saves_dir.display(),
-                    save_files,
-                    format_bytes(save_bytes)
-                ))
-                .size(12)
-                .color(self.muted_text_color()),
-                text(format!(
-                    "PPTC Cache: {}",
-                    if pptc_size > 0 {
-                        format_bytes(pptc_size)
-                    } else {
-                        "Not generated yet".to_owned()
-                    }
-                ))
-                .size(12)
-                .color(self.muted_text_color()),
-                row![
-                    button(text("Backup Save (.zip)").size(13))
-                        .style(button::primary)
-                        .on_press(Message::BackupTitleSave(tid)),
-                    button(text("Restore Save (.zip)...").size(13))
-                        .style(button::secondary)
-                        .on_press(Message::RestoreTitleSave(tid)),
-                    button(text("Open Save Folder").size(13))
-                        .style(button::secondary)
-                        .on_press(Message::OpenFolder(saves_dir)),
-                    button(text("Open Backups").size(13))
-                        .style(button::secondary)
-                        .on_press(Message::OpenFolder(backups_dir)),
-                    button(text("Delete Save").size(13))
-                        .style(button::danger)
-                        .on_press(Message::DeleteTitleSave(tid)),
-                ]
-                .spacing(8),
-                ext_import_row,
-                row![
-                    button(text("Purge PPTC Cache").size(13))
-                        .style(button::danger)
-                        .on_press(Message::PurgeTitlePptc(tid)),
-                    button(text("Purge Shader Cache").size(13))
-                        .style(button::danger)
-                        .on_press(Message::PurgeTitleShaders(tid)),
-                ]
-                .spacing(10),
-            ]
-            .spacing(8),
+            cache_col
+                .push(
+                    row![
+                        button(text("Backup Save (.zip)").size(13))
+                            .style(button::primary)
+                            .on_press(Message::BackupTitleSave(tid)),
+                        button(text("Restore Save (.zip)...").size(13))
+                            .style(button::secondary)
+                            .on_press(Message::RestoreTitleSave(tid)),
+                        button(text("Open Save Folder").size(13))
+                            .style(button::secondary)
+                            .on_press(Message::OpenFolder(saves_dir)),
+                        button(text("Open Backups").size(13))
+                            .style(button::secondary)
+                            .on_press(Message::OpenFolder(backups_dir)),
+                        button(text("Delete Save").size(13))
+                            .style(button::danger)
+                            .on_press(Message::DeleteTitleSave(tid)),
+                    ]
+                    .spacing(8),
+                )
+                .push(ext_import_row)
+                .push(
+                    row![
+                        button(text("Pre-compile Shaders").size(13))
+                            .style(button::primary)
+                            .on_press(Message::PrecompileTitleShaders(tid, false)),
+                        button(text("Export Shader Cache (.zip)...").size(13))
+                            .style(button::secondary)
+                            .on_press(Message::ExportTitleShaders(tid)),
+                        button(text("Import Shader Cache (.zip)...").size(13))
+                            .style(button::secondary)
+                            .on_press(Message::ImportTitleShaders(tid)),
+                    ]
+                    .spacing(8),
+                )
+                .push(
+                    row![
+                        button(text("Purge PPTC Cache").size(13))
+                            .style(button::danger)
+                            .on_press(Message::PurgeTitlePptc(tid)),
+                        button(text("Purge Shader Cache").size(13))
+                            .style(button::danger)
+                            .on_press(Message::PurgeTitleShaders(tid)),
+                    ]
+                    .spacing(10),
+                ),
         )
         .padding(14)
         .width(Length::Fill)
@@ -5875,6 +6595,15 @@ fn format_scale(scale: f32) -> String {
     }
 }
 
+fn ratio_f32(num: usize, den: usize) -> f32 {
+    if den == 0 {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let value = (num.min(den) as f32) / (den as f32);
+    value.clamp(0.0, 1.0)
+}
+
 fn format_bytes(bytes: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -6012,6 +6741,211 @@ mod tests {
             gui.update_state,
             GuiUpdateState::Installing { .. }
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_shader_banner_counts_needs_compile_titles_and_respects_dismiss() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use super::Message;
+        use crate::emulator::LibraryEntry;
+        use crate::shader_precompile::{HostShaderEnvironment, StaleReason};
+        use ryujinx_graphics_gpu::shader::disk_cache::{
+            CODEGEN_VERSION, FILE_FORMAT_VERSION_PACKED,
+        };
+        use ryujinx_hle::application::TitleMetadata;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "switchemu_gui_stale_banner_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let tid_stale = 0x0100_6a80_0016_e000;
+        let tid_empty = 0x0100_0000_0002_0000;
+        let shader_dir = EmulatorConfig::title_shader_cache_dir(&dir, tid_stale);
+        fs::create_dir_all(&shader_dir).unwrap();
+
+        let write_toc = |p: std::path::PathBuf, magic: &[u8; 4], fmt: u32, cg: u32, n: usize| {
+            let mut buf = Vec::with_capacity(32 + n);
+            buf.extend_from_slice(magic);
+            buf.extend_from_slice(&fmt.to_le_bytes());
+            buf.extend_from_slice(&cg.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&1000u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.resize(32 + n, 0);
+            fs::write(p, buf).unwrap();
+        };
+        write_toc(shader_dir.join("guest.toc"), b"TOCG", 0x0001_0001, 0, 16);
+        fs::write(shader_dir.join("guest.data"), b"g").unwrap();
+        write_toc(
+            shader_dir.join("shared.toc"),
+            b"TOCS",
+            FILE_FORMAT_VERSION_PACKED,
+            CODEGEN_VERSION,
+            24,
+        );
+        fs::write(shader_dir.join("shared.data"), b"s").unwrap();
+
+        let config = EmulatorConfig {
+            game_dirs: Vec::new(),
+            check_updates_on_startup: false,
+            ..EmulatorConfig::default()
+        };
+        let mut gui = SwitchEmuGui::new(dir.clone(), config, &[], None, None, false, Vec::new());
+        gui.games = vec![
+            LibraryEntry {
+                path: dir.join("smo.nsp"),
+                file_size: 1024,
+                meta: TitleMetadata {
+                    title_id: tid_stale,
+                    name: "Super Mario Odyssey".to_owned(),
+                    publisher: "Nintendo".to_owned(),
+                    display_version: "1.3.0".to_owned(),
+                    format: "NSP",
+                    icon_jpeg: None,
+                },
+            },
+            LibraryEntry {
+                path: dir.join("empty.nsp"),
+                file_size: 1024,
+                meta: TitleMetadata {
+                    title_id: tid_empty,
+                    name: "No Cache Game".to_owned(),
+                    publisher: "Indie".to_owned(),
+                    display_version: "1.0.0".to_owned(),
+                    format: "NSP",
+                    icon_jpeg: None,
+                },
+            },
+        ];
+        gui.shader_env = Some(HostShaderEnvironment {
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+            driver_version: 1,
+            pipeline_cache_uuid: [7u8; 16],
+            device_name: "Test GPU".to_owned(),
+            gpl_supported: true,
+            host_file_stem: "vulkan_nvidia".to_owned(),
+            host_codegen_caps: 7,
+            codegen_version: CODEGEN_VERSION,
+            shader_cache_format_version: FILE_FORMAT_VERSION_PACKED,
+            switchemu_version: "0.5.0".to_owned(),
+        });
+
+        gui.refresh_stale_shader_status();
+        assert_eq!(gui.stale_shader_titles.len(), 1);
+        assert_eq!(gui.stale_shader_titles[0].0.title_id, tid_stale);
+        assert_eq!(gui.stale_shader_titles[0].1, StaleReason::MissingHostSpirv);
+        assert!(gui.view_stale_shader_banner().is_some());
+
+        let _ = gui.update(Message::DismissStaleShaderBanner);
+        assert!(gui.stale_banner_dismissed);
+        assert!(gui.view_stale_shader_banner().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precompile_gui_state_handles_progress_cancel_and_summary() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use super::{GuiPrecompileState, Message, PrecompileEvent};
+        use crate::shader_precompile::{
+            PrecompileBatchSummary, PrecompileProgress, TitlePrecompileOutcome,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "switchemu_gui_precompile_state_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let config = EmulatorConfig {
+            game_dirs: Vec::new(),
+            check_updates_on_startup: false,
+            ..EmulatorConfig::default()
+        };
+        let mut gui = SwitchEmuGui::new(dir.clone(), config, &[], None, None, false, Vec::new());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        gui.precompile_cancel = Some(Arc::clone(&cancel));
+        gui.precompile_rx = Some(rx);
+
+        tx.send(PrecompileEvent::Progress(PrecompileProgress {
+            game_idx: 1,
+            total_games: 2,
+            title_id: 0x0100_6a80_0016_e000,
+            title_name: "Test Game".to_owned(),
+            compiled: 50,
+            total_shaders: 100,
+            stage_label: "Warming GPU pipelines".to_owned(),
+        }))
+        .unwrap();
+        let _ = gui.update(Message::PollShaderPrecompile);
+        assert!(matches!(
+            gui.precompile_state,
+            GuiPrecompileState::Running {
+                cancel_requested: false,
+                ..
+            }
+        ));
+        assert!(gui.view_precompile_panel().is_some());
+
+        // Request cancel sets atomic flag and preserves `cancel_requested`.
+        let _ = gui.update(Message::CancelShaderPrecompile);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(matches!(
+            gui.precompile_state,
+            GuiPrecompileState::Running {
+                cancel_requested: true,
+                ..
+            }
+        ));
+
+        // Delivering Done transitions to Finished summary and clears rx/cancel.
+        tx.send(PrecompileEvent::Done(PrecompileBatchSummary {
+            compiled: 1,
+            up_to_date: 0,
+            no_cache: 1,
+            cancelled: 0,
+            failed: 0,
+            total_shaders_compiled: 100,
+            elapsed_ms: 2500,
+            per_title: vec![(
+                0x0100_6a80_0016_e000,
+                "Test Game".to_owned(),
+                TitlePrecompileOutcome::Compiled {
+                    shaders_compiled: 100,
+                    errors: 0,
+                    elapsed_ms: 2500,
+                },
+            )],
+        }))
+        .unwrap();
+        let _ = gui.update(Message::PollShaderPrecompile);
+        assert!(gui.precompile_rx.is_none());
+        assert!(gui.precompile_cancel.is_none());
+        assert!(matches!(
+            gui.precompile_state,
+            GuiPrecompileState::Finished(_)
+        ));
+        assert!(gui.view_precompile_panel().is_some());
+
+        let _ = gui.update(Message::DismissPrecompileSummary);
+        assert!(matches!(gui.precompile_state, GuiPrecompileState::Idle));
+        assert!(gui.view_precompile_panel().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

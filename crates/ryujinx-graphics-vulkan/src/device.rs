@@ -24,6 +24,41 @@ use crate::driver_cache::{DriverPipelineCache, PsoWork, SHARDS};
 use crate::graphics_prewarm::{GraphicsGplPrewarmer, MAX_PREWARMED_LIVE_PROGRAMS};
 use crate::memory::Allocator;
 
+/// Identifying Vulkan physical device & driver properties used to detect stale
+/// pipeline caches across GPU hardware or driver updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanDriverFingerprint {
+    /// PCI vendor ID (`VkPhysicalDeviceProperties::vendorID`).
+    pub vendor_id: u32,
+    /// PCI device ID (`VkPhysicalDeviceProperties::deviceID`).
+    pub device_id: u32,
+    /// Driver-reported version (`VkPhysicalDeviceProperties::driverVersion`).
+    pub driver_version: u32,
+    /// Driver-defined pipeline cache UUID (`VkPhysicalDeviceProperties::pipelineCacheUUID`).
+    pub pipeline_cache_uuid: [u8; 16],
+    /// Human-readable Vulkan physical device name.
+    pub device_name: String,
+    /// Whether `VK_EXT_graphics_pipeline_library` is supported and enabled on this device.
+    pub gpl_supported: bool,
+}
+
+/// Snapshot of background compute and graphics pipeline pre-warming progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrewarmProgress {
+    /// Compute pipelines compiled or matched in the driver cache.
+    pub compute_done: usize,
+    /// Compute pipelines queued or actively compiling.
+    pub compute_pending: usize,
+    /// Graphics GPL shader programs compiled or matched in the driver cache.
+    pub graphics_done: usize,
+    /// Graphics GPL shader programs queued or actively compiling.
+    pub graphics_pending: usize,
+    /// Whether at least one prewarm worker is actively making progress (not sleeping on RAM).
+    pub active_workers: bool,
+    /// Total live background prewarm worker threads across compute and graphics.
+    pub total_workers: usize,
+}
+
 /// Errors from Vulkan bring-up.
 #[derive(Debug, thiserror::Error)]
 pub enum VulkanError {
@@ -5755,6 +5790,99 @@ impl VulkanDevice {
     /// next save, instead of waiting for the driver.
     pub fn save_pipeline_cache(&self) {
         Self::save_driver_cache(&self.driver_cache, &self.cache_saved);
+    }
+
+    /// Synchronously persists all pipeline cache shards to disk, waiting up to
+    /// the drain timeout for any still-busy shards.
+    pub fn save_pipeline_cache_all(&self) {
+        let mut saved = self.cache_saved.lock();
+        self.driver_cache.save_all();
+        *saved = true;
+    }
+
+    /// Returns the physical GPU and Vulkan driver fingerprint for stale-cache detection.
+    #[must_use]
+    pub fn driver_fingerprint(&self) -> VulkanDriverFingerprint {
+        // SAFETY: `self.physical_device` belongs to `self.instance`.
+        let props = unsafe {
+            self.instance
+                .get_physical_device_properties(self.physical_device)
+        };
+        VulkanDriverFingerprint {
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            driver_version: props.driver_version,
+            pipeline_cache_uuid: props.pipeline_cache_uuid,
+            device_name: self.device_name.clone(),
+            gpl_supported: self.graphics_pipeline_library_supported(),
+        }
+    }
+
+    /// Returns a live snapshot of compute and graphics pipeline pre-warm progress.
+    #[must_use]
+    pub fn prewarm_progress(&self) -> PrewarmProgress {
+        let (compute_done, compute_pending, compute_workers) = self.compute_prewarm.progress();
+        let (graphics_done, graphics_pending, graphics_workers) = self.graphics_prewarm.progress();
+        let active_workers =
+            self.compute_prewarm.has_active_workers() || self.graphics_prewarm.has_active_workers();
+        PrewarmProgress {
+            compute_done,
+            compute_pending,
+            graphics_done,
+            graphics_pending,
+            active_workers,
+            total_workers: compute_workers + graphics_workers,
+        }
+    }
+
+    /// Blocks until all queued compute and graphics pre-warm jobs complete or `cancel`
+    /// is triggered, invoking `on_progress` every ~50 ms.
+    ///
+    /// Returns `true` when pre-warming drained cleanly, or `false` if cancelled.
+    pub fn drain_prewarm(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut on_progress: impl FnMut(PrewarmProgress),
+    ) -> bool {
+        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+        const TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+        let mut last_trim = std::time::Instant::now()
+            .checked_sub(TRIM_INTERVAL)
+            .unwrap_or_else(std::time::Instant::now);
+
+        loop {
+            let progress = self.prewarm_progress();
+            on_progress(progress);
+
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = self.stop_prewarm(PREWARM_DRAIN_TIMEOUT);
+                return false;
+            }
+            if progress.total_workers == 0
+                || (progress.compute_pending == 0 && progress.graphics_pending == 0)
+            {
+                return true;
+            }
+            // If workers are sleeping on the CompileGate RAM reserve, trim unused
+            // prewarmed live handles quietly and return heap pages to the OS so they wake.
+            if !progress.active_workers && last_trim.elapsed() >= TRIM_INTERVAL {
+                let _ = self.graphics_prewarm.trim_live_handles();
+                let _ = self.compute_prewarm.trim_live_handles_quiet();
+                crate::compile_gate::trim_process_heap();
+                last_trim = std::time::Instant::now();
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Stops background prewarmers and resets per-title driver pipeline cache shards
+    /// so this device can pre-compile another title cleanly in the same offline batch.
+    pub fn reset_for_next_title(&self) {
+        let _ = self.stop_prewarm(PREWARM_DRAIN_TIMEOUT);
+        self.compute_prewarm.reset_for_next_title();
+        self.graphics_prewarm.reset_for_next_title();
+        self.driver_cache.reset_for_next_title();
+        *self.cache_saved.lock() = false;
     }
 
     /// Start [`Self::save_pipeline_cache`] on a worker thread. The save is dropped if

@@ -1084,6 +1084,51 @@ impl ComputePrewarmer {
         }
     }
 
+    /// Returns `(compiled_count, pending_count, live_workers)` for progress reporting.
+    #[must_use]
+    pub(crate) fn progress(&self) -> (usize, usize, usize) {
+        let state = self.state.lock();
+        (
+            state.compiled.len(),
+            state.queue.len() + state.compiling.len(),
+            state.workers,
+        )
+    }
+
+    /// Destroys unused prewarmed compute handles without reporting VRAM exhaustion.
+    pub(crate) fn trim_live_handles_quiet(&self) -> usize {
+        let mut state = self.state.lock();
+        let unused = state.trim_unwaited();
+        let count = unused.len();
+        state.pending_destroy.extend(unused);
+        drop(state);
+        self.destroy_pending(false);
+        count
+    }
+
+    /// Resets per-title state and clears `stopped` so the prewarmer can be reused
+    /// for another title in an offline batch. Call [`Self::stop`] first.
+    pub(crate) fn reset_for_next_title(&self) {
+        {
+            let mut state = self.state.lock();
+            state.queue.clear();
+            state.promoted = 0;
+            state.to_look_up.clear();
+            state.last_stall = None;
+            state.claim_waits = false;
+            state.found_at_startup = 0;
+            state.found_later = 0;
+            state.checkpoint = CheckpointTimer::default();
+            state.compiling.clear();
+            state.compiled.clear();
+            state.discard_ready();
+            state.waiters.clear();
+            state.deleted.clear();
+            state.stopped = false;
+        }
+        self.destroy_pending(true);
+    }
+
     /// Whether any worker is running, be it compiling, saving, or paused. Those that wait
     /// for enough RAM do not count, so that what is compiled by then gets saved.
     pub fn has_active_workers(&self) -> bool {
@@ -3606,5 +3651,39 @@ mod tests {
         prewarm.cancel();
         prewarm.finish_startup_lookup();
         assert!(!prewarm.has_active_workers());
+    }
+
+    #[test]
+    fn progress_reports_pending_and_compiled_counts() {
+        let prewarm = capped_prewarmer(0xc00d, &Arc::default(), 4, None);
+        assert_eq!(prewarm.progress(), (0, 0, 0));
+
+        assert!(prewarm.state.lock().push(job(1)));
+        assert!(prewarm.state.lock().push(job(2)));
+        assert_eq!(prewarm.progress(), (0, 2, 0));
+
+        assert!(prewarm.state.lock().begin(key(1)));
+        assert_eq!(prewarm.progress(), (0, 2, 0));
+
+        prewarm.finish(&mut prewarm.state.lock(), key(1), Some(pipeline(101)));
+        assert_eq!(prewarm.progress(), (1, 1, 0));
+    }
+
+    #[test]
+    fn reset_for_next_title_clears_stopped_flag_and_allows_subsequent_batch_title() {
+        const DEVICE: u64 = 0xc00e;
+        let prewarm = capped_prewarmer(DEVICE, &Arc::default(), 4, None);
+        finish_fake(&prewarm, 1, 1001);
+        assert_eq!(prewarm.progress(), (1, 0, 0));
+
+        assert!(prewarm.stop(Duration::from_secs(1)));
+        assert!(prewarm.state.lock().stopped);
+        assert!(!prewarm.state.lock().push(job(2)));
+
+        prewarm.reset_for_next_title();
+        assert!(!prewarm.state.lock().stopped);
+        assert_eq!(prewarm.progress(), (0, 0, 0));
+        assert!(prewarm.state.lock().push(job(2)));
+        assert_eq!(prewarm.progress(), (0, 1, 0));
     }
 }

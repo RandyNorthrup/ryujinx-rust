@@ -31,6 +31,7 @@ use crate::shader::{CachedShaderProgram, CachedShaderStage, ShaderSpecialization
 // Constants
 // ---------------------------------------------------------------------------
 
+const TOCG_MAGIC: u32 = u32::from_le_bytes(*b"TOCG");
 const TOCS_MAGIC: u32 = u32::from_le_bytes(*b"TOCS");
 const TOCH_MAGIC: u32 = u32::from_le_bytes(*b"TOCH");
 const SHDI_MAGIC: u32 = u32::from_le_bytes(*b"SHDI");
@@ -40,7 +41,8 @@ const HEXP_MAGIC: u32 = u32::from_le_bytes(*b"HEXP");
 
 const FILE_FORMAT_VERSION_MAJOR: u16 = 1;
 const FILE_FORMAT_VERSION_MINOR: u16 = 3;
-const FILE_FORMAT_VERSION_PACKED: u32 =
+/// Packed current shader disk cache binary format version (`(major << 16) | minor`).
+pub const FILE_FORMAT_VERSION_PACKED: u32 =
     ((FILE_FORMAT_VERSION_MAJOR as u32) << 16) | FILE_FORMAT_VERSION_MINOR as u32;
 /// Oldest minor version with the current layout of the shared files. Only the host files
 /// changed since, and those are generated again for a different version.
@@ -48,8 +50,12 @@ const SHARED_FORMAT_VERSION_MINOR_MIN: u16 = 2;
 /// Shader codegen version; changing this invalidates cached host SPIR-V & PSOs.
 pub const CODEGEN_VERSION: u32 = 7393;
 
+const GUEST_TOC_FILE_NAME: &str = "guest.toc";
+const GUEST_DATA_FILE_NAME: &str = "guest.data";
 const SHARED_TOC_FILE_NAME: &str = "shared.toc";
 const SHARED_DATA_FILE_NAME: &str = "shared.data";
+const TOC_HEADER_BYTES: usize = core::mem::size_of::<TocHeader>();
+const OFFSET_AND_SIZE_BYTES: usize = core::mem::size_of::<OffsetAndSize>();
 
 // ---------------------------------------------------------------------------
 // Serialization structs -- #[repr(C)] for stable binary layout
@@ -248,6 +254,66 @@ pub struct HostCacheEntry {
     pub shaders: Vec<Option<CachedShaderStage>>,
 }
 
+/// Lightweight header-only summary of a title's on-disk shader cache files.
+///
+/// Inspects only the fixed 32-byte TOC headers and file lengths without
+/// decompressing any shader payloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskCacheHeaderSummary {
+    /// Whether both `guest.toc` and `guest.data` exist.
+    pub has_guest_files: bool,
+    /// Whether both `shared.toc` and `shared.data` exist.
+    pub has_shared_files: bool,
+    /// Whether `guest.toc` begins with the valid `TOCG` magic header.
+    pub guest_magic_valid: bool,
+    /// Whether `shared.toc` begins with the valid `TOCS` magic header.
+    pub shared_magic_valid: bool,
+    /// Packed format version from `shared.toc` (`0` if absent or invalid).
+    pub shared_format_version: u32,
+    /// Translator codegen version from `shared.toc` (`0` if absent or invalid).
+    pub shared_codegen_version: u32,
+    /// Timestamp from `shared.toc` (`0` if absent or invalid).
+    pub shared_timestamp: u64,
+    /// Number of programs indexed in `shared.toc`.
+    pub shared_program_count: usize,
+    /// Whether both `<host_name>.toc` and `<host_name>.data` exist.
+    pub host_files_present: bool,
+    /// Whether `<host_name>.toc` begins with the valid `TOCH` magic header.
+    pub host_magic_valid: bool,
+    /// Packed format version from `<host_name>.toc` (`0` if absent or invalid).
+    pub host_format_version: u32,
+    /// Packed host codegen capability bits from `<host_name>.toc` (`0` if absent or invalid).
+    pub host_codegen_caps: u32,
+    /// Timestamp from `<host_name>.toc` (`0` if absent or invalid).
+    pub host_timestamp: u64,
+    /// Number of host binary entries indexed in `<host_name>.toc`.
+    pub host_entry_count: usize,
+}
+
+/// Safely reads a 32-byte TOC header and total file length from `path`.
+fn read_toc_header_and_len(path: &Path) -> Option<(TocHeader, u64)> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < TOC_HEADER_BYTES as u64 {
+        return None;
+    }
+    let mut raw = [0u8; 32];
+    file.read_exact(&mut raw).ok()?;
+    let header = TocHeader {
+        magic: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        format_version: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        codegen_version: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+        padding: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        timestamp: u64::from_le_bytes([
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        ]),
+        reserved: u64::from_le_bytes([
+            raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+        ]),
+    };
+    Some((header, len))
+}
+
 // ---------------------------------------------------------------------------
 // DiskCacheHostStorage
 // ---------------------------------------------------------------------------
@@ -330,6 +396,74 @@ impl DiskCacheHostStorage {
         };
         let vendor = Self::remove_invalid_characters(&capabilities.vendor_name.to_lowercase());
         format!("{api_name}_{vendor}")
+    }
+
+    /// Reads only the 32-byte TOC headers and entry counts in `base_path` without
+    /// decompressing shader payloads.
+    #[must_use]
+    pub fn inspect_headers(
+        base_path: &Path,
+        capabilities: Option<&Capabilities>,
+    ) -> DiskCacheHeaderSummary {
+        let host_stem = capabilities.map(Self::get_host_file_name);
+        Self::inspect_headers_for_host_stem(base_path, host_stem.as_deref())
+    }
+
+    /// Reads only the 32-byte TOC headers and entry counts in `base_path` for an
+    /// optional precomputed `host_file_stem` (from [`Self::get_host_file_name`]).
+    #[must_use]
+    pub fn inspect_headers_for_host_stem(
+        base_path: &Path,
+        host_file_stem: Option<&str>,
+    ) -> DiskCacheHeaderSummary {
+        let mut summary = DiskCacheHeaderSummary::default();
+
+        let guest_toc = base_path.join(GUEST_TOC_FILE_NAME);
+        let guest_data = base_path.join(GUEST_DATA_FILE_NAME);
+        summary.has_guest_files = guest_toc.is_file() && guest_data.is_file();
+        if summary.has_guest_files {
+            if let Some((hdr, _)) = read_toc_header_and_len(&guest_toc) {
+                summary.guest_magic_valid = hdr.magic == TOCG_MAGIC;
+            }
+        }
+
+        let shared_toc = base_path.join(SHARED_TOC_FILE_NAME);
+        let shared_data = base_path.join(SHARED_DATA_FILE_NAME);
+        summary.has_shared_files = shared_toc.is_file() && shared_data.is_file();
+        if summary.has_shared_files {
+            if let Some((hdr, len)) = read_toc_header_and_len(&shared_toc) {
+                if hdr.magic == TOCS_MAGIC {
+                    summary.shared_magic_valid = true;
+                    summary.shared_format_version = hdr.format_version;
+                    summary.shared_codegen_version = hdr.codegen_version;
+                    summary.shared_timestamp = hdr.timestamp;
+                    summary.shared_program_count = ((len - TOC_HEADER_BYTES as u64)
+                        / core::mem::size_of::<u64>() as u64)
+                        as usize;
+                }
+            }
+        }
+
+        if let Some(stem) = host_file_stem {
+            let host_toc = base_path.join(format!("{stem}.toc"));
+            let host_data = base_path.join(format!("{stem}.data"));
+            summary.host_files_present = host_toc.is_file() && host_data.is_file();
+            if summary.host_files_present {
+                if let Some((hdr, len)) = read_toc_header_and_len(&host_toc) {
+                    if hdr.magic == TOCH_MAGIC {
+                        summary.host_magic_valid = true;
+                        summary.host_format_version = hdr.format_version;
+                        summary.host_codegen_caps = hdr.codegen_version;
+                        summary.host_timestamp = hdr.timestamp;
+                        summary.host_entry_count = ((len - TOC_HEADER_BYTES as u64)
+                            / OFFSET_AND_SIZE_BYTES as u64)
+                            as usize;
+                    }
+                }
+            }
+        }
+
+        summary
     }
 
     /// Gets output streams for batch writing.
@@ -845,7 +979,8 @@ impl DiskCacheHostStorage {
 }
 
 /// Whether shared files with this format version can be read.
-const fn is_compatible_shared_version(format_version: u32) -> bool {
+#[must_use]
+pub const fn is_compatible_shared_version(format_version: u32) -> bool {
     let major = (format_version >> 16) as u16;
     let minor = format_version as u16;
     major == FILE_FORMAT_VERSION_MAJOR
@@ -856,7 +991,8 @@ const fn is_compatible_shared_version(format_version: u32) -> bool {
 /// Packs the host capabilities that select between different generated code for the
 /// same GPU. A driver update or an environment variable can change those, and host code
 /// that was generated for others must not be used then.
-fn host_codegen_caps(capabilities: &Capabilities) -> u32 {
+#[must_use]
+pub fn host_codegen_caps(capabilities: &Capabilities) -> u32 {
     let gather_bias_precision = capabilities.gather_bias_precision as u32 & 0xff;
     u32::from(capabilities.supports_demote_to_helper_invocation)
         | (u32::from(capabilities.supports_subgroup_quad) << 1)
@@ -1964,5 +2100,123 @@ mod tests {
              with_computed={with_computed:?} computed={computed:?} max_nodes={max_nodes:?}",
             entries.len()
         );
+    }
+
+    fn write_test_toc_bytes(
+        path: &Path,
+        magic: &[u8; 4],
+        format_version: u32,
+        codegen_version: u32,
+        timestamp: u64,
+        trailing_bytes: usize,
+    ) {
+        let mut buf = Vec::with_capacity(32 + trailing_bytes);
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(&format_version.to_le_bytes());
+        buf.extend_from_slice(&codegen_version.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&timestamp.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.resize(32 + trailing_bytes, 0);
+        fs::write(path, buf).expect("write test toc");
+    }
+
+    #[test]
+    fn inspect_headers_reports_missing_valid_codegen_mismatch_and_host_caps_mismatch() {
+        let dir =
+            std::env::temp_dir().join(format!("switchemu_gpu_inspect_hdrs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let caps = test_caps();
+        let empty = DiskCacheHostStorage::inspect_headers(&dir, Some(&caps));
+        assert!(!empty.has_guest_files);
+        assert!(!empty.has_shared_files);
+        assert!(!empty.host_files_present);
+        assert_eq!(empty.shared_program_count, 0);
+
+        // Populate guest + shared + host TOC/data files.
+        write_test_toc_bytes(&dir.join("guest.toc"), b"TOCG", 0x0001_0001, 0, 0, 16);
+        fs::write(dir.join("guest.data"), [0u8; 8]).unwrap();
+        write_test_toc_bytes(
+            &dir.join("shared.toc"),
+            b"TOCS",
+            FILE_FORMAT_VERSION_PACKED,
+            CODEGEN_VERSION - 1,
+            1000,
+            3 * 8,
+        );
+        fs::write(dir.join("shared.data"), [0u8; 8]).unwrap();
+
+        let stem = DiskCacheHostStorage::get_host_file_name(&caps);
+        let mismatched_caps = host_codegen_caps(&caps) ^ 0x4;
+        write_test_toc_bytes(
+            &dir.join(format!("{stem}.toc")),
+            b"TOCH",
+            FILE_FORMAT_VERSION_PACKED,
+            mismatched_caps,
+            1005,
+            3 * 16,
+        );
+        fs::write(dir.join(format!("{stem}.data")), [0u8; 8]).unwrap();
+
+        let inspected = DiskCacheHostStorage::inspect_headers(&dir, Some(&caps));
+        assert!(inspected.has_guest_files);
+        assert!(inspected.guest_magic_valid);
+        assert!(inspected.has_shared_files);
+        assert!(inspected.shared_magic_valid);
+        assert_eq!(inspected.shared_format_version, FILE_FORMAT_VERSION_PACKED);
+        assert_eq!(inspected.shared_codegen_version, CODEGEN_VERSION - 1);
+        assert_eq!(inspected.shared_timestamp, 1000);
+        assert_eq!(inspected.shared_program_count, 3);
+        assert!(inspected.host_files_present);
+        assert!(inspected.host_magic_valid);
+        assert_eq!(inspected.host_codegen_caps, mismatched_caps);
+        assert_ne!(inspected.host_codegen_caps, host_codegen_caps(&caps));
+        assert_eq!(inspected.host_timestamp, 1005);
+        assert_eq!(inspected.host_entry_count, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_headers_detects_incomplete_host_toc_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "switchemu_gpu_inspect_incomplete_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let caps = test_caps();
+        write_test_toc_bytes(&dir.join("guest.toc"), b"TOCG", 0x0001_0001, 0, 0, 16);
+        fs::write(dir.join("guest.data"), [0u8; 8]).unwrap();
+        write_test_toc_bytes(
+            &dir.join("shared.toc"),
+            b"TOCS",
+            FILE_FORMAT_VERSION_PACKED,
+            CODEGEN_VERSION,
+            2000,
+            5 * 8,
+        );
+        fs::write(dir.join("shared.data"), [0u8; 8]).unwrap();
+
+        let stem = DiskCacheHostStorage::get_host_file_name(&caps);
+        write_test_toc_bytes(
+            &dir.join(format!("{stem}.toc")),
+            b"TOCH",
+            FILE_FORMAT_VERSION_PACKED,
+            host_codegen_caps(&caps),
+            2000,
+            2 * 16,
+        );
+        fs::write(dir.join(format!("{stem}.data")), [0u8; 8]).unwrap();
+
+        let inspected = DiskCacheHostStorage::inspect_headers(&dir, Some(&caps));
+        assert_eq!(inspected.shared_program_count, 5);
+        assert_eq!(inspected.host_entry_count, 2);
+        assert!(inspected.host_entry_count < inspected.shared_program_count);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

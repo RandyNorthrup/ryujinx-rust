@@ -162,6 +162,41 @@ impl VulkanRenderer {
         self.device.set_pipeline_cache_path(path);
     }
 
+    /// Returns the physical GPU and Vulkan driver fingerprint for stale-cache detection.
+    #[must_use]
+    pub fn driver_fingerprint(&self) -> crate::device::VulkanDriverFingerprint {
+        self.device.driver_fingerprint()
+    }
+
+    /// Returns a live snapshot of compute and graphics pipeline pre-warm progress.
+    #[must_use]
+    pub fn prewarm_progress(&self) -> crate::device::PrewarmProgress {
+        self.device.prewarm_progress()
+    }
+
+    /// Blocks until all queued compute and graphics pre-warm jobs complete or `cancel`
+    /// is triggered, invoking `on_progress` periodically.
+    ///
+    /// Returns `true` when pre-warming drained cleanly, or `false` if cancelled.
+    pub fn drain_prewarm(
+        &self,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(crate::device::PrewarmProgress),
+    ) -> bool {
+        self.device.drain_prewarm(cancel, on_progress)
+    }
+
+    /// Synchronously persists all pipeline cache shards to disk.
+    pub fn save_pipeline_cache_all(&self) {
+        self.device.save_pipeline_cache_all();
+    }
+
+    /// Stops background prewarmers and resets per-title driver pipeline cache shards
+    /// so this renderer can pre-compile another title cleanly in the same offline batch.
+    pub fn reset_for_next_title(&self) {
+        self.device.reset_for_next_title();
+    }
+
     /// Enables or disables async/GPL fast-link pipeline compilation.
     pub fn set_async_pipeline_compile(&self, enabled: bool) {
         self.device.set_async_pipeline_compile(enabled);

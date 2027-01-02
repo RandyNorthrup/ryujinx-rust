@@ -968,6 +968,13 @@ impl EmulatorConfig {
         data_dir.join(format!("mods/contents/{base_tid:016x}/cheats"))
     }
 
+    /// Directory where a title's on-disk shader cache files live
+    /// (`<data_dir>/games/<title_id>/cache/shader`).
+    #[must_use]
+    pub fn title_shader_cache_dir(data_dir: &Path, title_id: u64) -> PathBuf {
+        data_dir.join(format!("games/{title_id:016x}/cache/shader"))
+    }
+
     /// Directory where virtual Amiibo files and persistent app areas live
     /// (`<data_dir>/system/amiibo`).
     #[must_use]
