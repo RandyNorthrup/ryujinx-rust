@@ -24,6 +24,7 @@ use ryujinx_input::{GamepadButtonInputId, GamepadDriver, StickInputId};
 use crate::compat_report::ConsoleFamily;
 use crate::config::EmulatorConfig;
 use crate::emulator::LibraryEntry;
+use crate::updater::current_build_info;
 
 /// Number of game cards visible simultaneously in the horizontal Switch 2 carousel.
 const VISIBLE_CARDS: usize = 5;
@@ -301,6 +302,8 @@ pub enum BigPictureCommand {
     UpdateAction,
     /// Toggle automatic startup update checks (`check_updates_on_startup`).
     ToggleAutoCheckUpdates,
+    /// Toggle update release channel between `Stable` and `Nightly` (`update_channel`).
+    CycleUpdateChannel,
     /// Rescan configured game library directories.
     RefreshLibrary,
     /// Refresh connected host gamepads.
@@ -312,7 +315,7 @@ pub enum BigPictureCommand {
 /// Number of selectable rows inside the Game Options overlay.
 const GAME_OPTIONS_COUNT: usize = 9;
 /// Number of selectable rows inside the Quick Settings overlay.
-const QUICK_SETTINGS_COUNT: usize = 12;
+const QUICK_SETTINGS_COUNT: usize = 13;
 
 /// Live update status summary displayed inside Big Picture Mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -769,7 +772,8 @@ impl BigPictureState {
                 7 => Some(BigPictureCommand::ToggleTheme),
                 8 => Some(BigPictureCommand::UpdateAction),
                 9 => Some(BigPictureCommand::ToggleAutoCheckUpdates),
-                10 => Some(BigPictureCommand::RefreshLibrary),
+                10 => Some(BigPictureCommand::CycleUpdateChannel),
+                11 => Some(BigPictureCommand::RefreshLibrary),
                 _ => {
                     self.overlay = BigPictureOverlay::None;
                     None
@@ -1028,6 +1032,8 @@ pub fn view_big_picture<'a, M: Clone + 'a>(props: &BigPictureViewProps<'a, M>) -
         "HANDHELD 720p"
     };
 
+    let build_label = current_build_info().display_label();
+
     // 1. Switch 2 Top Status Bar
     let mut top_bar = row![
         row![
@@ -1047,8 +1053,7 @@ pub fn view_big_picture<'a, M: Clone + 'a>(props: &BigPictureViewProps<'a, M>) -
                     .size(16)
                     .color(pal.text_primary),
                 text(format!(
-                    "SwitchEmu v{}  •  {}  •  {} ({} titles)",
-                    env!("CARGO_PKG_VERSION"),
+                    "SwitchEmu {build_label}  •  {}  •  {} ({} titles)",
                     props.update_info.status_indicator,
                     props.state.filter.label(),
                     filtered.len()
@@ -1648,15 +1653,16 @@ fn render_quick_settings_overlay<'a, M: Clone + 'a>(
                 "OFF"
             }
         ),
+        format!("Update Channel: {}", props.config.update_channel),
         "Rescan Game Library".to_owned(),
         "Close Quick Settings".to_owned(),
     ];
 
+    let build_label = current_build_info().display_label();
     render_overlay_card(
         "Quick Settings",
         &format!(
-            "SwitchEmu v{}  •  {}  •  All changes save to Config.json",
-            env!("CARGO_PKG_VERSION"),
+            "SwitchEmu {build_label}  •  {}  •  All changes save to Config.json",
             props.update_info.status_indicator
         ),
         &rows,
@@ -1967,7 +1973,7 @@ mod tests {
             Some(BigPictureCommand::ToggleDocked)
         );
 
-        // Quick Settings rows 8 and 9 expose UpdateAction and ToggleAutoCheckUpdates.
+        // Quick Settings rows 8, 9, and 10 expose UpdateAction, ToggleAutoCheckUpdates, and CycleUpdateChannel.
         st.overlay_index = 8;
         assert_eq!(
             st.handle_nav(NavAction::Confirm, &games, &favs),
@@ -1977,6 +1983,11 @@ mod tests {
         assert_eq!(
             st.handle_nav(NavAction::Confirm, &games, &favs),
             Some(BigPictureCommand::ToggleAutoCheckUpdates)
+        );
+        st.overlay_index = 10;
+        assert_eq!(
+            st.handle_nav(NavAction::Confirm, &games, &favs),
+            Some(BigPictureCommand::CycleUpdateChannel)
         );
 
         // Star on GitHub dock item opens the repository directly with no popup/overlay.

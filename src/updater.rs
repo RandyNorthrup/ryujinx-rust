@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Randy Northrup
 
 //! Built-in application update checker and cryptographically verified in-place
-//! self-updater for `SwitchEmu`.
+//! self-updater for `SwitchEmu` (supporting both Stable releases and opt-in
+//! Nightly pre-releases).
 //!
 //! Security and reliability guarantees:
 //! - Strict HTTPS host allowlist ([`validate_release_url`]) covering GitHub
@@ -30,7 +31,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Primary GitHub Releases API endpoint for the latest stable `SwitchEmu` release.
@@ -40,6 +41,14 @@ pub const GITHUB_LATEST_RELEASE_API_URL: &str =
 /// Fallback self-hosted Forgejo API endpoint (GitHub-compatible JSON schema).
 pub const FORGEJO_LATEST_RELEASE_API_URL: &str =
     "https://git.switchemu.dev/api/v1/repos/RandyNorthrup/switchemu/releases/latest";
+
+/// Primary GitHub Releases list API endpoint for opt-in Nightly discovery.
+pub const GITHUB_RELEASES_LIST_API_URL: &str =
+    "https://api.github.com/repos/RandyNorthrup/switchemu/releases?per_page=20";
+
+/// Fallback self-hosted Forgejo Releases list API endpoint for opt-in Nightly discovery.
+pub const FORGEJO_RELEASES_LIST_API_URL: &str =
+    "https://git.switchemu.dev/api/v1/repos/RandyNorthrup/switchemu/releases?limit=20";
 
 /// Canonical web page listing all `SwitchEmu` releases.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/RandyNorthrup/switchemu/releases";
@@ -338,6 +347,301 @@ pub fn current_version() -> AppVersion {
     AppVersion::parse(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| AppVersion::new(0, 0, 0))
 }
 
+/// Release channel used when checking for and installing `SwitchEmu` updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Official tagged stable releases (`vX.Y.Z`, default).
+    #[default]
+    Stable,
+    /// Opt-in automated pre-release nightly builds from `main` (`nightly-YYYY-MM-DD-<shortsha>`).
+    Nightly,
+}
+
+impl UpdateChannel {
+    /// All selectable update channels in UI display order.
+    pub const ALL: &'static [Self] = &[Self::Stable, Self::Nightly];
+
+    /// Returns the lowercase machine-readable channel name (`"stable"` or `"nightly"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    /// Returns a compact display label (`"Stable"` or `"Nightly"`).
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Nightly => "Nightly",
+        }
+    }
+
+    /// Returns the opposite update channel.
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Stable => Self::Nightly,
+            Self::Nightly => Self::Stable,
+        }
+    }
+}
+
+impl fmt::Display for UpdateChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stable => f.write_str("Stable (Recommended)"),
+            Self::Nightly => f.write_str("Nightly (Pre-Release)"),
+        }
+    }
+}
+
+impl FromStr for UpdateChannel {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stable" => Ok(Self::Stable),
+            "nightly" => Ok(Self::Nightly),
+            other => bail!("unknown update channel '{other}' (expected 'stable' or 'nightly')"),
+        }
+    }
+}
+
+/// Parsed immutable nightly release tag (`nightly-YYYY-MM-DD-<shortsha>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NightlyTag {
+    /// Raw tag string as published (e.g., `"nightly-2027-01-01-434a0b297"`).
+    pub raw: String,
+    /// UTC build year (`YYYY`).
+    pub year: u16,
+    /// UTC build month (`1..=12`).
+    pub month: u8,
+    /// UTC build day of month (`1..=31`).
+    pub day: u8,
+    /// Lowercase abbreviated or full Git commit SHA (`7..=40` ASCII hex characters).
+    pub short_sha: String,
+}
+
+impl NightlyTag {
+    /// Parses a dated nightly tag in the form `nightly-YYYY-MM-DD-<shortsha>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tag does not match the expected 4-segment format,
+    /// contains an invalid date component, or has a SHA outside `7..=40` ASCII
+    /// hexadecimal characters.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let Some(rest) = trimmed.strip_prefix("nightly-") else {
+            bail!("nightly tag '{raw}' must start with 'nightly-'");
+        };
+
+        let mut parts = rest.split('-');
+        let year_s = parts
+            .next()
+            .ok_or_else(|| anyhow!("missing year in nightly tag '{raw}'"))?;
+        let month_s = parts
+            .next()
+            .ok_or_else(|| anyhow!("missing month in nightly tag '{raw}'"))?;
+        let day_s = parts
+            .next()
+            .ok_or_else(|| anyhow!("missing day in nightly tag '{raw}'"))?;
+        let sha_s = parts
+            .next()
+            .ok_or_else(|| anyhow!("missing commit SHA in nightly tag '{raw}'"))?;
+        if parts.next().is_some() {
+            bail!("unexpected extra segments in nightly tag '{raw}'");
+        }
+
+        if year_s.len() != 4 || !year_s.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid year '{year_s}' in nightly tag '{raw}'");
+        }
+        if month_s.len() != 2 || !month_s.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid month '{month_s}' in nightly tag '{raw}'");
+        }
+        if day_s.len() != 2 || !day_s.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid day '{day_s}' in nightly tag '{raw}'");
+        }
+
+        let year = year_s
+            .parse::<u16>()
+            .with_context(|| format!("parse year in nightly tag '{raw}'"))?;
+        let month = month_s
+            .parse::<u8>()
+            .with_context(|| format!("parse month in nightly tag '{raw}'"))?;
+        let day = day_s
+            .parse::<u8>()
+            .with_context(|| format!("parse day in nightly tag '{raw}'"))?;
+
+        if !(1..=12).contains(&month) {
+            bail!("month {month} out of range 1..=12 in nightly tag '{raw}'");
+        }
+        if !(1..=31).contains(&day) {
+            bail!("day {day} out of range 1..=31 in nightly tag '{raw}'");
+        }
+
+        if !(7..=40).contains(&sha_s.len()) || !sha_s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid commit SHA '{sha_s}' in nightly tag '{raw}'");
+        }
+
+        Ok(Self {
+            raw: trimmed.to_owned(),
+            year,
+            month,
+            day,
+            short_sha: sha_s.to_ascii_lowercase(),
+        })
+    }
+
+    /// Returns `(year, month, day)` for deterministic chronological comparison.
+    #[must_use]
+    pub const fn date_tuple(&self) -> (u16, u8, u8) {
+        (self.year, self.month, self.day)
+    }
+
+    /// Returns `true` when `sha` is a valid `>= 7` ASCII hex commit hash matching
+    /// this tag's commit (exact match or prefix match in either direction).
+    #[must_use]
+    pub fn matches_commit(&self, sha: &str) -> bool {
+        let normalized = sha.trim().to_ascii_lowercase();
+        if normalized.len() < 7 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        self.short_sha == normalized
+            || normalized.starts_with(&self.short_sha)
+            || self.short_sha.starts_with(&normalized)
+    }
+
+    /// Converts this nightly tag into a valid `SemVer` 2.0.0 pre-release
+    /// [`AppVersion`] (`<base>-nightly.<YYYYMMDD>.g<shortsha>`).
+    #[must_use]
+    pub fn to_app_version(&self, base: &AppVersion) -> AppVersion {
+        let yyyymmdd =
+            u64::from(self.year) * 10_000 + u64::from(self.month) * 100 + u64::from(self.day);
+        AppVersion {
+            major: base.major,
+            minor: base.minor,
+            patch: base.patch,
+            pre_release: vec![
+                PreReleaseIdent::AlphaNumeric("nightly".to_owned()),
+                PreReleaseIdent::Numeric(yyyymmdd),
+                PreReleaseIdent::AlphaNumeric(format!("g{}", self.short_sha)),
+            ],
+        }
+    }
+}
+
+impl FromStr for NightlyTag {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
+/// Embedded compile-time identity of the currently running `SwitchEmu` binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentBuildInfo {
+    /// Base semantic version (`CARGO_PKG_VERSION`).
+    pub version: AppVersion,
+    /// Build channel embedded at compile time (`Stable` unless built by Nightly CI).
+    pub channel: UpdateChannel,
+    /// Exact nightly release tag embedded at compile time (e.g., `"nightly-2027-01-01-434a0b297"`).
+    pub nightly_tag: Option<String>,
+    /// Lowercase Git commit SHA embedded at compile time, if available.
+    pub git_sha: Option<String>,
+}
+
+impl CurrentBuildInfo {
+    /// Constructs build identity metadata for a stable build.
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn stable(version: AppVersion) -> Self {
+        Self {
+            version,
+            channel: UpdateChannel::Stable,
+            nightly_tag: None,
+            git_sha: None,
+        }
+    }
+
+    /// Constructs build identity metadata for a nightly pre-release build.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn nightly(
+        version: AppVersion,
+        nightly_tag: impl Into<String>,
+        git_sha: Option<String>,
+    ) -> Self {
+        let raw_tag = nightly_tag.into();
+        let trimmed_tag = raw_tag.trim();
+        let tag = (!trimmed_tag.is_empty()).then(|| trimmed_tag.to_owned());
+        let sha = git_sha
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        Self {
+            version,
+            channel: UpdateChannel::Nightly,
+            nightly_tag: tag,
+            git_sha: sha,
+        }
+    }
+
+    /// Returns `true` when this binary was built on the Nightly pre-release channel.
+    #[must_use]
+    pub const fn is_nightly(&self) -> bool {
+        matches!(self.channel, UpdateChannel::Nightly)
+    }
+
+    /// Returns a concise user-facing build label (`nightly-YYYY-MM-DD-<shortsha>`
+    /// when built from a nightly tag, otherwise `vX.Y.Z`).
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        if let Some(ref tag) = self.nightly_tag {
+            return tag.clone();
+        }
+        if self.is_nightly() {
+            if let Some(ref sha) = self.git_sha {
+                return format!("v{}-nightly ({sha})", self.version);
+            }
+        }
+        format!("v{}", self.version)
+    }
+}
+
+/// Returns the compile-time build identity embedded by `build.rs`.
+#[must_use]
+pub fn current_build_info() -> CurrentBuildInfo {
+    let version = current_version();
+    let nightly_tag = option_env!("SWITCHEMU_NIGHTLY_TAG")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let git_sha = option_env!("SWITCHEMU_GIT_SHA")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let channel = option_env!("SWITCHEMU_BUILD_CHANNEL")
+        .and_then(|raw| raw.parse::<UpdateChannel>().ok())
+        .unwrap_or_else(|| {
+            if nightly_tag.is_some() {
+                UpdateChannel::Nightly
+            } else {
+                UpdateChannel::Stable
+            }
+        });
+    CurrentBuildInfo {
+        version,
+        channel,
+        nightly_tag,
+        git_sha,
+    }
+}
+
 /// Returns the expected official release archive filename for a given `(os, arch)` pair.
 #[must_use]
 pub fn platform_asset_name_for(os: &str, arch: &str) -> Option<&'static str> {
@@ -519,14 +823,14 @@ impl InstallWritability {
     }
 }
 
-/// Metadata for an available newer stable `SwitchEmu` release.
+/// Metadata for an available `SwitchEmu` release update (Stable or Nightly).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseUpdateInfo {
-    /// Currently running application version.
+    /// Currently running application base version.
     pub current: AppVersion,
-    /// Latest available stable version.
+    /// Latest available semantic version (prerelease `SemVer` for Nightly).
     pub latest: AppVersion,
-    /// Raw release tag (e.g., `"v0.6.0"`).
+    /// Raw release tag (e.g., `"v0.6.0"` or `"nightly-2027-01-01-434a0b297"`).
     pub tag_name: String,
     /// Release title / headline.
     pub title: String,
@@ -544,9 +848,29 @@ pub struct ReleaseUpdateInfo {
     pub checksums_asset: Option<ReleaseAsset>,
     /// Install directory writability status.
     pub writability: InstallWritability,
+    /// Update channel that produced this candidate (`Stable` or `Nightly`).
+    pub channel: UpdateChannel,
+    /// User-facing label of the currently running build (`"v0.5.0"` or `"nightly-..."`).
+    pub current_label: String,
 }
 
 impl ReleaseUpdateInfo {
+    /// Returns `true` when this update comes from the opt-in Nightly pre-release channel.
+    #[must_use]
+    pub const fn is_nightly(&self) -> bool {
+        matches!(self.channel, UpdateChannel::Nightly)
+    }
+
+    /// Returns the user-facing target build label (`tag_name` for Nightly, `vX.Y.Z` for Stable).
+    #[must_use]
+    pub fn target_label(&self) -> String {
+        if self.is_nightly() {
+            self.tag_name.clone()
+        } else {
+            format!("v{}", self.latest)
+        }
+    }
+
     /// Returns `true` only when a matching platform archive, a `SHA256SUMS.txt`
     /// manifest, and a writable install directory are all present.
     #[must_use]
@@ -581,14 +905,18 @@ impl ReleaseUpdateInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum UpdateCheckOutcome {
-    /// Running version is equal to or newer than the latest published stable release.
+    /// Running build is already up to date for the queried release channel.
     UpToDate {
-        /// Currently running version.
+        /// Currently running base version.
         current: AppVersion,
-        /// Latest stable version seen on the server (or `current` if only drafts/prereleases exist).
+        /// Latest version seen on the server (or `current` if no qualifying release exists).
         latest: AppVersion,
+        /// Release channel that was queried.
+        channel: UpdateChannel,
+        /// Raw release tag seen on the server (e.g., `"v0.5.0"` or `"nightly-2027-01-01-434a0b297"`).
+        latest_tag: Option<String>,
     },
-    /// A newer stable release is available.
+    /// A newer release is available on the queried channel.
     UpdateAvailable(ReleaseUpdateInfo),
 }
 
@@ -637,6 +965,10 @@ pub struct AppliedUpdate {
     pub previous_version: AppVersion,
     /// Version that was installed.
     pub new_version: AppVersion,
+    /// Raw release tag that was installed (e.g., `"v0.6.0"` or `"nightly-2027-01-01-434a0b297"`).
+    pub new_tag: String,
+    /// Update channel of the installed release.
+    pub channel: UpdateChannel,
     /// Path to the newly installed primary executable.
     pub primary_exe: PathBuf,
     /// Filenames installed into the install directory.
@@ -645,6 +977,19 @@ pub struct AppliedUpdate {
     pub backup_files: Vec<String>,
     /// Verified lowercase 64-hex SHA-256 digest of the installed release archive.
     pub verified_sha256: String,
+}
+
+impl AppliedUpdate {
+    /// Returns the user-facing label for the installed build (`new_tag` for
+    /// Nightly, `vX.Y.Z` for Stable).
+    #[must_use]
+    pub fn target_label(&self) -> String {
+        if matches!(self.channel, UpdateChannel::Nightly) && !self.new_tag.is_empty() {
+            self.new_tag.clone()
+        } else {
+            format!("v{}", self.new_version)
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -761,18 +1106,33 @@ pub fn probe_current_install_writability() -> InstallWritability {
 }
 
 /// Queries GitHub Releases (falling back automatically to the self-hosted
-/// Forgejo mirror on `git.switchemu.dev`) using the default [`CurlTransport`].
+/// Forgejo mirror on `git.switchemu.dev`) on the [`UpdateChannel::Stable`]
+/// channel using the default [`CurlTransport`].
 ///
 /// # Errors
 ///
 /// Returns an error if both GitHub and the Forgejo mirror fail to respond with
 /// valid release metadata.
+#[allow(dead_code)]
 pub fn check_for_updates() -> Result<UpdateCheckOutcome> {
-    let current = current_version();
+    check_for_updates_for_channel(UpdateChannel::Stable)
+}
+
+/// Queries GitHub Releases (falling back automatically to the self-hosted
+/// Forgejo mirror on `git.switchemu.dev`) for the specified [`UpdateChannel`]
+/// using the default [`CurlTransport`].
+///
+/// # Errors
+///
+/// Returns an error if both GitHub and the Forgejo mirror fail to respond with
+/// valid release metadata.
+pub fn check_for_updates_for_channel(channel: UpdateChannel) -> Result<UpdateCheckOutcome> {
+    let running = current_build_info();
     let writability = probe_current_install_writability();
-    check_for_updates_with_transport(
+    check_for_updates_for_channel_with_transport(
         &CurlTransport,
-        &current,
+        &running,
+        channel,
         expected_platform_asset_name(),
         writability,
     )
@@ -787,9 +1147,60 @@ pub fn check_for_updates() -> Result<UpdateCheckOutcome> {
 ///
 /// Returns an error only if both GitHub and Forgejo fail with transport or
 /// parse errors.
+#[allow(dead_code)]
 pub fn check_for_updates_with_transport<T: UpdateTransport>(
     transport: &T,
     current: &AppVersion,
+    platform_asset_name: Option<&str>,
+    writability: InstallWritability,
+) -> Result<UpdateCheckOutcome> {
+    let running = CurrentBuildInfo::stable(current.clone());
+    check_for_updates_for_channel_with_transport(
+        transport,
+        &running,
+        UpdateChannel::Stable,
+        platform_asset_name,
+        writability,
+    )
+}
+
+/// Checks for an update on `channel` (`Stable` or opt-in `Nightly`) using a
+/// caller-supplied [`UpdateTransport`].
+///
+/// Queries GitHub first and automatically falls back to the self-hosted Forgejo
+/// mirror on `git.switchemu.dev` on network, HTTP, or JSON parse failures.
+///
+/// # Errors
+///
+/// Returns an error only if both GitHub and Forgejo fail with transport or
+/// parse errors.
+pub fn check_for_updates_for_channel_with_transport<T: UpdateTransport>(
+    transport: &T,
+    running: &CurrentBuildInfo,
+    channel: UpdateChannel,
+    platform_asset_name: Option<&str>,
+    writability: InstallWritability,
+) -> Result<UpdateCheckOutcome> {
+    tracing::debug!(channel = channel.as_str(), "checking for SwitchEmu updates");
+    match channel {
+        UpdateChannel::Stable => check_stable_updates_with_transport(
+            transport,
+            running,
+            platform_asset_name,
+            writability,
+        ),
+        UpdateChannel::Nightly => check_nightly_updates_with_transport(
+            transport,
+            running,
+            platform_asset_name,
+            writability,
+        ),
+    }
+}
+
+fn check_stable_updates_with_transport<T: UpdateTransport>(
+    transport: &T,
+    running: &CurrentBuildInfo,
     platform_asset_name: Option<&str>,
     writability: InstallWritability,
 ) -> Result<UpdateCheckOutcome> {
@@ -836,65 +1247,24 @@ pub fn check_for_updates_with_transport<T: UpdateTransport>(
                     saw_skipped_release = true;
                     continue;
                 }
-                if &latest <= current {
+                if latest <= running.version {
                     return Ok(UpdateCheckOutcome::UpToDate {
-                        current: current.clone(),
+                        current: running.version.clone(),
                         latest,
+                        channel: UpdateChannel::Stable,
+                        latest_tag: Some(payload.tag_name),
                     });
                 }
 
-                let mut matched_asset: Option<ReleaseAsset> = None;
-                let mut checksums_asset: Option<ReleaseAsset> = None;
-
-                for raw_asset in payload.assets {
-                    let name = raw_asset.name.unwrap_or_default();
-                    let download_url = raw_asset.browser_download_url.unwrap_or_default();
-                    if name.is_empty() || download_url.is_empty() {
-                        continue;
-                    }
-                    if let Err(err) = validate_release_url(&download_url) {
-                        tracing::warn!(
-                            asset = %name,
-                            url = %download_url,
-                            "ignoring release asset with non-allowlisted URL: {err}"
-                        );
-                        continue;
-                    }
-                    let asset = ReleaseAsset {
-                        name: name.clone(),
-                        download_url,
-                        size: raw_asset.size,
-                    };
-                    if name == SHA256SUMS_ASSET_NAME {
-                        checksums_asset = Some(asset);
-                    } else if platform_asset_name.is_some_and(|expected| name == expected) {
-                        matched_asset = Some(asset);
-                    }
-                }
-
-                let html_url = payload
-                    .html_url
-                    .filter(|u| validate_release_url(u).is_ok())
-                    .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
-
-                let title = payload
-                    .name
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format!("SwitchEmu v{latest}"));
-
-                let info = ReleaseUpdateInfo {
-                    current: current.clone(),
+                let info = build_release_update_info(
+                    payload,
+                    running,
                     latest,
-                    tag_name: payload.tag_name,
-                    title,
-                    release_notes: payload.body.unwrap_or_default(),
-                    html_url,
-                    published_at: payload.published_at.unwrap_or_default(),
-                    source_label: source_label.to_owned(),
-                    asset: matched_asset,
-                    checksums_asset,
+                    UpdateChannel::Stable,
+                    source_label,
+                    platform_asset_name,
                     writability,
-                };
+                );
                 return Ok(UpdateCheckOutcome::UpdateAvailable(info));
             }
             Err(err) => {
@@ -907,12 +1277,244 @@ pub fn check_for_updates_with_transport<T: UpdateTransport>(
 
     if saw_skipped_release {
         return Ok(UpdateCheckOutcome::UpToDate {
-            current: current.clone(),
-            latest: current.clone(),
+            current: running.version.clone(),
+            latest: running.version.clone(),
+            channel: UpdateChannel::Stable,
+            latest_tag: None,
         });
     }
 
     bail!("all update endpoints failed: {}", errors.join(" | "))
+}
+
+fn check_nightly_updates_with_transport<T: UpdateTransport>(
+    transport: &T,
+    running: &CurrentBuildInfo,
+    platform_asset_name: Option<&str>,
+    writability: InstallWritability,
+) -> Result<UpdateCheckOutcome> {
+    let endpoints = [
+        (GITHUB_RELEASES_LIST_API_URL, "GitHub"),
+        (FORGEJO_RELEASES_LIST_API_URL, "Forgejo Mirror"),
+    ];
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut saw_no_nightly = false;
+
+    for (url, source_label) in endpoints {
+        match fetch_and_parse_release_list(transport, url) {
+            Ok(payloads) => {
+                let Some((_, candidate, parsed_tag)) = select_newest_nightly(payloads) else {
+                    tracing::info!(
+                        source = source_label,
+                        "no published nightly pre-release found in release list"
+                    );
+                    saw_no_nightly = true;
+                    continue;
+                };
+
+                let latest = parsed_tag.as_ref().map_or_else(
+                    || AppVersion {
+                        major: running.version.major,
+                        minor: running.version.minor,
+                        patch: running.version.patch,
+                        pre_release: vec![PreReleaseIdent::AlphaNumeric("nightly".to_owned())],
+                    },
+                    |tag| tag.to_app_version(&running.version),
+                );
+
+                if !is_nightly_update_newer(running, &candidate.tag_name, parsed_tag.as_ref()) {
+                    return Ok(UpdateCheckOutcome::UpToDate {
+                        current: running.version.clone(),
+                        latest,
+                        channel: UpdateChannel::Nightly,
+                        latest_tag: Some(candidate.tag_name),
+                    });
+                }
+
+                let info = build_release_update_info(
+                    candidate,
+                    running,
+                    latest,
+                    UpdateChannel::Nightly,
+                    source_label,
+                    platform_asset_name,
+                    writability,
+                );
+                return Ok(UpdateCheckOutcome::UpdateAvailable(info));
+            }
+            Err(err) => {
+                let msg = format!("{source_label} ({url}): {err}");
+                tracing::warn!(
+                    "nightly update endpoint failed, trying fallback if available: {msg}"
+                );
+                errors.push(msg);
+            }
+        }
+    }
+
+    if saw_no_nightly {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current: running.version.clone(),
+            latest: running.version.clone(),
+            channel: UpdateChannel::Nightly,
+            latest_tag: running.nightly_tag.clone(),
+        });
+    }
+
+    bail!("all update endpoints failed: {}", errors.join(" | "))
+}
+
+fn select_newest_nightly(
+    payloads: Vec<ReleaseApiPayload>,
+) -> Option<(usize, ReleaseApiPayload, Option<NightlyTag>)> {
+    let mut best: Option<(usize, ReleaseApiPayload, Option<NightlyTag>)> = None;
+    for (idx, payload) in payloads.into_iter().enumerate() {
+        if payload.draft {
+            continue;
+        }
+        let parsed_tag = NightlyTag::parse(&payload.tag_name).ok();
+        let is_nightly_candidate = parsed_tag.is_some()
+            || (payload.prerelease && payload.tag_name.starts_with("nightly-"));
+        if !is_nightly_candidate {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_idx, best_payload, best_parsed)) => {
+                let cand_key = (
+                    parsed_tag.is_some(),
+                    parsed_tag.as_ref().map(NightlyTag::date_tuple),
+                    payload.published_at.as_deref().unwrap_or(""),
+                    std::cmp::Reverse(idx),
+                );
+                let best_key = (
+                    best_parsed.is_some(),
+                    best_parsed.as_ref().map(NightlyTag::date_tuple),
+                    best_payload.published_at.as_deref().unwrap_or(""),
+                    std::cmp::Reverse(*best_idx),
+                );
+                cand_key > best_key
+            }
+        };
+        if replace {
+            best = Some((idx, payload, parsed_tag));
+        }
+    }
+    best
+}
+
+fn is_nightly_update_newer(
+    running: &CurrentBuildInfo,
+    candidate_tag: &str,
+    candidate_parsed: Option<&NightlyTag>,
+) -> bool {
+    // Switching from Stable to opt-in Nightly always offers the latest nightly build.
+    if !running.is_nightly() && running.nightly_tag.is_none() {
+        return true;
+    }
+
+    // Exact tag match (case-insensitive) -> already running this nightly.
+    if let Some(ref run_tag) = running.nightly_tag {
+        if run_tag.trim().eq_ignore_ascii_case(candidate_tag.trim()) {
+            return false;
+        }
+    }
+
+    let running_parsed = running
+        .nightly_tag
+        .as_deref()
+        .and_then(|tag| NightlyTag::parse(tag).ok());
+
+    if let Some(cand) = candidate_parsed {
+        // Same commit SHA (from embedded `SWITCHEMU_GIT_SHA` or nightly tag) ->
+        // prevent redundant reinstall on forced rebuilds of the same commit.
+        if let Some(ref run_sha) = running.git_sha {
+            if cand.matches_commit(run_sha) {
+                return false;
+            }
+        }
+        if let Some(ref run_parsed) = running_parsed {
+            if cand.matches_commit(&run_parsed.short_sha) {
+                return false;
+            }
+            // Never downgrade to an older UTC nightly date.
+            if cand.date_tuple() < run_parsed.date_tuple() {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn build_release_update_info(
+    payload: ReleaseApiPayload,
+    running: &CurrentBuildInfo,
+    latest: AppVersion,
+    channel: UpdateChannel,
+    source_label: &str,
+    platform_asset_name: Option<&str>,
+    writability: InstallWritability,
+) -> ReleaseUpdateInfo {
+    let mut matched_asset: Option<ReleaseAsset> = None;
+    let mut checksums_asset: Option<ReleaseAsset> = None;
+
+    for raw_asset in payload.assets {
+        let name = raw_asset.name.unwrap_or_default();
+        let download_url = raw_asset.browser_download_url.unwrap_or_default();
+        if name.is_empty() || download_url.is_empty() {
+            continue;
+        }
+        if let Err(err) = validate_release_url(&download_url) {
+            tracing::warn!(
+                asset = %name,
+                url = %download_url,
+                "ignoring release asset with non-allowlisted URL: {err}"
+            );
+            continue;
+        }
+        let asset = ReleaseAsset {
+            name: name.clone(),
+            download_url,
+            size: raw_asset.size,
+        };
+        if name == SHA256SUMS_ASSET_NAME {
+            checksums_asset = Some(asset);
+        } else if platform_asset_name.is_some_and(|expected| name == expected) {
+            matched_asset = Some(asset);
+        }
+    }
+
+    let html_url = payload
+        .html_url
+        .filter(|u| validate_release_url(u).is_ok())
+        .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
+
+    let default_title = match channel {
+        UpdateChannel::Stable => format!("SwitchEmu v{latest}"),
+        UpdateChannel::Nightly => format!("SwitchEmu {}", payload.tag_name),
+    };
+    let title = payload
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_title);
+
+    ReleaseUpdateInfo {
+        current: running.version.clone(),
+        latest,
+        tag_name: payload.tag_name,
+        title,
+        release_notes: payload.body.unwrap_or_default(),
+        html_url,
+        published_at: payload.published_at.unwrap_or_default(),
+        source_label: source_label.to_owned(),
+        asset: matched_asset,
+        checksums_asset,
+        writability,
+        channel,
+        current_label: running.display_label(),
+    }
 }
 
 fn fetch_and_parse_release<T: UpdateTransport>(
@@ -921,6 +1523,14 @@ fn fetch_and_parse_release<T: UpdateTransport>(
 ) -> Result<ReleaseApiPayload> {
     let raw = transport.get_text(url)?;
     serde_json::from_str(&raw).with_context(|| format!("parse release JSON from {url}"))
+}
+
+fn fetch_and_parse_release_list<T: UpdateTransport>(
+    transport: &T,
+    url: &str,
+) -> Result<Vec<ReleaseApiPayload>> {
+    let raw = transport.get_text(url)?;
+    serde_json::from_str(&raw).with_context(|| format!("parse releases list JSON from {url}"))
 }
 
 /// Parses a `SHA256SUMS.txt` manifest (GNU `sha256sum` or `PowerShell`
@@ -2008,9 +2618,12 @@ pub fn apply_extracted_update(
         write_cleanup_manifest(install_dir, &backup_files);
     }
 
+    let cur = current_version();
     Ok(AppliedUpdate {
-        previous_version: current_version(),
-        new_version: current_version(),
+        previous_version: cur.clone(),
+        new_version: cur,
+        new_tag: String::new(),
+        channel: UpdateChannel::Stable,
         primary_exe: install_dir.join(primary_exe_name),
         files_installed: file_names,
         backup_files,
@@ -2176,6 +2789,8 @@ where
     let mut applied = apply_extracted_update(install_dir, &extracted_dir, primary_exe_name)?;
     applied.previous_version = info.current.clone();
     applied.new_version = info.latest.clone();
+    applied.new_tag.clone_from(&info.tag_name);
+    applied.channel = info.channel;
     applied.verified_sha256 = verified_sha256;
 
     Ok(applied)
@@ -2243,14 +2858,16 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        AppVersion, CLEANUP_MANIFEST_NAME, CLEANUP_RETRIES, CurlTransport,
-        FORGEJO_LATEST_RELEASE_API_URL, GITHUB_LATEST_RELEASE_API_URL, InstallWritability,
-        ReleaseAsset, ReleaseUpdateInfo, SHA256SUMS_ASSET_NAME, STAGING_DIR_NAME,
-        UpdateCheckOutcome, UpdateTransport, apply_extracted_update,
-        check_for_updates_with_transport, cleanup_previous_update_artifacts,
-        cleanup_update_artifacts_with, discard_backups, download_and_apply_update_with_transport,
-        extract_tar_gz_archive, extract_zip_archive, parse_sha256sums, platform_asset_name_for,
-        probe_install_writability, sha256_file_hex, validate_release_url,
+        AppVersion, CLEANUP_MANIFEST_NAME, CLEANUP_RETRIES, CurlTransport, CurrentBuildInfo,
+        FORGEJO_LATEST_RELEASE_API_URL, FORGEJO_RELEASES_LIST_API_URL,
+        GITHUB_LATEST_RELEASE_API_URL, GITHUB_RELEASES_LIST_API_URL, InstallWritability,
+        NightlyTag, ReleaseAsset, ReleaseUpdateInfo, SHA256SUMS_ASSET_NAME, STAGING_DIR_NAME,
+        UpdateChannel, UpdateCheckOutcome, UpdateTransport, apply_extracted_update,
+        check_for_updates_for_channel_with_transport, check_for_updates_with_transport,
+        cleanup_previous_update_artifacts, cleanup_update_artifacts_with, current_build_info,
+        discard_backups, download_and_apply_update_with_transport, extract_tar_gz_archive,
+        extract_zip_archive, parse_sha256sums, platform_asset_name_for, probe_install_writability,
+        sha256_file_hex, validate_release_url,
     };
     use crate::config::EmulatorConfig;
 
@@ -2458,6 +3075,8 @@ mod tests {
         for good in [
             GITHUB_LATEST_RELEASE_API_URL,
             FORGEJO_LATEST_RELEASE_API_URL,
+            GITHUB_RELEASES_LIST_API_URL,
+            FORGEJO_RELEASES_LIST_API_URL,
             "https://github.com/RandyNorthrup/switchemu/releases/download/v0.6.0/switchemu-windows-x86_64.zip",
             "https://objects.githubusercontent.com/github-production-release-asset/123",
             "https://release-assets.githubusercontent.com/github-production-release-asset/456",
@@ -2699,6 +3318,8 @@ mod tests {
                 size: 0,
             }),
             writability: InstallWritability::Writable,
+            channel: UpdateChannel::Stable,
+            current_label: "v0.5.0".to_owned(),
         };
 
         let mut stages = Vec::new();
@@ -2856,6 +3477,8 @@ mod tests {
                 size: 0,
             }),
             writability: InstallWritability::Writable,
+            channel: UpdateChannel::Stable,
+            current_label: "v0.5.0".to_owned(),
         };
 
         let err = download_and_apply_update_with_transport(
@@ -3135,14 +3758,533 @@ mod tests {
         assert!(dir.path().join("keep.txt").is_file());
         assert!(!dir.path().join(CLEANUP_MANIFEST_NAME).exists());
 
-        // Config serde backward compatibility: missing field defaults to `true`.
+        // Config serde backward compatibility: missing fields default cleanly.
         let legacy_cfg: EmulatorConfig =
             serde_json::from_str(r#"{"version": 58}"#).expect("parse legacy config");
         assert!(legacy_cfg.check_updates_on_startup);
+        assert_eq!(legacy_cfg.update_channel, UpdateChannel::Stable);
 
-        let disabled_cfg: EmulatorConfig =
-            serde_json::from_str(r#"{"version": 58, "check_updates_on_startup": false}"#)
-                .expect("parse explicit false");
+        let disabled_cfg: EmulatorConfig = serde_json::from_str(
+            r#"{"version": 58, "check_updates_on_startup": false, "update_channel": "nightly"}"#,
+        )
+        .expect("parse explicit false and nightly");
         assert!(!disabled_cfg.check_updates_on_startup);
+        assert_eq!(disabled_cfg.update_channel, UpdateChannel::Nightly);
+    }
+
+    #[test]
+    fn update_channel_defaults_parsing_and_serde() {
+        assert_eq!(UpdateChannel::default(), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::Stable.as_str(), "stable");
+        assert_eq!(UpdateChannel::Nightly.as_str(), "nightly");
+        assert_eq!(UpdateChannel::Stable.short_label(), "Stable");
+        assert_eq!(UpdateChannel::Nightly.short_label(), "Nightly");
+        assert_eq!(UpdateChannel::Stable.toggled(), UpdateChannel::Nightly);
+        assert_eq!(UpdateChannel::Nightly.toggled(), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::Stable.to_string(), "Stable (Recommended)");
+        assert_eq!(UpdateChannel::Nightly.to_string(), "Nightly (Pre-Release)");
+
+        assert_eq!(
+            "stable".parse::<UpdateChannel>().expect("parse stable"),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            "  NIGHTLY "
+                .parse::<UpdateChannel>()
+                .expect("parse nightly"),
+            UpdateChannel::Nightly
+        );
+        assert!("beta".parse::<UpdateChannel>().is_err());
+
+        assert_eq!(
+            serde_json::to_string(&UpdateChannel::Stable).unwrap(),
+            "\"stable\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UpdateChannel::Nightly).unwrap(),
+            "\"nightly\""
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"stable\"").unwrap(),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"nightly\"").unwrap(),
+            UpdateChannel::Nightly
+        );
+        assert!(serde_json::from_str::<UpdateChannel>("\"beta\"").is_err());
+
+        let build = current_build_info();
+        assert_ne!(build.display_label(), "");
+    }
+
+    #[test]
+    fn nightly_tag_parsing_ordering_and_commit_matching() {
+        let t1 = NightlyTag::parse("nightly-2026-12-31-ABCDEF1").expect("parse 7-char uppercase");
+        assert_eq!(t1.year, 2026);
+        assert_eq!(t1.month, 12);
+        assert_eq!(t1.day, 31);
+        assert_eq!(t1.short_sha, "abcdef1");
+        assert_eq!(t1.date_tuple(), (2026, 12, 31));
+
+        let t2 = NightlyTag::parse("nightly-2027-01-01-434a0b297").expect("parse 9-char");
+        let full_sha = "434a0b297deadbeef0123456789abcdef0123456";
+        let t3 = NightlyTag::parse(&format!("nightly-2027-01-02-{full_sha}")).expect("parse 40");
+        assert!(t1.date_tuple() < t2.date_tuple());
+        assert!(t2.date_tuple() < t3.date_tuple());
+
+        // Commit matching: exact, prefix, full SHA, case-insensitive, and strict rejection.
+        assert!(t2.matches_commit("434a0b297"));
+        assert!(t2.matches_commit("434A0B297"));
+        assert!(t2.matches_commit("434a0b2"));
+        assert!(t2.matches_commit(full_sha));
+        assert!(t3.matches_commit("434a0b297"));
+        assert!(!t2.matches_commit("434a0b")); // < 7 chars
+        assert!(!t2.matches_commit("434a0b298")); // mismatch
+        assert!(!t2.matches_commit("434a0b29z")); // non-hex
+
+        // Conversion to valid SemVer 2.0.0 prerelease.
+        let semver = t2.to_app_version(&AppVersion::new(0, 5, 0));
+        assert!(semver.is_prerelease());
+        assert_eq!(semver.to_string(), "0.5.0-nightly.20270101.g434a0b297");
+        assert_eq!(AppVersion::parse(&semver.to_string()).unwrap(), semver);
+
+        for invalid in [
+            "v0.5.0",
+            "nightly-2027-13-01-434a0b297",
+            "nightly-2027-00-01-434a0b297",
+            "nightly-2027-01-00-434a0b297",
+            "nightly-2027-01-32-434a0b297",
+            "nightly-2027-1-01-434a0b297",
+            "nightly-2027-01-1-434a0b297",
+            "nightly-2027-01-01-434a0b",
+            "nightly-2027-01-01-434a0b29g",
+            "nightly-2027-01-01-434a0b297-extra",
+            "nightly-latest",
+        ] {
+            assert!(
+                NightlyTag::parse(invalid).is_err(),
+                "expected invalid nightly tag '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    fn sample_nightly_release_json(
+        tag: &str,
+        host: &str,
+        draft: bool,
+        pre: bool,
+        published: &str,
+        asset_host: &str,
+    ) -> String {
+        format!(
+            r#"{{
+                "tag_name": "{tag}",
+                "name": "SwitchEmu {tag}",
+                "body": "Automated nightly notes for {tag}",
+                "html_url": "https://{host}/RandyNorthrup/switchemu/releases/tag/{tag}",
+                "published_at": "{published}",
+                "draft": {draft},
+                "prerelease": {pre},
+                "assets": [
+                    {{
+                        "name": "switchemu-windows-x86_64.zip",
+                        "browser_download_url": "https://{asset_host}/RandyNorthrup/switchemu/releases/download/{tag}/switchemu-windows-x86_64.zip",
+                        "size": 45678
+                    }},
+                    {{
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": "https://{host}/RandyNorthrup/switchemu/releases/download/{tag}/SHA256SUMS.txt",
+                        "size": 256
+                    }}
+                ]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn nightly_update_discovery_and_version_comparison() {
+        // Out-of-order list with newer draft, stable, RC, older nightly, and two same-day nightlies.
+        let github_list = format!(
+            "[{}]",
+            [
+                sample_nightly_release_json(
+                    "nightly-2027-01-05-fffffffff",
+                    "github.com",
+                    true,
+                    true,
+                    "2027-01-05T05:00:00Z",
+                    "github.com",
+                ),
+                sample_nightly_release_json(
+                    "v0.6.0",
+                    "github.com",
+                    false,
+                    false,
+                    "2027-01-02T00:00:00Z",
+                    "github.com",
+                ),
+                sample_nightly_release_json(
+                    "v0.6.0-rc.1",
+                    "github.com",
+                    false,
+                    true,
+                    "2027-01-02T01:00:00Z",
+                    "github.com",
+                ),
+                sample_nightly_release_json(
+                    "nightly-2026-12-30-111111111",
+                    "github.com",
+                    false,
+                    true,
+                    "2026-12-30T05:00:00Z",
+                    "github.com",
+                ),
+                sample_nightly_release_json(
+                    "nightly-2027-01-01-222222222",
+                    "github.com",
+                    false,
+                    true,
+                    "2027-01-01T10:00:00Z",
+                    "github.com",
+                ),
+                sample_nightly_release_json(
+                    "nightly-2027-01-01-434a0b297",
+                    "github.com",
+                    false,
+                    true,
+                    "2027-01-01T18:00:00Z",
+                    "github.com",
+                ),
+            ]
+            .join(",")
+        );
+
+        let mut gh = MockTransport::default();
+        gh.text_responses
+            .insert(GITHUB_RELEASES_LIST_API_URL.to_owned(), Ok(github_list));
+
+        // 1. Stable -> Nightly opt-in always offers latest non-draft nightly.
+        let running_stable = CurrentBuildInfo::stable(AppVersion::new(0, 5, 0));
+        let out_opt_in = check_for_updates_for_channel_with_transport(
+            &gh,
+            &running_stable,
+            UpdateChannel::Nightly,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("stable opt-in nightly check");
+        match out_opt_in {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.channel, UpdateChannel::Nightly);
+                assert!(info.is_nightly());
+                assert_eq!(info.tag_name, "nightly-2027-01-01-434a0b297");
+                assert_eq!(info.target_label(), "nightly-2027-01-01-434a0b297");
+                assert_eq!(info.current_label, "v0.5.0");
+                assert_eq!(info.source_label, "GitHub");
+                assert!(info.can_self_update());
+            }
+            UpdateCheckOutcome::UpToDate { .. } => panic!("expected Nightly UpdateAvailable"),
+        }
+
+        // 2. Exact nightly tag match -> UpToDate.
+        let running_exact = CurrentBuildInfo::nightly(
+            AppVersion::new(0, 5, 0),
+            "nightly-2027-01-01-434a0b297",
+            Some("434a0b297".to_owned()),
+        );
+        let out_exact = check_for_updates_for_channel_with_transport(
+            &gh,
+            &running_exact,
+            UpdateChannel::Nightly,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("exact nightly tag check");
+        assert!(matches!(
+            out_exact,
+            UpdateCheckOutcome::UpToDate {
+                channel: UpdateChannel::Nightly,
+                latest_tag: Some(ref tag),
+                ..
+            } if tag == "nightly-2027-01-01-434a0b297"
+        ));
+
+        // 3. Different date with same commit SHA (forced rebuild) -> UpToDate.
+        let running_same_sha = CurrentBuildInfo::nightly(
+            AppVersion::new(0, 5, 0),
+            "nightly-2026-12-31-aaaaaaaaa",
+            Some("434a0b297deadbeef".to_owned()),
+        );
+        let out_same_sha = check_for_updates_for_channel_with_transport(
+            &gh,
+            &running_same_sha,
+            UpdateChannel::Nightly,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("same commit SHA check");
+        assert!(matches!(out_same_sha, UpdateCheckOutcome::UpToDate { .. }));
+
+        // 4. Older nightly -> UpdateAvailable; same-day older commit -> UpdateAvailable.
+        for old_tag in [
+            "nightly-2026-12-30-111111111",
+            "nightly-2027-01-01-222222222",
+        ] {
+            let running_old = CurrentBuildInfo::nightly(AppVersion::new(0, 5, 0), old_tag, None);
+            let out_old = check_for_updates_for_channel_with_transport(
+                &gh,
+                &running_old,
+                UpdateChannel::Nightly,
+                Some("switchemu-windows-x86_64.zip"),
+                InstallWritability::Writable,
+            )
+            .expect("older nightly check");
+            assert!(
+                matches!(out_old, UpdateCheckOutcome::UpdateAvailable(_)),
+                "expected UpdateAvailable for running {old_tag}"
+            );
+        }
+
+        // 5. Newer nightly than server -> UpToDate (prevent downgrade).
+        let running_newer = CurrentBuildInfo::nightly(
+            AppVersion::new(0, 5, 0),
+            "nightly-2027-01-03-999999999",
+            Some("999999999".to_owned()),
+        );
+        let out_newer = check_for_updates_for_channel_with_transport(
+            &gh,
+            &running_newer,
+            UpdateChannel::Nightly,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("newer nightly check");
+        assert!(matches!(out_newer, UpdateCheckOutcome::UpToDate { .. }));
+    }
+
+    #[test]
+    fn nightly_update_forgejo_fallback_and_host_allowlist() {
+        let running_stable = CurrentBuildInfo::stable(AppVersion::new(0, 5, 0));
+
+        // 1. GitHub failure -> automatic Forgejo mirror fallback (`?limit=20`).
+        let mut fallback = MockTransport::default();
+        fallback.text_responses.insert(
+            GITHUB_RELEASES_LIST_API_URL.to_owned(),
+            Err("GitHub rate limited".to_owned()),
+        );
+        fallback.text_responses.insert(
+            FORGEJO_RELEASES_LIST_API_URL.to_owned(),
+            Ok(format!(
+                "[{}]",
+                sample_nightly_release_json(
+                    "nightly-2027-01-02-deadbeef9",
+                    "git.switchemu.dev",
+                    false,
+                    true,
+                    "2027-01-02T05:00:00Z",
+                    "git.switchemu.dev",
+                )
+            )),
+        );
+        let out_fb = check_for_updates_for_channel_with_transport(
+            &fallback,
+            &running_stable,
+            UpdateChannel::Nightly,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("forgejo nightly fallback");
+        match out_fb {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.source_label, "Forgejo Mirror");
+                assert_eq!(info.channel, UpdateChannel::Nightly);
+                assert_eq!(info.tag_name, "nightly-2027-01-02-deadbeef9");
+                assert!(info.can_self_update());
+            }
+            UpdateCheckOutcome::UpToDate { .. } => panic!("expected Forgejo nightly update"),
+        }
+
+        // 2. Non-allowlisted asset host is dropped strictly on Nightly too.
+        let mut evil_host = MockTransport::default();
+        evil_host.text_responses.insert(
+            GITHUB_RELEASES_LIST_API_URL.to_owned(),
+            Ok(format!(
+                "[{}]",
+                sample_nightly_release_json(
+                    "nightly-2027-01-02-badhost01",
+                    "github.com",
+                    false,
+                    true,
+                    "2027-01-02T05:00:00Z",
+                    "evil.example.com",
+                )
+            )),
+        );
+        let out_evil = check_for_updates_for_channel_with_transport(
+            &evil_host,
+            &running_stable,
+            UpdateChannel::Nightly,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("evil host filtered");
+        match out_evil {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert!(info.asset.is_none());
+                assert!(!info.can_self_update());
+            }
+            UpdateCheckOutcome::UpToDate { .. } => panic!("expected UpdateAvailable"),
+        }
+    }
+
+    #[test]
+    fn nightly_update_missing_sha256sums_is_refused() {
+        let dir = TempTestDir::new("nightly_no_sha");
+        fs::write(dir.path().join("switchemu.exe"), b"LIVE_STABLE_BIN").unwrap();
+
+        let payload = r#"[{
+            "tag_name": "nightly-2027-01-02-abcdef123",
+            "name": "SwitchEmu Nightly (2027-01-02 · abcdef123)",
+            "body": "Nightly without checksums",
+            "html_url": "https://github.com/RandyNorthrup/switchemu/releases/tag/nightly-2027-01-02-abcdef123",
+            "published_at": "2027-01-02T05:00:00Z",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{
+                "name": "switchemu-windows-x86_64.zip",
+                "browser_download_url": "https://github.com/RandyNorthrup/switchemu/releases/download/nightly-2027-01-02-abcdef123/switchemu-windows-x86_64.zip",
+                "size": 1024
+            }]
+        }]"#;
+
+        let mut transport = MockTransport::default();
+        transport.text_responses.insert(
+            GITHUB_RELEASES_LIST_API_URL.to_owned(),
+            Ok(payload.to_owned()),
+        );
+
+        let running = CurrentBuildInfo::stable(AppVersion::new(0, 5, 0));
+        let out = check_for_updates_for_channel_with_transport(
+            &transport,
+            &running,
+            UpdateChannel::Nightly,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("nightly check");
+
+        let UpdateCheckOutcome::UpdateAvailable(info) = out else {
+            panic!("expected UpdateAvailable");
+        };
+        assert!(info.asset.is_some());
+        assert!(info.checksums_asset.is_none());
+        assert!(!info.can_self_update());
+        let reason = info
+            .self_update_block_reason()
+            .expect("block reason must be present");
+        assert!(
+            reason.contains(SHA256SUMS_ASSET_NAME),
+            "unexpected block reason: {reason}"
+        );
+
+        let err = download_and_apply_update_with_transport(
+            &info,
+            dir.path(),
+            "switchemu.exe",
+            &transport,
+            |_| {},
+        )
+        .expect_err("nightly missing SHA256SUMS.txt must be refused");
+        assert!(
+            err.to_string().contains("refusing unverified update"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("switchemu.exe")).unwrap(),
+            b"LIVE_STABLE_BIN"
+        );
+    }
+
+    #[test]
+    fn nightly_end_to_end_verified_apply_sets_channel_and_tag_metadata() {
+        let dir = TempTestDir::new("nightly_e2e_zip");
+        fs::write(dir.path().join("switchemu.exe"), b"OLD_STABLE_EXE").unwrap();
+
+        let tag = "nightly-2027-01-02-deadbeef9";
+        let zip_bytes = build_zip_bytes(&[("switchemu.exe", b"NEW_NIGHTLY_EXE")]);
+        let zip_sha = sha256_bytes_hex(&zip_bytes);
+
+        let asset_url = format!(
+            "https://github.com/RandyNorthrup/switchemu/releases/download/{tag}/switchemu-windows-x86_64.zip"
+        );
+        let sums_url = format!(
+            "https://github.com/RandyNorthrup/switchemu/releases/download/{tag}/SHA256SUMS.txt"
+        );
+        let list_payload = format!(
+            r#"[{{
+                "tag_name": "{tag}",
+                "name": "SwitchEmu Nightly (2027-01-02 · deadbeef9)",
+                "body": "Nightly pre-release",
+                "html_url": "https://github.com/RandyNorthrup/switchemu/releases/tag/{tag}",
+                "published_at": "2027-01-02T05:00:00Z",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {{
+                        "name": "switchemu-windows-x86_64.zip",
+                        "browser_download_url": "{asset_url}",
+                        "size": {}
+                    }},
+                    {{
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": "{sums_url}",
+                        "size": 128
+                    }}
+                ]
+            }}]"#,
+            zip_bytes.len()
+        );
+
+        let mut transport = MockTransport::default();
+        transport
+            .text_responses
+            .insert(GITHUB_RELEASES_LIST_API_URL.to_owned(), Ok(list_payload));
+        transport.text_responses.insert(
+            sums_url,
+            Ok(format!("{zip_sha}  switchemu-windows-x86_64.zip\n")),
+        );
+        transport.binary_responses.insert(asset_url, zip_bytes);
+
+        let running = CurrentBuildInfo::stable(AppVersion::new(0, 5, 0));
+        let UpdateCheckOutcome::UpdateAvailable(info) =
+            check_for_updates_for_channel_with_transport(
+                &transport,
+                &running,
+                UpdateChannel::Nightly,
+                Some("switchemu-windows-x86_64.zip"),
+                InstallWritability::Writable,
+            )
+            .expect("nightly check")
+        else {
+            panic!("expected Nightly UpdateAvailable");
+        };
+
+        let applied = download_and_apply_update_with_transport(
+            &info,
+            dir.path(),
+            "switchemu.exe",
+            &transport,
+            |_| {},
+        )
+        .expect("verified nightly self-update succeeds");
+        assert_eq!(applied.channel, UpdateChannel::Nightly);
+        assert_eq!(applied.new_tag, tag);
+        assert_eq!(applied.target_label(), tag);
+        assert_eq!(applied.verified_sha256, zip_sha);
+        assert_eq!(
+            fs::read(dir.path().join("switchemu.exe")).unwrap(),
+            b"NEW_NIGHTLY_EXE"
+        );
     }
 }

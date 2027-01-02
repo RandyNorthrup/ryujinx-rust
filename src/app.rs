@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-use crate::cli::{CliArgs, CliAspectRatio, CliAudioBackend, CliVramMode};
+use crate::cli::{CliArgs, CliAspectRatio, CliAudioBackend, CliUpdateChannel, CliVramMode};
 use crate::config::{
     EmulatorConfig, VramUsageModeConfig, install_cheat_archive_zip, install_firmware, install_keys,
 };
@@ -31,8 +31,9 @@ use crate::save_manager::{
 };
 use crate::test_harness::{InputScript, TestHarnessConfig};
 use crate::updater::{
-    InstallWritability, UpdateCheckOutcome, check_for_updates,
-    cleanup_previous_update_artifacts_for_current_exe, download_and_apply_update,
+    InstallWritability, UpdateCheckOutcome, check_for_updates_for_channel,
+    cleanup_previous_update_artifacts_for_current_exe, current_build_info,
+    download_and_apply_update,
 };
 use crate::window::run_windowed;
 
@@ -74,6 +75,9 @@ pub fn run() -> Result<()> {
     configure_log_file(&data_dir);
     install_panic_hook(&data_dir);
     let mut config = EmulatorConfig::load_or_create(&data_dir, mode)?;
+    let effective_update_channel = args
+        .update_channel
+        .map_or(config.update_channel, CliUpdateChannel::to_channel);
     if let Some(ref prof) = args.profile {
         if !prof.trim().is_empty() {
             prof.trim().clone_into(&mut config.active_profile);
@@ -260,15 +264,28 @@ pub fn run() -> Result<()> {
     }
 
     if args.check_update {
-        match check_for_updates()? {
-            UpdateCheckOutcome::UpToDate { current, latest } => {
-                println!("Current Version: v{current}");
-                println!("Latest Version:  v{latest}");
+        let running = current_build_info();
+        match check_for_updates_for_channel(effective_update_channel)? {
+            UpdateCheckOutcome::UpToDate {
+                latest,
+                channel,
+                latest_tag,
+                ..
+            } => {
+                let latest_label = latest_tag.unwrap_or_else(|| format!("v{latest}"));
+                println!("Update Channel:  {channel}");
+                println!("Current Build:   {}", running.display_label());
+                println!("Latest Build:    {latest_label}");
                 println!("Status:          Up to date");
             }
             UpdateCheckOutcome::UpdateAvailable(info) => {
-                println!("Current Version: v{}", info.current);
-                println!("Latest Version:  v{} ({})", info.latest, info.tag_name);
+                println!("Update Channel:  {}", info.channel);
+                println!("Current Build:   {}", info.current_label);
+                if info.is_nightly() {
+                    println!("Latest Nightly:  {} (Pre-Release)", info.target_label());
+                } else {
+                    println!("Latest Version:  v{} ({})", info.latest, info.tag_name);
+                }
                 println!("Source:          {}", info.source_label);
                 match info.asset {
                     Some(ref asset) => {
@@ -309,23 +326,36 @@ pub fn run() -> Result<()> {
     }
 
     if args.self_update {
-        match check_for_updates()? {
-            UpdateCheckOutcome::UpToDate { current, latest } => {
-                println!("SwitchEmu v{current} is already up to date (latest: v{latest}).");
+        let running = current_build_info();
+        match check_for_updates_for_channel(effective_update_channel)? {
+            UpdateCheckOutcome::UpToDate {
+                latest,
+                channel,
+                latest_tag,
+                ..
+            } => {
+                let latest_label = latest_tag.unwrap_or_else(|| format!("v{latest}"));
+                println!(
+                    "SwitchEmu {} is already up to date on {channel} (latest: {latest_label}).",
+                    running.display_label()
+                );
             }
             UpdateCheckOutcome::UpdateAvailable(info) => {
                 println!(
-                    "Update available: SwitchEmu v{} -> v{} (via {})",
-                    info.current, info.latest, info.source_label
+                    "Update available [{}]: SwitchEmu {} -> {} (via {})",
+                    info.channel,
+                    info.current_label,
+                    info.target_label(),
+                    info.source_label
                 );
                 let applied = download_and_apply_update(&info, |stage| {
                     println!("  {stage}");
                 })?;
                 println!("Verified SHA-256: {}", applied.verified_sha256);
                 println!(
-                    "Updated SwitchEmu v{} -> v{} successfully ({} file(s) installed). Restart SwitchEmu to launch the new version.",
-                    applied.previous_version,
-                    applied.new_version,
+                    "Updated SwitchEmu {} -> {} successfully ({} file(s) installed). Restart SwitchEmu to launch the new build.",
+                    info.current_label,
+                    applied.target_label(),
                     applied.files_installed.len()
                 );
             }
@@ -484,6 +514,10 @@ pub fn run() -> Result<()> {
             );
         }
         return Ok(());
+    }
+
+    if args.update_channel.is_some() {
+        config.update_channel = effective_update_channel;
     }
 
     let mut relaunch_args = Vec::new();
