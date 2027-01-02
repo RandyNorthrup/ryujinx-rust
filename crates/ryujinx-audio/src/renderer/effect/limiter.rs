@@ -12,11 +12,16 @@
 //! average. The dry input is delayed by a small look-ahead so the gain reduction
 //! lands slightly before the peak.
 
+use super::CHANNEL_COUNT_MAX;
 use crate::renderer::dsp::ExponentialMovingAverage;
+use crate::renderer::dsp::math::{finite_or, flush_state};
 
 /// The renderer mix buffers hold `i16`-scaled values; the limiter works in
 /// normalized `[-1, 1]` space, so it divides in and multiplies out by this.
 const I16_SCALE: f32 = i16::MAX as f32;
+/// Longest look-ahead in samples: 50 ms at 96 kHz (100 ms at the renderer's own
+/// 48 kHz). A sanity cap on the guest-supplied count, not a hardware constant.
+const LOOK_AHEAD_SAMPLES_MAX: usize = 50 * 96;
 
 /// Limiter parameters (linear gains, normalized threshold). Mirrors the float
 /// form of C# `LimiterParameter`.
@@ -55,6 +60,25 @@ impl Default for LimiterParameters {
     }
 }
 
+impl LimiterParameters {
+    /// These parameters with the channel count and look-ahead capped (they size
+    /// the limiter's buffers) and each non-finite value replaced by its default.
+    pub(crate) fn sanitized(self) -> Self {
+        let default = Self::default();
+        let delay_sample_count_max = self.delay_sample_count_max.min(LOOK_AHEAD_SAMPLES_MAX);
+        Self {
+            channel_count: self.channel_count.min(CHANNEL_COUNT_MAX),
+            attack_coefficient: finite_or(self.attack_coefficient, default.attack_coefficient),
+            release_coefficient: finite_or(self.release_coefficient, default.release_coefficient),
+            threshold: finite_or(self.threshold, default.threshold),
+            input_gain: finite_or(self.input_gain, default.input_gain),
+            output_gain: finite_or(self.output_gain, default.output_gain),
+            delay_sample_count: self.delay_sample_count.min(delay_sample_count_max),
+            delay_sample_count_max,
+        }
+    }
+}
+
 /// The limiter effect state: per-channel detector and compression-gain averages,
 /// and the look-ahead delay buffer.
 #[derive(Debug, Clone)]
@@ -67,21 +91,19 @@ pub struct LimiterEffect {
 }
 
 impl LimiterEffect {
-    /// Creates a limiter for the given parameters.
+    /// Creates a limiter for the given parameters. The channel count is capped at
+    /// six and the look-ahead at 4800 samples.
     #[must_use]
     pub fn new(params: LimiterParameters) -> Self {
+        let params = params.sanitized();
         let channels = params.channel_count;
         let delay_max = params.delay_sample_count_max;
-        let clamped_params = LimiterParameters {
-            delay_sample_count: params.delay_sample_count.min(delay_max),
-            ..params
-        };
         Self {
             detector: vec![ExponentialMovingAverage::new(0.0); channels],
             compression_gain: vec![ExponentialMovingAverage::new(1.0); channels],
             delay_buffer: vec![0.0; channels.saturating_mul(delay_max)],
             delay_position: vec![0; channels],
-            params: clamped_params,
+            params,
         }
     }
 
@@ -92,24 +114,27 @@ impl LimiterEffect {
     }
 
     /// Dynamically updates limiter parameters while preserving live detector
-    /// envelopes and look-ahead delay history.
+    /// envelopes and look-ahead delay history. The channel count and maximum
+    /// look-ahead stay as constructed, since they size that state.
     pub fn update_parameter(&mut self, params: LimiterParameters) {
+        let params = params.sanitized();
         let max_len = self.params.delay_sample_count_max;
         self.params = LimiterParameters {
+            channel_count: self.params.channel_count,
             delay_sample_count_max: max_len,
             delay_sample_count: params.delay_sample_count.min(max_len),
             ..params
         };
     }
 
-    /// Processes `channels` (one buffer per channel) in place.
+    /// Processes `channels` (one buffer per channel) in place. Buffers beyond the
+    /// configured channel count are left untouched.
     ///
-    /// # Panics
-    ///
-    /// Panics if `channels.len()` does not match the configured channel count.
+    /// The output is always finite, and bad samples or parameters never outlive
+    /// the block they appear in.
     pub fn process(&mut self, channels: &mut [&mut [f32]]) {
-        assert_eq!(channels.len(), self.params.channel_count);
-        for (channel_index, buffer) in channels.iter_mut().enumerate() {
+        let channel_count = self.params.channel_count;
+        for (channel_index, buffer) in channels.iter_mut().take(channel_count).enumerate() {
             self.process_channel(channel_index, buffer);
         }
     }
@@ -119,7 +144,7 @@ impl LimiterEffect {
         let delay_len = self.params.delay_sample_count.min(delay_max);
 
         for sample in buffer.iter_mut() {
-            let input = (*sample / I16_SCALE) * self.params.input_gain;
+            let input = flush_state((*sample / I16_SCALE) * self.params.input_gain);
             let level = input.abs();
 
             // Detector: fast on attack (rising), slow on release.
@@ -144,19 +169,21 @@ impl LimiterEffect {
             };
             let compression_gain = self.compression_gain[channel].update(attenuation, gain_alpha);
 
-            if delay_max == 0 || delay_len == 0 {
-                *sample = input * compression_gain * self.params.output_gain * I16_SCALE;
+            let delayed = if delay_len == 0 {
+                input
             } else {
                 // Output the look-ahead-delayed sample with the computed gain.
                 let pos = self.delay_position[channel] % delay_len;
                 let slot = channel * delay_max + pos;
-                let delayed = self.delay_buffer[slot];
-                *sample = delayed * compression_gain * self.params.output_gain * I16_SCALE;
-
-                self.delay_buffer[slot] = input;
                 self.delay_position[channel] = (pos + 1) % delay_len;
-            }
+                std::mem::replace(&mut self.delay_buffer[slot], input)
+            };
+            let output = delayed * compression_gain * self.params.output_gain * I16_SCALE;
+            *sample = finite_or(output, 0.0);
         }
+
+        self.detector[channel].settle(0.0);
+        self.compression_gain[channel].settle(1.0);
     }
 }
 
@@ -250,5 +277,130 @@ mod tests {
         let quiet_level = 0.1 * f32::from(i16::MAX);
         assert!((loud[3] - threshold_level).abs() < 1.0);
         assert!((quiet[3] - quiet_level).abs() < 1.0);
+    }
+
+    /// Runs one mono block.
+    fn run(limiter: &mut LimiterEffect, input: &[f32]) -> Vec<f32> {
+        let mut buf = input.to_vec();
+        limiter.process(&mut [&mut buf]);
+        buf
+    }
+
+    /// A limiter with slow envelopes and a short look-ahead.
+    fn smooth() -> LimiterEffect {
+        LimiterEffect::new(LimiterParameters {
+            attack_coefficient: 0.5,
+            release_coefficient: 0.1,
+            threshold: 0.25,
+            delay_sample_count: 4,
+            delay_sample_count_max: 8,
+            ..LimiterParameters::default()
+        })
+    }
+
+    #[test]
+    fn mismatched_channel_counts_never_panic() {
+        for configured in [0, 1, 3, 6, 7, 255, usize::MAX] {
+            let mut limiter = LimiterEffect::new(LimiterParameters {
+                channel_count: configured,
+                threshold: 0.25,
+                delay_sample_count: 0,
+                ..LimiterParameters::default()
+            });
+            let processed = configured.min(6);
+            assert_eq!(limiter.channel_count(), processed);
+            let level = 0.5 * f32::from(i16::MAX);
+            for supplied in [0, 1, 6, 9] {
+                let mut buffers = vec![vec![level; 4]; supplied];
+                let mut views: Vec<&mut [f32]> =
+                    buffers.iter_mut().map(Vec::as_mut_slice).collect();
+                limiter.process(&mut views);
+                for (channel, buffer) in buffers.iter().enumerate() {
+                    assert_eq!(buffer[3] < level, channel < processed, "{channel}");
+                }
+            }
+            // The state is sized for the original count, so an update keeps it.
+            limiter.update_parameter(LimiterParameters {
+                channel_count: 255,
+                ..LimiterParameters::default()
+            });
+            assert_eq!(limiter.channel_count(), processed);
+        }
+    }
+
+    #[test]
+    fn look_ahead_allocation_is_bounded() {
+        let huge = LimiterParameters {
+            channel_count: usize::MAX,
+            delay_sample_count: usize::MAX,
+            delay_sample_count_max: usize::MAX,
+            ..LimiterParameters::default()
+        };
+        let mut limiter = LimiterEffect::new(huge);
+        assert_eq!(limiter.delay_buffer.len(), 6 * 4800);
+        limiter.update_parameter(huge);
+        assert_eq!(limiter.params.delay_sample_count, 4800);
+        let out = run(&mut limiter, &[1.0; 8]);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn a_non_finite_sample_is_dropped_without_poisoning_the_envelopes() {
+        let level = 0.5 * f32::from(i16::MAX);
+        for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            // The reference hears silence in place of the bad sample.
+            let mut silenced = [level; 32];
+            silenced[10] = 0.0;
+            let mut poisoned = silenced;
+            poisoned[10] = poison;
+
+            let (mut reference, mut limiter) = (smooth(), smooth());
+            assert_eq!(run(&mut limiter, &poisoned), run(&mut reference, &silenced));
+            assert_eq!(
+                run(&mut limiter, &[level; 32]),
+                run(&mut reference, &[level; 32])
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_parameters_stay_finite_and_recover() {
+        let params = smooth().params;
+        let input = [1000.0f32; 32];
+        for bad in [f32::NAN, f32::INFINITY, f32::MAX, f32::MIN, -1.0, 1.0e30] {
+            let mut limiter = LimiterEffect::new(LimiterParameters {
+                attack_coefficient: bad,
+                release_coefficient: bad,
+                threshold: bad,
+                input_gain: bad,
+                output_gain: bad,
+                ..params
+            });
+            let out = run(&mut limiter, &input);
+            assert!(out.iter().all(|s| s.is_finite()), "{bad}");
+            assert!(limiter.detector[0].read().is_finite(), "{bad}");
+            assert!(limiter.compression_gain[0].read().is_finite(), "{bad}");
+        }
+        // Envelopes that overflowed restart at rest: no lasting mute.
+        let mut limiter = smooth();
+        limiter.detector[0].update(f32::NAN, 1.0);
+        limiter.compression_gain[0].update(f32::NAN, 1.0);
+        let out = run(&mut limiter, &input);
+        assert!(out.iter().all(|s| s.is_finite()));
+        let out = run(&mut limiter, &input);
+        assert!(out.iter().all(|s| (s - 1000.0).abs() < 0.1), "{out:?}");
+    }
+
+    #[test]
+    fn a_silent_detector_never_rests_on_a_subnormal() {
+        let mut limiter = smooth();
+        run(&mut limiter, &[32_767.0; 32]);
+        for _ in 0..80 {
+            run(&mut limiter, &[0.0; 32]);
+            assert!(!limiter.detector[0].read().is_subnormal());
+        }
+        assert_eq!(limiter.detector[0].read(), 0.0);
+        run(&mut limiter, &[f32::MIN_POSITIVE * 0.5; 32]);
+        assert!(limiter.delay_buffer.iter().all(|&s| s == 0.0));
     }
 }

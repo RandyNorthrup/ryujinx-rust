@@ -32,6 +32,10 @@ use crate::synchronization::SynchronizationManager;
 /// Number of times a macro has to run before it is compiled to native code.
 const JIT_THRESHOLD: u32 = 64;
 
+/// Number of code words that decide which HLE function a macro matches. No known macro
+/// is longer, and looking for variants of them does not go beyond this either.
+const HLE_MATCH_WORDS: usize = 3 * 128;
+
 /// Whether hot macros are compiled to native code (unless `RYUJINX_NO_MME_JIT` is set).
 fn jit_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -64,6 +68,20 @@ enum Program {
     },
 }
 
+/// Outcome of looking for an HLE function.
+enum HleSearch {
+    /// There was no search yet, or the code was replaced since.
+    Pending,
+    /// HLE functions are not to be used.
+    Disabled,
+    /// The code has none. Holds the version of the macro code that this applies to, which
+    /// is not known before the macro is executed.
+    NotFound(Option<u64>),
+    /// The code has one. Holds the words that were looked at, as the version of the macro
+    /// code is never passed to macros that only run their HLE function.
+    Found(Box<[i32]>),
+}
+
 /// GPU macro program slot.
 ///
 /// Wraps a code position and what runs the code, which is selected on the first call.
@@ -72,7 +90,7 @@ pub struct Macro {
     position: usize,
     /// Arguments that were pushed and not used yet.
     fifo: VecDeque<FifoWord>,
-    /// Whether an execution was started before, which is when `hle_function` is set.
+    /// Whether an execution was started before.
     started: bool,
     /// Whether execution is pending (start was called but execute hasn't run).
     execution_pending: bool,
@@ -82,6 +100,8 @@ pub struct Macro {
     argument_gpu_va: u64,
     /// Detected HLE function name (if any).
     hle_function: MacroHleFunctionName,
+    /// Where `hle_function` comes from, and the code it is valid for.
+    hle_search: HleSearch,
     program: Program,
     /// Version of the macro code that `program` is known to match.
     code_epoch: u64,
@@ -102,6 +122,7 @@ impl Macro {
             argument: 0,
             argument_gpu_va: u64::MAX,
             hle_function: MacroHleFunctionName::None,
+            hle_search: HleSearch::Pending,
             program: Program::None,
             code_epoch: 0,
             calls_until_jit: Some(JIT_THRESHOLD),
@@ -128,7 +149,7 @@ impl Macro {
         !self.fifo.is_empty()
     }
 
-    /// Looks for an HLE function on the first call.
+    /// Looks for an HLE function on the first call, and again once the code was replaced.
     fn prepare(
         &mut self,
         capabilities: &Capabilities,
@@ -136,23 +157,36 @@ impl Macro {
         is_ampere: bool,
         code: &[i32],
     ) {
-        if self.started {
-            return;
-        }
         self.started = true;
+        let start = if is_ampere {
+            self.position.saturating_mul(3)
+        } else {
+            self.position
+        };
+        let code = code.get(start..).unwrap_or_default();
+        let looked_at = &code[..code.len().min(HLE_MATCH_WORDS)];
+        match &self.hle_search {
+            HleSearch::Disabled | HleSearch::NotFound(_) => return,
+            HleSearch::Found(source) if **source == *looked_at => return,
+            HleSearch::Found(_) | HleSearch::Pending => {}
+        }
+
+        self.hle_function = MacroHleFunctionName::None;
         if !enable_macro_hle {
+            self.hle_search = HleSearch::Disabled;
             return;
         }
         let matched = if is_ampere {
-            code.get(self.position.saturating_mul(3)..)
-                .and_then(|slice| try_get_ampere_macro_hle_function(slice, capabilities))
+            try_get_ampere_macro_hle_function(code, capabilities)
         } else {
-            code.get(self.position..)
-                .and_then(|slice| try_get_macro_hle_function(slice, capabilities))
+            try_get_macro_hle_function(code, capabilities)
         };
-        if let Some(name) = matched {
+        self.hle_search = if let Some(name) = matched {
             self.hle_function = name;
-        }
+            HleSearch::Found(looked_at.into())
+        } else {
+            HleSearch::NotFound(None)
+        };
     }
 
     /// Sets the first argument and marks execution pending.
@@ -291,9 +325,16 @@ impl Macro {
         }
         false
     }
+
     /// Forgets the program if it was made from other code than `code`, which is that of
-    /// the macro.
+    /// the macro. If that version of the code was not searched for an HLE function yet,
+    /// the next start does so.
     fn validate(&mut self, is_mme2: bool, code: &[i32], code_epoch: u64) {
+        if let HleSearch::NotFound(epoch) = &mut self.hle_search {
+            if *epoch.get_or_insert(code_epoch) != code_epoch {
+                self.hle_search = HleSearch::Pending;
+            }
+        }
         let is_valid = match &self.program {
             Program::Mme1 { vm, .. } => {
                 !is_mme2 && (self.code_epoch == code_epoch || vm.matches(code))
@@ -760,6 +801,107 @@ mod tests {
         }
         assert_eq!(run(&program(0x800), 2), (vec![(0x800, 5)], true));
         assert_eq!(run(&program(0x804), 3), (vec![(0x804, 5)], false));
+    }
+
+    /// `MMEv1` macro that draws, which there is an HLE function for.
+    fn draw_arrays_macro() -> Vec<i32> {
+        let set_method = |byte_off| imm_op(1, 2, 0, 0, method(byte_off, 0));
+        let fetch_and_send = |byte_off| imm_op(1, 6, 0, 0, method(byte_off, 0));
+        vec![
+            set_method(0x1618),
+            imm_op(1, 4, 0, 1, 0),
+            fetch_and_send(0xD74),
+            fetch_and_send(0xD78),
+            set_method(0x1614),
+            exit(imm_op(1, 4, 0, 0, 0)),
+            NOP,
+        ]
+    }
+
+    /// `MMEv1` macro of the same length that sends its argument to `byte_off`, which
+    /// there is none for.
+    fn send_argument_macro(byte_off: i32) -> Vec<i32> {
+        let mut code = vec![
+            imm_op(1, 2, 0, 0, method(byte_off, 0)),
+            exit(imm_op(1, 4, 0, 1, 0)),
+        ];
+        code.resize(draw_arrays_macro().len(), NOP);
+        code
+    }
+
+    #[test]
+    fn replaced_code_is_not_run_by_the_hle_function_of_the_old_code() {
+        let caps = Capabilities::default();
+        // Not at the start of the code, and followed by something else.
+        let at_seven = |body: Vec<i32>| [&[NOP; 7][..], &body, &[NOP; 7]].concat();
+        let mut draw = at_seven(draw_arrays_macro());
+        let other = at_seven(send_argument_macro(0x800));
+
+        let mut m = Macro::new(7);
+        m.start_execution(&caps, true, &draw, 4);
+        assert_eq!(m.hle_function, MacroHleFunctionName::DrawArrays);
+        assert!(m.execute_pending_hle(|_, _, _| {}));
+
+        // Code that is not part of the macro does not matter.
+        draw[0] ^= 0x100;
+        *draw.last_mut().unwrap() ^= 0x100;
+        m.start_execution(&caps, true, &draw, 4);
+        assert_eq!(m.hle_function, MacroHleFunctionName::DrawArrays);
+        assert!(m.execute_pending_hle(|_, _, _| {}));
+
+        // Another macro took its place, without the start address being set again.
+        m.start_execution(&caps, true, &other, 5);
+        assert!(!m.is_hle());
+        assert!(!m.execute_pending_hle(|_, _, _| panic!("is not that macro anymore")));
+        let mut state = Recorder::new(0);
+        m.execute_typed(&other, 2, &mut state);
+        assert_eq!(state.writes, [(0x800, 5)]);
+
+        // The version of the code tells that it was replaced once more, so the first
+        // execution is that of the code itself.
+        m.start_execution(&caps, true, &draw, 6);
+        m.execute_typed(&draw, 3, &mut Recorder::new(0));
+        m.start_execution(&caps, true, &draw, 6);
+        assert_eq!(m.hle_function, MacroHleFunctionName::DrawArrays);
+    }
+
+    #[test]
+    fn peeking_notices_replaced_code() {
+        let caps = Capabilities::default();
+        let mut m = Macro::new(0);
+        m.peek_skip_flush_with_arch(&caps, true, false, &draw_arrays_macro());
+        assert!(m.is_hle());
+        m.peek_skip_flush_with_arch(&caps, true, false, &send_argument_macro(0x800));
+        assert!(!m.is_hle());
+    }
+
+    #[test]
+    fn hle_functions_are_searched_once_per_version_of_the_code() {
+        let caps = Capabilities::default();
+        let code = send_argument_macro(0x800);
+        let mut m = Macro::new(0);
+        let mut run = |epoch: u64| {
+            m.start_execution(&caps, true, &code, 0);
+            m.execute_typed(&code, epoch, &mut Recorder::new(0));
+            match m.hle_search {
+                HleSearch::NotFound(epoch) => epoch,
+                HleSearch::Pending => None,
+                HleSearch::Disabled | HleSearch::Found(_) => panic!("unexpected outcome"),
+            }
+        };
+        assert_eq!(run(8), Some(8));
+        assert_eq!(run(8), Some(8));
+        assert_eq!(run(9), None, "the next start has to search again");
+        assert_eq!(run(9), Some(9));
+
+        // Those that were started without HLE functions stay that way.
+        let code = draw_arrays_macro();
+        let mut m = Macro::new(0);
+        for (enable_macro_hle, epoch) in [(false, 1), (true, 1), (true, 2), (true, 2)] {
+            m.start_execution(&caps, enable_macro_hle, &code, 0);
+            m.execute_typed(&code, epoch, &mut Recorder::new(0));
+            assert!(!m.is_hle());
+        }
     }
 
     #[test]

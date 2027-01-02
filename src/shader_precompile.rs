@@ -996,6 +996,7 @@ where
                     gpu_cfg,
                     DirtyHacks::default(),
                 ));
+                gpu_ctx.set_gpu_thread();
                 gpu_ctx.set_ampere_mode(is_switch2_ampere_title(target.title_id));
 
                 let mut shader_cache =
