@@ -1521,6 +1521,10 @@ impl BufferCache {
     /// page table immediately replaces every withdrawn buffer's L2 overlay with
     /// its zero-copy host slab BDA before the upcoming draw/dispatch executes.
     pub(crate) fn trim_stale_exposed_bda_buffers(&mut self) -> usize {
+        self.trim_stale_exposed_bda_buffers_with_sync_budget(MAX_STALE_VRAM_SYNC_BUDGET_NS)
+    }
+
+    fn trim_stale_exposed_bda_buffers_with_sync_budget(&mut self, max_vram_sync_ns: u64) -> usize {
         if self.evictions_paused {
             return 0;
         }
@@ -1599,7 +1603,7 @@ impl BufferCache {
             let is_unmapped_vram = self.is_unmapped_vram_candidate(&buf, sz);
             if is_unmapped_vram {
                 if vram_sync_reads >= MAX_STALE_VRAM_SYNC_READS_PER_TRIM
-                    || vram_sync_ns >= MAX_STALE_VRAM_SYNC_BUDGET_NS
+                    || vram_sync_ns >= max_vram_sync_ns
                 {
                     continue;
                 }
@@ -5468,9 +5472,12 @@ mod tests {
         // Advance past MIN_STALE_EXPOSED_IDLE_FRAMES (300): at most
         // MAX_STALE_VRAM_SYNC_READS_PER_TRIM (2) unmapped-VRAM reads run per
         // trim call, and the >1 MiB candidate is skipped under low VRAM pressure.
+        // Pass an unbounded wall-clock sync budget so busy CI runners test the
+        // per-trim read-count cap deterministically without tripping the 1ms
+        // production latency guard.
         ctx.frame_number.store(301, Ordering::Relaxed);
         assert_eq!(
-            cache.trim_stale_exposed_bda_buffers(),
+            cache.trim_stale_exposed_bda_buffers_with_sync_budget(u64::MAX),
             MAX_STALE_VRAM_SYNC_READS_PER_TRIM
         );
         assert_eq!(cache.buffer_count(), 4);
@@ -5479,12 +5486,15 @@ mod tests {
 
         // Cooldown gate suppresses immediate repeat within 30 frames.
         ctx.frame_number.store(310, Ordering::Relaxed);
-        assert_eq!(cache.trim_stale_exposed_bda_buffers(), 0);
+        assert_eq!(
+            cache.trim_stale_exposed_bda_buffers_with_sync_budget(u64::MAX),
+            0
+        );
 
         // Next 30-frame interval trims 2 more (4 total evicted, 1 small + 1 large left).
         ctx.frame_number.store(331, Ordering::Relaxed);
         assert_eq!(
-            cache.trim_stale_exposed_bda_buffers(),
+            cache.trim_stale_exposed_bda_buffers_with_sync_budget(u64::MAX),
             MAX_STALE_VRAM_SYNC_READS_PER_TRIM
         );
         assert_eq!(cache.buffer_count(), 2);
@@ -5493,7 +5503,10 @@ mod tests {
         // Third interval trims the final 1 MiB candidate; the 2 MiB candidate
         // remains skipped while total physical bytes <= 512 MiB.
         ctx.frame_number.store(361, Ordering::Relaxed);
-        assert_eq!(cache.trim_stale_exposed_bda_buffers(), 1);
+        assert_eq!(
+            cache.trim_stale_exposed_bda_buffers_with_sync_budget(u64::MAX),
+            1
+        );
         assert_eq!(cache.buffer_count(), 1);
         assert!(cache.find_buffer_arc(LARGE_BASE, LARGE_SIZE).is_some());
     }
