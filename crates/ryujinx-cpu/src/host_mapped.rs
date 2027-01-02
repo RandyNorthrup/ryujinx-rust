@@ -211,9 +211,34 @@ const HOST_PROT_RW: HostProt = windows_sys::Win32::System::Memory::PAGE_READWRIT
 
 /// The host protection of pages without any access.
 #[cfg(unix)]
+const HOST_PROT_RO: HostProt = libc::PROT_READ;
+#[cfg(windows)]
+const HOST_PROT_RO: HostProt = windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+#[cfg(unix)]
 const HOST_PROT_NONE: HostProt = libc::PROT_NONE;
 #[cfg(windows)]
 const HOST_PROT_NONE: HostProt = windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+
+#[cfg(test)]
+thread_local! {
+    /// When non-zero, counts down OS unmap steps on this thread and simulates
+    /// an OS refusal when it reaches 1 (leaving 0 afterward).
+    static FAIL_UNMAP_STEP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_injected_unmap_failure() -> bool {
+    FAIL_UNMAP_STEP.with(|cell| {
+        let n = cell.get();
+        if n == 0 {
+            false
+        } else {
+            cell.set(n - 1);
+            n == 1
+        }
+    })
+}
 
 /// Two-bit protection tags stored per page in [`AtomicProtTable`].
 const PROT_TAG_RW: u64 = 0b00;
@@ -480,14 +505,11 @@ impl AtomicProtTable {
 
     /// Calls `f(run_start, run_end, prot)` for every maximal run of pages in
     /// `[start, end)` sharing a known protection. Mixed pages are skipped.
-    #[cfg(windows)]
-    fn for_each_known_run(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64, u32)) {
-        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
-
+    fn for_each_known_run(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64, HostProt)) {
         let mut emit = |run_start: u64, run_end: u64, tag: u64| match tag {
-            PROT_TAG_RW => f(run_start, run_end, PAGE_READWRITE),
-            PROT_TAG_RO => f(run_start, run_end, PAGE_READONLY),
-            PROT_TAG_NOACCESS => f(run_start, run_end, PAGE_NOACCESS),
+            PROT_TAG_RW => f(run_start, run_end, HOST_PROT_RW),
+            PROT_TAG_RO => f(run_start, run_end, HOST_PROT_RO),
+            PROT_TAG_NOACCESS => f(run_start, run_end, HOST_PROT_NONE),
             _ => {}
         };
         let mut run_start = start;
@@ -1071,8 +1093,7 @@ impl FlatKpaTable {
 }
 
 /// Page protections `(start, end, prot)` held while their view is replaced.
-#[cfg(windows)]
-type SavedProtections = SpanList<(u64, u64, u32), 4>;
+type SavedProtections = SpanList<(u64, u64, HostProt), 4>;
 
 /// Backing spans of chunks: `host_pa_base -> (size, ext_refs, retired)`.
 type ChunkHostAllocs = BTreeMap<u64, (u64, u32, bool)>;
@@ -2159,10 +2180,12 @@ impl HostReservation {
     /// `mprotect` inside active `UnixChunk`s, tearing down empty chunks cleanly)
     /// and adding their kernel pages to `unmapped`.
     ///
-    /// Stops at the first part the OS refuses to unmap, which stays mapped
-    /// together with everything after it, and returns where that is.
+    /// If the OS refuses any part, rolls back every earlier part in `[start, end)`
+    /// without releasing backing references or kernel page records, and returns
+    /// `false`.
     ///
     /// The caller holds `unix_mappings` exclusively.
+    #[allow(clippy::too_many_lines)]
     fn unmap_range_locked(
         &self,
         state: &mut UnixMappingState,
@@ -2170,70 +2193,168 @@ impl HostReservation {
         end: u64,
         unmapped: &mut KPageList,
         deferred: &mut Deferred,
-    ) -> u64 {
-        let mut cursor = start;
-        while cursor < end {
-            let Some(next) = self.unmap_part_locked(state, cursor, end, unmapped, deferred) else {
-                break;
-            };
-            cursor = next;
+    ) -> bool {
+        enum UnixUnmappedPart {
+            Chunk {
+                cva: u64,
+                prev_chunk: PageChunk,
+                removed: bool,
+                start: u64,
+                end: u64,
+                runs: Vec<MappedRun>,
+                saved: SavedProtections,
+            },
+            Standalone {
+                runs: Vec<MappedRun>,
+                saved: SavedProtections,
+            },
         }
-        cursor
-    }
 
-    /// Unmaps the part of `[start, end)` up to the next chunk boundary, adding its
-    /// kernel pages to `unmapped`. Returns where it ends, or `None` if the OS
-    /// refused and the part is still mapped.
-    ///
-    /// The caller holds `unix_mappings` exclusively.
-    fn unmap_part_locked(
-        &self,
-        state: &mut UnixMappingState,
-        start: u64,
-        end: u64,
-        unmapped: &mut KPageList,
-        deferred: &mut Deferred,
-    ) -> Option<u64> {
-        let cva = start & !(CHUNK_SIZE - 1);
-        let chunk = state
-            .chunks
-            .get(&cva)
-            .copied()
-            .filter(|chunk| start < cva + chunk.size);
-        let part_end = if let Some(mut chunk) = chunk {
-            let part_end = end.min(cva + chunk.size);
-            chunk.clear_live_range(
-                ((start - cva) / PAGE_SIZE) as usize,
-                ((part_end - cva) / PAGE_SIZE) as usize,
-            );
-            // An empty chunk goes away as a whole, so its span can be recycled. If
-            // that is not possible, it waits for the next pages mapped here.
-            let removed = chunk.live_count == 0
-                && state.chunk_ext_refs(chunk.host_pa_base) == 0
-                && self.restore_hole_locked(cva, cva + chunk.size);
-            if !removed && !self.hide_chunk_pages_locked(start, part_end) {
-                return None;
+        let mut parts: Vec<UnixUnmappedPart> = Vec::new();
+        let mut cursor = start;
+        let mut ok = true;
+        while cursor < end {
+            #[cfg(test)]
+            if take_injected_unmap_failure() {
+                ok = false;
+                break;
             }
-            let runs = self.take_mapped_runs_locked(start, part_end);
-            self.release_runs_locked(state, &runs, true, unmapped, deferred);
-            if removed {
-                state.chunks.remove(&cva);
-                state.retire_or_free_chunk_pa(chunk.host_pa_base);
+            let cva = cursor & !(CHUNK_SIZE - 1);
+            let chunk = state
+                .chunks
+                .get(&cva)
+                .copied()
+                .filter(|chunk| cursor < cva + chunk.size);
+            if let Some(prev_chunk) = chunk {
+                let mut updated = prev_chunk;
+                let part_end = end.min(cva + prev_chunk.size);
+                updated.clear_live_range(
+                    ((cursor - cva) / PAGE_SIZE) as usize,
+                    ((part_end - cva) / PAGE_SIZE) as usize,
+                );
+                let saved = self.take_protections_locked(cursor, part_end);
+                // An empty chunk goes away as a whole, so its span can be recycled.
+                // If that is not possible, it waits for the next pages mapped here.
+                let removed = updated.live_count == 0
+                    && state.chunk_ext_refs(updated.host_pa_base) == 0
+                    && self.restore_hole_locked(cva, cva + updated.size);
+                if !removed && !self.hide_chunk_pages_locked(cursor, part_end) {
+                    for (s, e, prot) in saved.iter() {
+                        self.prot_table.set_range_locked(s, e, prot);
+                    }
+                    ok = false;
+                    break;
+                }
+                let runs = self.take_mapped_runs_locked(cursor, part_end);
+                if removed {
+                    state.chunks.remove(&cva);
+                } else {
+                    state.chunks.insert(cva, updated);
+                }
+                parts.push(UnixUnmappedPart::Chunk {
+                    cva,
+                    prev_chunk,
+                    removed,
+                    start: cursor,
+                    end: part_end,
+                    runs,
+                    saved,
+                });
+                cursor = part_end;
             } else {
-                state.chunks.insert(cva, chunk);
+                let next_chunk = state.chunks.range(cursor..end).next();
+                let part_end = next_chunk.map_or(end, |(&cva, _)| cva);
+                let saved = self.take_protections_locked(cursor, part_end);
+                if !self.restore_hole_locked(cursor, part_end) {
+                    for (s, e, prot) in saved.iter() {
+                        self.prot_table.set_range_locked(s, e, prot);
+                    }
+                    ok = false;
+                    break;
+                }
+                let runs = self.take_mapped_runs_locked(cursor, part_end);
+                parts.push(UnixUnmappedPart::Standalone { runs, saved });
+                cursor = part_end;
             }
-            part_end
-        } else {
-            let next_chunk = state.chunks.range(start..end).next();
-            let part_end = next_chunk.map_or(end, |(&cva, _)| cva);
-            if !self.restore_hole_locked(start, part_end) {
-                return None;
+        }
+
+        if ok {
+            for part in parts {
+                match part {
+                    UnixUnmappedPart::Chunk {
+                        prev_chunk,
+                        removed,
+                        runs,
+                        ..
+                    } => {
+                        self.release_runs_locked(state, &runs, true, unmapped, deferred);
+                        if removed {
+                            state.retire_or_free_chunk_pa(prev_chunk.host_pa_base);
+                        }
+                    }
+                    UnixUnmappedPart::Standalone { runs, .. } => {
+                        self.release_runs_locked(state, &runs, false, unmapped, deferred);
+                    }
+                }
             }
-            let runs = self.take_mapped_runs_locked(start, part_end);
-            self.release_runs_locked(state, &runs, false, unmapped, deferred);
-            part_end
-        };
-        Some(part_end)
+            return true;
+        }
+
+        // Roll back the already-unmapped prefix so the reservation stays
+        // consistent with the kernel page table on error.
+        for part in parts.into_iter().rev() {
+            match part {
+                UnixUnmappedPart::Chunk {
+                    cva,
+                    prev_chunk,
+                    removed,
+                    start: part_start,
+                    end: part_end,
+                    runs,
+                    saved,
+                } => {
+                    if removed {
+                        let _ = self.map_view_locked(
+                            cva,
+                            prev_chunk.host_pa_base,
+                            prev_chunk.size / PAGE_SIZE,
+                            libc::PROT_NONE,
+                        );
+                    }
+                    state.chunks.insert(cva, prev_chunk);
+                    self.restore_mapped_runs_locked(&runs);
+                    for run in &runs {
+                        let _ = self.protect_span_locked(run.va, run.va + run.len(), HOST_PROT_RW);
+                    }
+                    for (run_s, run_e, prot) in saved.iter() {
+                        let sub_s = run_s.max(part_start);
+                        let sub_e = run_e.min(part_end);
+                        if sub_s < sub_e {
+                            let _ = self.protect_span_locked(sub_s, sub_e, prot);
+                        }
+                    }
+                }
+                UnixUnmappedPart::Standalone { runs, saved } => {
+                    for run in &runs {
+                        let run_end = run.va + run.len();
+                        if self
+                            .map_view_locked(run.va, run.host_pa, run.pages, HOST_PROT_RW)
+                            .is_ok()
+                        {
+                            for (s, e, prot) in saved.iter() {
+                                let sub_s = s.max(run.va);
+                                let sub_e = e.min(run_end);
+                                if sub_s < sub_e && prot != HOST_PROT_RW {
+                                    let _ = self.protect_span_locked(sub_s, sub_e, prot);
+                                }
+                            }
+                        }
+                    }
+                    self.restore_mapped_runs_locked(&runs);
+                }
+            }
+        }
+        false
     }
 
     /// Changes the protection of `pages_count` mapped pages at `va`.
@@ -3169,18 +3290,6 @@ impl HostReservation {
         }
     }
 
-    /// Returns the recorded protections of `[start, end)` and invalidates the
-    /// span, ahead of unmapping the view it lies in.
-    fn take_protections_locked(&self, start: u64, end: u64) -> SavedProtections {
-        let mut saved = SavedProtections::new();
-        self.prot_table
-            .for_each_known_run(start, end, |run_s, run_e, prot| {
-                saved.push((run_s, run_e, prot));
-            });
-        self.prot_table.invalidate_range_locked(start, end);
-        saved
-    }
-
     /// Reapplies `saved` protections across `[start, end)` after a surviving
     /// view is remapped as `PAGE_READWRITE`.
     fn restore_protections_locked(&self, saved: &SavedProtections, start: u64, end: u64) {
@@ -3212,10 +3321,12 @@ impl HostReservation {
     /// pages to `unmapped`. The rest of a partially overlapped view keeps its
     /// contents and its per-page Win32 protections recorded in `prot_table`.
     ///
-    /// Stops at the first view Windows refuses to unmap, which stays mapped
-    /// together with everything after it, and returns where that is.
+    /// If Windows refuses any view, rolls back every earlier view in `[start, end)`
+    /// without releasing backing references or kernel page records, and returns
+    /// `false`.
     ///
     /// The caller holds `win_segments` exclusively.
+    #[allow(clippy::too_many_lines)]
     fn unmap_range_locked(
         &self,
         state: &mut WinMappingState,
@@ -3223,9 +3334,31 @@ impl HostReservation {
         end: u64,
         unmapped: &mut KPageList,
         deferred: &mut Deferred,
-    ) -> u64 {
-        let mut new_holes: Option<(u64, u64)> = None;
+    ) -> bool {
+        enum WinUnmappedPart {
+            Chunk {
+                cva: u64,
+                prev_chunk: PageChunk,
+                removed: bool,
+                start: u64,
+                end: u64,
+                runs: Vec<MappedRun>,
+                saved: SavedProtections,
+            },
+            View {
+                view_start: u64,
+                view_end: u64,
+                pa: u64,
+                start: u64,
+                end: u64,
+                runs: Vec<MappedRun>,
+                saved: SavedProtections,
+            },
+        }
+
+        let mut parts: Vec<WinUnmappedPart> = Vec::new();
         let mut cursor = start;
+        let mut ok = true;
         while cursor < end {
             let Some((seg_start, seg)) = state
                 .segments
@@ -3235,93 +3368,196 @@ impl HostReservation {
                 .filter(|(_, seg)| seg.end > cursor)
             else {
                 // Past the end of the reservation.
-                cursor = end;
                 break;
             };
             let part_end = seg.end.min(end);
             if let Some(pa) = seg.backing_pa {
-                let part = (cursor, part_end);
-                let done = if seg.is_chunk {
-                    self.unmap_chunk_pages_locked(state, seg_start, part, unmapped, deferred)
-                } else {
-                    let view = (seg_start, seg.end, pa);
-                    self.unmap_view_pages_locked(state, view, part, unmapped, deferred)
-                };
-                if !done {
+                #[cfg(test)]
+                if take_injected_unmap_failure() {
+                    ok = false;
                     break;
                 }
-                if !seg.is_chunk || !state.chunks.contains_key(&seg_start) {
-                    let first = new_holes.map_or(seg_start, |(first, _)| first);
-                    new_holes = Some((first, seg.end));
+                if seg.is_chunk {
+                    let Some(prev_chunk) = state.chunks.get(&seg_start).copied() else {
+                        ok = false;
+                        break;
+                    };
+                    let mut updated = prev_chunk;
+                    updated.clear_live_range(
+                        ((cursor - seg_start) / PAGE_SIZE) as usize,
+                        ((part_end - seg_start) / PAGE_SIZE) as usize,
+                    );
+                    let removed_saved = if updated.live_count == 0 {
+                        self.unmap_view_locked(&mut state.segments, seg_start)
+                    } else {
+                        None
+                    };
+                    let (removed, saved) = if let Some(saved) = removed_saved {
+                        (true, saved)
+                    } else {
+                        let saved = self.take_protections_locked(cursor, part_end);
+                        if !self.hide_chunk_pages_locked(cursor, part_end) {
+                            for (s, e, prot) in saved.iter() {
+                                self.prot_table.set_range_locked(s, e, prot);
+                            }
+                            ok = false;
+                            break;
+                        }
+                        (false, saved)
+                    };
+                    let runs = self.take_mapped_runs_locked(cursor, part_end);
+                    if removed {
+                        state.chunks.remove(&seg_start);
+                    } else {
+                        state.chunks.insert(seg_start, updated);
+                    }
+                    parts.push(WinUnmappedPart::Chunk {
+                        cva: seg_start,
+                        prev_chunk,
+                        removed,
+                        start: cursor,
+                        end: part_end,
+                        runs,
+                        saved,
+                    });
+                } else {
+                    let Some(saved) = self.unmap_view_locked(&mut state.segments, seg_start) else {
+                        ok = false;
+                        break;
+                    };
+                    let runs = self.take_mapped_runs_locked(cursor, part_end);
+                    parts.push(WinUnmappedPart::View {
+                        view_start: seg_start,
+                        view_end: seg.end,
+                        pa,
+                        start: cursor,
+                        end: part_end,
+                        runs,
+                        saved,
+                    });
                 }
             }
             cursor = part_end;
         }
-        if let Some((first, last)) = new_holes {
-            self.coalesce_around_locked(&mut state.segments, first, last);
-        }
-        cursor
-    }
 
-    /// [`Self::unmap_range_locked`] for the pages `(start, end)` of the chunk at
-    /// `cva`. Returns `false` if Windows refused and they are still mapped.
-    fn unmap_chunk_pages_locked(
-        &self,
-        state: &mut WinMappingState,
-        cva: u64,
-        (start, end): (u64, u64),
-        unmapped: &mut KPageList,
-        deferred: &mut Deferred,
-    ) -> bool {
-        let Some(mut chunk) = state.chunks.get(&cva).copied() else {
-            return false;
-        };
-        chunk.clear_live_range(
-            ((start - cva) / PAGE_SIZE) as usize,
-            ((end - cva) / PAGE_SIZE) as usize,
-        );
-        // An empty chunk goes away as a whole. If that is not possible, it waits
-        // for the next pages mapped here.
-        let removed =
-            chunk.live_count == 0 && self.unmap_view_locked(&mut state.segments, cva).is_some();
-        if !removed && !self.hide_chunk_pages_locked(start, end) {
-            return false;
+        if ok {
+            let mut new_holes: Option<(u64, u64)> = None;
+            for part in parts {
+                match part {
+                    WinUnmappedPart::Chunk {
+                        cva,
+                        prev_chunk,
+                        removed,
+                        runs,
+                        ..
+                    } => {
+                        self.release_runs_locked(state, &runs, true, unmapped, deferred);
+                        if removed {
+                            state.retire_or_free_chunk_pa(prev_chunk.host_pa_base);
+                            let first = new_holes.map_or(cva, |(first, _)| first);
+                            new_holes = Some((first, cva + prev_chunk.size));
+                        }
+                    }
+                    WinUnmappedPart::View {
+                        view_start,
+                        view_end,
+                        pa,
+                        start: part_start,
+                        end: part_end,
+                        runs,
+                        saved,
+                    } => {
+                        self.release_runs_locked(state, &runs, false, unmapped, deferred);
+                        for (rest_start, rest_end) in
+                            [(view_start, part_start), (part_end, view_end)]
+                        {
+                            if rest_start < rest_end {
+                                let rest_pa = pa + (rest_start - view_start);
+                                self.remap_locked(
+                                    state,
+                                    (rest_start, rest_end),
+                                    rest_pa,
+                                    &saved,
+                                    false,
+                                    deferred,
+                                );
+                            }
+                        }
+                        let first = new_holes.map_or(view_start, |(first, _)| first);
+                        new_holes = Some((first, view_end));
+                    }
+                }
+            }
+            if let Some((first, last)) = new_holes {
+                self.coalesce_around_locked(&mut state.segments, first, last);
+            }
+            return true;
         }
-        let runs = self.take_mapped_runs_locked(start, end);
-        self.release_runs_locked(state, &runs, true, unmapped, deferred);
-        if removed {
-            state.chunks.remove(&cva);
-            state.retire_or_free_chunk_pa(chunk.host_pa_base);
-        } else {
-            state.chunks.insert(cva, chunk);
-        }
-        true
-    }
 
-    /// [`Self::unmap_range_locked`] for the pages `(start, end)` of the standalone
-    /// view `(view_start, view_end, pa)`. Returns `false` if Windows refused and
-    /// they are still mapped.
-    fn unmap_view_pages_locked(
-        &self,
-        state: &mut WinMappingState,
-        (view_start, view_end, pa): (u64, u64, u64),
-        (start, end): (u64, u64),
-        unmapped: &mut KPageList,
-        deferred: &mut Deferred,
-    ) -> bool {
-        let Some(saved) = self.unmap_view_locked(&mut state.segments, view_start) else {
-            return false;
-        };
-        let runs = self.take_mapped_runs_locked(start, end);
-        self.release_runs_locked(state, &runs, false, unmapped, deferred);
-        for (rest_start, rest_end) in [(view_start, start), (end, view_end)] {
-            if rest_start < rest_end {
-                let rest_pa = pa + (rest_start - view_start);
-                let rest = (rest_start, rest_end);
-                self.remap_locked(state, rest, rest_pa, &saved, false, deferred);
+        // Roll back the already-unmapped prefix so the reservation stays
+        // consistent with the kernel page table on error.
+        for part in parts.into_iter().rev() {
+            match part {
+                WinUnmappedPart::Chunk {
+                    cva,
+                    prev_chunk,
+                    removed,
+                    start: part_start,
+                    end: part_end,
+                    runs,
+                    saved,
+                } => {
+                    if removed
+                        && self
+                            .map_into_placeholder_locked(
+                                &mut state.segments,
+                                cva,
+                                cva + prev_chunk.size,
+                                prev_chunk.host_pa_base,
+                                true,
+                            )
+                            .is_ok()
+                    {
+                        let _ = self.hide_chunk_pages_locked(cva, cva + prev_chunk.size);
+                    }
+                    state.chunks.insert(cva, prev_chunk);
+                    self.restore_mapped_runs_locked(&runs);
+                    for run in &runs {
+                        let _ = self.protect_span_locked(run.va, run.va + run.len(), HOST_PROT_RW);
+                    }
+                    for (run_s, run_e, prot) in saved.iter() {
+                        let sub_s = run_s.max(part_start);
+                        let sub_e = run_e.min(part_end);
+                        if sub_s < sub_e {
+                            let _ = self.protect_span_locked(sub_s, sub_e, prot);
+                        }
+                    }
+                }
+                WinUnmappedPart::View {
+                    view_start,
+                    view_end,
+                    pa,
+                    runs,
+                    saved,
+                    ..
+                } => {
+                    if self
+                        .map_into_placeholder_locked(
+                            &mut state.segments,
+                            view_start,
+                            view_end,
+                            pa,
+                            false,
+                        )
+                        .is_ok()
+                    {
+                        self.restore_protections_locked(&saved, view_start, view_end);
+                    }
+                    self.restore_mapped_runs_locked(&runs);
+                }
             }
         }
-        true
+        false
     }
 
     /// Maps freshly-allocated pages into coarsened `64 KiB..=1 MiB` `WinChunk`
@@ -3621,8 +3857,8 @@ impl HostReservation {
 
         // The new references come first, in case a page is mapped over itself.
         let views = Self::acquire_views_locked(state, va, page_list);
-        let vacated = demoted
-            && self.unmap_range_locked(state, va, end, &mut KPageList::new(), deferred) == end;
+        let vacated =
+            demoted && self.unmap_range_locked(state, va, end, &mut KPageList::new(), deferred);
 
         let mut result = if vacated { Ok(()) } else { Err(OUT_OF_MEMORY) };
         let mut mapped_end = va;
@@ -3888,11 +4124,40 @@ impl HostReservation {
         }
     }
 
+    /// Returns the recorded protections of `[start, end)` and invalidates the
+    /// span, ahead of unmapping the view it lies in.
+    fn take_protections_locked(&self, start: u64, end: u64) -> SavedProtections {
+        let mut saved = SavedProtections::new();
+        self.prot_table
+            .for_each_known_run(start, end, |run_s, run_e, prot| {
+                saved.push((run_s, run_e, prot));
+            });
+        self.prot_table.invalidate_range_locked(start, end);
+        saved
+    }
+
+    /// Restores `backing_table` and `kpa_table` entries cleared by
+    /// [`Self::take_mapped_runs_locked`].
+    ///
+    /// The caller holds the mapping lock exclusively.
+    fn restore_mapped_runs_locked(&self, runs: &[MappedRun]) {
+        let _table_guard = self.map_write_lock.lock().expect("map_write_lock poisoned");
+        for run in runs {
+            let start_page = (run.va / PAGE_SIZE) as usize;
+            let pages = run.pages as usize;
+            self.backing_table
+                .set_contiguous_run_locked(start_page, run.host_pa, pages);
+            self.kpa_table
+                .set_contiguous_run_locked(start_page, run.kpa, pages);
+        }
+    }
+
     /// Unmaps `pages_count` pages at `va` and returns the kernel physical page
     /// runs that backed the range.
     ///
-    /// Stops at the first part the OS refuses to unmap, which stays mapped
-    /// together with everything after it.
+    /// If the OS refuses to unmap any part of the range, rolls back any earlier
+    /// unmapped prefix so the reservation stays consistent with kernel page-table
+    /// bookkeeping before returning an error.
     #[allow(clippy::significant_drop_tightening)]
     fn unmap(
         &self,
@@ -3906,18 +4171,17 @@ impl HostReservation {
         }
         let end = va.saturating_add(byte_len);
         let mut deferred = Deferred::default();
-        let reached = {
+        let ok = {
             let mut state = self.mapping_lock().write();
-            let reached =
-                self.unmap_range_locked(&mut state, va, end, &mut unmapped, &mut deferred);
+            let ok = self.unmap_range_locked(&mut state, va, end, &mut unmapped, &mut deferred);
             self.cpu_remap_gen.fetch_add(1, Ordering::Release);
-            reached
+            ok
         };
-        self.notify_mapping(va, reached - va, false);
-        self.finish(deferred);
-        if reached < end {
+        if !ok {
             return Err(ryujinx_horizon_common::kernel_result::OUT_OF_RESOURCE);
         }
+        self.notify_mapping(va, byte_len, false);
+        self.finish(deferred);
         Ok(unmapped)
     }
 
@@ -8124,14 +8388,14 @@ mod tests {
             let mut unmapped = KPageList::new();
             let mut deferred = Deferred::default();
             let end = va + last * PAGE_SIZE;
-            let reached = reservation.unmap_range_locked(
+            let ok = reservation.unmap_range_locked(
                 &mut mapping_lock(reservation).write(),
                 va + first * PAGE_SIZE,
                 end,
                 &mut unmapped,
                 &mut deferred,
             );
-            assert_eq!(reached, end);
+            assert!(ok);
             let freed = deferred.freed.clone();
             reservation.finish(deferred);
             let unmapped: Vec<_> = unmapped
@@ -9003,5 +9267,84 @@ mod tests {
             view.with_write_slice(base, 0, |dst| dst.is_empty()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn partial_unmap_failure_rolls_back_prefix_and_preserves_data() {
+        let mut space = HostMappedAddressSpace::new(16);
+        let base = (space.page_table().layout().alias_region_start + 0x10_0000) & !0xF_FFFF;
+        let chunk_pages = 1024 * 1024 / PAGE_SIZE; // 1 MiB (256 pages)
+
+        // Two adjacent 1 MiB chunks (`map_fresh_range` < 1 MiB each) plus a
+        // standalone 1 MiB mapping so unmapping across them executes multiple
+        // OS unmap steps on both Unix and Windows.
+        map_fresh_range(&mut space, base, 0x8400_0000, 4 * PAGE_SIZE);
+        let second_va = base + chunk_pages * PAGE_SIZE;
+        map_fresh_range(&mut space, second_va, 0x8410_0000, 4 * PAGE_SIZE);
+        let third_va = second_va + chunk_pages * PAGE_SIZE;
+        map_fresh_range(&mut space, third_va, 0x8420_0000, chunk_pages * PAGE_SIZE);
+
+        let view = space.memory_view();
+        view.write(base, &[0xAB; 16]);
+        view.write(second_va, &[0xCD; 16]);
+        view.write(third_va, &[0xEF; 16]);
+
+        let expected_first = space.reservation.get_physical_regions(base, 4);
+        let expected_second = space.reservation.get_physical_regions(second_va, 4);
+        let expected_third = space
+            .reservation
+            .get_physical_regions(third_va, chunk_pages);
+        assert_eq!(expected_first.pages_count(), 4);
+        assert_eq!(expected_second.pages_count(), 4);
+        assert_eq!(expected_third.pages_count(), chunk_pages);
+
+        // Fail the second unmap step after the first chunk has been unmapped.
+        super::FAIL_UNMAP_STEP.with(|cell| cell.set(2));
+        let res = space.reservation.unmap(base, chunk_pages * 3);
+        super::FAIL_UNMAP_STEP.with(|cell| cell.set(0));
+        assert!(
+            res.is_err(),
+            "refusal on second part must return an unmap error"
+        );
+
+        // All three regions must remain mapped with intact physical pages and
+        // untouched guest bytes.
+        assert_eq!(
+            space
+                .reservation
+                .get_physical_regions(base, 4)
+                .pages_count(),
+            expected_first.pages_count()
+        );
+        assert_eq!(
+            space
+                .reservation
+                .get_physical_regions(second_va, 4)
+                .pages_count(),
+            expected_second.pages_count()
+        );
+        assert_eq!(
+            space
+                .reservation
+                .get_physical_regions(third_va, chunk_pages)
+                .pages_count(),
+            expected_third.pages_count()
+        );
+        let mut buf1 = [0u8; 16];
+        let mut buf2 = [0u8; 16];
+        let mut buf3 = [0u8; 16];
+        view.read(base, &mut buf1);
+        view.read(second_va, &mut buf2);
+        view.read(third_va, &mut buf3);
+        assert_eq!(buf1, [0xAB; 16]);
+        assert_eq!(buf2, [0xCD; 16]);
+        assert_eq!(buf3, [0xEF; 16]);
+
+        // Subsequent normal unmap succeeds and returns all pages cleanly.
+        let unmapped = space
+            .reservation
+            .unmap(base, chunk_pages * 3)
+            .expect("subsequent unmap succeeds");
+        assert_eq!(unmapped.pages_count(), 8 + chunk_pages);
     }
 }
