@@ -56,16 +56,34 @@ fn pack_language_code(code: &str) -> [u8; 8] {
     out
 }
 
-/// `set` -- the user settings service (`ISettingsServer`). Stateless: the defaults
-/// match `set:sys` (`en-US` / `USA`).
-#[derive(Debug, Clone, Default)]
-pub struct Set;
+/// `set` -- the user settings service (`ISettingsServer`). The defaults match
+/// `set:sys` (`en-US` / `USA`).
+#[derive(Debug, Clone)]
+pub struct Set {
+    /// The packed system `LanguageCode`.
+    language: [u8; 8],
+}
+
+impl Default for Set {
+    fn default() -> Self {
+        Self {
+            language: pack_language_code(LANGUAGE_CODES[DEFAULT_LANGUAGE_INDEX]),
+        }
+    }
+}
 
 impl Set {
     /// Create the user settings service.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Report `language` (a packed `nn::settings::LanguageCode`) as the system language.
+    #[must_use]
+    pub const fn with_language(mut self, language: u64) -> Self {
+        self.language = language.to_le_bytes();
+        self
     }
 
     /// Write up to `max` language codes -- and no more than the guest's output
@@ -92,9 +110,7 @@ impl Set {
 impl IpcService for Set {
     fn dispatch(&mut self, ctx: &ServiceContext) -> ServiceReply {
         match ctx.command_id {
-            cmd::GET_LANGUAGE_CODE => ServiceReply::ok(
-                pack_language_code(LANGUAGE_CODES[DEFAULT_LANGUAGE_INDEX]).to_vec(),
-            ),
+            cmd::GET_LANGUAGE_CODE => ServiceReply::ok(self.language.to_vec()),
             cmd::GET_AVAILABLE_LANGUAGE_CODES => {
                 Self::available_language_codes(ctx, LEGACY_LANGUAGE_CODE_COUNT)
             }
@@ -170,6 +186,15 @@ mod tests {
         assert_eq!(&reply.output[0..5], b"en-US");
         assert_eq!(&reply.output[5..8], &[0, 0, 0]);
         assert_eq!(super::LANGUAGE_CODES[DEFAULT_LANGUAGE_INDEX], "en-US");
+    }
+
+    #[test]
+    fn get_language_code_reports_the_configured_language() {
+        let request = HipcMessage::default();
+        let mut set = Set::new().with_language(u64::from_le_bytes(*b"fr-CA\0\0\0"));
+        let reply = call(&mut set, cmd::GET_LANGUAGE_CODE, &request);
+        assert_eq!(reply.result, 0);
+        assert_eq!(reply.output, b"fr-CA\0\0\0");
     }
 
     #[test]

@@ -118,6 +118,79 @@ pub fn emit_subs_v_check(ctx: &mut ArmEmitterContext, n: OperandId, m: OperandId
 }
 
 // ---------------------------------------------------------------------------
+// Division
+// ---------------------------------------------------------------------------
+
+/// Divide `n` by `m` as `SDIV` / `UDIV` do and pass the quotient to `store`, which is
+/// emitted once per path. Dividing by zero gives 0, and `INT_MIN / -1` is `INT_MIN`.
+pub fn emit_division(
+    ctx: &mut ArmEmitterContext,
+    n: OperandId,
+    m: OperandId,
+    unsigned: bool,
+    store: fn(&mut ArmEmitterContext, OperandId),
+) {
+    let ty = ctx.ctx.operand(n).ty;
+    let zero = typed_const(ctx, ty, 0);
+
+    let lbl_special = ctx.ctx.label();
+    let lbl_end = ctx.ctx.label();
+
+    // The divisors the host cannot divide by: 0 and, if signed, -1. One comparison
+    // finds both.
+    let is_special = if unsigned {
+        ctx.ctx.i_compare_equal(m, zero)
+    } else {
+        let one = typed_const(ctx, ty, 1);
+        let m_plus_1 = ctx.ctx.add(m, one);
+        ctx.ctx.i_compare_less_or_equal_ui(m_plus_1, one)
+    };
+    ctx.ctx
+        .branch_if_true(lbl_special, is_special, BasicBlockFrequency::Default);
+
+    // A 64-bit divide takes several times as long as a 32-bit one on many x86-64
+    // CPUs, even if its operands, neither of them negative, would fit the latter.
+    if cfg!(target_arch = "x86_64") && ctx.high_cq && ty == OperandType::I64 {
+        let lbl_wide = ctx.ctx.label();
+
+        let n_or_m = ctx.ctx.bitwise_or(n, m);
+        let shift = ctx.ctx.const_i32(32);
+        let high_half = ctx.ctx.shift_right_ui(n_or_m, shift);
+        ctx.ctx
+            .branch_if_true(lbl_wide, high_half, BasicBlockFrequency::Default);
+
+        let n_low = ctx.ctx.convert_i64_to_i32(n);
+        let m_low = ctx.ctx.convert_i64_to_i32(m);
+        let d = ctx.ctx.divide_ui(n_low, m_low);
+        let d = ctx.ctx.zero_extend32(ty, d);
+        store(ctx, d);
+        ctx.ctx.branch(lbl_end);
+
+        ctx.ctx.mark_label(lbl_wide, BasicBlockFrequency::Default);
+    }
+
+    let d = if unsigned {
+        ctx.ctx.divide_ui(n, m)
+    } else {
+        ctx.ctx.divide(n, m)
+    };
+    store(ctx, d);
+    ctx.ctx.branch(lbl_end);
+
+    ctx.ctx.mark_label(lbl_special, BasicBlockFrequency::Cold);
+    let d = if unsigned {
+        zero
+    } else {
+        // `m` is its own mask: -n for -1, which wraps for `INT_MIN`, or 0 for 0.
+        let negated = ctx.ctx.negate(n);
+        ctx.ctx.bitwise_and(negated, m)
+    };
+    store(ctx, d);
+
+    ctx.ctx.mark_label(lbl_end, BasicBlockFrequency::Default);
+}
+
+// ---------------------------------------------------------------------------
 // Bit manipulation
 // ---------------------------------------------------------------------------
 

@@ -1154,6 +1154,7 @@ impl Pipeline for GlPipeline {
             back,
         };
     }
+    // The shaders write 0.0 to disabled clip distances, see `SupportBuffer`.
     fn set_user_clip_distance(&self, _index: i32, _enable_clip: bool) {}
     fn set_vertex_attribs(&self, vertex_attribs: &[VertexAttribDescriptor]) {
         self.state.lock().expect("pipeline state").vertex_attribs = vertex_attribs.to_vec();
@@ -1197,10 +1198,13 @@ impl Pipeline for GlPipeline {
         let slots = array.snapshot();
         let mut state = self.state.lock().expect("pipeline state");
         for (i, entry) in slots.into_iter().enumerate() {
-            let Some((texture, format)) = entry else {
+            let Some(unit) = u32::try_from(i).ok().and_then(|idx| base.checked_add(idx)) else {
                 continue;
             };
-            let unit = base.saturating_add(u32::try_from(i).unwrap_or(0));
+            let Some((texture, format)) = entry else {
+                state.image_bindings.retain(|b| b.unit != unit);
+                continue;
+            };
             let binding_entry = ImageBinding {
                 unit,
                 texture,
@@ -1250,10 +1254,13 @@ impl Pipeline for GlPipeline {
         let slots = array.snapshot();
         let mut state = self.state.lock().expect("pipeline state");
         for (i, slot) in slots.into_iter().enumerate() {
+            let Some(unit) = u32::try_from(i).ok().and_then(|idx| base.checked_add(idx)) else {
+                continue;
+            };
             if slot.texture == 0 {
+                state.texture_bindings.retain(|b| b.unit != unit);
                 continue;
             }
-            let unit = base.saturating_add(u32::try_from(i).unwrap_or(0));
             let entry = TextureBinding {
                 unit,
                 target: slot.target,
@@ -4655,5 +4662,95 @@ mod tests {
             );
         }
         buffers.clear();
+    }
+
+    #[test]
+    fn cleared_texture_array_slots_remove_stale_pipeline_bindings() {
+        use crate::{GlTexture, GlTextureArray};
+        use ryujinx_graphics_gal::TextureArray;
+
+        let buffers = Arc::new(GlBufferRegistry::default());
+        let pipeline = GlPipeline::new(buffers);
+
+        let unrelated = GlTexture::non_owning_for_test(99, gl::TEXTURE_2D, gl::RGBA8);
+        let tex0 = GlTexture::non_owning_for_test(11, gl::TEXTURE_2D, gl::RGBA8);
+        let tex1 = GlTexture::non_owning_for_test(22, gl::TEXTURE_2D, gl::RGBA8);
+        let tex2 = GlTexture::non_owning_for_test(33, gl::TEXTURE_2D, gl::RGBA8);
+
+        pipeline.set_texture_and_sampler(ShaderStage::Fragment, 1, &unrelated, None);
+
+        let array = GlTextureArray::new(3, false);
+        array.set_textures(0, &[&tex0, &tex1, &tex2]);
+        pipeline.set_texture_array(ShaderStage::Fragment, 4, &array);
+
+        let mut bound: Vec<(u32, u32)> = pipeline
+            .state
+            .lock()
+            .expect("pipeline state")
+            .texture_bindings
+            .iter()
+            .map(|b| (b.unit, b.texture))
+            .collect();
+        bound.sort_unstable();
+        assert_eq!(bound, vec![(1, 99), (4, 11), (5, 22), (6, 33)]);
+
+        array.clear_textures(&[0, 2]);
+        pipeline.set_texture_array(ShaderStage::Fragment, 4, &array);
+
+        let mut bound: Vec<(u32, u32)> = pipeline
+            .state
+            .lock()
+            .expect("pipeline state")
+            .texture_bindings
+            .iter()
+            .map(|b| (b.unit, b.texture))
+            .collect();
+        bound.sort_unstable();
+        assert_eq!(bound, vec![(1, 99), (5, 22)]);
+    }
+
+    #[test]
+    fn cleared_image_array_slots_remove_stale_pipeline_bindings() {
+        use crate::{GlImageArray, GlTexture};
+        use ryujinx_graphics_gal::ImageArray;
+
+        let buffers = Arc::new(GlBufferRegistry::default());
+        let pipeline = GlPipeline::new(buffers);
+
+        let unrelated = GlTexture::non_owning_for_test(88, gl::TEXTURE_2D, gl::RGBA8);
+        let img0 = GlTexture::non_owning_for_test(41, gl::TEXTURE_2D, gl::RGBA8);
+        let img1 = GlTexture::non_owning_for_test(42, gl::TEXTURE_2D, gl::RGBA32F);
+        let img2 = GlTexture::non_owning_for_test(43, gl::TEXTURE_2D, gl::RGBA8);
+
+        pipeline.set_image(ShaderStage::Compute, 0, &unrelated);
+
+        let array = GlImageArray::new(3, false);
+        array.set_images(0, &[&img0, &img1, &img2]);
+        pipeline.set_image_array(ShaderStage::Compute, 3, &array);
+
+        let mut bound: Vec<(u32, u32)> = pipeline
+            .state
+            .lock()
+            .expect("pipeline state")
+            .image_bindings
+            .iter()
+            .map(|b| (b.unit, b.texture))
+            .collect();
+        bound.sort_unstable();
+        assert_eq!(bound, vec![(0, 88), (3, 41), (4, 42), (5, 43)]);
+
+        array.clear_images(&[1]);
+        pipeline.set_image_array(ShaderStage::Compute, 3, &array);
+
+        let mut bound: Vec<(u32, u32)> = pipeline
+            .state
+            .lock()
+            .expect("pipeline state")
+            .image_bindings
+            .iter()
+            .map(|b| (b.unit, b.texture))
+            .collect();
+        bound.sort_unstable();
+        assert_eq!(bound, vec![(0, 88), (3, 41), (5, 43)]);
     }
 }

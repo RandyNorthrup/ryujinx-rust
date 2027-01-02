@@ -64,6 +64,15 @@ impl ImageArray for GlImageArray {
             slots[start + i] = Some((tex.id(), tex.internal_format()));
         }
     }
+
+    fn clear_images(&self, indices: &[i32]) {
+        let mut slots = self.slots.lock().expect("image array slots");
+        for &index in indices {
+            if let Some(slot) = usize::try_from(index).ok().and_then(|i| slots.get_mut(i)) {
+                *slot = None;
+            }
+        }
+    }
 }
 
 /// One slot in a [`GlTextureArray`]: GL texture target, texture name, sampler name.
@@ -135,6 +144,16 @@ impl TextureArray for GlTextureArray {
         for (i, tex) in textures.iter().enumerate() {
             slots[start + i].target = tex.gl_target();
             slots[start + i].texture = tex.id();
+        }
+    }
+
+    fn clear_textures(&self, indices: &[i32]) {
+        let mut slots = self.slots.lock().expect("texture array slots");
+        for &index in indices {
+            if let Some(slot) = usize::try_from(index).ok().and_then(|i| slots.get_mut(i)) {
+                slot.target = 0;
+                slot.texture = 0;
+            }
         }
     }
 }

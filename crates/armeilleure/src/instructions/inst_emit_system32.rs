@@ -361,9 +361,7 @@ fn emit_set_fpscr(ctx: &mut ArmEmitterContext, rt: u32) {
         }
     }
 
-    if ctx.needs_fp_sync() {
-        super::arm_fp_mode::emit_update_arm_fp_mode(ctx);
-    }
+    super::arm_fp_mode::emit_update_arm_fp_mode(ctx);
 }
 
 fn emit_get_tpidr_el0(ctx: &mut ArmEmitterContext) -> crate::intermediate_repr::OperandId {

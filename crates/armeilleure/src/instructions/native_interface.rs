@@ -14,12 +14,18 @@
 //! resolved to the functions below. Each function retrieves the current
 //! thread's context from TLS and delegates to the appropriate service.
 //!
+//! Generated code calls them in the guest FP mode, which neither this module nor the
+//! handlers registered with it may compute in, so those that do more than read a
+//! counter leave it for as long as they run ([`HostFpMode`]). A handler must not write
+//! the FPCR of the context it was called from: the mode would not follow.
+//!
 //! The `TranslatorRef` trait abstracts the two Translator operations that
 //! `NativeInterface` needs (function lookup and cache invalidation) so that
 //! the translation layer can supply its concrete implementation later.
 
 #![allow(dead_code)]
 
+use super::arm_fp_mode::HostFpMode;
 use crate::memory::MemoryManager;
 use crate::state::{ExecutionContext, NativeContext, V128};
 use std::cell::RefCell;
@@ -227,6 +233,7 @@ pub fn swap_jit_resolve_handler(handler: Option<JitResolveHandler>) -> Option<Ji
 #[must_use]
 #[inline(never)]
 pub extern "C" fn resolve_jit_target(target: u64) -> u64 {
+    let _host_mode = HostFpMode::enter();
     JIT_RESOLVE_HANDLER.with(|cell| {
         cell.borrow_mut()
             .as_mut()
@@ -316,6 +323,7 @@ fn with_translator<R>(f: impl FnOnce(&dyn TranslatorRef) -> R) -> R {
 /// the `SVC` table, where a breakpoint immediate would invoke an unrelated
 /// syscall).
 pub extern "C" fn on_break(address: u64, imm: i32) {
+    let _host_mode = HostFpMode::enter();
     BREAK_HANDLER.with(|cell| {
         if let Some(handler) = cell.borrow_mut().as_mut() {
             handler(address, imm);
@@ -328,6 +336,7 @@ pub extern "C" fn on_break(address: u64, imm: i32) {
 /// Dispatches to the thread's registered [`SupervisorCallHandler`], if any.
 /// `extern "C"` so its ABI matches the indirect call the JIT emits.
 pub extern "C" fn on_supervisor_call(address: u64, imm: i32) {
+    let _host_mode = HostFpMode::enter();
     dispatch_supervisor_call(address, imm);
 }
 
@@ -336,6 +345,7 @@ pub extern "C" fn on_supervisor_call(address: u64, imm: i32) {
 /// Dispatches to the thread's registered [`UndefinedHandler`] so the runtime
 /// stops execution cleanly instead of re-entering the faulting PC forever.
 pub extern "C" fn on_undefined(address: u64, op_code: i32) {
+    let _host_mode = HostFpMode::enter();
     UNDEFINED_HANDLER.with(|cell| {
         if let Some(handler) = cell.borrow_mut().as_mut() {
             handler(address, op_code);
@@ -369,6 +379,7 @@ pub extern "C" fn on_undefined(address: u64, op_code: i32) {
 /// translated function's sole argument), whose storage outlives the call.
 #[inline(never)]
 pub unsafe extern "C" fn check_synchronization(ctx_base: *mut u8) -> u32 {
+    let _host_mode = HostFpMode::enter();
     // The context storage is `repr(C)` with naturally-aligned `AtomicI32` and
     // `i32` fields, so the offset pointers are correctly aligned for the casts
     // below.
@@ -433,6 +444,17 @@ fn dispatch_supervisor_call(address: u64, imm: i32) {
             *slot = handler;
         }
     });
+}
+
+/// Hint to the host core that the calling thread is in a spin-wait loop (`PAUSE` on
+/// x86-64, `ISB` on `AArch64`), for `YIELD` and `WFE`.
+///
+/// A call because Cranelift has no instruction for it. The pause itself takes far
+/// longer than the call, and the JIT keeps guest registers live across it.
+/// `#[inline(never)]` pins the address the code generator recognizes it by.
+#[inline(never)]
+pub extern "C" fn spin_loop_hint() {
+    std::hint::spin_loop();
 }
 
 // =========================================================================
@@ -560,6 +582,7 @@ pub fn enqueue_for_rejit(address: u64) {
 pub extern "C" fn invalidate_cache_line(address: u64) {
     /// Data Cache Zero / I-cache line size in bytes (`1 << (DczidEl0 & 0xF) * 4`).
     const DCZ_SIZE_IN_BYTES: usize = 64;
+    let _host_mode = HostFpMode::enter();
     let aligned = address & !(DCZ_SIZE_IN_BYTES as u64 - 1);
 
     let handled = ICACHE_HANDLER.with(|cell| {

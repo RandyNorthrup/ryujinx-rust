@@ -313,6 +313,9 @@ pub struct EmitterContext {
     resource_manager: Option<ResourceManager>,
     /// Whether vertex stages execute as compute.
     pub vertex_as_compute: bool,
+    /// Bitmask of clip distances (bits 0..7) that the program writes. If this is the last
+    /// vertex stage, the ones that the guest has disabled are set to `0.0` in the end.
+    pub clip_distances_written: u8,
     /// Optional epilogue label for Ampere Task/Mesh shaders emulated as compute:
     /// every `EXIT` in main branches here instead of returning early so all
     /// workgroup threads converge before emitting output primitives/tasks.
@@ -372,6 +375,7 @@ impl EmitterContext {
             gpu_accessor: None,
             resource_manager: None,
             vertex_as_compute: false,
+            clip_distances_written: 0,
             ampere_mesh_epilogue: None,
             is_non_main: false,
             layer_output_attribute: 0,
@@ -2040,8 +2044,42 @@ impl EmitterContext {
 
     // -- Return preparation (flow control) ----------------------------------
 
-    /// Emits vertex-pipeline exit fixups: emulated transform feedback stores,
-    /// disabled-viewport position scaling, and depth-mode Z remapping.
+    /// Stores `0.0` to the clip distances that the guest has disabled, as the host clips
+    /// against all planes of a shader that writes any.
+    fn zero_disabled_clip_distances(&mut self) {
+        use crate::constants::{SUPPORT_BUFFER_BINDING, support_buffer_field};
+        use crate::enums::ShaderStage;
+        use crate::ir::IoVariable;
+
+        let written = self.clip_distances_written;
+        if written == 0 {
+            return;
+        }
+
+        let clip_io = const_val(IoVariable::ClipDistance as i32);
+        let enabled = self.load_binding_2(
+            StorageKind::ConstantBuffer,
+            SUPPORT_BUFFER_BINDING as i32,
+            const_val(support_buffer_field::BDA_PAGE_TABLE_ADDR),
+            const_val(3),
+        );
+        for plane in (0..8).filter(|plane| written & (1 << plane) != 0) {
+            let value = self.load_io_indexed(StorageKind::Output, &[clip_io, const_val(plane)]);
+            let bit = self.bitwise_and(enabled, const_val(1 << plane));
+            let is_enabled = self.i_compare_not_equal(bit, const_val(0));
+            let value = self.conditional_select(is_enabled, value, const_f(0.0));
+            self.store_io_indexed(StorageKind::Output, &[clip_io, const_val(plane), value]);
+        }
+
+        // Vertex shaders initialize the others, and so does the one that forwards the
+        // vertices of stages that run as compute.
+        if self.definitions.stage != ShaderStage::Vertex && !self.vertex_as_compute {
+            super::translator::initialize_clip_distances(self, !written);
+        }
+    }
+
+    /// Emits vertex-pipeline exit fixups: emulated transform feedback stores, disabled clip
+    /// distances, disabled-viewport position scaling, and depth-mode Z remapping.
     ///
     /// Mirrors C# `EmitterContext.PrepareForVertexReturn()`.
     fn emit_vertex_return_fixups(&mut self) {
@@ -2123,6 +2161,8 @@ impl EmitterContext {
                 }
             }
         }
+
+        self.zero_disabled_clip_distances();
 
         let pos_io = const_val(IoVariable::Position as i32);
 
@@ -2966,7 +3006,7 @@ mod tests {
     use super::*;
     use crate::decoders::inst_name::InstName;
     use crate::decoders::inst_props::InstProps;
-    use crate::instructions::{ampere, inst_emit_flow_control};
+    use crate::instructions::{ampere, inst_emit_attribute, inst_emit_flow_control};
 
     struct DemoteAccessor;
 
@@ -3151,6 +3191,100 @@ mod tests {
         fn query_host_supports_viewport_mask(&self) -> bool {
             false
         }
+    }
+
+    /// What [`fix_up_clip_distances`] has for the planes that the shader does not write.
+    const UNDEFINED: u32 = 7;
+
+    /// Returns the bits of the clip distances of a shader after the fixups, if it writes -1.0
+    /// to some.
+    fn fix_up_clip_distances(mut ctx: EmitterContext, enabled: u32) -> [u32; 8] {
+        use crate::constants::support_buffer_field::BDA_PAGE_TABLE_ADDR;
+        use crate::ir::IoVariable;
+        use crate::ir::interpreter::evaluate;
+
+        let written = ctx.clip_distances_written;
+        if ctx.definitions.stage == crate::enums::ShaderStage::Geometry {
+            inst_emit_attribute::emit_out(&mut ctx, true, false);
+        } else {
+            assert!(ctx.prepare_for_return());
+        }
+
+        let clip_io = IoVariable::ClipDistance as u32;
+        let mut planes = std::array::from_fn(|i| {
+            if written & (1 << i) != 0 {
+                (-1.0f32).to_bits()
+            } else {
+                UNDEFINED
+            }
+        });
+        let mut locals = HashMap::new();
+        for node in ctx.get_operations() {
+            let op = node.as_operation().unwrap();
+            let src: Vec<u32> = op
+                .sources
+                .iter()
+                .map(|operand| match operand.op_type {
+                    OperandType::Constant => operand.value as u32,
+                    _ => locals[operand],
+                })
+                .collect();
+            let value = match (op.inst, op.storage_kind) {
+                (Instruction::EMIT_VERTEX, _) => break,
+                (Instruction::LOAD, StorageKind::ConstantBuffer) => {
+                    assert_eq!(src, [0, BDA_PAGE_TABLE_ADDR as u32, 3]);
+                    enabled
+                }
+                (Instruction::LOAD, StorageKind::Output) => {
+                    assert_eq!(src[0], clip_io);
+                    planes[src[1] as usize]
+                }
+                (Instruction::STORE, StorageKind::Output) => {
+                    assert_eq!(src[0], clip_io);
+                    planes[src[1] as usize] = src[2];
+                    continue;
+                }
+                (inst, _) => evaluate(inst, &src),
+            };
+            locals.insert(*op.dest().unwrap(), value);
+        }
+        planes
+    }
+
+    #[test]
+    fn disabled_clip_distances_are_zeroed() {
+        use crate::enums::ShaderStage::{self, Geometry, TessellationEvaluation, Vertex};
+
+        let context = |stage: ShaderStage, is_last, written| {
+            let mut ctx = make_emulated_gp_passthrough_context();
+            ctx.definitions.stage = stage;
+            ctx.definitions.gp_passthrough = false;
+            ctx.definitions.last_in_vertex_pipeline = is_last;
+            ctx.clip_distances_written = written;
+            ctx
+        };
+        let written = 0b1000_0111;
+        // This has planes that the shader does not write, and bits that are no planes.
+        let enabled = 0b1111_0000_1010;
+        for stage in [Vertex, TessellationEvaluation, Geometry] {
+            let x = (-1.0f32).to_bits();
+            let o = if stage == Vertex { UNDEFINED } else { 0 };
+            let planes = fix_up_clip_distances(context(stage, true, written), enabled);
+            assert_eq!(planes, [0, x, 0, o, o, o, o, 0]);
+
+            // The next stage gets what was written. Without any planes, nothing is clipped.
+            let o = UNDEFINED;
+            let planes = fix_up_clip_distances(context(stage, false, written), 0);
+            assert_eq!(planes, [x, x, x, o, o, o, o, x]);
+            assert_eq!(fix_up_clip_distances(context(stage, true, 0), 0), [o; 8]);
+        }
+
+        // The output of compute shaders only has room for the written ones.
+        let mut ctx = context(Geometry, true, written);
+        ctx.vertex_as_compute = true;
+        let [x, o] = [(-1.0f32).to_bits(), UNDEFINED];
+        let planes = fix_up_clip_distances(ctx, enabled);
+        assert_eq!(planes, [0, x, 0, o, o, o, o, 0]);
     }
 
     fn make_emulated_gp_passthrough_context() -> EmitterContext {

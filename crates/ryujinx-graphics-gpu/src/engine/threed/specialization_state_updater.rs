@@ -109,8 +109,10 @@ impl<R: Renderer + 'static> SpecializationStateUpdater<R> {
 
     /// Sets early Z force enable state.
     pub const fn set_early_z_force(&mut self, value: bool) {
-        self.graphics.early_z_force = value;
-        self.signal();
+        if value != self.graphics.early_z_force {
+            self.graphics.early_z_force = value;
+            self.signal();
+        }
     }
 
     /// Sets primitive topology of current draw.
@@ -141,9 +143,13 @@ impl<R: Renderer + 'static> SpecializationStateUpdater<R> {
 
     /// Updates alpha-to-coverage state.
     pub const fn set_alpha_to_coverage_enable(&mut self, enable: bool, dither_enable: bool) {
-        self.graphics.alpha_to_coverage_enable = enable;
-        self.graphics.alpha_to_coverage_dither_enable = dither_enable;
-        self.signal();
+        if enable != self.graphics.alpha_to_coverage_enable
+            || dither_enable != self.graphics.alpha_to_coverage_dither_enable
+        {
+            self.graphics.alpha_to_coverage_enable = enable;
+            self.graphics.alpha_to_coverage_dither_enable = dither_enable;
+            self.signal();
+        }
     }
 
     /// Sets whether the viewport transform is disabled.
@@ -179,11 +185,83 @@ impl<R: Renderer + 'static> SpecializationStateUpdater<R> {
     }
 
     /// Updates alpha test specialization state.
-    pub const fn set_alpha_test(&mut self, enable: bool, reference: f32, op: CompareOp) {
-        self.graphics.alpha_test_enable = enable;
-        self.graphics.alpha_test_reference = reference;
-        self.graphics.alpha_test_compare = op;
-        self.signal();
+    pub fn set_alpha_test(&mut self, enable: bool, reference: f32, op: CompareOp) {
+        if enable != self.graphics.alpha_test_enable
+            || reference.to_bits() != self.graphics.alpha_test_reference.to_bits()
+            || op != self.graphics.alpha_test_compare
+        {
+            self.graphics.alpha_test_enable = enable;
+            self.graphics.alpha_test_reference = reference;
+            self.graphics.alpha_test_compare = op;
+            self.signal();
+        }
+    }
+
+    #[inline]
+    fn resolve_attribute_type(
+        attrib: VertexAttribState,
+        supports_scaled_formats: bool,
+        may_convert_vtg_to_compute: bool,
+    ) -> AttributeType {
+        let attr_type = attrib.unpack_type();
+        let attr_size = attrib.unpack_size();
+
+        let mut value = if supports_scaled_formats {
+            match attr_type {
+                VertexAttribType::Sint => AttributeType::SINT,
+                VertexAttribType::Uint => AttributeType::UINT,
+                _ => AttributeType::FLOAT,
+            }
+        } else {
+            match attr_type {
+                VertexAttribType::Sint => AttributeType::SINT,
+                VertexAttribType::Uint => AttributeType::UINT,
+                VertexAttribType::Uscaled => AttributeType::USCALED,
+                VertexAttribType::Sscaled => AttributeType::SSCALED,
+                _ => AttributeType::FLOAT,
+            }
+        };
+
+        if may_convert_vtg_to_compute
+            && (attr_size == VertexAttribSize::Rgb10A2 || attr_size == VertexAttribSize::Rg11B10)
+        {
+            value |= AttributeType::PACKED;
+
+            if matches!(
+                attr_type,
+                VertexAttribType::Snorm | VertexAttribType::Sint | VertexAttribType::Sscaled
+            ) {
+                value |= AttributeType::PACKED_RGB10A2_SIGNED;
+            }
+        }
+
+        value
+    }
+
+    /// Updates a single vertex attribute specialization type at `location`,
+    /// signaling and returning `true` only if the resolved [`AttributeType`]
+    /// actually changed.
+    #[inline]
+    pub fn set_attribute_type_at(&mut self, location: usize, attrib: VertexAttribState) -> bool {
+        if location >= self.graphics.attribute_types.len() {
+            return false;
+        }
+        let capabilities = self.context.capabilities();
+        let may_convert_vtg_to_compute = ShaderCache::<R>::may_convert_vtg_to_compute(capabilities);
+        let supports_scaled_formats =
+            capabilities.supports_scaled_vertex_formats && !may_convert_vtg_to_compute;
+        let value = Self::resolve_attribute_type(
+            attrib,
+            supports_scaled_formats,
+            may_convert_vtg_to_compute,
+        );
+        if self.graphics.attribute_types[location] == value {
+            false
+        } else {
+            self.graphics.attribute_types[location] = value;
+            self.signal();
+            true
+        }
     }
 
     /// Updates vertex attribute types consumed by the shader.
@@ -199,39 +277,11 @@ impl<R: Renderer + 'static> SpecializationStateUpdater<R> {
                 break;
             }
 
-            let attr_type = attrib.unpack_type();
-            let attr_size = attrib.unpack_size();
-
-            let value = if supports_scaled_formats {
-                match attr_type {
-                    VertexAttribType::Sint => AttributeType::SINT,
-                    VertexAttribType::Uint => AttributeType::UINT,
-                    _ => AttributeType::FLOAT,
-                }
-            } else {
-                match attr_type {
-                    VertexAttribType::Sint => AttributeType::SINT,
-                    VertexAttribType::Uint => AttributeType::UINT,
-                    VertexAttribType::Uscaled => AttributeType::USCALED,
-                    VertexAttribType::Sscaled => AttributeType::SSCALED,
-                    _ => AttributeType::FLOAT,
-                }
-            };
-
-            let mut value = value;
-            if may_convert_vtg_to_compute
-                && (attr_size == VertexAttribSize::Rgb10A2
-                    || attr_size == VertexAttribSize::Rg11B10)
-            {
-                value |= AttributeType::PACKED;
-
-                if matches!(
-                    attr_type,
-                    VertexAttribType::Snorm | VertexAttribType::Sint | VertexAttribType::Sscaled
-                ) {
-                    value |= AttributeType::PACKED_RGB10A2_SIGNED;
-                }
-            }
+            let value = Self::resolve_attribute_type(
+                *attrib,
+                supports_scaled_formats,
+                may_convert_vtg_to_compute,
+            );
 
             if self.graphics.attribute_types[location] != value {
                 self.graphics.attribute_types[location] = value;
@@ -433,14 +483,79 @@ mod tests {
     }
 
     #[test]
-    fn alpha_test_always_signals() {
+    fn alpha_test_signals_only_on_change() {
         let ctx = make_context();
         let mut updater = SpecializationStateUpdater::<MockRenderer>::new(ctx);
         updater.set_alpha_test(true, 0.5, CompareOp::Less);
         assert!(updater.has_changed());
-        // Even same values re-signal (matches C# behavior).
+        // Same values must NOT spuriously signal.
         updater.set_alpha_test(true, 0.5, CompareOp::Less);
+        assert!(!updater.has_changed());
+        // Changing reference, compare op, or enable must signal.
+        updater.set_alpha_test(true, 0.25, CompareOp::Less);
         assert!(updater.has_changed());
+        updater.set_alpha_test(true, 0.25, CompareOp::Greater);
+        assert!(updater.has_changed());
+        updater.set_alpha_test(false, 0.25, CompareOp::Greater);
+        assert!(updater.has_changed());
+    }
+
+    #[test]
+    fn early_z_force_and_alpha_to_coverage_signal_only_on_change() {
+        let ctx = make_context();
+        let mut updater = SpecializationStateUpdater::<MockRenderer>::new(ctx);
+
+        // Default early_z_force is false -> writing false must not signal.
+        updater.set_early_z_force(false);
+        assert!(!updater.has_changed());
+        updater.set_early_z_force(true);
+        assert!(updater.has_changed());
+        updater.set_early_z_force(true);
+        assert!(!updater.has_changed());
+
+        // Default alpha_to_coverage is (false, false).
+        updater.set_alpha_to_coverage_enable(false, false);
+        assert!(!updater.has_changed());
+        updater.set_alpha_to_coverage_enable(true, false);
+        assert!(updater.has_changed());
+        updater.set_alpha_to_coverage_enable(true, false);
+        assert!(!updater.has_changed());
+        updater.set_alpha_to_coverage_enable(true, true);
+        assert!(updater.has_changed());
+        updater.set_alpha_to_coverage_enable(true, true);
+        assert!(!updater.has_changed());
+    }
+
+    #[test]
+    fn set_attribute_type_at_signals_only_on_effective_type_change() {
+        let ctx = make_context();
+        ctx.set_gpu_thread();
+        let mut updater = SpecializationStateUpdater::<MockRenderer>::new(ctx);
+        // Float attribute (type = 7 in bits 27..30) matches default FLOAT -> no change.
+        let float_attr = VertexAttribState {
+            attribute: (VertexAttribType::Float as u32) << 27,
+        };
+        assert!(!updater.set_attribute_type_at(0, float_attr));
+        assert!(!updater.has_changed());
+
+        // Switch slot 0 to Sint (type = 3 in bits 27..30) -> signals and returns true.
+        let sint_attr = VertexAttribState {
+            attribute: (VertexAttribType::Sint as u32) << 27,
+        };
+        assert!(updater.set_attribute_type_at(0, sint_attr));
+        assert!(updater.has_changed());
+        assert_eq!(
+            updater.graphics_state().attribute_types[0],
+            AttributeType::SINT
+        );
+
+        // Repeating Sint at slot 0 must NOT signal again.
+        assert!(!updater.set_attribute_type_at(0, sint_attr));
+        assert!(!updater.has_changed());
+
+        // Out-of-bounds location returns false cleanly.
+        assert!(!updater.set_attribute_type_at(99, sint_attr));
+        assert!(!updater.has_changed());
     }
 
     #[test]

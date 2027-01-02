@@ -579,6 +579,8 @@ pub fn emit_instruction(ctx: &mut ArmEmitterContext) -> Result<(), EmitError> {
         InstName::Xtn_V => instructions::emit_xtn_v(ctx),
         InstName::Zip1_V => instructions::emit_zip1_v(ctx),
         InstName::Zip2_V => instructions::emit_zip2_v(ctx),
+        // Spin-wait hints.
+        InstName::Wfe | InstName::Yield => instructions::emit_yield(ctx),
         // Architectural hints, barriers and prefetch: no-ops in the JIT,
         // matching C# `InstEmitSystem.Nop`.
         InstName::Csdb
@@ -590,9 +592,7 @@ pub fn emit_instruction(ctx: &mut ArmEmitterContext) -> Result<(), EmitError> {
         | InstName::Sev
         | InstName::Sevl
         | InstName::Tsb
-        | InstName::Wfe
-        | InstName::Wfi
-        | InstName::Yield => {}
+        | InstName::Wfi => {}
         // Every A64 instruction the `OpCodeTable::new_a64` decoder produces is
         // mapped above; the only names that reach here are the unported
         // AArch32/Thumb instructions (the `AArch64` scalar-FP and SIMD coverage
@@ -914,6 +914,7 @@ pub fn emit_a32_instruction(ctx: &mut ArmEmitterContext, emitter: crate::decoder
         Arm32Emitter::Vtst => instructions::a32::emit_vtst(ctx),
         Arm32Emitter::Vuzp => instructions::a32::emit_vuzp(ctx),
         Arm32Emitter::Vzip => instructions::a32::emit_vzip(ctx),
+        Arm32Emitter::Yield => instructions::emit_yield(ctx),
     }
 }
 
@@ -982,6 +983,44 @@ mod tests {
         // NOP -- recognised, emits nothing, returns Ok.
         let (_ctx, r) = emit_word(0xD503_201F);
         assert!(r.is_ok());
+    }
+
+    #[test]
+    fn spin_wait_hints_call_the_host_pause() {
+        use crate::decoders::{AArch32Inst, Arm32Emitter, OpCodeTableArm32};
+        use crate::instructions::native_interface::spin_loop_hint;
+        use crate::intermediate_repr::Instruction;
+
+        let calls_pause = |ctx: ArmEmitterContext| {
+            let cfg = ctx.ctx.into_control_flow_graph();
+            let op = cfg.operation(cfg.block(cfg.entry()).operations_last);
+            let pause = spin_loop_hint as *const () as usize as u64;
+            op.instruction == Instruction::Call && cfg.operand(op.get_source(0)).value == pause
+        };
+        // YIELD and WFE.
+        for word in [0xD503_203F, 0xD503_205F] {
+            let (ctx, r) = emit_word(word);
+            assert!(r.is_ok());
+            assert!(calls_pause(ctx), "{word:#010x}");
+        }
+
+        // YIELD and WFE again, as A32, T16 and T32.
+        let table = OpCodeTableArm32::new();
+        let a32 = [0xE320_F001, 0xE320_F002].map(|word| table.decode_a32_with_emitter(0, word));
+        let thumb = [0xBF10, 0xBF20, 0x8001_F3AF, 0x8002_F3AF]
+            .map(|word| table.decode_thumb_with_emitter(0, word));
+        for (inst, emitter) in a32.into_iter().chain(thumb) {
+            assert_eq!(emitter, Arm32Emitter::Yield, "{inst:?}");
+            let mut ctx = ArmEmitterContext::new(0, false, false, Aarch32Mode::User, false);
+            ctx.curr_op = Some(match inst {
+                AArch32Inst::A32(op) => CurrOp::A32(op),
+                AArch32Inst::T16(op) => CurrOp::T16(op),
+                AArch32Inst::T32(op) => CurrOp::T32(op),
+                AArch32Inst::Simd(_) => unreachable!("a hint is not a SIMD instruction"),
+            });
+            super::emit_a32_instruction(&mut ctx, emitter);
+            assert!(calls_pause(ctx));
+        }
     }
 
     #[test]

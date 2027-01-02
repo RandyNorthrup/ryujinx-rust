@@ -362,6 +362,12 @@ impl GpuAccessorBase {
         self.capabilities.supports_subgroup_quad
     }
 
+    /// Whether the host supports subgroup arithmetic operations in compute and fragment shaders.
+    #[must_use]
+    pub const fn query_host_supports_subgroup_arithmetic(&self) -> bool {
+        self.capabilities.supports_subgroup_arithmetic
+    }
+
     /// Whether the host supports Vulkan 1.2 `bufferDeviceAddress` (`PhysicalStorageBuffer`).
     #[must_use]
     pub const fn query_host_supports_buffer_device_address(&self) -> bool {

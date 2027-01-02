@@ -9,12 +9,14 @@
 //! - The [`CompiledFunction`](compiled_function::CompiledFunction) output type
 //! - IR optimization passes ([`optimizations`])
 //! - Shared Cranelift IR lowering ([`cranelift_lowering`])
+//! - The entry point of guest functions for host code ([`host_entry`])
 //! - `x86_64` backend using Cranelift ([`x86`])
 //! - ARM64 backend using Cranelift ([`arm64`])
 
 pub mod arm64;
 pub mod compiled_function;
 pub mod cranelift_lowering;
+pub mod host_entry;
 pub mod intrinsic_helpers;
 pub mod linking;
 pub mod optimizations;

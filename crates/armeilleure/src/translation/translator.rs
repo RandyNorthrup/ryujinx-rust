@@ -26,13 +26,14 @@
 use std::sync::OnceLock;
 
 use crate::decoders::{
-    AArch32Inst, Block, Condition, INSTRUCTION_SIZE, InstName, OpCodeTable, OpCodeTableArm32,
+    Block, Condition, INSTRUCTION_SIZE, InstName, OpCodeTable, OpCodeTableArm32,
     decode_a32_function, decode_function, decode_function_across_calls, decode_single_block,
     direct_branch_target,
 };
-use crate::instructions::arm_fp_mode::opcode_uses_host_fp_mode;
-use crate::instructions::{check_synchronization, emit_cond_branch};
-use crate::intermediate_repr::{BasicBlockFrequency, Comparison, OperandType};
+use crate::instructions::{
+    check_synchronization, emit_br_to_case, emit_cond_branch, try_emit_exclusive_rmw,
+};
+use crate::intermediate_repr::{BasicBlockFrequency, Comparison, OperandType, RegisterType};
 use crate::state::{Aarch32Mode, NativeContext};
 use crate::translation::cache::{JitCache, JitCacheError};
 use crate::translation::compiler::host_architecture;
@@ -232,10 +233,6 @@ impl Translator {
         let mut ctx =
             ArmEmitterContext::new(entry_address, high_cq, false, Aarch32Mode::User, false);
 
-        // If the block does FP arithmetic, bracket it with the guest FP mode so
-        // the SSE intrinsic paths honor the guest FPCR rounding / flush-to-zero.
-        ctx.set_needs_fp_sync(block.op_codes.iter().any(opcode_uses_host_fp_mode));
-
         for index in 0..block.op_codes.len() {
             ctx.set_curr_op_in_block(&block.op_codes, index);
             emit_instruction(&mut ctx)?;
@@ -294,11 +291,12 @@ impl Translator {
     ///
     /// Unlike [`translate`](Self::translate), this resolves intra-function
     /// branches (`B`/`B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`): every block's label is
-    /// marked, so a branch to a guest address lands on the right block.
+    /// marked, so a branch to a guest address lands on the right block. So does a
+    /// `BR` that jumps through a table to one of the cases of a `switch`.
     ///
     /// With `high_cq`, calls (`BL`/`BLR`) to other `high_cq` functions in the
     /// context's fast table run on the host stack, and the code after them is part
-    /// of this function. All other calls, and register-indirect/return
+    /// of this function. All other calls, and other register-indirect/return
     /// terminators, leave it for the next function or the dispatcher.
     ///
     /// `read` fetches the 32-bit instruction word at a guest virtual address.
@@ -313,29 +311,36 @@ impl Translator {
         high_cq: bool,
         read: impl Fn(u64) -> Option<u32>,
     ) -> Result<TranslatedFunction, TranslateError> {
-        if high_cq && HAS_NATIVE_GUEST_CALLS {
-            let blocks = decode_function_across_calls(
-                &self.table,
-                entry_address,
-                MAX_BLOCK_INSTRUCTIONS,
-                self.call_instruction_budget(entry_address, &read),
-                &read,
-            );
-            // What follows a call that never returns need not be code. If it breaks
-            // the compile, do without the code after calls, as in the plain decode
-            // below, instead of losing the whole function to it.
-            let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.translate_blocks(entry_address, high_cq, &blocks)
-            }));
-            if let Ok(Ok(func)) = compiled {
-                return Ok(func);
-            }
-        }
         let max_insns = if high_cq {
             MAX_BLOCK_INSTRUCTIONS
         } else {
             MAX_TIER0_INSTRUCTIONS
         };
+        let max_call_insns = if high_cq && HAS_NATIVE_GUEST_CALLS {
+            self.call_instruction_budget(entry_address, &read)
+        } else {
+            0
+        };
+        let blocks = decode_function_across_calls(
+            &self.table,
+            entry_address,
+            max_insns,
+            max_call_insns,
+            &read,
+        );
+        if max_call_insns == 0 && blocks.iter().all(|block| block.jump_table.is_none()) {
+            return self.translate_blocks(entry_address, high_cq, &blocks);
+        }
+        // What follows a call that never returns need not be code, and neither need
+        // what looks like the cases of a `switch`. If it breaks the compile, do without
+        // either, as in the plain decode below, instead of losing the whole function to
+        // it.
+        let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.translate_blocks(entry_address, high_cq, &blocks)
+        }));
+        if let Ok(Ok(func)) = compiled {
+            return Ok(func);
+        }
         let blocks = decode_function(&self.table, entry_address, max_insns, &read);
         self.translate_blocks(entry_address, high_cq, &blocks)
     }
@@ -355,16 +360,6 @@ impl Translator {
 
         let mut ctx =
             ArmEmitterContext::new(entry_address, high_cq, false, Aarch32Mode::User, false);
-
-        // If any block does FP arithmetic, bracket the function with the guest FP
-        // mode so the SSE intrinsic paths honor the guest FPCR rounding /
-        // flush-to-zero.
-        ctx.set_needs_fp_sync(
-            blocks
-                .iter()
-                .flat_map(|b| b.op_codes.iter())
-                .any(opcode_uses_host_fp_mode),
-        );
 
         // Block start addresses, for the back-edge test below (C# expresses the
         // same condition as `block.Branch is { Exit: false }` -- the branch
@@ -393,7 +388,31 @@ impl Translator {
                         .get(block_index + 1)
                         .is_some_and(|next| next.address == block.end_address()),
             );
-            for (index, op) in block.op_codes.iter().enumerate() {
+            let op_codes = if try_emit_exclusive_rmw(&mut ctx, block) {
+                &[]
+            } else {
+                block.op_codes.as_slice()
+            };
+            let is_back_edge = |t: u64| t <= block.address && block_addresses.contains(&t);
+            // The cases of a `switch` and the index, once it is used to load the
+            // address. The register may hold something else by the time of the `BR`.
+            let mut switch = None;
+            for (index, op) in op_codes.iter().enumerate() {
+                if let Some(jump_table) = &block.jump_table {
+                    if jump_table.load_address == block.address + index as u64 * INSTRUCTION_SIZE {
+                        let register = ctx.ctx.register(
+                            i32::from(jump_table.index_register),
+                            RegisterType::Integer,
+                            OperandType::I64,
+                        );
+                        switch = Some((ctx.ctx.copy(register), jump_table.targets.as_slice()));
+                    }
+                }
+                let is_last = index == block.op_codes.len() - 1;
+                let cases = match switch {
+                    Some((_, cases)) if is_last => cases,
+                    _ => &[],
+                };
                 // A loop back-edge (the block's terminator branching backward to
                 // another block of this function) gets a synchronization point
                 // before the branch, so a guest spin loop compiled with an
@@ -401,14 +420,21 @@ impl Translator {
                 // returning to the dispatcher. C# `Translator.cs:415-421`
                 // (`block.Branch is { Exit: false } && block.Branch.Address <=
                 // block.Address` on the last opcode).
-                if index == block.op_codes.len() - 1
-                    && direct_branch_target(op)
-                        .is_some_and(|t| t <= block.address && block_addresses.contains(&t))
+                if is_last
+                    && (direct_branch_target(op).is_some_and(is_back_edge)
+                        || cases.iter().copied().any(is_back_edge))
                 {
                     emit_synchronization(&mut ctx);
                 }
                 ctx.set_curr_op_in_block(&block.op_codes, index);
-                emit_instruction(&mut ctx)?;
+                match switch {
+                    Some((case_index, _)) if is_last => {
+                        emit_br_to_case(&mut ctx, case_index, cases, |t| {
+                            block_addresses.contains(&t)
+                        });
+                    }
+                    _ => emit_instruction(&mut ctx)?,
+                }
             }
             // A block that falls through (conditional terminator, `SVC`, or a
             // mid-stream split) relies on the next *emitted* block being its
@@ -503,13 +529,6 @@ impl Translator {
         let mut ctx =
             ArmEmitterContext::new(entry_address, high_cq, false, Aarch32Mode::User, false);
 
-        ctx.set_needs_fp_sync(
-            blocks
-                .iter()
-                .flat_map(|b| b.op_codes.iter())
-                .any(|(inst, _)| matches!(inst, AArch32Inst::Simd(_))),
-        );
-
         let block_addresses: std::collections::HashSet<u64> =
             blocks.iter().map(|b| b.address).collect();
 
@@ -600,7 +619,6 @@ impl Translator {
         let mut options = CompilerOptions::GUEST_ABI;
         options.set(CompilerOptions::OPTIMIZE, high_cq);
         options.set(CompilerOptions::A64_GUEST, is_a64);
-        options.set(CompilerOptions::NEEDS_FP_SYNC, ctx.needs_fp_sync());
         let cfg = ctx.ctx.into_control_flow_graph();
         let mut cctx = CompilerContext::new(cfg, vec![OperandType::I64], OperandType::I64, options);
         let compiled = compile(&mut cctx, host_architecture())
@@ -1968,7 +1986,8 @@ mod tests {
 
     #[test]
     fn only_fp_arithmetic_brackets_a_block_with_the_guest_fp_mode() {
-        use super::{OpCodeTable, decode_single_block, opcode_uses_host_fp_mode};
+        use super::{OpCodeTable, decode_single_block};
+        use crate::instructions::arm_fp_mode::opcode_uses_host_fp_mode;
 
         let table = OpCodeTable::new_a64();
         let cases = [
@@ -2613,6 +2632,242 @@ mod tests {
 
     /// Guest calls made on the host stack.
     #[cfg(target_arch = "x86_64")]
+    /// `switch` statements that jump through a table.
+    mod jump_tables {
+        use super::{RET, Translator};
+        use crate::state::NativeContext;
+        use crate::translation::TranslatedFunction;
+
+        /// Guest address of the first instruction.
+        const BASE: u64 = 0x1000;
+        /// Guest address that the function returns to.
+        const END: u64 = 0xF000_0000;
+        const TIERS: [bool; 2] = [false, true];
+
+        const CASES: u64 = 16;
+        const LOOP: u64 = BASE + 0x04;
+        const FIRST_CASE: u64 = BASE + 0x20;
+        const TABLE: u64 = BASE + 0xF4;
+
+        const fn case_address(case: u64) -> u64 {
+            FIRST_CASE + case * 12
+        }
+
+        /// A loop that runs X2 times, each time taking the next 5 bits of X1 for a
+        /// `switch`. Case `i` of 16 sets X0 to `5 * X0 + i + 1`, and the default to
+        /// `5 * X0 + 100`.
+        fn switch_loop() -> Vec<u32> {
+            const MULTIPLY_BY_5: u32 = 0x8B00_0800; // ADD X0, X0, X0, LSL #2
+            let mut code = vec![
+                0x1000_07A9, // ADR   X9, TABLE
+                0x1200_1028, // AND   W8, W1, #0x1F
+                0xD345_FC21, // LSR   X1, X1, #5
+                0x7100_3D1F, // CMP   W8, #15
+                0x5400_0688, // B.HI  default
+                0xB8A8_792B, // LDRSW X11, [X9, X8, LSL #2]
+                0x8B0B_012B, // ADD   X11, X9, X11
+                0xD61F_0160, // BR    X11
+            ];
+            for case in 0..CASES as u32 {
+                let to_next = (0xE8 - 0x28) / 4 - 3 * case;
+                let add = 0x9100_0000 | ((case + 1) << 10); // ADD X0, X0, #case + 1
+                code.extend([MULTIPLY_BY_5, add, 0x1400_0000 | to_next]);
+            }
+            code.extend([
+                // default:
+                MULTIPLY_BY_5,
+                0x9101_9000, // ADD  X0, X0, #100
+                // next:
+                0xF100_0442, // SUBS X2, X2, #1
+                0x54FF_F8C1, // B.NE LOOP
+                RET,
+            ]);
+            assert_eq!(code.len() as u64 * 4, TABLE - BASE);
+            code.extend((0..CASES).map(|case| table_entry(case_address(case))));
+            code
+        }
+
+        /// The table entry that leads to `target`.
+        const fn table_entry(target: u64) -> u32 {
+            target.wrapping_sub(TABLE) as u32
+        }
+
+        /// What [`switch_loop`] computes for the given indices.
+        fn expected(indices: &[u64]) -> u64 {
+            indices.iter().fold(1, |x0: u64, &index| {
+                let addend = if index < CASES { index + 1 } else { 100 };
+                x0.wrapping_mul(5).wrapping_add(addend)
+            })
+        }
+
+        fn translate(
+            translator: &Translator,
+            pc: u64,
+            high_cq: bool,
+            memory: &[u32],
+        ) -> TranslatedFunction {
+            translator
+                .translate_function(pc, high_cq, |addr| {
+                    let index = usize::try_from(addr.checked_sub(BASE)? / 4).ok()?;
+                    memory.get(index).copied()
+                })
+                .expect("translation succeeds")
+        }
+
+        /// A context about to run [`switch_loop`] in `memory` for the given indices.
+        fn context(memory: &[u32], indices: &[u64]) -> NativeContext {
+            let ctx = NativeContext::new();
+            ctx.set_memory_base((memory.as_ptr() as u64).wrapping_sub(BASE));
+            let packed = indices
+                .iter()
+                .rev()
+                .fold(0, |bits, index| bits << 5 | index);
+            ctx.set_x(0, 1);
+            ctx.set_x(1, packed);
+            ctx.set_x(2, indices.len() as u64);
+            ctx.set_x(30, END);
+            ctx
+        }
+
+        #[test]
+        fn a_sixteen_case_loop_is_one_unit_entered_once() {
+            let memory = switch_loop();
+            let mut sequences: Vec<Vec<u64>> = (0..32).map(|index| vec![index]).collect();
+            sequences.extend((0..32).map(|i| (0..12).map(|j| (i * 7 + j * 11) % 32).collect()));
+            sequences.push(vec![15; 12]);
+            let translator = Translator::new();
+            for high_cq in TIERS {
+                let func = translate(&translator, BASE, high_cq, &memory);
+                assert_eq!(func.guest_size(), TABLE - BASE, "all cases are included");
+                for indices in &sequences {
+                    let ctx = context(&memory, indices);
+                    // SAFETY: matching guest ABI; `ctx` and `memory` are live.
+                    let next_pc = unsafe { func.execute(ctx.base_ptr()) };
+                    assert_eq!(next_pc, END, "never leaves the unit: {indices:?}");
+                    assert_eq!(ctx.get_x(0), expected(indices), "{indices:?}");
+                    assert_eq!(ctx.get_x(2), 0);
+                    let last = indices[indices.len() - 1];
+                    assert_eq!(ctx.get_x(8), last);
+                    if let Some(&case) = indices.iter().rev().find(|&&index| index < CASES) {
+                        assert_eq!(ctx.get_x(11), case_address(case));
+                    }
+                }
+            }
+        }
+
+        /// The jump goes where the table says when it runs, not where it said when the
+        /// code was compiled.
+        #[test]
+        fn a_table_that_changes_is_obeyed() {
+            let mut memory = switch_loop();
+            let translator = Translator::new();
+            let funcs = TIERS.map(|tier| translate(&translator, BASE, tier, &memory));
+            let entries = (TABLE - BASE) as usize / 4;
+            memory.swap(entries + 3, entries + 5);
+            memory[entries + 7] = table_entry(0x8_0000);
+            for func in &funcs {
+                for (index, target) in [
+                    (3, case_address(5)),
+                    (5, case_address(3)),
+                    (7, 0x8_0000),
+                    (4, END),
+                    (31, END),
+                ] {
+                    let ctx = context(&memory, &[2, index]);
+                    // SAFETY: matching guest ABI; `ctx` and `memory` are live.
+                    let next_pc = unsafe { func.execute(ctx.base_ptr()) };
+                    assert_eq!(next_pc, target, "index {index}");
+                    let done: &[u64] = if target == END { &[2, index] } else { &[2] };
+                    assert_eq!(ctx.get_x(0), expected(done), "index {index}");
+                    assert_eq!(ctx.get_x(8), index);
+                    assert_eq!(ctx.get_x(2), 2 - done.len() as u64);
+                }
+            }
+        }
+
+        #[test]
+        fn a_loop_closed_only_by_a_table_can_be_stopped() {
+            let memory = [
+                0x1000_0109, // 0x1000: ADR   X9, 0x1020
+                0x7100_051F, // 0x1004: CMP   W8, #1
+                0x5400_00A8, // 0x1008: B.HI  0x101C
+                0xB8A8_792B, // 0x100C: LDRSW X11, [X9, X8, LSL #2]
+                0x8B0B_012B, // 0x1010: ADD   X11, X9, X11
+                0xD61F_0160, // 0x1014: BR    X11
+                RET,
+                RET,                            // 0x101C
+                0x1004u32.wrapping_sub(0x1020), // 0x1020: the loop
+                0x1018u32.wrapping_sub(0x1020),
+            ];
+            let translator = Translator::new();
+            for high_cq in TIERS {
+                let func = translate(&translator, BASE, high_cq, &memory);
+                let ctx = context(&memory, &[]);
+                for (index, stopped, target) in [(1, false, END), (2, false, END), (0, true, 0)] {
+                    ctx.set_x(8, index);
+                    if stopped {
+                        ctx.stop_running();
+                    }
+                    // SAFETY: matching guest ABI; `ctx` and `memory` are live.
+                    let next_pc = unsafe { func.execute(ctx.base_ptr()) };
+                    assert_eq!(next_pc, target);
+                }
+            }
+        }
+
+        /// If the code does not fit into one unit, each case is one of its own, and the
+        /// cases do not include each other.
+        #[test]
+        fn a_switch_too_large_for_a_unit_is_left_to_the_dispatcher() {
+            let mut memory = switch_loop();
+            let filler = (TABLE - BASE) as usize / 4 + CASES as usize;
+            // Case 9 continues in a place with more code than fits.
+            memory[(case_address(9) + 8 - BASE) as usize / 4] =
+                0x1400_0000 | (filler as u32 - (case_address(9) + 8 - BASE) as u32 / 4);
+            memory.resize(filler + super::super::MAX_BLOCK_INSTRUCTIONS, 0xD503_201F); // NOP
+            memory.push(RET);
+            let translator = Translator::new();
+            for high_cq in TIERS {
+                let func = translate(&translator, BASE, high_cq, &memory);
+                let ctx = context(&memory, &[20, 6, 1]);
+                // SAFETY: matching guest ABI; `ctx` and `memory` are live.
+                let next_pc = unsafe { func.execute(ctx.base_ptr()) };
+                assert_eq!(next_pc, case_address(6));
+                assert_eq!(ctx.get_x(0), expected(&[20]));
+
+                let func = translate(&translator, next_pc, high_cq, &memory);
+                // SAFETY: as above.
+                let next_pc = unsafe { func.execute(ctx.base_ptr()) };
+                assert_eq!(next_pc, case_address(1));
+                assert_eq!(ctx.get_x(0), expected(&[20, 6]));
+            }
+        }
+
+        /// A case may even be in the middle of the code that computes the address.
+        #[test]
+        fn a_case_that_splits_the_jump_is_exact() {
+            let mut memory = switch_loop();
+            const ADD: u64 = LOOP + 0x14; // ADD X11, X9, X11
+            memory[(TABLE - BASE) as usize / 4 + 15] = table_entry(ADD);
+            let translator = Translator::new();
+            for high_cq in TIERS {
+                for (index, last_target) in [(4, END), (15, ADD.wrapping_add(TABLE))] {
+                    let ctx = context(&memory, &[index]);
+                    let mut pc = BASE;
+                    for _ in 0..4 {
+                        if pc == last_target {
+                            break;
+                        }
+                        let func = translate(&translator, pc, high_cq, &memory);
+                        // SAFETY: matching guest ABI; `ctx` and `memory` are live.
+                        pc = unsafe { func.execute(ctx.base_ptr()) };
+                    }
+                    assert_eq!(pc, last_target, "index {index}");
+                }
+            }
+        }
+    }
+
     mod native_calls {
         use std::collections::BTreeMap;
 
@@ -2945,9 +3200,10 @@ mod tests {
                 &[BASE],
             );
             const {
+                assert!(NativeContext::MAX_CALL_DEPTH > 200);
                 assert!(NativeContext::MAX_CALL_DEPTH < 300);
             }
-            for (n, unwinds) in [(20, false), (300, true)] {
+            for (n, unwinds) in [(20, false), (65, false), (200, false), (300, true)] {
                 let mut stack = vec![0u64; 1024];
                 let ctx = context_with_stack(&mut stack);
                 let stack_top = ctx.get_x(31);
@@ -3007,6 +3263,42 @@ mod tests {
                 "budget refilled inline"
             );
             assert_eq!(ctx.get_x(0), 987);
+        }
+
+        #[test]
+        fn recursive_fibonacci_never_leaves_for_the_dispatcher() {
+            // As above, with both values held in callee-saved registers.
+            let mut program = Program::new(
+                &[
+                    0xF100_081F, // CMP X0, #2
+                    0x5400_0183, // B.LO 0x1034
+                    0xA9BE_7BFD, // STP X29, X30, [SP, #-32]!
+                    0xA901_53F3, // STP X19, X20, [SP, #16]
+                    0xAA00_03F3, // MOV X19, X0
+                    0xD100_0400, // SUB X0, X0, #1
+                    bl(0x1018, BASE),
+                    0xAA00_03F4, // MOV X20, X0
+                    0xD100_0A60, // SUB X0, X19, #2
+                    bl(0x1024, BASE),
+                    0x8B14_0000, // ADD X0, X0, X20
+                    0xA941_53F3, // LDP X19, X20, [SP, #16]
+                    0xA8C2_7BFD, // LDP X29, X30, [SP], #32
+                    RET,
+                ],
+                &[BASE],
+            );
+            for (n, expected) in [(0, 0), (1, 1), (2, 1), (10, 55), (20, 6765)] {
+                let mut stack = vec![0u64; 1024];
+                let ctx = context_with_stack(&mut stack);
+                let stack_top = ctx.get_x(31);
+                ctx.set_x(0, n);
+                ctx.set_x(19, 0x1919);
+                ctx.set_x(20, 0x2020);
+                assert_eq!(program.run(&ctx), [BASE], "n={n}");
+                assert_eq!(ctx.get_x(0), expected, "n={n}");
+                assert_eq!([19, 20].map(|n| ctx.get_x(n)), [0x1919, 0x2020], "n={n}");
+                assert_eq!(ctx.get_x(31), stack_top, "n={n}");
+            }
         }
 
         #[test]
@@ -3332,6 +3624,101 @@ mod tests {
                 assert_eq!(program.run(&ctx), [BASE]);
                 assert_eq!(ctx.get_v(16), quotient(fpcr), "fpcr={fpcr:#x}");
                 assert_eq!(host_fp_mode(), 0, "fpcr={fpcr:#x}");
+            }
+        }
+
+        #[test]
+        fn every_host_handler_sees_the_default_fp_mode_and_the_guest_keeps_its_own() {
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            const CALLEE: u64 = 0x1028;
+            let code = [
+                SAVE_LR_X19,
+                divide(16),
+                0xD400_0001, // SVC #0
+                divide(17),
+                0xD50B_7520, // IC IVAU, X0
+                divide(18),
+                0xD63F_0020, // BLR X1
+                divide(19),
+                LOAD_LR_X19,
+                RET,
+                // 0x1028: only the resolver knows it.
+                divide(20),
+                RET,
+            ];
+            for fpcr in [0, FLUSH_TO_ZERO | (0b01 << 22), 0b10 << 22, 0b11 << 22] {
+                // The callee is compiled by either tier.
+                for high_cq in [false, true] {
+                    let mut program = Program::new(&code, &[BASE]);
+                    let callee = program
+                        .translator
+                        .translate_function(CALLEE, high_cq, |addr| {
+                            code.get((addr - BASE) as usize / 4).copied()
+                        })
+                        .expect("translation succeeds");
+                    let callee_ptr = callee.func_pointer() as u64;
+
+                    let seen = Rc::new(RefCell::new(Vec::new()));
+                    let record = |name: &'static str| {
+                        let seen = Rc::clone(&seen);
+                        move || seen.borrow_mut().push((name, host_fp_mode()))
+                    };
+                    let svc = record("SVC");
+                    let ic = record("IC");
+                    let resolve = record("resolve");
+                    crate::instructions::set_supervisor_call_handler(Box::new(move |_, _| svc()));
+                    crate::instructions::set_cache_invalidation_handler(Box::new(move |_, _| ic()));
+                    crate::instructions::set_jit_resolve_handler(Box::new(move |target| {
+                        resolve();
+                        if target == CALLEE { callee_ptr } else { 0 }
+                    }));
+
+                    let ctx = fp_context(fpcr);
+                    ctx.set_x(1, CALLEE);
+                    let dispatched = program.run(&ctx);
+
+                    crate::instructions::clear_supervisor_call_handler();
+                    crate::instructions::clear_cache_invalidation_handler();
+                    crate::instructions::clear_jit_resolve_handler();
+
+                    let name = format!("fpcr={fpcr:#x} high_cq={high_cq}");
+                    assert!(!dispatched.contains(&CALLEE), "{name}: called natively");
+                    assert_eq!(
+                        *seen.borrow(),
+                        [("SVC", 0), ("IC", 0), ("resolve", 0)],
+                        "{name}"
+                    );
+                    for register in 16..=20 {
+                        assert_eq!(ctx.get_v(register), quotient(fpcr), "{name}: V{register}");
+                    }
+                    assert_eq!(host_fp_mode(), 0, "{name}: afterwards");
+                }
+
+                // Instructions that leave at their own address: BRK #0 and UDF #0.
+                for trap in [0xD420_0000, 0x0000_0000] {
+                    let mut program = Program::new(&[divide(16), trap], &[BASE]);
+                    let seen = Rc::new(RefCell::new(Vec::new()));
+                    let (brk_seen, udf_seen) = (Rc::clone(&seen), Rc::clone(&seen));
+                    crate::instructions::set_break_handler(Box::new(move |_, _| {
+                        brk_seen.borrow_mut().push(host_fp_mode());
+                    }));
+                    crate::instructions::set_undefined_handler(Box::new(move |_, _| {
+                        udf_seen.borrow_mut().push(host_fp_mode());
+                    }));
+                    let ctx = fp_context(fpcr);
+                    // SAFETY: matching guest ABI; `ctx` and the function live for the call.
+                    let next_pc = unsafe { program.function(BASE).execute(ctx.base_ptr()) };
+                    crate::instructions::clear_break_handler();
+                    crate::instructions::clear_undefined_handler();
+
+                    let name = format!("fpcr={fpcr:#x} trap={trap:#010x}");
+                    assert_eq!(next_pc, BASE + 4, "{name}");
+                    assert_eq!(*seen.borrow(), [0], "{name}");
+                    assert_eq!(ctx.get_v(16), quotient(fpcr), "{name}");
+                    assert_eq!(host_fp_mode(), 0, "{name}: afterwards");
+                }
             }
         }
     }

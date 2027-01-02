@@ -1092,7 +1092,7 @@ impl BdaSyncKey {
     fn capture<R: Renderer + 'static>(deps: &StateUpdaterDeps<'_, R>) -> Self {
         Self {
             cache_id: deps.buffer_cache.id(),
-            remap_gen: deps.memory_manager.remap_generation(),
+            remap_gen: deps.memory_manager.bda_remap_generation(),
             backing_gen: deps.buffer_cache.backing_generation(),
             eviction_gen: deps.buffer_cache.eviction_generation(),
             delta_cursor: deps.buffer_cache.physical_delta_cursor(),
@@ -1436,15 +1436,12 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
     }
 
-    /// Arms `semaphore_updater::note_polled_results()` for a
-    /// `cs.uses_global_bda_write` dispatch, coalescing only while the previous
-    /// notification is still pending so every dispatch following a consumed
-    /// syncpoint immediately re-arms submission for guest-polled BDA results.
+    /// Arms paced `POLLED_BDA` submission tracking for a
+    /// `cs.uses_global_bda_write` dispatch without tripping immediate
+    /// `POLLED_COUNTER` forced submits on every intra-frame syncpoint shim.
     #[inline]
-    fn note_bda_polled_results() {
-        if !semaphore_updater::has_pending_polled_results() {
-            semaphore_updater::note_polled_results();
-        }
+    fn note_bda_polled_results(cur_frame: u64) {
+        semaphore_updater::note_polled_bda(cur_frame);
     }
 
     /// Tracks recurring `(cs_ptr, quick_desc_hash)` variants taking the
@@ -1473,14 +1470,15 @@ impl<R: Renderer + 'static> ComputeClass<R> {
 
     /// Rate-limits readback host sync creation on `QMDv3` semaphore releases
     /// when this channel has pending readback work and `pending_readback_sync`
-    /// is armed: immediate (`0 / 0`) when `urgent` (a recent compute or guest
-    /// readback stall occurred within 4 frames), or `500 us / 16` suppressed
-    /// releases when non-urgent (always syncing on frame change), preventing
-    /// guest readback stalls while bounding redundant release sync storms.
+    /// is armed: `200 us / 8` suppressed releases when `urgent` (a recent
+    /// compute readback stall occurred within 4 frames), or `4 ms / 128`
+    /// suppressed releases when non-urgent (always syncing on frame change),
+    /// preventing guest readback stalls while bounding redundant release sync
+    /// storms.
     #[inline]
     fn maybe_sync_readback_on_release(&mut self, context: &GpuContext<R>, urgent: bool) {
-        const URGENT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(150);
-        const URGENT_MAX_SUPPRESSED: u32 = 4;
+        const URGENT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(200);
+        const URGENT_MAX_SUPPRESSED: u32 = 8;
         const RELAXED_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
         const RELAXED_MAX_SUPPRESSED: u32 = 128;
 
@@ -1555,14 +1553,22 @@ impl<R: Renderer + 'static> ComputeClass<R> {
     }
 
     /// Computes the fine-grained compute storage-image tracking mode:
-    /// - `None` when no `HMMA` shader has been seen yet.
+    /// - `None` whenever `!uses_hmma && !self.has_seen_hmma_shader` (or when
+    ///   DLSS HLE replacement is disabled for non-`HMMA` shaders), skipping all
+    ///   per-dispatch `Arc::clone` traffic into `read_images`/`written_images`.
     /// - `All` during `HMMA` shaders or active `>= 2`-pass `HMMA` tensor chains.
     /// - `ColorInputsOnly` otherwise (only images matching `best_compute_color_input`).
     #[inline]
-    fn compute_image_track_mode(&self, uses_hmma: bool) -> ComputeImageTrackMode {
-        if uses_hmma || self.pending_hmma_tensor_chain.len() >= 2 {
+    fn compute_image_track_mode(
+        &self,
+        uses_hmma: bool,
+        allow_replace: bool,
+    ) -> ComputeImageTrackMode {
+        if !uses_hmma && !self.has_seen_hmma_shader {
+            ComputeImageTrackMode::None
+        } else if uses_hmma || (allow_replace && self.pending_hmma_tensor_chain.len() >= 2) {
             ComputeImageTrackMode::All
-        } else if self.has_seen_hmma_shader {
+        } else if allow_replace && self.has_seen_hmma_shader {
             ComputeImageTrackMode::ColorInputsOnly
         } else {
             ComputeImageTrackMode::None
@@ -2024,8 +2030,9 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             core::mem::size_of::<InlineToMemoryClassState>()
                 <= core::mem::size_of::<ComputeClassState>(),
         );
-        let i2m_state = self.state.field::<InlineToMemoryClassState>(0);
-        self.i2m.launch_dma_from_state(&i2m_state, argument);
+        // By reference, as there are several launches per dispatch.
+        let i2m_state = self.state.field_mut::<InlineToMemoryClassState>(0);
+        self.i2m.launch_dma_from_state(i2m_state, argument);
     }
 
     /// Executes the full Maxwell compute dispatch for `SendSignalingPcasB`,
@@ -2791,8 +2798,9 @@ impl<R: Renderer + 'static> ComputeClass<R> {
     ) {
         if let Some(sp_id) = crate::synchronization::try_decode_syncpt_shim(rel.address) {
             if self.has_pending_writable_dispatch {
-                deps.context
-                    .create_host_sync_if_needed(semaphore_updater::syncpoint_sync_flags());
+                deps.context.create_host_sync_if_needed(
+                    semaphore_updater::syncpoint_sync_flags_for_frame(deps.context.frame_number()),
+                );
                 self.has_pending_writable_dispatch = false;
             }
             deps.guest_writes
@@ -5065,8 +5073,11 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 if defer_store_blacklist {
                     deps.texture_manager.set_defer_compute_store_blacklist(true);
                 }
-                deps.texture_manager
-                    .set_compute_image_track_mode(self.compute_image_track_mode(cs.uses_hmma));
+                deps.texture_manager.set_compute_image_track_mode(
+                    self.compute_image_track_mode(cs.uses_hmma, allow_replace),
+                );
+                self.cp_cbuf_page_cache
+                    .set_slot_va_sizes_qmd_v3(&qmd_cb_va, &qmd_cb_sz);
                 commit_compute_textures(
                     deps,
                     &cs,
@@ -5216,7 +5227,10 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                     .texture_manager
                     .flush_deferred_compute_store_blacklists()
                 {
-                    // The commit bound host textures that were just replaced.
+                    // The commit bound host textures that were just replaced;
+                    // HMMA classification already ran, so disable image tracking.
+                    deps.texture_manager
+                        .set_compute_image_track_mode(ComputeImageTrackMode::None);
                     commit_compute_textures(
                         deps,
                         &cs,
@@ -5537,7 +5551,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                         }
                     }
                     deps.context.bump_bda_write_epoch();
-                    Self::note_bda_polled_results();
+                    Self::note_bda_polled_results(deps.context.frame_number());
                 } else if has_writable_ssbo {
                     deps.context.bump_gpu_write_epoch();
                 }
@@ -5549,10 +5563,24 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
         self.diag.end_stage(DispatchStage::Dispatch);
 
+        let mut had_v3_release = false;
         for idx in 0..3 {
             if let Some(rel) = qmd.v3_release(idx) {
+                had_v3_release = true;
                 self.release_qmd_v3_semaphore_cached(deps, rel);
             }
+        }
+        if !had_v3_release
+            && self.has_pending_writable_dispatch
+            && deps.context.has_pending_readback_sync()
+        {
+            const STALL_URGENCY_FRAME_WINDOW: u64 = 4;
+            let cur_frame = deps.context.frame_number();
+            let urgent = crate::memory::buffer::had_recent_compute_readback_stall(
+                cur_frame,
+                STALL_URGENCY_FRAME_WINDOW,
+            );
+            self.maybe_sync_readback_on_release(deps.context, urgent);
         }
         self.diag.end_stage(DispatchStage::Release);
     }
@@ -5621,11 +5649,14 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         self.cp_ubo_slot_cache = [CP_UBO_SLOT_EMPTY; 8];
         self.cp_ubo_slot_buf_gen = [u64::MAX; 8];
         self.cp_ubo_slot_live = [const { None }; 8];
+        let mut qmd2_cb_va_sizes = [(0u64, 0u64); TOTAL_CP_UNIFORM_BUFFERS];
         bind_constant_buffers(&mut self.cp_ubo_bound_mask, deps, |index| {
             qmd.constant_buffer_valid(index).then(|| {
                 let gpu_va = u64::from(qmd.constant_buffer_addr_lower(index) as u32)
                     | (u64::from(qmd.constant_buffer_addr_upper(index) as u32) << 32);
-                (gpu_va, u64::from(qmd.constant_buffer_size(index) as u32))
+                let sz = u64::from(qmd.constant_buffer_size(index) as u32);
+                qmd2_cb_va_sizes[index] = (gpu_va, sz);
+                (gpu_va, sz)
             })
         });
 
@@ -5839,7 +5870,8 @@ impl<R: Renderer + 'static> ComputeClass<R> {
             );
             let had_pending_rb_before_tex = deps.context.has_pending_readback_sync();
             deps.texture_manager
-                .set_compute_image_track_mode(self.compute_image_track_mode(false));
+                .set_compute_image_track_mode(self.compute_image_track_mode(false, true));
+            self.cp_cbuf_page_cache.set_slot_va_sizes(&qmd2_cb_va_sizes);
             commit_compute_textures(
                 deps,
                 &cs,
@@ -5978,7 +6010,7 @@ impl<R: Renderer + 'static> ComputeClass<R> {
                 }
             }
             deps.context.bump_bda_write_epoch();
-            Self::note_bda_polled_results();
+            Self::note_bda_polled_results(deps.context.frame_number());
         } else if has_writable_ssbo {
             deps.context.bump_gpu_write_epoch();
         }
@@ -5995,6 +6027,15 @@ impl<R: Renderer + 'static> ComputeClass<R> {
         }
 
         release_qmd_semaphores(qmd, deps);
+        if self.has_pending_writable_dispatch && deps.context.has_pending_readback_sync() {
+            const STALL_URGENCY_FRAME_WINDOW: u64 = 4;
+            let cur_frame = deps.context.frame_number();
+            let urgent = crate::memory::buffer::had_recent_compute_readback_stall(
+                cur_frame,
+                STALL_URGENCY_FRAME_WINDOW,
+            );
+            self.maybe_sync_readback_on_release(deps.context, urgent);
+        }
     }
 }
 
@@ -6046,7 +6087,7 @@ fn release_qmd_semaphores<R: Renderer>(qmd: &ComputeQmd, deps: &StateUpdaterDeps
 fn bind_constant_buffers<R: Renderer>(
     bound_mask: &mut u32,
     deps: &mut StateUpdaterDeps<'_, R>,
-    get: impl Fn(usize) -> Option<(u64, u64)>,
+    mut get: impl FnMut(usize) -> Option<(u64, u64)>,
 ) {
     for index in 0..TOTAL_CP_UNIFORM_BUFFERS {
         let bit = 1u32 << index;
@@ -6362,6 +6403,52 @@ impl ComputeLinearCbufSpan {
     };
 }
 
+/// Number of direct-mapped GPU-VA linear-DRAM arena ways cached per compute
+/// constant-buffer slot in [`PersistentComputeCbufPageCache::direct_arenas`].
+const COMPUTE_DIRECT_ARENA_WAYS: usize = 2;
+
+/// Direct GPU-VA -> linear host DRAM arena mapping `[va_base, va_end)` ->
+/// `[host_base, host_base + (va_end - va_base))` valid at GPU page-table
+/// `remap_gen` (and `PersistentComputeCbufPageCache::cpu_remap_gen`), letting
+/// `ComputeCbufReader::single_cb_host_window` resolve bump-pointer and
+/// alternating 2-arena compute CB slots in O(1) with zero `MultiRange` or
+/// `linear_spans` scans.
+#[derive(Clone, Copy)]
+struct ComputeDirectCbufArena {
+    va_base: u64,
+    va_end: u64,
+    host_base: usize,
+    remap_gen: u64,
+}
+
+impl ComputeDirectCbufArena {
+    const EMPTY: Self = Self {
+        va_base: 0,
+        va_end: 0,
+        host_base: 0,
+        remap_gen: 0,
+    };
+}
+
+/// 1-entry direct-mapped linear-DRAM arena MRU checked ahead of the 8-slot
+/// page cache and 32-way `linear_spans` in `ComputeCbufReader::single_cb_host_window`.
+#[derive(Clone, Copy)]
+struct ComputeArenaMru {
+    va_base: u64,
+    va_end: u64,
+    host_base: usize,
+    remap_gen: u64,
+}
+
+impl ComputeArenaMru {
+    const EMPTY: Self = Self {
+        va_base: 0,
+        va_end: 0,
+        host_base: 0,
+        remap_gen: 0,
+    };
+}
+
 /// Verified contiguous multi-page linear-DRAM backing span
 /// `[first_va_page, first_va_page + num_pages * COMPUTE_CBUF_PAGE_SIZE)`, keyed
 /// by `(first_va_page, num_pages, remap_gen)`.
@@ -6548,6 +6635,10 @@ struct PersistentComputeCbufPageCache {
         COMPUTE_CBUF_BACKING_TLB_SETS],
     multi_page_spans: Box<[ComputeMultiPageSpanEntry; COMPUTE_CBUF_MULTI_PAGE_SPAN_LEN]>,
     linear_spans: [ComputeLinearCbufSpan; COMPUTE_CBUF_LINEAR_SPAN_WAYS],
+    arena_mru: ComputeArenaMru,
+    direct_arenas: [[ComputeDirectCbufArena; COMPUTE_DIRECT_ARENA_WAYS]; TOTAL_CP_UNIFORM_BUFFERS],
+    slot_va_sizes: [(u64, u64); TOTAL_CP_UNIFORM_BUFFERS],
+    slot_va_sizes_valid: bool,
     next_evict: u8,
 }
 
@@ -6566,8 +6657,28 @@ impl PersistentComputeCbufPageCache {
                 [ComputeMultiPageSpanEntry::EMPTY; COMPUTE_CBUF_MULTI_PAGE_SPAN_LEN],
             ),
             linear_spans: [ComputeLinearCbufSpan::EMPTY; COMPUTE_CBUF_LINEAR_SPAN_WAYS],
+            arena_mru: ComputeArenaMru::EMPTY,
+            direct_arenas: [[ComputeDirectCbufArena::EMPTY; COMPUTE_DIRECT_ARENA_WAYS];
+                TOTAL_CP_UNIFORM_BUFFERS],
+            slot_va_sizes: [(0, 0); TOTAL_CP_UNIFORM_BUFFERS],
+            slot_va_sizes_valid: false,
             next_evict: 0,
         }
+    }
+
+    #[inline]
+    fn set_slot_va_sizes_qmd_v3(&mut self, va: &[u64; 8], sz: &[u64; 8]) {
+        self.slot_va_sizes = [(0, 0); TOTAL_CP_UNIFORM_BUFFERS];
+        for i in 0..8.min(TOTAL_CP_UNIFORM_BUFFERS) {
+            self.slot_va_sizes[i] = (va[i], sz[i]);
+        }
+        self.slot_va_sizes_valid = true;
+    }
+
+    #[inline]
+    fn set_slot_va_sizes(&mut self, va_sizes: &[(u64, u64); TOTAL_CP_UNIFORM_BUFFERS]) {
+        self.slot_va_sizes = *va_sizes;
+        self.slot_va_sizes_valid = true;
     }
 
     /// Synchronizes this persistent cache against the current channel, buffer
@@ -6598,6 +6709,11 @@ impl PersistentComputeCbufPageCache {
                 .fill([ComputeCbufBackingTlbEntry::EMPTY; COMPUTE_CBUF_BACKING_TLB_WAYS]);
             self.multi_page_spans.fill(ComputeMultiPageSpanEntry::EMPTY);
             self.linear_spans.fill(ComputeLinearCbufSpan::EMPTY);
+            self.arena_mru = ComputeArenaMru::EMPTY;
+            self.direct_arenas
+                .fill([ComputeDirectCbufArena::EMPTY; COMPUTE_DIRECT_ARENA_WAYS]);
+            self.slot_va_sizes = [(0, 0); TOTAL_CP_UNIFORM_BUFFERS];
+            self.slot_va_sizes_valid = false;
             self.next_evict = 0;
             self.mm_id = mm_id;
             self.bm_ptr = bm_ptr;
@@ -6654,6 +6770,15 @@ impl PersistentComputeCbufPageCache {
                 COMPUTE_CBUF_PAGE_SIZE,
                 page_host_addr,
             );
+            let s0 = self.linear_spans[0];
+            if s0.host_base != 0 {
+                self.arena_mru = ComputeArenaMru {
+                    va_base: s0.va_start,
+                    va_end: s0.va_end,
+                    host_base: s0.host_base,
+                    remap_gen: self.cpu_remap_gen,
+                };
+            }
         }
         Some(page_host_addr)
     }
@@ -6759,6 +6884,15 @@ impl PersistentComputeCbufPageCache {
                     num_pages * COMPUTE_CBUF_PAGE_SIZE,
                     first,
                 );
+                let s0 = self.linear_spans[0];
+                if s0.host_base != 0 {
+                    self.arena_mru = ComputeArenaMru {
+                        va_base: s0.va_start,
+                        va_end: s0.va_end,
+                        host_base: s0.host_base,
+                        remap_gen: self.cpu_remap_gen,
+                    };
+                }
             }
             first
         };
@@ -6840,6 +6974,18 @@ struct ComputeCbufReader<'a> {
     /// 32-entry `slot_gen`-independent contiguous linear-DRAM span cache borrowed
     /// from `ComputeClass::cp_cbuf_page_cache` for dynamic ring-buffer compute CBs.
     linear_spans: &'a [std::cell::Cell<ComputeLinearCbufSpan>],
+    /// 1-entry direct arena MRU `(va_base, va_end, host_base, remap_gen)` checked
+    /// before `cached_pages` and `linear_spans` in `single_cb_host_window`.
+    arena_mru: &'a std::cell::Cell<ComputeArenaMru>,
+    /// Per-slot 2-way GPU-VA -> linear host DRAM direct arena cache checked
+    /// ahead of `single_range_slot_bounds` and `arena_mru` in `single_cb_host_window`.
+    direct_arenas: &'a [std::cell::Cell<[ComputeDirectCbufArena; COMPUTE_DIRECT_ARENA_WAYS]>],
+    /// Live `(gpu_va, size)` per compute CB slot for this dispatch when populated
+    /// by `dispatch_qmd_v3` / `dispatch_single_qmd`.
+    slot_va_sizes: Option<&'a [(u64, u64); TOTAL_CP_UNIFORM_BUFFERS]>,
+    /// Hoisted `MemoryManager::remap_generation()` captured once at reader construction
+    /// so `single_cb_host_window` skips per-slot `Acquire` atomics.
+    gpu_remap_gen: u64,
     /// Validated `cpu_remap_gen` from `PersistentComputeCbufPageCache` (`0` when unavailable).
     cached_remap_gen: u64,
     /// Round-robin eviction cursor (`0..8`).
@@ -6874,6 +7020,10 @@ impl<'a> ComputeCbufReader<'a> {
             None => (COMPUTE_BACKING_UNQUERIED, 0, 0),
         };
         let cached_remap_gen = page_cache.cpu_remap_gen;
+        let gpu_remap_gen = memory_manager.remap_generation();
+        let slot_va_sizes = page_cache
+            .slot_va_sizes_valid
+            .then_some(&page_cache.slot_va_sizes);
         Self {
             buffer_manager,
             memory_manager,
@@ -6888,6 +7038,11 @@ impl<'a> ComputeCbufReader<'a> {
                 .as_slice_of_cells(),
             linear_spans: std::cell::Cell::from_mut(page_cache.linear_spans.as_mut_slice())
                 .as_slice_of_cells(),
+            arena_mru: std::cell::Cell::from_mut(&mut page_cache.arena_mru),
+            direct_arenas: std::cell::Cell::from_mut(page_cache.direct_arenas.as_mut_slice())
+                .as_slice_of_cells(),
+            slot_va_sizes,
+            gpu_remap_gen,
             cached_remap_gen,
             next_evict: std::cell::Cell::from_mut(&mut page_cache.next_evict),
             backing_state: std::cell::Cell::new(state),
@@ -6912,6 +7067,10 @@ impl<'a> ComputeCbufReader<'a> {
             None => (COMPUTE_BACKING_UNAVAILABLE, 0, 0),
         };
         let cached_remap_gen = page_cache.cpu_remap_gen;
+        let gpu_remap_gen = memory_manager.remap_generation();
+        let slot_va_sizes = page_cache
+            .slot_va_sizes_valid
+            .then_some(&page_cache.slot_va_sizes);
         Self {
             buffer_manager,
             memory_manager,
@@ -6926,6 +7085,11 @@ impl<'a> ComputeCbufReader<'a> {
                 .as_slice_of_cells(),
             linear_spans: std::cell::Cell::from_mut(page_cache.linear_spans.as_mut_slice())
                 .as_slice_of_cells(),
+            arena_mru: std::cell::Cell::from_mut(&mut page_cache.arena_mru),
+            direct_arenas: std::cell::Cell::from_mut(page_cache.direct_arenas.as_mut_slice())
+                .as_slice_of_cells(),
+            slot_va_sizes,
+            gpu_remap_gen,
             cached_remap_gen,
             next_evict: std::cell::Cell::from_mut(&mut page_cache.next_evict),
             backing_state: std::cell::Cell::new(state),
@@ -6936,11 +7100,144 @@ impl<'a> ComputeCbufReader<'a> {
     }
 
     #[inline]
+    fn seed_direct_arena(&self, slot: usize) {
+        const MAX_DIRECT_ARENA_PROBE: u64 = 4 * 1024 * 1024;
+        if self.cached_remap_gen == 0 || slot >= TOTAL_CP_UNIFORM_BUFFERS {
+            return;
+        }
+        let Some(slot_vas) = self.slot_va_sizes else {
+            return;
+        };
+        if (self.buffer_manager.get_compute_uniform_buffer_use_mask() & (1u32 << slot)) == 0 {
+            return;
+        }
+        let (gpu_va, cb_size) = slot_vas[slot];
+        if gpu_va == 0 || cb_size == 0 {
+            return;
+        }
+        let gpu_page = gpu_va & !(COMPUTE_CBUF_PAGE_SIZE - 1);
+        let pa_page = self.memory_manager.translate(gpu_page);
+        if pa_page == PTE_UNMAPPED || (pa_page & (COMPUTE_CBUF_PAGE_SIZE - 1)) != 0 {
+            return;
+        }
+        let gpu_contig = self
+            .memory_manager
+            .get_contiguous_mapped_size(gpu_page, MAX_DIRECT_ARENA_PROBE)
+            & !(COMPUTE_CBUF_PAGE_SIZE - 1);
+        if gpu_contig < COMPUTE_CBUF_PAGE_SIZE {
+            return;
+        }
+        let Some((backing_base, backing_size)) = self.backing_host() else {
+            return;
+        };
+        let resolved_span = if let Some((dram_pa, dram_contig)) = self
+            .memory_manager
+            .physical()
+            .translate_contiguous_backing_run(pa_page, gpu_contig)
+        {
+            let dram_contig_aligned = dram_contig & !(COMPUTE_CBUF_PAGE_SIZE - 1);
+            usize::try_from(dram_pa).ok().and_then(|dram_off| {
+                let len = usize::try_from(dram_contig_aligned).ok()?;
+                if dram_contig_aligned >= COMPUTE_CBUF_PAGE_SIZE
+                    && (dram_off & 3) == 0
+                    && dram_off.checked_add(len).is_some_and(|e| e <= backing_size)
+                {
+                    Some((
+                        gpu_page,
+                        gpu_page.checked_add(dram_contig_aligned)?,
+                        backing_base.wrapping_add(dram_off),
+                    ))
+                } else {
+                    None
+                }
+            })
+        } else {
+            let span = self.linear_spans[0].get();
+            if span.host_base != 0
+                && pa_page >= span.va_start
+                && pa_page < span.va_end
+                && (span.host_base & 3) == 0
+            {
+                let ov_end = pa_page.saturating_add(gpu_contig).min(span.va_end);
+                let ov_len = ov_end.saturating_sub(pa_page);
+                if ov_len >= COMPUTE_CBUF_PAGE_SIZE {
+                    let host_base = span
+                        .host_base
+                        .wrapping_add((pa_page - span.va_start) as usize);
+                    gpu_page
+                        .checked_add(ov_len)
+                        .map(|va_end| (gpu_page, va_end, host_base))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let Some((va_base, va_end, host_base)) = resolved_span else {
+            return;
+        };
+        if self.memory_manager.remap_generation() != self.gpu_remap_gen
+            || self.memory_manager.physical().cpu_remap_generation() != self.cached_remap_gen
+        {
+            return;
+        }
+        let new_arena = ComputeDirectCbufArena {
+            va_base,
+            va_end,
+            host_base,
+            remap_gen: self.gpu_remap_gen,
+        };
+        let ways = self.direct_arenas[slot].get();
+        if ways[0].host_base != 0
+            && ways[0].remap_gen == self.gpu_remap_gen
+            && ways[0].va_base <= va_end
+            && va_base <= ways[0].va_end
+        {
+            self.direct_arenas[slot].set([new_arena, ways[1]]);
+        } else {
+            self.direct_arenas[slot].set([new_arena, ways[0]]);
+        }
+    }
+
+    #[inline]
+    fn lookup_arena_mru(&self, cpu_va_start: u64, cpu_va_end: u64) -> usize {
+        let mru = self.arena_mru.get();
+        if mru.host_base != 0
+            && mru.remap_gen == self.cached_remap_gen
+            && cpu_va_start >= mru.va_base
+            && cpu_va_end <= mru.va_end
+        {
+            mru.host_base
+                .wrapping_add((cpu_va_start - mru.va_base) as usize)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn sync_arena_mru_from_top_span(&self) {
+        let s0 = self.linear_spans[0].get();
+        if s0.host_base != 0 {
+            self.arena_mru.set(ComputeArenaMru {
+                va_base: s0.va_start,
+                va_end: s0.va_end,
+                host_base: s0.host_base,
+                remap_gen: self.cached_remap_gen,
+            });
+        }
+    }
+
+    #[inline]
     fn lookup_linear_span(&self, cpu_va_start: u64, cpu_va_end: u64) -> usize {
         if self.cached_remap_gen == 0 {
             return 0;
         }
-        lookup_compute_linear_span_cells(self.linear_spans, cpu_va_start, cpu_va_end)
+        let hit = lookup_compute_linear_span_cells(self.linear_spans, cpu_va_start, cpu_va_end);
+        if hit != 0 {
+            self.sync_arena_mru_from_top_span();
+        }
+        hit
     }
 
     #[inline]
@@ -6949,6 +7246,7 @@ impl<'a> ComputeCbufReader<'a> {
             return;
         }
         record_compute_linear_span_cells(self.linear_spans, va_start, byte_len, host_base);
+        self.sync_arena_mru_from_top_span();
     }
 
     #[inline]
@@ -7509,9 +7807,97 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
         }
         let slot = cbuf_slot as usize;
         let tag = cbuf_slot as u16;
-        let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
         let min_off = u64::from(min_word as u32) * 4;
         let max_off = u64::from(max_word as u32) * 4;
+        if self.cached_remap_gen != 0 {
+            // Step 0: O(1) per-slot 2-way GPU-VA direct arena MRU with hoisted
+            // `gpu_remap_gen` (0 `remap_generation()` atomics, 0 `MultiRange`
+            // bounds lookups, 0 `linear_spans` scans).
+            if let Some(slot_vas) = self.slot_va_sizes {
+                let (gpu_va, cb_size) = slot_vas[slot];
+                if gpu_va != 0 && cb_size != 0 {
+                    if let Some(max_end) = max_off.checked_add(4) {
+                        if max_end <= cb_size {
+                            if let (Some(va_start), Some(va_end)) =
+                                (gpu_va.checked_add(min_off), gpu_va.checked_add(max_end))
+                            {
+                                let ways = self.direct_arenas[slot].get();
+                                let hit_host = if ways[0].host_base != 0
+                                    && ways[0].remap_gen == self.gpu_remap_gen
+                                    && va_start >= ways[0].va_base
+                                    && va_end <= ways[0].va_end
+                                {
+                                    ways[0]
+                                        .host_base
+                                        .wrapping_add((va_start - ways[0].va_base) as usize)
+                                } else if ways[1].host_base != 0
+                                    && ways[1].remap_gen == self.gpu_remap_gen
+                                    && va_start >= ways[1].va_base
+                                    && va_end <= ways[1].va_end
+                                {
+                                    self.direct_arenas[slot].set([ways[1], ways[0]]);
+                                    ways[1]
+                                        .host_base
+                                        .wrapping_add((va_start - ways[1].va_base) as usize)
+                                } else {
+                                    0
+                                };
+                                if hit_host != 0 && (hit_host & 3) == 0 {
+                                    let word_count = ((max_end - min_off) >> 2) as usize;
+                                    if (max_word.wrapping_sub(min_word) as usize) < word_count {
+                                        // SAFETY: `direct_arenas[slot]` was seeded by intersecting
+                                        // a verified contiguous GPU-VA -> PA span at `gpu_remap_gen`
+                                        // with a verified linear DRAM backing span at
+                                        // `cached_remap_gen`, outliving `&self`.
+                                        #[allow(clippy::cast_ptr_alignment)]
+                                        let slice = unsafe {
+                                            std::slice::from_raw_parts(
+                                                (hit_host as *const u8)
+                                                    .cast::<std::sync::atomic::AtomicU32>(),
+                                                word_count,
+                                            )
+                                        };
+                                        return Some(CbufHostWindow::Dram(slice, min_word));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (sub_addr, sub_size) = self.single_range_slot_bounds(slot, tag);
+            if sub_addr != PTE_UNMAPPED {
+                if let Some(max_end) = max_off.checked_add(4) {
+                    if max_end <= sub_size {
+                        if let (Some(cpu_va_start), Some(cpu_va_end)) =
+                            (sub_addr.checked_add(min_off), sub_addr.checked_add(max_end))
+                        {
+                            let host_addr = self.lookup_arena_mru(cpu_va_start, cpu_va_end);
+                            if host_addr != 0 && (host_addr & 3) == 0 {
+                                let word_count = ((max_end - min_off) >> 2) as usize;
+                                if (max_word.wrapping_sub(min_word) as usize) < word_count {
+                                    self.seed_direct_arena(slot);
+                                    // SAFETY: `lookup_arena_mru` guarantees
+                                    // `[host_addr, host_addr + word_count * 4)` lies inside a
+                                    // verified contiguous committed linear DRAM span valid for
+                                    // `(mm_id, cpu_remap_gen)` outliving `&self`.
+                                    #[allow(clippy::cast_ptr_alignment)]
+                                    let slice = unsafe {
+                                        std::slice::from_raw_parts(
+                                            (host_addr as *const u8)
+                                                .cast::<std::sync::atomic::AtomicU32>(),
+                                            word_count,
+                                        )
+                                    };
+                                    return Some(CbufHostWindow::Dram(slice, min_word));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
         let page = if let Some(cached) = self.lookup_cached_page(tag, slot_gen, min_off) {
             cached
         } else {
@@ -7528,6 +7914,7 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
                                     let span_bytes = (max_end - min_off) as usize;
                                     let word_count = span_bytes >> 2;
                                     if (max_word.wrapping_sub(min_word) as usize) < word_count {
+                                        self.seed_direct_arena(slot);
                                         // SAFETY: `lookup_linear_span` guarantees
                                         // `[host_addr, host_addr + span_bytes)` lies inside
                                         // verified contiguous committed linear DRAM pages
@@ -7550,7 +7937,16 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
             }
             let (backing_base, backing_size) = self.backing_host()?;
             let bounds = self.buffer_manager.get_uniform_buffer_bounds(true, 0, slot);
-            self.resolve_and_cache_page(tag, slot_gen, bounds, min_off, backing_base, backing_size)?
+            let resolved = self.resolve_and_cache_page(
+                tag,
+                slot_gen,
+                bounds,
+                min_off,
+                backing_base,
+                backing_size,
+            )?;
+            self.seed_direct_arena(slot);
+            resolved
         };
         if min_off < page.cbuf_min_off
             || max_off < page.cbuf_min_off
@@ -7593,8 +7989,39 @@ impl crate::image::texture_bindings_manager::CbufWordReader for ComputeCbufReade
         }
         let slot = cbuf_slot as usize;
         let tag = cbuf_slot as u16;
-        let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
         let byte_off = u64::try_from(word_off).ok()?.checked_mul(4)?;
+        if self.cached_remap_gen != 0 {
+            let (sub_addr, sub_size) = self.single_range_slot_bounds(slot, tag);
+            if sub_addr != PTE_UNMAPPED {
+                if let Some(byte_end) = byte_off.checked_add(4) {
+                    if byte_end <= sub_size {
+                        if let (Some(cpu_va), Some(cpu_va_end)) = (
+                            sub_addr.checked_add(byte_off),
+                            sub_addr.checked_add(byte_end),
+                        ) {
+                            let host_addr = self.lookup_arena_mru(cpu_va, cpu_va_end);
+                            if host_addr != 0 && (host_addr & 3) == 0 {
+                                if let Ok(base_word) = i32::try_from(word_off) {
+                                    // SAFETY: `lookup_arena_mru` guarantees
+                                    // `[host_addr, host_addr + 4)` lies inside a verified
+                                    // committed linear DRAM span outliving `&self`.
+                                    #[allow(clippy::cast_ptr_alignment)]
+                                    let slice = unsafe {
+                                        std::slice::from_raw_parts(
+                                            (host_addr as *const u8)
+                                                .cast::<std::sync::atomic::AtomicU32>(),
+                                            1,
+                                        )
+                                    };
+                                    return Some(CbufHostWindow::Dram(slice, base_word));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let slot_gen = self.buffer_manager.compute_uniform_slot_generation(slot);
         let page = if let Some(cached) = self.lookup_cached_page(tag, slot_gen, byte_off) {
             cached
         } else {
@@ -7905,7 +8332,9 @@ fn release_qmd_semaphore<R: Renderer>(
 ) {
     use super::compute_qmd_enums::{ReductionFormat, ReductionOp, StructureSize};
     if let Some(sp_id) = crate::synchronization::try_decode_syncpt_shim(address) {
-        context.create_host_sync_if_needed(semaphore_updater::syncpoint_sync_flags());
+        context.create_host_sync_if_needed(semaphore_updater::syncpoint_sync_flags_for_frame(
+            context.frame_number(),
+        ));
         guest_writes.increment_syncpoint(context.synchronization(), sp_id);
         return;
     }
@@ -8002,7 +8431,9 @@ fn release_qmd_v3_semaphore<R: Renderer>(
     rel: super::compute_qmd::QmdV3Release,
 ) {
     if let Some(sp_id) = crate::synchronization::try_decode_syncpt_shim(rel.address) {
-        context.create_host_sync_if_needed(semaphore_updater::syncpoint_sync_flags());
+        context.create_host_sync_if_needed(semaphore_updater::syncpoint_sync_flags_for_frame(
+            context.frame_number(),
+        ));
         guest_writes.increment_syncpoint(context.synchronization(), sp_id);
         return;
     }
@@ -9842,23 +10273,27 @@ mod tests {
         assert!(!engine.has_pending_writable_dispatch);
         assert!(!ctx.has_pending_readback_sync());
 
-        // 5b) Urgent (recent compute readback stall) releases tighten back to
-        //     4 suppressed releases, firing on the 5th release even when
-        //     `overlaps_buf == true`.
+        // 5b) Urgent (recent compute readback stall) releases tighten to
+        //     `200 us / 8` suppressed releases, coalescing 8 rapid releases
+        //     and firing on the 9th release even when `overlaps_buf == true`.
         crate::memory::buffer::set_compute_readback_stall_frame_for_test(ctx.frame_number());
         arm_readback();
         engine.has_pending_writable_dispatch = true;
-        for i in 0..4u32 {
+        for i in 0..8u32 {
+            // Refresh the timestamp inside the loop so transient OS scheduler
+            // preemption cannot trigger the 200 us timer during the count check.
+            engine.last_rel_readback_instant = Some(std::time::Instant::now());
             engine.release_qmd_v3_semaphore_cached(&deps, make_rel(BUF_SEM_VA, 200 + i));
             assert_eq!(
                 ctx.sync_number(),
                 sync0 + 2,
-                "urgent release #{i} must be coalesced inside 4-release window"
+                "urgent release #{i} must be coalesced inside 8-release window"
             );
             assert!(ctx.has_pending_readback_sync());
             assert!(engine.has_pending_writable_dispatch);
         }
-        engine.release_qmd_v3_semaphore_cached(&deps, make_rel(BUF_SEM_VA, 204));
+        engine.last_rel_readback_instant = Some(std::time::Instant::now());
+        engine.release_qmd_v3_semaphore_cached(&deps, make_rel(BUF_SEM_VA, 208));
         assert_eq!(ctx.sync_number(), sync0 + 3);
         assert_eq!(engine.last_rel_readback_sync, sync0 + 3);
         assert!(!engine.has_pending_writable_dispatch);
@@ -9874,5 +10309,55 @@ mod tests {
         assert!(!engine.has_pending_writable_dispatch);
         assert!(!ctx.has_pending_readback_sync());
         crate::memory::buffer::set_compute_readback_stall_frame_for_test(u64::MAX);
+    }
+
+    #[test]
+    fn compute_image_track_mode_gates_non_hmma_off_and_arena_mru_caches_top_span() {
+        let context = Arc::new(GpuContext::new(
+            MockRenderer,
+            GraphicsConfig::default(),
+            DirtyHacks::default(),
+        ));
+        let channel = Arc::new(GpuChannel::new(Arc::new(GPFifoDevice::new())));
+        let mut engine = ComputeClass::new(context, channel);
+        assert_eq!(
+            engine.compute_image_track_mode(false, true),
+            ComputeImageTrackMode::None
+        );
+        assert_eq!(
+            engine.compute_image_track_mode(false, false),
+            ComputeImageTrackMode::None
+        );
+        assert_eq!(
+            engine.compute_image_track_mode(true, true),
+            ComputeImageTrackMode::All
+        );
+        engine.has_seen_hmma_shader = true;
+        assert_eq!(
+            engine.compute_image_track_mode(false, true),
+            ComputeImageTrackMode::ColorInputsOnly
+        );
+        assert_eq!(
+            engine.compute_image_track_mode(false, false),
+            ComputeImageTrackMode::None
+        );
+
+        // Verify `PersistentComputeCbufPageCache` initializes `arena_mru` empty,
+        // preserves it across matching `prepare_with_remap_gen`, and clears it
+        // on generation change.
+        let bm = crate::memory::buffer_manager::BufferManager::new();
+        let mut cache = PersistentComputeCbufPageCache::new();
+        assert_eq!(cache.arena_mru.host_base, 0);
+        cache.prepare_with_remap_gen(&bm, 1, 7, Some((0x4000, 0x10_0000)));
+        cache.arena_mru = ComputeArenaMru {
+            va_base: 0x10_0000,
+            va_end: 0x20_0000,
+            host_base: 0x4000,
+            remap_gen: 7,
+        };
+        cache.prepare_with_remap_gen(&bm, 1, 7, Some((0x4000, 0x10_0000)));
+        assert_eq!(cache.arena_mru.host_base, 0x4000);
+        cache.prepare_with_remap_gen(&bm, 1, 8, Some((0x4000, 0x10_0000)));
+        assert_eq!(cache.arena_mru.host_base, 0);
     }
 }

@@ -995,6 +995,9 @@ impl HidState {
 
     /// One host input tick (C# `AppHost.UpdateFrame`): read live host gamepads,
     /// keyboard, mouse, touch, and six-axis motion into the HID shared memory.
+    ///
+    /// Adds one sample to every ring, each standing for 5 ms. Only the 200 Hz service
+    /// tick may call this while a session runs, or games integrate motion too often.
     #[allow(clippy::too_many_lines)]
     pub fn tick_input(&mut self) {
         let mut inputs: Vec<(usize, GamepadInput)> = Vec::new();

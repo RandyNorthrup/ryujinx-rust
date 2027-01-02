@@ -20,21 +20,21 @@ use super::flush_batched_reprotects;
 use super::region_handle::{RegionHandle, SharedRegionSignal, SubPageHandler};
 
 /// Capacity of the lock-free faulted-page ring on [`MultiRegionHandle`].
-pub const FAULT_PAGE_RING_CAP: usize = 64;
+pub const FAULT_PAGE_RING_CAP: usize = 128;
 
 /// Sentinel page index stored in [`FaultPageRing`] when a child handle is
 /// detached or its page index exceeds `u32::MAX - 1`, forcing a full re-arm.
 const FAULT_RING_OVERFLOW_PAGE: u32 = u32::MAX;
 
-/// Wait-free 64-entry faulted-page ring paired with `fault_disarm_gen` so
-/// callers can fold `1..=64` isolated CPU-fault disarms into an incremental
+/// Wait-free 128-entry faulted-page ring paired with `fault_disarm_gen` so
+/// callers can fold `1..=128` isolated CPU-fault disarms into an incremental
 /// re-arm instead of walking every modified span.
 pub struct FaultPageRing {
     /// Monotonic count of completed fault-disarms (`fault_disarm_gen`).
     disarm_gen: AtomicU64,
     /// Monotonic slot reservation cursor claimed before publishing a slot.
     claim_seq: AtomicU64,
-    /// 64-entry lock-free ring packing `((tag_nonzero: u32) << 32) | (page_idx: u32)`.
+    /// 128-entry lock-free ring packing `((tag_nonzero: u32) << 32) | (page_idx: u32)`.
     slots: [AtomicU64; FAULT_PAGE_RING_CAP],
 }
 
@@ -1772,6 +1772,54 @@ impl MultiRegionHandle {
         true
     }
 
+    /// Lock-free O(1) check for whether every granular page overlapping
+    /// `[address, address + size)` is already marked dirty in `dirty_bitmap`,
+    /// dirty on its child handle, and unchecked in the current sequence
+    /// (`dirty == true`, `all_checked_seq == i32::MIN`, `whole_state & 1 == 0`,
+    /// `checked_words == 0`) so calling [`Self::force_dirty`] would be a no-op.
+    #[inline]
+    #[must_use]
+    pub fn is_page_dirty_fast(&self, address: u64, size: u64) -> bool {
+        if size == 0
+            || !self.dirty.load(Ordering::Acquire)
+            || self.all_checked_seq.load(Ordering::Acquire) != i32::MIN
+            || (self.whole_state.load(Ordering::Acquire) & 1) != 0
+        {
+            return false;
+        }
+        let clamped_start = address.max(self.address);
+        let clamped_end = address
+            .saturating_add(size)
+            .min(self.address.saturating_add(self.size));
+        if clamped_start >= clamped_end {
+            return false;
+        }
+        let (start, last) = self.handle_range(clamped_start, clamped_end - clamped_start);
+        let start_word = start >> 6;
+        let end_word = last >> 6;
+        for w in start_word..=end_word {
+            let low = if w == start_word {
+                u64::MAX << (start & 63)
+            } else {
+                u64::MAX
+            };
+            let high = if w == end_word {
+                u64::MAX >> (63 - (last & 63))
+            } else {
+                u64::MAX
+            };
+            let mask = low & high;
+            #[allow(clippy::cast_sign_loss)]
+            if ((self.dirty_bitmap.read_word(w) as u64) & mask) != mask {
+                return false;
+            }
+            if (self.checked_words[w].load(Ordering::Acquire) & mask) != 0 {
+                return false;
+            }
+        }
+        self.handles[start..=last].iter().all(|h| h.dirty())
+    }
+
     /// Lock-free check for whether a sequenced query of `[address, address +
     /// size)` at `sequence_number` would report nothing: every page was either
     /// already checked in this sequence or is clean and not volatile.
@@ -2679,7 +2727,7 @@ impl MultiRegionHandle {
         mask: u64,
         matches_shared: bool,
         action: &SharedRegionSignal,
-        armed: &mut SmallCopyVec<usize, 16>,
+        mut push_armed: impl FnMut(usize),
     ) {
         let mut unarmed = (!self.pre_action_tracking.armed_words[w].load(Ordering::Acquire)) & mask;
         if unarmed == 0 {
@@ -2694,6 +2742,12 @@ impl MultiRegionHandle {
             let bit = unarmed.trailing_zeros() as usize;
             unarmed &= unarmed - 1;
             let idx = (w << 6) | bit;
+            // Lock-free fast check avoids acquiring `pre_action.lock()` when
+            // the child handle is already armed (e.g. concurrent arming race or
+            // stale parent bit).
+            if self.handles[idx].has_pre_action() {
+                continue;
+            }
             let (did_arm, defer_bit) = if matches_shared {
                 self.handles[idx]
                     .arm_pre_action_parent_shared_deferred_bitmap(&self.pre_action_tracking, action)
@@ -2705,7 +2759,7 @@ impl MultiRegionHandle {
                 if defer_bit {
                     word_mask |= 1u64 << bit;
                 }
-                armed.push(idx);
+                push_armed(idx);
             }
         }
         if word_mask != 0 {
@@ -2727,15 +2781,18 @@ impl MultiRegionHandle {
         }
     }
 
-    /// [`Self::arm_action_spans`] collecting deferred protection updates into `batch`.
+    /// Stage 1 of two-stage batched arming: marks unarmed child handles across
+    /// `spans` as armed under each handle's own `pre_action.lock()` WITHOUT
+    /// acquiring `tracking_lock`, appending newly armed child handle indices to
+    /// `out_indices`.
     ///
-    /// Coalesces multiple handles armed in the same host sync into one
-    /// `tracking_lock` acquisition and one sorted, merged OS `mprotect` pass.
-    pub fn arm_action_spans_batched<'a>(
-        &'a self,
+    /// Callers MUST follow up with [`Self::emit_armed_protection_updates_batched`]
+    /// on the collected slice before publishing `armed_sync`.
+    pub fn arm_action_spans_unlocked(
+        &self,
         spans: &[(u64, u64)],
         action: &Arc<dyn Fn(u64, u64) + Send + Sync>,
-        batch: &mut ReprotectBatch<'a>,
+        out_indices: &mut Vec<usize>,
     ) {
         let shared = self
             .pre_action_tracking
@@ -2743,7 +2800,6 @@ impl MultiRegionHandle {
             .get_or_init(|| Arc::clone(action));
         let matches_shared = Arc::ptr_eq(shared, action);
         let self_end = self.address.saturating_add(self.size);
-        let mut armed = SmallCopyVec::<usize, 16>::new(0);
         for &(address, size) in spans {
             if size == 0 {
                 continue;
@@ -2767,23 +2823,30 @@ impl MultiRegionHandle {
                 } else {
                     u64::MAX
                 };
-                self.arm_word_unarmed_bits(w, low & high, matches_shared, action, &mut armed);
+                self.arm_word_unarmed_bits(w, low & high, matches_shared, action, |idx| {
+                    out_indices.push(idx);
+                });
             }
         }
-        let armed_slice = armed.as_slice();
-        let Some(&first_idx) = armed_slice.first() else {
+    }
+
+    /// Stage 2 of two-stage batched arming: emits coalesced host and guest
+    /// protection updates for child handle indices previously collected by
+    /// [`Self::arm_action_spans_unlocked`] into `batch` (acquiring
+    /// `tracking_lock` once across all handles sharing `batch`).
+    pub fn emit_armed_protection_updates_batched<'a>(
+        &'a self,
+        armed_indices: &[usize],
+        batch: &mut ReprotectBatch<'a>,
+    ) {
+        let Some(&first_idx) = armed_indices.first() else {
             return;
         };
-        let (pending, host_pending) =
-            batch.pending_and_host_updates(self.handles[first_idx].tracking());
-        // Preserve chronological order if an earlier caller already enqueued a
-        // host (`guest == false`) update into `pending`; otherwise collect
-        // coalesced host updates into `host_pending` so `pending` stays
-        // guest-only and never wastes sort work on host-flag bitmap writes.
-        let defer_host_in_pending = pending.iter().any(|&(_, _, _, guest)| !guest);
+        let (pending, host_pending, defer_host_in_pending) =
+            batch.pending_and_host_updates_flagged(self.handles[first_idx].tracking());
         let mut host_run: Option<super::HostReprotectUpdate> = None;
         let mut guest_run: Option<super::HostReprotectUpdate> = None;
-        for &idx in armed_slice {
+        for &idx in armed_indices {
             self.handles[idx].for_each_arm_protection_update(|addr, size, perm, guest| {
                 if guest {
                     coalesce_arm_run(&mut guest_run, addr, size, perm, |a, s, p| {
@@ -2810,6 +2873,54 @@ impl MultiRegionHandle {
         if let Some((a, s, p)) = guest_run {
             pending.push((a, s, p, true));
         }
+    }
+
+    /// [`Self::arm_action_spans`] collecting deferred protection updates into `batch`.
+    ///
+    /// Coalesces multiple handles armed in the same host sync into one
+    /// `tracking_lock` acquisition and one sorted, merged OS `mprotect` pass.
+    pub fn arm_action_spans_batched<'a>(
+        &'a self,
+        spans: &[(u64, u64)],
+        action: &Arc<dyn Fn(u64, u64) + Send + Sync>,
+        batch: &mut ReprotectBatch<'a>,
+    ) {
+        let shared = self
+            .pre_action_tracking
+            .shared_action
+            .get_or_init(|| Arc::clone(action));
+        let matches_shared = Arc::ptr_eq(shared, action);
+        let self_end = self.address.saturating_add(self.size);
+        let mut armed = SmallCopyVec::<usize, 256>::new(0);
+        for &(address, size) in spans {
+            if size == 0 {
+                continue;
+            }
+            let clamped_start = address.max(self.address);
+            let clamped_end = address.saturating_add(size).min(self_end);
+            if clamped_start >= clamped_end {
+                continue;
+            }
+            let (start, last) = self.handle_range(clamped_start, clamped_end - clamped_start);
+            let start_word = start >> 6;
+            let end_word = last >> 6;
+            for w in start_word..=end_word {
+                let low = if w == start_word {
+                    u64::MAX << (start & 63)
+                } else {
+                    u64::MAX
+                };
+                let high = if w == end_word {
+                    u64::MAX >> (63 - (last & 63))
+                } else {
+                    u64::MAX
+                };
+                self.arm_word_unarmed_bits(w, low & high, matches_shared, action, |idx| {
+                    armed.push(idx);
+                });
+            }
+        }
+        self.emit_armed_protection_updates_batched(armed.as_slice(), batch);
     }
 
     /// Register the exact-extent flush predicate for host accesses on every
@@ -5391,16 +5502,16 @@ mod tests {
     }
 
     #[test]
-    fn fault_page_ring_tracks_up_to_sixty_four_disarms_and_overflows_on_sixty_fifth() {
-        const { assert!(FAULT_PAGE_RING_CAP == 64) };
+    fn fault_page_ring_tracks_up_to_128_disarms_and_overflows_on_129th() {
+        const { assert!(FAULT_PAGE_RING_CAP == 128) };
         let tracking = make_tracking();
         let base = 0x20_0000_u64;
         let multi =
-            tracking.begin_granular_tracking(base, 0x5_0000, None, 0x1000, 0, RegionFlags::NONE);
+            tracking.begin_granular_tracking(base, 0x9_0000, None, 0x1000, 0, RegionFlags::NONE);
         multi.query_modified(&|_, _| {});
 
         let action: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
-        multi.arm_action_spans(&[(base, 0x5_0000)], &action);
+        multi.arm_action_spans(&[(base, 0x9_0000)], &action);
         let gen0 = multi.fault_disarm_gen();
         assert!(multi.can_fold_faults_since(gen0));
         assert_eq!(
@@ -5408,7 +5519,7 @@ mod tests {
             Some(([0; FAULT_PAGE_RING_CAP], 0, gen0))
         );
 
-        // Up to 64 isolated read faults stay foldable and report exact page indices.
+        // Up to 128 isolated read faults stay foldable and report exact page indices.
         let mut fault_seq = [0usize; FAULT_PAGE_RING_CAP];
         for (i, slot) in fault_seq.iter_mut().enumerate() {
             *slot = i + 1;
@@ -5420,33 +5531,96 @@ mod tests {
             assert!(multi.can_fold_faults_since(gen0));
             let (pages, len, cur_gen) = multi
                 .take_faulted_pages_since(gen0)
-                .expect("1..=64 faults must fold without overflowing");
+                .expect("1..=128 faults must fold without overflowing");
             assert_eq!(len, count);
             assert_eq!(cur_gen, gen0 + count as u64);
             assert_eq!(pages[expected_count], page);
         }
 
-        let (pages64, len64, gen64) = multi.take_faulted_pages_since(gen0).expect("64 faults");
-        assert_eq!(len64, 64);
-        assert_eq!(pages64, fault_seq);
-        assert_eq!(gen64, gen0 + 64);
+        let (pages128, len128, gen128) = multi.take_faulted_pages_since(gen0).expect("128 faults");
+        assert_eq!(len128, 128);
+        assert_eq!(pages128, fault_seq);
+        assert_eq!(gen128, gen0 + 128);
 
-        // 65th fault overflows the 64-entry ring relative to `gen0`, while remaining
-        // foldable relative to `gen64`.
-        let _ = tracking.virtual_memory_event(base + 70 * 0x1000, 1, false, false, None, true);
+        // 129th fault overflows the 128-entry ring relative to `gen0`, while remaining
+        // foldable relative to `gen128`.
+        let _ = tracking.virtual_memory_event(base + 134 * 0x1000, 1, false, false, None, true);
         assert!(!multi.can_fold_faults_since(gen0));
         assert_eq!(multi.take_faulted_pages_since(gen0), None);
-        assert!(multi.can_fold_faults_since(gen64));
-        let (pages1, len1, gen65) = multi
-            .take_faulted_pages_since(gen64)
-            .expect("single fault since gen64 must fold");
+        assert!(multi.can_fold_faults_since(gen128));
+        let (pages1, len1, gen129) = multi
+            .take_faulted_pages_since(gen128)
+            .expect("single fault since gen128 must fold");
         assert_eq!(len1, 1);
-        assert_eq!(pages1[0], 70);
-        assert_eq!(gen65, gen64 + 1);
+        assert_eq!(pages1[0], 134);
+        assert_eq!(gen129, gen128 + 1);
         assert_eq!(
-            multi.take_faulted_pages_since(gen65),
-            Some(([0; FAULT_PAGE_RING_CAP], 0, gen65))
+            multi.take_faulted_pages_since(gen129),
+            Some(([0; FAULT_PAGE_RING_CAP], 0, gen129))
         );
+    }
+
+    #[test]
+    fn arm_action_spans_two_stage_unlocked_then_batched_coalesces_across_handles() {
+        let (tracking, log) = make_recording_tracking();
+        let multi_a =
+            tracking.begin_granular_tracking(0x0, 0x4000, None, 0x1000, 0, RegionFlags::NONE);
+        let multi_b =
+            tracking.begin_granular_tracking(0x4000, 0x4000, None, 0x1000, 1, RegionFlags::NONE);
+        multi_a.query_modified(&|_, _| {});
+        multi_b.query_modified(&|_, _| {});
+        let action: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
+
+        log.lock().clear();
+        let mut armed_a = Vec::new();
+        let mut armed_b = Vec::new();
+        // Stage 1: arm both handles completely unlocked (no tracking_lock or OS reprotect).
+        multi_a.arm_action_spans_unlocked(&[(0x2000, 0x2000)], &action, &mut armed_a);
+        multi_b.arm_action_spans_unlocked(&[(0x4000, 0x2000)], &action, &mut armed_b);
+        assert_eq!(armed_a, vec![2, 3]);
+        assert_eq!(armed_b, vec![0, 1]);
+        assert!(
+            log.lock().is_empty(),
+            "Stage 1 unlocked arming must not emit OS reprotects"
+        );
+
+        // Stage 2: emit coalesced protection updates under a single ReprotectBatch.
+        {
+            let mut batch = ReprotectBatch::new();
+            multi_a.emit_armed_protection_updates_batched(&armed_a, &mut batch);
+            multi_b.emit_armed_protection_updates_batched(&armed_b, &mut batch);
+            assert!(log.lock().is_empty(), "must defer OS reprotect until flush");
+        }
+        let guest_calls: Vec<_> = log.lock().drain(..).filter(|call| call.3).collect();
+        assert_eq!(
+            guest_calls,
+            vec![(0x2000, 0x4000, MemoryPermission::NONE, true)]
+        );
+        assert!(multi_a.handles()[2].has_pre_action());
+        assert!(multi_a.handles()[3].has_pre_action());
+        assert!(multi_b.handles()[0].has_pre_action());
+        assert!(multi_b.handles()[1].has_pre_action());
+    }
+
+    #[test]
+    fn is_page_dirty_fast_reflects_dirty_and_sequence_checked_state() {
+        let tracking = make_tracking();
+        let base = 0x50_0000_u64;
+        let multi =
+            tracking.begin_granular_tracking(base, 0x4000, None, 0x1000, 0, RegionFlags::NONE);
+        multi.query_modified(&|_, _| {});
+        assert!(!multi.is_page_dirty_fast(base, 0x1000));
+
+        multi.force_dirty(base + 0x1000, 0x40);
+        assert!(multi.is_page_dirty_fast(base + 0x1000, 0x40));
+        assert!(!multi.is_page_dirty_fast(base, 0x1000));
+
+        // After a sequenced query checks page 1 in seq 1, `is_page_dirty_fast`
+        // returns `false` until `force_dirty` clears its checked bit.
+        let _ = query_runs(&multi, base + 0x1000, 0x1000, 1);
+        assert!(!multi.is_page_dirty_fast(base + 0x1000, 0x40));
+        multi.force_dirty(base + 0x1000, 0x40);
+        assert!(multi.is_page_dirty_fast(base + 0x1000, 0x40));
     }
 
     #[test]

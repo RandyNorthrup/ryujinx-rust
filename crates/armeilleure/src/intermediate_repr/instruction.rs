@@ -209,6 +209,11 @@ pub enum Instruction {
     GuestCall,
     /// Guest function return to the address in source 0.
     GuestReturn,
+    /// Jump to a case of a `switch`. Sources 0 and 1 are the index and the guest
+    /// address to jump to, and the guest addresses of the cases (constants) follow.
+    /// Successor 0 is the default and successor `i + 1` is case `i`, which is taken
+    /// only if its index and its address both match.
+    BranchTable,
 }
 
 #[cfg(test)]
@@ -217,17 +222,17 @@ mod tests {
 
     #[test]
     fn variant_count() {
-        // The C# enum has 65 variants; this Cranelift backend adds 11 native ops
+        // The C# enum has 65 variants; this Cranelift backend adds 12 native ops
         // (`AtomicRmw`, `AtomicRmw16`, `AtomicRmw8`, `CompilerBarrier`,
         // `ConvertToSIntSat`, `ConvertToUIntSat`, `FpRound`, `LoadContextReadonly`,
-        // `LoadMemoryBase`, `GuestCall`, `GuestReturn`) -> 76.
-        assert_eq!(Instruction::GuestReturn as u16 + 1, 76);
+        // `LoadMemoryBase`, `GuestCall`, `GuestReturn`, `BranchTable`) -> 77.
+        assert_eq!(Instruction::BranchTable as u16 + 1, 77);
     }
 
     #[test]
     fn first_and_last() {
         assert_eq!(Instruction::Add as u16, 0);
-        assert_eq!(Instruction::GuestReturn as u16, 75);
+        assert_eq!(Instruction::BranchTable as u16, 76);
     }
 
     #[test]

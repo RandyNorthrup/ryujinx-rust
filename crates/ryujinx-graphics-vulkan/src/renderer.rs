@@ -14,7 +14,7 @@
 #![allow(clippy::wildcard_imports)] // The GAL Renderer trait references many types.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 use ash::vk;
@@ -36,6 +36,7 @@ pub struct VulkanRenderer {
     readback_watch: Arc<ReadbackWatchSignal>,
     readback_watcher_started: AtomicBool,
     readback_watcher: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    pre_frame_count: AtomicU64,
 }
 
 /// Create a program, and compile it right away if the game needs it for the first time
@@ -97,11 +98,15 @@ impl VulkanRenderer {
         let readback_watch = device.recorder().readback_watch_signal();
         Self {
             pipeline: VulkanPipeline::new(Arc::clone(&device), Arc::clone(&buffers)),
-            window: Arc::new(VulkanWindow::new(Arc::clone(&device))),
+            window: Arc::new(VulkanWindow::with_buffers(
+                Arc::clone(&device),
+                Arc::clone(&buffers),
+            )),
             buffers,
             readback_watch,
             readback_watcher_started: AtomicBool::new(false),
             readback_watcher: parking_lot::Mutex::new(None),
+            pre_frame_count: AtomicU64::new(0),
             device,
         }
     }
@@ -278,9 +283,12 @@ impl VulkanRenderer {
         let dev_flush = Arc::clone(&self.device);
         let dev_shutdown = Arc::clone(&self.device);
         let dev_finish = Arc::clone(&self.device);
+        let dev_cleanup = Arc::clone(&self.device);
+        let dev_retired = Arc::clone(&self.device);
         let readback_watch = Arc::clone(&self.readback_watch);
         let readback_poll = Arc::clone(&self.readback_watch);
         let bufs_read = Arc::clone(&self.buffers);
+        let bufs_retired = Arc::clone(&self.buffers);
         let bufs_bda = Arc::clone(&self.buffers);
         let bufs_stream = Arc::clone(&self.buffers);
         ryujinx_graphics_gal::multithreading::DirectBackendHooks {
@@ -292,6 +300,7 @@ impl VulkanRenderer {
                 dev_waiter.note_guest_sync_waiter(delta);
             }),
             get_current_sync: Arc::new(move || dev_cur.current_sync_fast()),
+            get_cleanup_sync: Arc::new(move || dev_cleanup.cleanup_sync_fast()),
             background_action: Arc::new(move |action, always_bg| {
                 if always_bg || dev_bg.async_pipeline_compile() {
                     dev_bg.spawn_background(action);
@@ -303,6 +312,16 @@ impl VulkanRenderer {
                 let offset = usize::try_from(offset).unwrap_or(0);
                 let size = usize::try_from(size).unwrap_or(0);
                 bufs_read.get_data_synced(handle, offset, size)
+            }),
+            try_get_retired_buffer_data: Arc::new(move |handle, offset, size| {
+                let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size))
+                else {
+                    return None;
+                };
+                if size == 0 {
+                    return None;
+                }
+                bufs_retired.read_retired_snapshot(&dev_retired, handle, offset, size)
             }),
             get_buffer_device_address: Arc::new(move |handle| {
                 bufs_bda.try_get_device_address(handle)
@@ -531,6 +550,10 @@ impl BackendRenderer for VulkanRenderer {
         self.device.current_sync_fast()
     }
 
+    fn get_cleanup_sync(&self) -> u64 {
+        self.device.cleanup_sync_fast()
+    }
+
     // -- Sync / lifecycle hooks --
 
     fn create_sync(&self, id: u64, strict: bool) {
@@ -550,6 +573,9 @@ impl BackendRenderer for VulkanRenderer {
     }
     fn pre_frame(&self) {
         let _ = crate::cb_pool::poll_retired_readbacks(&self.device, &self.readback_watch);
+        if self.pre_frame_count.fetch_add(1, Ordering::Relaxed) % 120 == 119 {
+            let _ = self.buffers.prune_idle_shadows(&self.device);
+        }
     }
     fn strict_flush_idle_timeout(&self) -> Option<std::time::Duration> {
         // Polled between batches, so it must not take the recorder lock.
@@ -710,6 +736,22 @@ impl BackendRenderer for VulkanRenderer {
         self.buffers.get_data_synced(buffer, offset, size)
     }
 
+    fn try_get_retired_buffer_data(
+        &self,
+        buffer: BufferHandle,
+        offset: i32,
+        size: i32,
+    ) -> Option<Vec<u8>> {
+        let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size)) else {
+            return None;
+        };
+        if size == 0 {
+            return None;
+        }
+        self.buffers
+            .read_retired_snapshot(&self.device, buffer, offset, size)
+    }
+
     fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
         if self.device.is_shutting_down() {
             return;
@@ -752,6 +794,29 @@ impl BackendRenderer for VulkanRenderer {
         let offset = usize::try_from(offset).unwrap_or(0);
         self.buffers
             .set_data_ubo_inline(Some(&self.device), buffer, offset, data);
+    }
+
+    fn set_buffer_data_ubo_inline_with(
+        &self,
+        buffer: BufferHandle,
+        offset: usize,
+        size: usize,
+        write_fn: &mut dyn FnMut(&mut [u8]),
+    ) {
+        if self.device.is_shutting_down() || size == 0 {
+            return;
+        }
+        if size <= 4096 {
+            let mut stack = [0u8; 4096];
+            write_fn(&mut stack[..size]);
+            self.buffers
+                .set_data_ubo_inline(Some(&self.device), buffer, offset, &stack[..size]);
+        } else {
+            let mut tmp = vec![0u8; size];
+            write_fn(&mut tmp);
+            self.buffers
+                .set_data_ubo_inline(Some(&self.device), buffer, offset, &tmp);
+        }
     }
 
     fn all_buffers_are_host_visible(&self) -> bool {
@@ -1020,5 +1085,76 @@ mod tests {
             "threaded buffer round-trips on the real GPU",
         );
         renderer.delete_buffer(buffer);
+    }
+
+    #[test]
+    fn try_get_retired_buffer_data_reads_retired_snapshot_nonblockingly() {
+        use ryujinx_graphics_gal::{BufferAccess, BufferHandle};
+
+        let Ok(mut device) = crate::device::VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        device.force_vram_buffers();
+        let renderer = VulkanRenderer::from_device(device);
+        let hooks = renderer.direct_threading_hooks();
+
+        assert_eq!(
+            renderer.try_get_retired_buffer_data(BufferHandle::NULL, 0, 64),
+            None
+        );
+        assert_eq!(
+            renderer.try_get_retired_buffer_data(BufferHandle::from_raw(1), -4, 64),
+            None
+        );
+        assert_eq!(
+            renderer.try_get_retired_buffer_data(BufferHandle::from_raw(1), 0, 0),
+            None
+        );
+
+        let size = 64 * 1024;
+        let handle = renderer.create_buffer(
+            i32::try_from(size).expect("size fits i32"),
+            BufferAccess::DEVICE_MEMORY,
+        );
+        let payload: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        renderer.set_buffer_data(handle, 0, &payload);
+        // Mark as GPU-written so the snapshot path exercises the VRAM readback ring.
+        renderer.buffers.mark_gpu_written_ranges(
+            &[(handle, 0, size)],
+            renderer.device.current_submission_id_fast(),
+            renderer.device.retired_submission_id_fast(),
+        );
+        assert!(renderer.snapshot_buffer_for_readback(handle, 1024, 256, 1, Box::new(|_| {})));
+        // Before submission retires, non-blocking read must return `None`.
+        assert_eq!(
+            renderer.try_get_retired_buffer_data(handle, 1024, 256),
+            None
+        );
+
+        renderer.device.flush_and_wait().expect("flush");
+        renderer.pre_frame();
+
+        let has_kept = renderer
+            .device
+            .readback_ring()
+            .lock()
+            .find_retired_slice(handle, 1024, 256, 0)
+            .is_some();
+        if has_kept {
+            assert_eq!(
+                renderer
+                    .try_get_retired_buffer_data(handle, 1024, 256)
+                    .as_deref(),
+                Some(&payload[1024..1280]),
+                "VulkanRenderer::try_get_retired_buffer_data must return retired snapshot bytes"
+            );
+            assert_eq!(
+                (hooks.try_get_retired_buffer_data)(handle, 1088, 64).as_deref(),
+                Some(&payload[1088..1152]),
+                "DirectBackendHooks::try_get_retired_buffer_data must forward non-blockingly"
+            );
+        }
+        renderer.delete_buffer(handle);
     }
 }

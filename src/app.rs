@@ -525,7 +525,10 @@ pub fn run() -> Result<()> {
                 "Finished {:016x} ({}) -- exit={:?}, presented_frames={}",
                 report.title_id, report.title_name, report.exit_reason, report.presented_frames
             );
-        } else if let Some(report) = run_windowed(&opts, &config, &data_dir)? {
+        } else if let Some(report) = run_windowed(&opts, &config, &data_dir)
+            // The desktop UI refers to the log file, and may have no console to print to.
+            .inspect_err(|err| tracing::error!(error = %format!("{err:#}"), "session failed"))?
+        {
             println!(
                 "Exited {:016x} ({}) -- exit={:?}, presented_frames={}",
                 report.title_id, report.title_name, report.exit_reason, report.presented_frames

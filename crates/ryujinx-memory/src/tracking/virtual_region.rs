@@ -166,7 +166,9 @@ impl VirtualRegion {
     /// Snapshot non-exempt handles for a single-region `precise == true` event.
     ///
     /// Avoids heap allocation (up to 8 handles) and skips `Arc` clones when
-    /// any non-exempt handle has a pending/in-flight `pre_action`.
+    /// any non-exempt handle has an in-flight `pre_action` (matching
+    /// `sole_handle` and the slow path where `try_signal_precise_only` runs
+    /// before pending `pre_action`s).
     pub(crate) fn snapshot_precise_handles(
         &self,
         exempt_id: Option<i32>,
@@ -176,14 +178,15 @@ impl VirtualRegion {
             let h = &handles[0];
             if exempt_id.is_some_and(|id| h.id() == id) {
                 PreciseHandlesSnapshot::Empty
-            } else if h.has_pending_or_inflight_pre_action() {
+            } else if h.has_inflight_pre_action() {
                 PreciseHandlesSnapshot::HasPreAction
             } else {
                 PreciseHandlesSnapshot::One(Arc::clone(h))
             }
-        } else if handles.iter().any(|h| {
-            exempt_id.is_none_or(|id| h.id() != id) && h.has_pending_or_inflight_pre_action()
-        }) {
+        } else if handles
+            .iter()
+            .any(|h| exempt_id.is_none_or(|id| h.id() != id) && h.has_inflight_pre_action())
+        {
             PreciseHandlesSnapshot::HasPreAction
         } else {
             let mut first: Option<&Arc<RegionHandleState>> = None;

@@ -19,6 +19,7 @@ mod decoder_helper;
 mod decoder_mode;
 mod inst_name;
 mod int_type;
+mod jump_table;
 mod opcode;
 mod opcode32;
 mod opcode32_simd;
@@ -44,6 +45,7 @@ pub use decoder_helper::{
 pub use decoder_mode::DecoderMode;
 pub use inst_name::InstName;
 pub use int_type::IntType;
+pub use jump_table::{JumpTable, find_jump_table};
 pub use opcode::{
     OpCode, OpCodeAdr, OpCodeAlu, OpCodeAluBinary, OpCodeAluImm, OpCodeAluRs, OpCodeAluRx,
     OpCodeBImm, OpCodeBImmAl, OpCodeBImmCmp, OpCodeBImmCond, OpCodeBImmTest, OpCodeBReg, OpCodeBfm,

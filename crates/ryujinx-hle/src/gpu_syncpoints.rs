@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ryujinx_graphics_gpu::synchronization::{
     MAX_HARDWARE_SYNCPOINTS, SynchronizationManager, SyncpointWaiterHandle,
@@ -25,22 +25,101 @@ use ryujinx_horizon::services::syncpoints::{
     GpuSyncpoints, IncrementObserver, WaitResult, WaiterHandle,
 };
 
-/// A registered callback awaiting its threshold: taken (at most once) by
-/// whichever of "the syncpoint fired" and "the caller unregistered" wins.
-type CallbackCell = parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>;
+/// Initial live-entry threshold before [`PendingWaiters`] lazily prunes already
+/// fired/cancelled waiter cells during registration.
+const INITIAL_PENDING_PRUNE_THRESHOLD: usize = 32;
 
-/// The adapter's live waiters, keyed by the raw [`WaiterHandle`] id, storing
-/// the manager's monotonic waiter token (once registered) alongside its cell.
-type PendingWaiters = parking_lot::Mutex<HashMap<u64, (Option<u64>, Arc<CallbackCell>)>>;
+/// A registered callback awaiting its threshold: claimed at most once by
+/// whichever of "the syncpoint fired" and "the caller unregistered" wins.
+///
+/// The atomic `claimed` flag decides the winner lock-free so firing a waiter
+/// never touches [`GpuBackedSyncpoints::pending`], and a cancelled waiter exits
+/// immediately without locking `callback`.
+struct CallbackCell {
+    claimed: AtomicBool,
+    callback: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl CallbackCell {
+    const fn new(callback: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            callback: parking_lot::Mutex::new(Some(callback)),
+        }
+    }
+
+    #[inline]
+    fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+
+    /// Claim and invoke the callback (if neither fired nor unregistered yet)
+    /// with no lock held across the callback invocation so a callback may
+    /// re-enter and register another waiter.
+    #[inline]
+    fn take_and_invoke(&self) {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let callback = self.callback.lock().take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    /// Attempt to cancel this waiter before it fires, dropping any captured
+    /// callback payload immediately. Returns `true` if cancellation won the
+    /// race against firing.
+    #[inline]
+    fn cancel(&self) -> bool {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let _ = self.callback.lock().take();
+        true
+    }
+}
+
+/// The adapter's live waiters, keyed by raw [`WaiterHandle`] id, storing the
+/// manager's monotonic waiter token alongside its [`CallbackCell`].
+///
+/// Fired waiters are not removed on the hot increment thread; instead they mark
+/// `CallbackCell::claimed` lock-free and are lazily pruned here during
+/// registration in amortized `O(1)`.
+struct PendingWaiters {
+    map: HashMap<u64, (u64, Arc<CallbackCell>)>,
+    prune_at: usize,
+}
+
+impl PendingWaiters {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            prune_at: INITIAL_PENDING_PRUNE_THRESHOLD,
+        }
+    }
+
+    fn insert_and_maybe_prune(&mut self, raw: u64, token: u64, cell: Arc<CallbackCell>) {
+        if self.map.len() >= self.prune_at {
+            self.map.retain(|_, (_, existing)| !existing.is_claimed());
+            self.prune_at = self
+                .map
+                .len()
+                .saturating_mul(2)
+                .max(INITIAL_PENDING_PRUNE_THRESHOLD);
+        }
+        self.map.insert(raw, (token, cell));
+    }
+}
 
 /// A [`GpuSyncpoints`] backed by the GPU's real [`SynchronizationManager`].
 pub struct GpuBackedSyncpoints {
     manager: Arc<SynchronizationManager>,
     /// Callback cells for waiters registered through [`GpuSyncpoints::register_callback`],
-    /// so [`GpuSyncpoints::unregister_callback`] can neutralize them (see the
-    /// divergence note there). Shared with the adapted manager callbacks,
-    /// which remove their own entry when they fire.
-    pending: Arc<PendingWaiters>,
+    /// so [`GpuSyncpoints::unregister_callback`] can neutralize them. Hot waiter
+    /// firing never locks this table; claimed entries are pruned lazily on
+    /// subsequent registrations.
+    pending: parking_lot::Mutex<PendingWaiters>,
     /// Monotonic source of raw [`WaiterHandle`] ids.
     next_handle: AtomicU64,
 }
@@ -60,7 +139,7 @@ impl GpuBackedSyncpoints {
     pub fn new(manager: Arc<SynchronizationManager>) -> Self {
         Self {
             manager,
-            pending: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            pending: parking_lot::Mutex::new(PendingWaiters::new()),
             next_handle: AtomicU64::new(0),
         }
     }
@@ -69,16 +148,6 @@ impl GpuBackedSyncpoints {
     #[must_use]
     pub const fn manager(&self) -> &Arc<SynchronizationManager> {
         &self.manager
-    }
-}
-
-/// Take a cell's callback (if neither fired nor unregistered yet) and invoke
-/// it with no lock held -- the take decides exactly-once, the invocation stays
-/// outside every lock so a callback may re-enter and register another waiter.
-fn take_and_invoke(cell: &CallbackCell) {
-    let callback = cell.lock().take();
-    if let Some(callback) = callback {
-        callback();
     }
 }
 
@@ -140,14 +209,9 @@ impl GpuSyncpoints for GpuBackedSyncpoints {
         }
 
         let raw = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        let cell: Arc<CallbackCell> = Arc::new(parking_lot::Mutex::new(Some(callback)));
-        // Publish the cell before registering, so a waiter that fires between
-        // the manager queuing it and this function returning finds (and
-        // removes) its entry instead of leaving a stale one behind.
-        self.pending.lock().insert(raw, (None, Arc::clone(&cell)));
+        let cell = Arc::new(CallbackCell::new(callback));
 
         let adapted = {
-            let pending = Arc::clone(&self.pending);
             let cell = Arc::clone(&cell);
             Arc::new(move |waiter: Option<&SyncpointWaiterHandle>| {
                 // `None` is the manager's already-past-threshold call, made
@@ -157,47 +221,43 @@ impl GpuSyncpoints for GpuBackedSyncpoints {
                 // that lock is released, so an inline fire that re-enters and
                 // registers another waiter cannot deadlock. `Some` is a real
                 // threshold fire from `Syncpoint::increment`, dispatched
-                // outside the lock exactly like C# `Syncpoint.cs:105-120`.
+                // outside every lock (including `pending`) exactly like C#
+                // `Syncpoint.cs:105-120`.
                 if waiter.is_some() {
-                    pending.lock().remove(&raw);
-                    take_and_invoke(&cell);
+                    cell.take_and_invoke();
                 }
             })
         };
 
-        self.manager
+        if let Some(token) = self
+            .manager
             .register_callback_on_syncpoint(sid, threshold, adapted)
-            .map_or_else(
-                || {
-                    // Already past threshold: the manager called `adapted(None)` and
-                    // queued nothing, so no increment can race this inline invocation
-                    // (C# invokes the callback under its re-entrant lock instead,
-                    // `Syncpoint.cs:41-45`).
-                    self.pending.lock().remove(&raw);
-                    take_and_invoke(&cell);
-                    None
-                },
-                |token| {
-                    if let Some(entry) = self.pending.lock().get_mut(&raw) {
-                        entry.0 = Some(token);
-                    }
-                    Some(WaiterHandle::from_raw(raw))
-                },
-            )
+        {
+            // Only track still-pending cells in `pending`; if an increment
+            // already fired this waiter concurrently, `claimed` is already
+            // true and no map entry is needed.
+            if !cell.is_claimed() {
+                self.pending.lock().insert_and_maybe_prune(raw, token, cell);
+            }
+            Some(WaiterHandle::from_raw(raw))
+        } else {
+            // Already past threshold: the manager called `adapted(None)` and
+            // queued nothing, so no increment can race this inline invocation.
+            cell.take_and_invoke();
+            None
+        }
     }
 
     fn unregister_callback(&self, id: usize, handle: WaiterHandle) {
         if id >= MAX_HARDWARE_SYNCPOINTS {
             return;
         }
-        let removed = self.pending.lock().remove(&handle.raw());
+        let removed = self.pending.lock().map.remove(&handle.raw());
         if let Some((token, cell)) = removed {
-            // Empty the callback cell first so even a concurrent increment that
-            // already popped this waiter cannot invoke it, then remove the
-            // manager-side entry by its never-reused token so cancelled waiters
-            // never accumulate in `Syncpoint::waiters`.
-            cell.lock().take();
-            if let Some(token) = token {
+            // Atomically claim the callback cell first so a concurrent increment
+            // that already popped this waiter cannot invoke it; only unregister
+            // from `Syncpoint::waiters` when cancellation won the race.
+            if cell.cancel() {
                 self.manager.unregister_callback(syncpoint_id(id), token);
             }
         }
@@ -498,5 +558,35 @@ mod tests {
         buf[0..4].copy_from_slice(&fence_id.to_le_bytes());
         assert_eq!(nv.ioctl(ctrl, 0x14, &mut buf), nv_result::SUCCESS);
         assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn waiter_firing_does_not_lock_pending_and_lazy_prune_bounds_table() {
+        let manager = Arc::new(SynchronizationManager::new());
+        let sp = GpuBackedSyncpoints::new(Arc::clone(&manager));
+        let fired = Arc::new(AtomicU32::new(0));
+
+        // Hold `sp.pending` locked while firing a registered waiter: proves
+        // the hot fire path never acquires `sp.pending` (would deadlock if it did).
+        let _h = sp
+            .register_callback(9, 1, counting_callback(&fired))
+            .expect("queued");
+        {
+            let _guard = sp.pending.lock();
+            manager.increment_syncpoint(9);
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        // Fire 100 waiters across subsequent registrations; lazy pruning must
+        // keep `sp.pending.map` bounded rather than growing unboundedly.
+        for step in 2..=101u32 {
+            let _ = sp.register_callback(9, step, counting_callback(&fired));
+            manager.increment_syncpoint(9);
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 101);
+        assert!(
+            sp.pending.lock().map.len() <= super::INITIAL_PENDING_PRUNE_THRESHOLD,
+            "lazy prune must keep pending table bounded after fired waiters"
+        );
     }
 }

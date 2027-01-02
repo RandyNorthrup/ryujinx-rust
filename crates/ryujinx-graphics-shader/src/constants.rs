@@ -45,7 +45,8 @@ pub mod support_buffer_field {
     pub const TFE_OFFSET: i32 = 6;
     /// Transform feedback vertex count field index.
     pub const TFE_VERTEX_COUNT: i32 = 7;
-    /// 64-bit host `VkDeviceAddress` of the BDA 2-level page table L1 directory `(lo, hi, 0, 0)`.
+    /// 64-bit host `VkDeviceAddress` of the BDA 2-level page table L1 directory, with the masks
+    /// of zero blend weights and enabled clip distances `(lo, hi, blend_zero, user_clip)`.
     pub const BDA_PAGE_TABLE_ADDR: i32 = 8;
     /// 64-bit host `VkDeviceAddress` of the compute shared-memory overflow scratch buffer `(lo, hi, max_wgs, 0)`.
     pub const SHARED_MEM_SCRATCH_ADDR: i32 = 9;
@@ -98,7 +99,8 @@ pub struct SupportBuffer {
     pub tfe_offset: Vector4<i32>,
     /// Transform feedback vertex count.
     pub tfe_vertex_count: Vector4<i32>,
-    /// Host `VkDeviceAddress` of the 2-level BDA page-table L1 directory (`x=lo, y=hi`).
+    /// Host `VkDeviceAddress` of the 2-level BDA page-table L1 directory (`x=lo, y=hi`), with
+    /// the blend zero mask in `z` and the enabled clip distances in `w`.
     pub bda_page_table_addr: Vector4<u32>,
     /// Host `VkDeviceAddress` of the compute shared-memory overflow scratch buffer (`x=lo, y=hi, z=max_wgs`).
     pub shared_mem_scratch_addr: Vector4<u32>,

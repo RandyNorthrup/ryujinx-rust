@@ -249,7 +249,8 @@ pub struct EmitShaderParams<'a> {
     pub stage: crate::enums::ShaderStage,
     /// Translation options.
     pub options: &'a TranslationOptions,
-    /// Bitmask of clip distances (bits 0..7) written by the vertex program(s).
+    /// Bitmask of clip distances (bits 0..7) written by this program, or by any of the two
+    /// for dual vertex programs.
     pub clip_distances_written: u8,
 }
 
@@ -307,6 +308,7 @@ pub fn emit_shader(
         context.options = *params.options;
         context.attribute_usage = params.attribute_usage.clone();
         context.vertex_as_compute = vertex_as_compute;
+        context.clip_distances_written = params.clip_distances_written;
         context.is_non_main = index != 0;
         context.set_gpu_accessor(Arc::clone(&params.gpu_accessor));
         context.set_call_targets(call_targets.clone());
@@ -1280,7 +1282,10 @@ fn is_store_user_defined(op: &Operation) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::descriptors::SetBindingPair;
     use crate::ir::IoVariable;
+    use crate::program::ShaderProgram;
+    use crate::translation::target::{TargetApi, TargetLanguage};
 
     #[test]
     fn initialize_vertex_outputs_zeroes_all_clip_distances_when_written() {
@@ -1306,6 +1311,156 @@ mod tests {
                 .map(|i| (i, 0.0f32.to_bits() as i32))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// Accessor for two shaders with the given stage, each with the clip distance that it
+    /// writes. The code of the second one starts at [`SECOND_SHADER`].
+    struct ClipTestAccessor(Vec<u64>);
+
+    const SECOND_SHADER: u64 = 0x100;
+
+    impl ClipTestAccessor {
+        fn new(stage: i32, planes: [u64; 2]) -> Self {
+            const PT: u64 = 7 << 16;
+            const RZ: u64 = 0xff;
+            let mut code = Vec::new();
+            for plane in planes {
+                code.resize(code.len().next_multiple_of(SECOND_SHADER as usize / 8), 0);
+                // One thread, triangle strips and up to three vertices.
+                let header = [stage << 10, 0, 1 << 24, 7 << 24, 3];
+                let header = header.map(|word| u64::from(word as u32));
+                code.extend([header[0], header[2] | (header[3] << 32), header[4]]);
+                code.extend([0; 7]);
+                code.extend([
+                    0,
+                    // MOV32I R0, -1.0
+                    (0x0100 << 48) | (u64::from((-1.0f32).to_bits()) << 20) | PT | (0xf << 12),
+                    // AST a[0x2c0 + plane * 4], R0
+                    (0xeff0 << 48) | (RZ << 39) | ((0x2c0 + plane * 4) << 20) | PT | (RZ << 8),
+                    if stage == 4 {
+                        // OUT.EMIT RZ, RZ, RZ
+                        (0xfbe0 << 48) | (1 << 39) | (RZ << 20) | PT | (RZ << 8) | RZ
+                    } else {
+                        (0x50b0 << 48) | PT | (0xf << 8) // NOP
+                    },
+                    0,
+                    (0xe300 << 48) | PT | 0xf, // EXIT
+                    0,
+                    0,
+                ]);
+            }
+            Self(code)
+        }
+    }
+
+    impl GpuAccessor for ClipTestAccessor {
+        fn get_code(&self, address: u64, _minimum_size: i32) -> &[u64] {
+            self.0.get(address as usize / 8..).unwrap_or_default()
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index + 1)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
+
+    #[test]
+    fn last_vertex_stage_checks_which_clip_distances_are_enabled() {
+        const MASK: &str = "support_buffer.bda_page_table_addr.w";
+
+        let create_for = |target_language, target_api, stage, address, flags| {
+            let options = TranslationOptions {
+                target_language,
+                target_api,
+                flags,
+            };
+            let accessor = ClipTestAccessor::new(stage, [1, 6]);
+            create_context(address, Box::new(accessor), options)
+        };
+        let create = |stage, address, flags| {
+            create_for(
+                TargetLanguage::Glsl,
+                TargetApi::OpenGl,
+                stage,
+                address,
+                flags,
+            )
+        };
+        let create_spirv = |stage, address, flags| {
+            create_for(
+                TargetLanguage::Spirv,
+                TargetApi::Vulkan,
+                stage,
+                address,
+                flags,
+            )
+        };
+        // Number of `OpSelect` in SPIR-V.
+        let selects = |program: ShaderProgram| {
+            let code = program.binary_code.expect("SPIR-V");
+            let words: Vec<u32> = code
+                .chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+                .collect();
+            let (mut at, mut count) = (5, 0);
+            while at < words.len() {
+                count += usize::from(words[at] & 0xffff == 169);
+                at += (words[at] >> 16) as usize;
+            }
+            count
+        };
+        // Number of planes that are checked and stored with the result.
+        let checked = |code: &str, plane: i32| {
+            let target = format!("gl_ClipDistance[{plane}] = ");
+            let is_checked = |line: &&str| line.contains(&target) && line.contains('?');
+            code.lines().filter(is_checked).count()
+        };
+
+        // Vertex, tessellation evaluation and geometry shader.
+        for stage in [1, 3, 4] {
+            let code = create(stage, 0, TranslationFlags::NONE)
+                .translate(false)
+                .code;
+            let code = code.expect("GLSL");
+            assert!(code.contains(MASK), "{code}");
+            assert_eq!([1, 6].map(|plane| checked(&code, plane)), [1, 0], "{code}");
+
+            let program = create_spirv(stage, 0, TranslationFlags::NONE).translate(false);
+            assert_eq!(selects(program), 1);
+        }
+
+        // The second of two vertex shaders has to check the planes of both.
+        let mut first = create(1, 0, TranslationFlags::VERTEX_A);
+        let mut second = create(1, SECOND_SHADER, TranslationFlags::NONE);
+        let code = second.translate_dual(&mut first, false).code.expect("GLSL");
+        assert_eq!([1, 6].map(|plane| checked(&code, plane)), [1, 1], "{code}");
+
+        let mut first = create_spirv(1, 0, TranslationFlags::VERTEX_A);
+        let mut second = create_spirv(1, SECOND_SHADER, TranslationFlags::NONE);
+        assert_eq!(selects(second.translate_dual(&mut first, false)), 2);
     }
 
     #[test]

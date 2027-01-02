@@ -12,7 +12,7 @@
 //! Page table entries pack the physical address in the lower 56 bits and
 //! the [`PteKind`] in the upper 8 bits representing the memory kind.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Weak};
 
 use ryujinx_memory::range::{AddressRange, MemoryRange, MultiRange};
@@ -35,6 +35,8 @@ pub const PT_PAGE_BITS: u32 = 12;
 
 /// Number of entries in a level-0 table.
 const PT_LVL0_SIZE: usize = 1 << PT_LVL0_BITS;
+/// Number of 64-bit words in the per-L0 bitsets (`16384 / 64 = 256`).
+const PT_LVL0_WORDS: usize = PT_LVL0_SIZE / 64;
 /// Number of entries in a level-1 table.
 const PT_LVL1_SIZE: usize = 1 << PT_LVL1_BITS;
 /// Page size in bytes (4 KiB).
@@ -110,6 +112,23 @@ pub trait PhysicalMemoryOps: Send + Sync {
         }
     }
 
+    /// Resolves the page-aligned unprotected linear host DRAM pointer for 4 KiB
+    /// page `pa_page` (using TLS `ReportPageCache` when available), returning
+    /// `None` if linear backing is unavailable, unaligned, or (when
+    /// `require_untracked` is `true`) the page is host-tracked.
+    fn resolve_report_page_host_ptr(
+        &self,
+        _pa_page: u64,
+        _require_untracked: bool,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Finalizes a page-batched direct report write spanning
+    /// `[pa_start, pa_start + len)` within one 4 KiB page (notifies Linux BDA
+    /// skipped-hole tracking and `code_writes` once per page span).
+    fn finish_direct_report_page_writes(&self, _pa_start: u64, _len: usize) {}
+
     /// Write data, returning `true` if the data actually changed.
     fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool;
 
@@ -151,6 +170,17 @@ pub trait PhysicalMemoryOps: Send + Sync {
     /// Ensures a linear DRAM backing slice is OS-committed for external GPU import.
     fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
         false
+    }
+
+    /// Reverts one [`Self::commit_backing_range`] of the same range, once the GPU has no
+    /// access to it anymore. Returns `false` if nothing was pinned.
+    fn release_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
+        false
+    }
+
+    /// A reference to this memory that does not keep it alive, if it is shared.
+    fn downgrade(&self) -> Option<Weak<dyn PhysicalMemoryOps>> {
+        None
     }
 
     /// Returns `true` when `[backing_pa, backing_pa + size)` in the linear
@@ -203,7 +233,7 @@ pub trait PhysicalMemoryOps: Send + Sync {
 
 /// Shared physical memory (e.g. the per-process `Arc<PhysicalMemory>` held by
 /// the context registry) is usable as a `MemoryManager` backing.
-impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
+impl<T: PhysicalMemoryOps + 'static> PhysicalMemoryOps for Arc<T> {
     fn read(&self, pa: u64, data: &mut [u8]) {
         (**self).read(pa, data);
     }
@@ -228,6 +258,12 @@ impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
     fn write_report_pa(&self, pa: u64, data: &[u8]) {
         (**self).write_report_pa(pa, data);
     }
+    fn resolve_report_page_host_ptr(&self, pa_page: u64, require_untracked: bool) -> Option<usize> {
+        (**self).resolve_report_page_host_ptr(pa_page, require_untracked)
+    }
+    fn finish_direct_report_page_writes(&self, pa_start: u64, len: usize) {
+        (**self).finish_direct_report_page_writes(pa_start, len);
+    }
     fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
         (**self).write_with_redundancy_check(pa, data)
     }
@@ -248,6 +284,14 @@ impl<T: PhysicalMemoryOps + ?Sized> PhysicalMemoryOps for Arc<T> {
     }
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         (**self).commit_backing_range(backing_offset, len)
+    }
+    fn release_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+        (**self).release_backing_range(backing_offset, len)
+    }
+    fn downgrade(&self) -> Option<Weak<dyn PhysicalMemoryOps>> {
+        // This is the function of `Arc` itself.
+        let weak: Weak<dyn PhysicalMemoryOps> = Self::downgrade(self) as _;
+        Some(weak)
     }
     fn backing_range_has_data(&self, backing_pa: u64, size: usize) -> bool {
         (**self).backing_range_has_data(backing_pa, size)
@@ -284,6 +328,93 @@ pub type UnmapHandler = Box<dyn Fn(&mut UnmapEventArgs) + Send + Sync>;
 /// every page in the range was already unmapped).
 pub(crate) type UnmapRegionHandler =
     Box<dyn Fn(&mut UnmapEventArgs, Option<MultiRange>) + Send + Sync>;
+
+/// Physical memory that was unmapped from the GPU, but that the buffer and texture
+/// caches of its process were not told about yet.
+///
+/// All channels of a process share one of these like they share the caches, so that
+/// every unmap is applied once, by whichever channel locks the caches first. Applying
+/// one again later would forget what the GPU wrote to the same memory in the meantime.
+#[derive(Default)]
+pub(crate) struct PendingUnmaps {
+    ranges: parking_lot::Mutex<Vec<MultiRange>>,
+    /// Whether `ranges` has anything in it.
+    has_any: AtomicBool,
+}
+
+impl PendingUnmaps {
+    /// Whether there is nothing to apply, without taking a lock.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.has_any.load(Ordering::Acquire)
+    }
+
+    fn push(&self, range: MultiRange) {
+        let mut ranges = self.ranges.lock();
+        ranges.push(range);
+        self.has_any.store(true, Ordering::Release);
+    }
+
+    /// Takes everything that was unmapped since the last call, oldest first.
+    pub(crate) fn take(&self) -> Vec<MultiRange> {
+        let mut ranges = self.ranges.lock();
+        self.has_any.store(false, Ordering::Release);
+        std::mem::take(&mut *ranges)
+    }
+}
+
+/// GPU virtual addresses of the guest code that graphics programs are looked up by.
+struct GraphicsCodeRanges {
+    /// Bounding box of everything that ever was in `ranges`, which rejects most
+    /// remaps without a lock.
+    start: AtomicU64,
+    end: AtomicU64,
+    /// Sorted, disjoint `[start, end)` ranges.
+    ranges: parking_lot::RwLock<Vec<(u64, u64)>>,
+}
+
+impl GraphicsCodeRanges {
+    const fn new() -> Self {
+        Self {
+            start: AtomicU64::new(u64::MAX),
+            end: AtomicU64::new(0),
+            ranges: parking_lot::RwLock::new(Vec::new()),
+        }
+    }
+
+    fn add(&self, mut start: u64, mut end: u64) {
+        let is_covered = |ranges: &[(u64, u64)]| {
+            let next = ranges.partition_point(|&(s, _)| s <= start);
+            next != 0 && ranges[next - 1].1 >= end
+        };
+        if start >= end || is_covered(&self.ranges.read()) {
+            return;
+        }
+        let mut ranges = self.ranges.write();
+        let first = ranges.partition_point(|&(_, e)| e < start);
+        let last = ranges.partition_point(|&(s, _)| s <= end);
+        if first < last {
+            start = start.min(ranges[first].0);
+            end = end.max(ranges[last - 1].1);
+        }
+        ranges.splice(first..last, [(start, end)]);
+        self.start.fetch_min(start, Ordering::AcqRel);
+        self.end.fetch_max(end, Ordering::AcqRel);
+    }
+
+    /// Removes all ranges that overlap `[start, end)`. Returns whether there were any.
+    fn remove_overlapping(&self, start: u64, end: u64) -> bool {
+        if start >= self.end.load(Ordering::Acquire) || end <= self.start.load(Ordering::Acquire) {
+            return false;
+        }
+        let overlaps = |&(s, e): &(u64, u64)| s < end && e > start;
+        if !self.ranges.read().iter().any(overlaps) {
+            return false;
+        }
+        self.ranges.write().retain(|range| !overlaps(range));
+        true
+    }
+}
 
 /// Single-pass builder coalescing physical ranges encountered while scanning or
 /// clearing GPU PTEs.
@@ -391,15 +522,51 @@ pub struct MemoryManager {
     unmap_region_handlers: parking_lot::Mutex<Vec<UnmapRegionHandler>>,
     /// Lock-free fast flag indicating `unmap_region_handlers` is non-empty.
     has_unmap_region_handlers: std::sync::atomic::AtomicBool,
+    /// Queues that [`Self::defer_unmaps_to`] was called with.
+    deferred_unmaps: parking_lot::Mutex<Vec<Arc<PendingUnmaps>>>,
+    /// Flags to set after every `map`/`unmap`, one per channel.
+    pool_reload_flags: parking_lot::Mutex<Vec<Weak<AtomicBool>>>,
+    /// Number of changes of the guest code in `graphics_code`, other than writes that
+    /// bypass memory tracking. Shared with the handles that track the code.
+    graphics_code_changes: Arc<AtomicU64>,
+    /// Guest code that remaps have to advance `graphics_code_changes` for.
+    graphics_code: GraphicsCodeRanges,
     /// Counter events and unified pending writebacks cache, keyed by GPU VA.
     counter_cache: super::counter_cache::CounterCache,
     /// Monotonic counter incremented on every GPU page-table `map`/`unmap` so
     /// descriptor pools can detect sparse texture tile remaps in O(1).
     remap_generation: AtomicU64,
+    /// Monotonic counter incremented ONLY when `map`/`unmap` touches a
+    /// BDA-eligible PTE (`is_bda_eligible_kind`) or an L0 slot previously
+    /// marked BDA-eligible, letting `BdaPageTable` and `BdaSyncKey` ignore
+    /// sparse virtual-texture / block-linear remaps in O(1).
+    bda_remap_generation: AtomicU64,
     /// Per-L0-slot (64 MiB GPU VA region) monotonic generation bumped on
     /// `map`/`unmap` so [`super::bda_page_table::BdaPageTable`] only rebuilds
     /// the L2 table(s) whose mappings actually changed.
     l0_generations: Box<[AtomicU64]>,
+    /// Number of currently mapped 4 KiB pages inside each 64 MiB L0 slot,
+    /// maintained under `map_lock` so [`Self::translate_first_mapped`] skips
+    /// emptied or unmapped L0 tables in O(1) without scanning 16,384 L1 PTEs.
+    l0_mapped_counts: Box<[AtomicU32]>,
+    /// Sticky 256-word bitset recording every L0 slot that has been mapped at
+    /// least once, letting cold BDA page-table init skip empty L0 slots in
+    /// O(256 + mapped L0s).
+    populated_l0_bits: Box<[AtomicU64; PT_LVL0_WORDS]>,
+    /// Sticky 256-word bitset recording every L0 slot that has ever held a
+    /// BDA-eligible mapping (or been promoted into `BdaPageTable::l2_tables`
+    /// via buffer overlap).
+    bda_eligible_l0_bits: Box<[AtomicU64; PT_LVL0_WORDS]>,
+    /// Per-L0 dirty bitset set whenever a BDA-relevant `map`/`unmap` mutates an
+    /// L0 slot, drained in O(dirty L0s) by the sole owning `BdaPageTable`.
+    bda_dirty_l0_bits: Box<[AtomicU64; PT_LVL0_WORDS]>,
+    /// 256-bit summary mask (`4 * 64` bits) with bit `w` set whenever
+    /// `bda_dirty_l0_bits[w]` is non-zero, enabling 4-load O(dirty L0s) drains.
+    bda_dirty_l0_words_mask: [AtomicU64; 4],
+    /// Sole `BdaPageTable` consumer ID owning destructive drains of
+    /// `bda_dirty_l0_bits` (`0` = unclaimed, `u64::MAX` = multi-consumer
+    /// fallback using non-destructive `bda_eligible_l0_bits` + `l0_generations`).
+    bda_dirty_owner_id: AtomicU64,
     /// 64 KiB NVN memory-pool base keys (`pa >> 16`) written by GPU report
     /// semaphores / counter writebacks (used by `sync_mme_dma_read` to skip
     /// false full-queue `wait_sync` drains on CPU/GPU-thread report pools).
@@ -417,6 +584,16 @@ impl MemoryManager {
             .collect();
         let l0_generations: Box<[AtomicU64]> =
             (0..PT_LVL0_SIZE).map(|_| AtomicU64::new(0)).collect();
+        let l0_mapped_counts: Box<[AtomicU32]> =
+            (0..PT_LVL0_SIZE).map(|_| AtomicU32::new(0)).collect();
+        let make_l0_bitset = || -> Box<[AtomicU64; PT_LVL0_WORDS]> {
+            (0..PT_LVL0_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .expect("PT_LVL0_WORDS")
+        };
         Self {
             id: NEXT_MM_ID.fetch_add(1, Ordering::Relaxed),
             alive: Arc::new(()),
@@ -426,9 +603,20 @@ impl MemoryManager {
             unmap_handlers: parking_lot::Mutex::new(Vec::new()),
             unmap_region_handlers: parking_lot::Mutex::new(Vec::new()),
             has_unmap_region_handlers: std::sync::atomic::AtomicBool::new(false),
+            deferred_unmaps: parking_lot::Mutex::new(Vec::new()),
+            pool_reload_flags: parking_lot::Mutex::new(Vec::new()),
+            graphics_code_changes: Arc::new(AtomicU64::new(0)),
+            graphics_code: GraphicsCodeRanges::new(),
             counter_cache: super::counter_cache::CounterCache::new(),
             remap_generation: AtomicU64::new(0),
+            bda_remap_generation: AtomicU64::new(0),
             l0_generations,
+            l0_mapped_counts,
+            populated_l0_bits: make_l0_bitset(),
+            bda_eligible_l0_bits: make_l0_bitset(),
+            bda_dirty_l0_bits: make_l0_bitset(),
+            bda_dirty_l0_words_mask: [const { AtomicU64::new(0) }; 4],
+            bda_dirty_owner_id: AtomicU64::new(0),
             report_pools_64k: parking_lot::RwLock::new(std::collections::HashSet::new()),
             has_report_pools: std::sync::atomic::AtomicBool::new(false),
         }
@@ -493,6 +681,15 @@ impl MemoryManager {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Monotonic counter bumped ONLY when [`map`](Self::map) or
+    /// [`unmap`](Self::unmap) touches a BDA-eligible PTE or an L0 slot
+    /// previously marked BDA-eligible.
+    #[inline]
+    #[must_use]
+    pub fn bda_remap_generation(&self) -> u64 {
+        self.bda_remap_generation.load(Ordering::Acquire)
+    }
+
     /// Per-L0-slot (64 MiB VA region) generation bumped whenever any page in
     /// `l0` is mapped or unmapped.
     #[inline]
@@ -501,6 +698,145 @@ impl MemoryManager {
         self.l0_generations
             .get(l0)
             .map_or(0, |g| g.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Returns `true` if L0 slot `l0` has ever held a BDA-eligible mapping or
+    /// was promoted into a BDA L2 table.
+    #[inline]
+    fn is_l0_bda_eligible(&self, l0: usize) -> bool {
+        let word = l0 >> 6;
+        let bit = 1u64 << (l0 & 63);
+        (self.bda_eligible_l0_bits[word].load(Ordering::Acquire) & bit) != 0
+    }
+
+    /// Marks L0 slot `l0` as BDA-tracked (called when `BdaPageTable` promotes
+    /// a non-BDA-eligible L0 slot due to overlapping physical buffers) so
+    /// subsequent `map`/`unmap` calls on `l0` bump [`Self::bda_remap_generation`].
+    #[inline]
+    pub(crate) fn mark_l0_bda_eligible(&self, l0: usize) {
+        if l0 >= PT_LVL0_SIZE {
+            return;
+        }
+        let word = l0 >> 6;
+        let bit = 1u64 << (l0 & 63);
+        let slot = &self.bda_eligible_l0_bits[word];
+        if (slot.load(Ordering::Relaxed) & bit) == 0 {
+            slot.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    /// Records `l0` in the O(dirty L0s) BDA dirty bitset and 256-bit summary mask.
+    #[inline]
+    fn mark_bda_l0_dirty(&self, l0: usize) {
+        let word = l0 >> 6;
+        let bit = 1u64 << (l0 & 63);
+        self.bda_dirty_l0_bits[word].fetch_or(bit, Ordering::Release);
+        let mask_slot = &self.bda_dirty_l0_words_mask[word >> 6];
+        let mask_bit = 1u64 << (word & 63);
+        if (mask_slot.load(Ordering::Relaxed) & mask_bit) == 0 {
+            mask_slot.fetch_or(mask_bit, Ordering::Release);
+        }
+    }
+
+    /// Claims sole destructive-drain ownership of `bda_dirty_l0_bits` for
+    /// `table_id`. Returns `true` when `table_id` is the sole owner (or
+    /// already owned it), or `false` if another `BdaPageTable` shares this
+    /// `MemoryManager` (permanently switching both to non-destructive fallback).
+    pub(crate) fn claim_bda_dirty_owner(&self, table_id: u64) -> bool {
+        debug_assert!(table_id != 0 && table_id != u64::MAX);
+        let mut cur = self.bda_dirty_owner_id.load(Ordering::Acquire);
+        loop {
+            if cur == table_id {
+                return true;
+            }
+            if cur == u64::MAX {
+                return false;
+            }
+            let next = if cur == 0 { table_id } else { u64::MAX };
+            match self.bda_dirty_owner_id.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next == table_id,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Clears all pending bits in `bda_dirty_l0_bits` and its summary mask.
+    ///
+    /// Called by the sole owning `BdaPageTable` right before a cold full scan
+    /// over `populated_l0_bits` so any concurrent `map`/`unmap` afterwards
+    /// re-sets its dirty bit and bumps `bda_remap_generation`.
+    pub(crate) fn clear_bda_dirty_bits(&self) {
+        for (group_idx, mask_atom) in self.bda_dirty_l0_words_mask.iter().enumerate() {
+            let mut word_mask = mask_atom.swap(0, Ordering::AcqRel);
+            while word_mask != 0 {
+                let off = word_mask.trailing_zeros() as usize;
+                word_mask &= word_mask - 1;
+                let word = (group_idx << 6) | off;
+                self.bda_dirty_l0_bits[word].store(0, Ordering::Release);
+            }
+        }
+    }
+
+    /// Drains all BDA-dirty L0 slot indices into `out` in ascending order when
+    /// `table_id` is the sole consumer of `bda_dirty_l0_bits`.
+    ///
+    /// Returns `true` if drained via the O(dirty L0s) bitset, or `false` when
+    /// multiple `BdaPageTable` consumers share this `MemoryManager` (caller
+    /// falls back to `Self::for_each_bda_eligible_l0`).
+    pub(crate) fn drain_dirty_bda_l0s(&self, table_id: u64, out: &mut Vec<usize>) -> bool {
+        if self.bda_dirty_owner_id.load(Ordering::Acquire) != table_id {
+            return false;
+        }
+        for (group_idx, mask_atom) in self.bda_dirty_l0_words_mask.iter().enumerate() {
+            if mask_atom.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let mut word_mask = mask_atom.swap(0, Ordering::AcqRel);
+            while word_mask != 0 {
+                let off = word_mask.trailing_zeros() as usize;
+                word_mask &= word_mask - 1;
+                let word = (group_idx << 6) | off;
+                let mut bits = self.bda_dirty_l0_bits[word].swap(0, Ordering::AcqRel);
+                let base = word << 6;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    out.push(base | b);
+                }
+            }
+        }
+        true
+    }
+
+    /// Visits every L0 slot that has been mapped at least once (256-word scan).
+    pub(crate) fn for_each_populated_l0(&self, mut f: impl FnMut(usize)) {
+        for (word, slot) in self.populated_l0_bits.iter().enumerate() {
+            let mut bits = slot.load(Ordering::Acquire);
+            let base = word << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f(base | b);
+            }
+        }
+    }
+
+    /// Visits every L0 slot marked BDA-eligible (256-word multi-consumer fallback).
+    pub(crate) fn for_each_bda_eligible_l0(&self, mut f: impl FnMut(usize)) {
+        for (word, slot) in self.bda_eligible_l0_bits.iter().enumerate() {
+            let mut bits = slot.load(Ordering::Acquire);
+            let base = word << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f(base | b);
+            }
+        }
     }
 
     /// Registers an unmap event handler.
@@ -514,6 +850,111 @@ impl MemoryManager {
         self.unmap_region_handlers.lock().push(handler);
         self.has_unmap_region_handlers
             .store(true, Ordering::Release);
+    }
+
+    /// Has `map`/`unmap` queue the physical memory that they unmap in `pending`, for the
+    /// users of the caches to apply, so that the guest never waits for the GPU thread.
+    ///
+    /// Does nothing if that is the case already, as all channels of an address space
+    /// share the same queue.
+    pub(crate) fn defer_unmaps_to(self: &Arc<Self>, pending: &Arc<PendingUnmaps>) {
+        let mut deferred = self.deferred_unmaps.lock();
+        if deferred.iter().any(|queue| Arc::ptr_eq(queue, pending)) {
+            return;
+        }
+        deferred.push(Arc::clone(pending));
+
+        let memory_manager = Arc::downgrade(self);
+        let pending = Arc::clone(pending);
+        self.add_unmap_regions_handler(Box::new(move |e, unmapped| {
+            if let Some(memory_manager) = memory_manager.upgrade() {
+                memory_manager.counter_cache().memory_unmapped_handler(e);
+            }
+            if let Some(unmapped) = unmapped {
+                pending.push(unmapped);
+            }
+        }));
+    }
+
+    /// Has `map`/`unmap` set `flag` from now on, for as long as it exists.
+    pub(crate) fn add_pool_reload_flag(&self, flag: &Arc<AtomicBool>) {
+        let mut flags = self.pool_reload_flags.lock();
+        flags.retain(|flag| flag.strong_count() != 0);
+        flags.push(Arc::downgrade(flag));
+    }
+
+    /// What has to happen once `map`/`unmap` changed the mappings of `[va, va + size)`.
+    fn finish_remap(&self, va: u64, size: u64) {
+        // Whoever starts watching code either is noticed here or sees the new mapping.
+        fence(Ordering::SeqCst);
+        if self
+            .graphics_code
+            .remove_overlapping(va, va.saturating_add(size))
+        {
+            self.invalidate_graphics_code();
+        }
+        for flag in self.pool_reload_flags.lock().iter() {
+            if let Some(flag) = flag.upgrade() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Graphics shader code
+    // -----------------------------------------------------------------------
+
+    /// Changes whenever guest code that is being watched might have changed, which is
+    /// when programs must not be used any longer just because their addresses match.
+    ///
+    /// Has to be read before looking at any of the code it is supposed to vouch for. Only
+    /// comparable for the same [`Self::id`].
+    #[inline]
+    #[must_use]
+    pub fn graphics_code_generation(&self) -> u64 {
+        // None of these ever goes back, so the sum is different if any of them is.
+        self.graphics_code_changes
+            .load(Ordering::Acquire)
+            .wrapping_add(self.physical.untracked_write_generation())
+            .wrapping_add(self.physical.cpu_remap_generation())
+    }
+
+    /// Advances [`Self::graphics_code_generation`] once `[va, va + size)` is remapped.
+    ///
+    /// That ends watching it, so this has to be called again after every change of the
+    /// generation, before looking at the mapping.
+    pub(crate) fn watch_graphics_code_mapping(&self, va: u64, size: u64) {
+        self.graphics_code.add(va, va.saturating_add(size));
+        fence(Ordering::SeqCst);
+    }
+
+    /// Tracks writes to the guest code in `range`, which advance
+    /// [`Self::graphics_code_generation`] from the time the returned handles are first
+    /// reprotected. Parts that are not mapped do not get a handle.
+    ///
+    /// Returns `None` if the memory does not support it.
+    pub(crate) fn track_graphics_code(&self, range: &MultiRange) -> Option<Vec<RegionHandle>> {
+        (0..range.count())
+            .map(|index| range.get_sub_range(index))
+            .filter(|sub| sub.address() != PTE_UNMAPPED)
+            .map(|sub| {
+                let handle = self
+                    .physical
+                    .begin_code_tracking(sub.address(), sub.size())?;
+                // Writes to volatile memory would not be noticed.
+                handle.set_write_tracked_only(true);
+                let changes = Arc::clone(&self.graphics_code_changes);
+                handle.register_dirty_event(Box::new(move || {
+                    changes.fetch_add(1, Ordering::Release);
+                }));
+                Some(handle)
+            })
+            .collect()
+    }
+
+    /// Advances [`Self::graphics_code_generation`], for changes that it cannot notice.
+    pub(crate) fn invalidate_graphics_code(&self) {
+        self.graphics_code_changes.fetch_add(1, Ordering::Release);
     }
 
     /// Returns a reference to the physical memory backing.
@@ -839,11 +1280,12 @@ impl MemoryManager {
                     Vec::new()
                 };
 
-                // Coalesce contiguous/overlapping untracked counter writebacks
-                // within each 4 KiB page into one `write_report_pa` call per
-                // contiguous run while preserving exact chronological last-write-wins
-                // order for duplicate or partially overlapping PAs and never
-                // bridging gaps or crossing pages.
+                // Group untracked counter writebacks by 4 KiB `run_page`
+                // (mirroring `single_page_writes`) so strided 16-byte slots on
+                // the same page resolve `resolve_report_page_host_ptr(run_page)`
+                // once, write directly via `write_report_bytes_direct`, and run
+                // `code_writes.note_write` once per page span while preserving
+                // exact chronological order and never bridging gaps.
                 if untracked_page_writes.len() == 1 {
                     let (pa, _, bytes) = untracked_page_writes[0];
                     self.physical.write_report_pa(pa, &bytes);
@@ -851,43 +1293,107 @@ impl MemoryManager {
                     if !untracked_page_writes.is_sorted_by_key(|&(pa, _, _)| pa) {
                         untracked_page_writes.sort_by_key(|&(pa, _, _)| pa);
                     }
-                    let mut idx = 0usize;
-                    while idx < untracked_page_writes.len() {
-                        let (run_start, _, first_bytes) = untracked_page_writes[idx];
-                        let run_page = run_start & !PAGE_MASK;
-                        let mut run_end = run_start + 16;
-                        let mut end_idx = idx + 1;
-                        while end_idx < untracked_page_writes.len() {
-                            let next_pa = untracked_page_writes[end_idx].0;
-                            if next_pa > run_end || (next_pa & !PAGE_MASK) != run_page {
-                                break;
-                            }
-                            run_end = run_end.max(next_pa + 16);
-                            end_idx += 1;
+                    let mut page_idx = 0usize;
+                    while page_idx < untracked_page_writes.len() {
+                        let run_page = untracked_page_writes[page_idx].0 & !PAGE_MASK;
+                        let mut page_end = page_idx + 1;
+                        while page_end < untracked_page_writes.len()
+                            && (untracked_page_writes[page_end].0 & !PAGE_MASK) == run_page
+                        {
+                            page_end += 1;
                         }
-                        if end_idx == idx + 1 {
-                            self.physical.write_report_pa(run_start, &first_bytes);
-                        } else if run_end == run_start + 16 {
+                        let page_writes = &mut untracked_page_writes[page_idx..page_end];
+                        if page_writes.len() == 1 {
                             self.physical
-                                .write_report_pa(run_start, &untracked_page_writes[end_idx - 1].2);
-                        } else {
-                            let run = &mut untracked_page_writes[idx..end_idx];
-                            if run
+                                .write_report_pa(page_writes[0].0, &page_writes[0].2);
+                            page_idx = page_end;
+                            continue;
+                        }
+                        let page_min_pa = page_writes[0].0;
+                        let page_max_end = page_writes[page_writes.len() - 1].0 + 16;
+                        if let Some(host_page_ptr) =
+                            self.physical.resolve_report_page_host_ptr(run_page, true)
+                        {
+                            if page_writes
                                 .windows(2)
                                 .any(|w| w[1].0 != w[0].0 && w[1].0 < w[0].0 + 16)
                             {
-                                run.sort_unstable_by_key(|&(_, seq, _)| seq);
+                                page_writes.sort_unstable_by_key(|&(_, seq, _)| seq);
+                                for &(pa, _, ref data) in &*page_writes {
+                                    let dst = host_page_ptr + (pa & PAGE_MASK) as usize;
+                                    // SAFETY: `host_page_ptr` is a live, committed,
+                                    // page-aligned 4 KiB host DRAM backing page and
+                                    // `(pa & PAGE_MASK) + 16 <= 4096`.
+                                    unsafe {
+                                        super::physical_memory::write_report_bytes_direct(
+                                            dst, data,
+                                        );
+                                    }
+                                }
+                            } else {
+                                for (w_idx, &(pa, _, ref data)) in page_writes.iter().enumerate() {
+                                    if page_writes
+                                        .get(w_idx + 1)
+                                        .is_some_and(|&(next_pa, _, _)| next_pa == pa)
+                                    {
+                                        continue;
+                                    }
+                                    let dst = host_page_ptr + (pa & PAGE_MASK) as usize;
+                                    // SAFETY: `host_page_ptr` is a live, committed,
+                                    // page-aligned 4 KiB host DRAM backing page and
+                                    // `(pa & PAGE_MASK) + 16 <= 4096`.
+                                    unsafe {
+                                        super::physical_memory::write_report_bytes_direct(
+                                            dst, data,
+                                        );
+                                    }
+                                }
                             }
-                            let total_len = (run_end - run_start) as usize;
-                            run_bytes.clear();
-                            run_bytes.resize(total_len, 0);
-                            for &(pa, _, ref data) in &*run {
-                                let off = (pa - run_start) as usize;
-                                run_bytes[off..off + 16].copy_from_slice(data);
-                            }
-                            self.physical.write_report_pa(run_start, &run_bytes);
+                            self.physical.finish_direct_report_page_writes(
+                                page_min_pa,
+                                (page_max_end - page_min_pa) as usize,
+                            );
+                            page_idx = page_end;
+                            continue;
                         }
-                        idx = end_idx;
+                        let mut idx = 0usize;
+                        while idx < page_writes.len() {
+                            let (run_start, _, first_bytes) = page_writes[idx];
+                            let mut run_end = run_start + 16;
+                            let mut end_idx = idx + 1;
+                            while end_idx < page_writes.len() {
+                                let next_pa = page_writes[end_idx].0;
+                                if next_pa > run_end {
+                                    break;
+                                }
+                                run_end = run_end.max(next_pa + 16);
+                                end_idx += 1;
+                            }
+                            if end_idx == idx + 1 {
+                                self.physical.write_report_pa(run_start, &first_bytes);
+                            } else if run_end == run_start + 16 {
+                                self.physical
+                                    .write_report_pa(run_start, &page_writes[end_idx - 1].2);
+                            } else {
+                                let run = &mut page_writes[idx..end_idx];
+                                if run
+                                    .windows(2)
+                                    .any(|w| w[1].0 != w[0].0 && w[1].0 < w[0].0 + 16)
+                                {
+                                    run.sort_unstable_by_key(|&(_, seq, _)| seq);
+                                }
+                                let total_len = (run_end - run_start) as usize;
+                                run_bytes.clear();
+                                run_bytes.resize(total_len, 0);
+                                for &(pa, _, ref data) in &*run {
+                                    let off = (pa - run_start) as usize;
+                                    run_bytes[off..off + 16].copy_from_slice(data);
+                                }
+                                self.physical.write_report_pa(run_start, &run_bytes);
+                            }
+                            idx = end_idx;
+                        }
+                        page_idx = page_end;
                     }
                 }
 
@@ -928,7 +1434,51 @@ impl MemoryManager {
                             // Coalesced single `signal_memory_tracking` across
                             // the entire same-page span while preserving exact
                             // 16-byte hole-punch writes in chronological order.
-                            if page_writes
+                            if let Some(host_page_ptr) =
+                                self.physical.resolve_report_page_host_ptr(run_page, false)
+                            {
+                                if page_writes
+                                    .windows(2)
+                                    .any(|w| w[1].0 != w[0].0 && w[1].0 < w[0].0 + 16)
+                                {
+                                    page_writes.sort_unstable_by_key(|&(_, seq, _)| seq);
+                                    for &(pa, _, ref data) in &*page_writes {
+                                        let dst = host_page_ptr + (pa & PAGE_MASK) as usize;
+                                        // SAFETY: `host_page_ptr` is a live, committed,
+                                        // page-aligned 4 KiB host DRAM backing page and
+                                        // `(pa & PAGE_MASK) + 16 <= 4096`.
+                                        unsafe {
+                                            super::physical_memory::write_report_bytes_direct(
+                                                dst, data,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    for (w_idx, &(pa, _, ref data)) in
+                                        page_writes.iter().enumerate()
+                                    {
+                                        if page_writes
+                                            .get(w_idx + 1)
+                                            .is_some_and(|&(next_pa, _, _)| next_pa == pa)
+                                        {
+                                            continue;
+                                        }
+                                        let dst = host_page_ptr + (pa & PAGE_MASK) as usize;
+                                        // SAFETY: `host_page_ptr` is a live, committed,
+                                        // page-aligned 4 KiB host DRAM backing page and
+                                        // `(pa & PAGE_MASK) + 16 <= 4096`.
+                                        unsafe {
+                                            super::physical_memory::write_report_bytes_direct(
+                                                dst, data,
+                                            );
+                                        }
+                                    }
+                                }
+                                self.physical.finish_direct_report_page_writes(
+                                    page_min_pa,
+                                    (page_max_end - page_min_pa) as usize,
+                                );
+                            } else if page_writes
                                 .windows(2)
                                 .any(|w| w[1].0 != w[0].0 && w[1].0 < w[0].0 + 16)
                             {
@@ -1312,6 +1862,8 @@ impl MemoryManager {
         }
 
         let collect_old = self.has_unmap_region_handlers.load(Ordering::Acquire);
+        let new_kind_bda = super::bda_page_table::is_bda_eligible_kind(kind as u8);
+        let mut any_bda_dirty = false;
         let mut old_builder = PhysicalRegionBuilder::new();
         let mut offset = 0u64;
         while offset < size {
@@ -1327,24 +1879,57 @@ impl MemoryManager {
                     .map(|_| AtomicU64::new(PTE_UNMAPPED))
                     .collect()
             });
+            let pop_slot = &self.populated_l0_bits[l0 >> 6];
+            let pop_bit = 1u64 << (l0 & 63);
+            if (pop_slot.load(Ordering::Relaxed) & pop_bit) == 0 {
+                pop_slot.fetch_or(pop_bit, Ordering::Release);
+            }
+            let l0_was_bda = self.is_l0_bda_eligible(l0);
+            if new_kind_bda && !l0_was_bda {
+                self.mark_l0_bda_eligible(l0);
+            }
             let mut cur_pa = pa.wrapping_add(offset);
+            let mut delta_mapped = 0u32;
+            let mut delta_unmapped = 0u32;
             if collect_old {
                 let mut rem_bytes = size - offset;
                 for entry in &table[l1_start..l1_end] {
                     let step = rem_bytes.min(PAGE_SIZE);
                     rem_bytes -= step;
                     let old_pte = entry.load(Ordering::Relaxed);
+                    let new_pte = pack_pte(cur_pa, kind);
+                    if old_pte == PTE_UNMAPPED && new_pte != PTE_UNMAPPED {
+                        delta_mapped += 1;
+                    } else if old_pte != PTE_UNMAPPED && new_pte == PTE_UNMAPPED {
+                        delta_unmapped += 1;
+                    }
                     old_builder.push_pte(old_pte, 0, step);
-                    entry.store(pack_pte(cur_pa, kind), Ordering::Release);
+                    entry.store(new_pte, Ordering::Release);
                     cur_pa = cur_pa.wrapping_add(PAGE_SIZE);
                 }
             } else {
                 for entry in &table[l1_start..l1_end] {
-                    entry.store(pack_pte(cur_pa, kind), Ordering::Release);
+                    let old_pte = entry.load(Ordering::Relaxed);
+                    let new_pte = pack_pte(cur_pa, kind);
+                    if old_pte == PTE_UNMAPPED && new_pte != PTE_UNMAPPED {
+                        delta_mapped += 1;
+                    } else if old_pte != PTE_UNMAPPED && new_pte == PTE_UNMAPPED {
+                        delta_unmapped += 1;
+                    }
+                    entry.store(new_pte, Ordering::Release);
                     cur_pa = cur_pa.wrapping_add(PAGE_SIZE);
                 }
             }
+            if delta_mapped != delta_unmapped {
+                let prev = self.l0_mapped_counts[l0].load(Ordering::Relaxed);
+                let next = prev.wrapping_add(delta_mapped).wrapping_sub(delta_unmapped);
+                self.l0_mapped_counts[l0].store(next, Ordering::Release);
+            }
             self.l0_generations[l0].fetch_add(1, Ordering::Release);
+            if new_kind_bda || l0_was_bda {
+                self.mark_bda_l0_dirty(l0);
+                any_bda_dirty = true;
+            }
             offset = offset.saturating_add((chunk_pages as u64) * PAGE_SIZE);
         }
         if collect_old {
@@ -1361,6 +1946,10 @@ impl MemoryManager {
             }
         }
         self.remap_generation.fetch_add(1, Ordering::Release);
+        if any_bda_dirty {
+            self.bda_remap_generation.fetch_add(1, Ordering::Release);
+        }
+        self.finish_remap(va, size);
 
         run_remap_actions(e);
     }
@@ -1380,6 +1969,7 @@ impl MemoryManager {
         let collect_old = self.has_unmap_region_handlers.load(Ordering::Acquire);
         let mut old_builder = PhysicalRegionBuilder::new();
         let mut any_cleared = false;
+        let mut any_bda_dirty = false;
         let mut offset = 0u64;
         while offset < size {
             let cur_va = va.wrapping_add(offset);
@@ -1391,7 +1981,7 @@ impl MemoryManager {
             let l1_end = l1_start + chunk_pages;
             let chunk_bytes = ((chunk_pages as u64) * PAGE_SIZE).min(size - offset);
             if let Some(table) = self.page_table[l0].get() {
-                let mut l0_cleared = false;
+                let mut unmapped_count = 0u32;
                 if collect_old {
                     let mut rem_bytes = chunk_bytes;
                     for entry in &table[l1_start..l1_end] {
@@ -1400,7 +1990,7 @@ impl MemoryManager {
                         let old_pte = entry.load(Ordering::Relaxed);
                         if old_pte != PTE_UNMAPPED {
                             entry.store(PTE_UNMAPPED, Ordering::Release);
-                            l0_cleared = true;
+                            unmapped_count += 1;
                         }
                         old_builder.push_pte(old_pte, 0, step);
                     }
@@ -1408,13 +1998,20 @@ impl MemoryManager {
                     for entry in &table[l1_start..l1_end] {
                         if entry.load(Ordering::Relaxed) != PTE_UNMAPPED {
                             entry.store(PTE_UNMAPPED, Ordering::Release);
-                            l0_cleared = true;
+                            unmapped_count += 1;
                         }
                     }
                 }
-                if l0_cleared {
+                if unmapped_count != 0 {
+                    let prev = self.l0_mapped_counts[l0].load(Ordering::Relaxed);
+                    self.l0_mapped_counts[l0]
+                        .store(prev.saturating_sub(unmapped_count), Ordering::Release);
                     self.l0_generations[l0].fetch_add(1, Ordering::Release);
                     any_cleared = true;
+                    if self.is_l0_bda_eligible(l0) {
+                        self.mark_bda_l0_dirty(l0);
+                        any_bda_dirty = true;
+                    }
                 }
             } else if collect_old {
                 old_builder.push(PTE_UNMAPPED, chunk_bytes);
@@ -1437,6 +2034,10 @@ impl MemoryManager {
         if any_cleared {
             self.remap_generation.fetch_add(1, Ordering::Release);
         }
+        if any_bda_dirty {
+            self.bda_remap_generation.fetch_add(1, Ordering::Release);
+        }
+        self.finish_remap(va, size);
 
         run_remap_actions(e);
     }
@@ -1684,16 +2285,27 @@ impl MemoryManager {
 
         while cur < end_va {
             let l0 = ((cur >> PT_LVL0_BIT) & PT_LVL0_MASK) as usize;
+            let next_l0_va = (cur & !(l0_span - 1)).saturating_add(l0_span);
+            if self.l0_mapped_counts[l0].load(Ordering::Acquire) == 0 {
+                cur = next_l0_va;
+                continue;
+            }
             let Some(table) = self.page_table[l0].get() else {
-                cur = (cur & !(l0_span - 1)).saturating_add(l0_span);
+                cur = next_l0_va;
                 continue;
             };
-            let l1 = ((cur >> PT_LVL1_BIT) & PT_LVL1_MASK) as usize;
-            let pte = table[l1].load(std::sync::atomic::Ordering::Acquire);
-            if pte != PTE_UNMAPPED {
-                return unpack_pa_from_pte(pte) + (cur & PAGE_MASK);
+            let l1_start = ((cur >> PT_LVL1_BIT) & PT_LVL1_MASK) as usize;
+            let chunk_end = end_va.min(next_l0_va);
+            let l1_end = (((chunk_end - 1) >> PT_LVL1_BIT) & PT_LVL1_MASK) as usize + 1;
+            let first_page_off = cur & PAGE_MASK;
+            for (idx, entry) in table[l1_start..l1_end].iter().enumerate() {
+                let pte = entry.load(Ordering::Relaxed);
+                if pte != PTE_UNMAPPED {
+                    let _ = entry.load(Ordering::Acquire);
+                    return unpack_pa_from_pte(pte) + if idx == 0 { first_page_off } else { 0 };
+                }
             }
-            cur += PAGE_SIZE - (cur & PAGE_MASK);
+            cur = chunk_end;
         }
 
         PTE_UNMAPPED
@@ -1844,6 +2456,9 @@ impl MemoryManager {
         let Some(table) = self.page_table.get(l0).and_then(std::sync::OnceLock::get) else {
             return;
         };
+        // Single `Acquire` fence against concurrent `map`/`unmap` (`Release`
+        // PTE stores) lets the 16,384-entry L1 scan use `Relaxed` loads.
+        std::sync::atomic::fence(Ordering::Acquire);
         let l0_base = (l0 as u64) << PT_LVL0_BIT;
         let mut run_va = 0u64;
         let mut run_pa = 0u64;
@@ -1851,7 +2466,7 @@ impl MemoryManager {
         let mut run_kind = 0u8;
 
         for (l1, entry) in table.iter().enumerate() {
-            let pte = entry.load(std::sync::atomic::Ordering::Acquire);
+            let pte = entry.load(Ordering::Relaxed);
             if pte == PTE_UNMAPPED {
                 if run_size > 0 {
                     f(run_va, run_pa, run_size, run_kind);
@@ -3292,5 +3907,250 @@ mod tests {
         assert_eq!(mm.remap_generation(), gen_after);
         assert_eq!(mm.l0_generation(0), l0_after);
         assert!(observed.lock()[2].is_none());
+    }
+
+    #[test]
+    fn bda_remap_generation_and_dirty_l0_bitset_ignore_non_bda_remaps() {
+        let mm = make_mm(0x10000);
+        assert!(mm.claim_bda_dirty_owner(1));
+
+        // Non-BDA-eligible (block-linear / sparse-VT) map/unmap in L0=2 bumps
+        // `remap_generation` without touching `bda_remap_generation` or dirty L0s.
+        let vt_va = (2u64 << PT_LVL0_BIT) + 0x1000;
+        let bda_gen0 = mm.bda_remap_generation();
+        let remap_gen0 = mm.remap_generation();
+        mm.map(0x2000, vt_va, PAGE_SIZE, PteKind::Z162C);
+        assert!(mm.remap_generation() > remap_gen0);
+        assert_eq!(mm.bda_remap_generation(), bda_gen0);
+        let mut dirty = Vec::new();
+        assert!(mm.drain_dirty_bda_l0s(1, &mut dirty));
+        assert_eq!(dirty, [] as [usize; 0]);
+
+        mm.unmap(vt_va, PAGE_SIZE);
+        assert_eq!(mm.bda_remap_generation(), bda_gen0);
+
+        // BDA-eligible (Pitch) mapping in L0=5 and L0=130 bumps `bda_remap_generation`
+        // and records exact L0 indices in ascending order.
+        let va5 = (5u64 << PT_LVL0_BIT) + 0x1000;
+        let va130 = (130u64 << PT_LVL0_BIT) + 0x2000;
+        mm.map(0x4000, va130, PAGE_SIZE, PteKind::Pitch);
+        mm.map(0x3000, va5, PAGE_SIZE, PteKind::Pitch);
+        assert!(mm.bda_remap_generation() > bda_gen0);
+        assert!(mm.drain_dirty_bda_l0s(1, &mut dirty));
+        assert_eq!(dirty, vec![5, 130]);
+
+        // Draining again returns empty.
+        dirty.clear();
+        assert!(mm.drain_dirty_bda_l0s(1, &mut dirty));
+        assert_eq!(dirty, [] as [usize; 0]);
+
+        // Overwriting an already BDA-eligible L0 (L0=5) with non-BDA kind STILL
+        // bumps `bda_remap_generation` and marks L0=5 dirty.
+        let bda_gen1 = mm.bda_remap_generation();
+        mm.map(0x5000, va5, PAGE_SIZE, PteKind::Z162C);
+        assert!(mm.bda_remap_generation() > bda_gen1);
+        assert!(mm.drain_dirty_bda_l0s(1, &mut dirty));
+        assert_eq!(dirty, vec![5]);
+
+        // Second consumer switches cleanly to multi-consumer fallback.
+        assert!(!mm.claim_bda_dirty_owner(2));
+        dirty.clear();
+        assert!(!mm.drain_dirty_bda_l0s(1, &mut dirty));
+        let mut eligible = Vec::new();
+        mm.for_each_bda_eligible_l0(|l0| eligible.push(l0));
+        assert_eq!(eligible, vec![5, 130]);
+    }
+
+    #[test]
+    fn translate_first_mapped_skips_sparse_and_emptied_l0_tables() {
+        let mm = make_mm(0x10000);
+        let l0_span = (PT_LVL1_SIZE as u64) * PAGE_SIZE;
+
+        // Map 2 pages in L0=1, overwrite 1 page (count must stay 2), unmap both
+        // (L1 table stays allocated, but `l0_mapped_counts[1]` drops to 0).
+        let l0_1_va = l0_span + 0x2000;
+        mm.map(0x1000, l0_1_va, 2 * PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(mm.l0_mapped_counts[1].load(Ordering::Acquire), 2);
+        mm.map(0x3000, l0_1_va, PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(
+            mm.l0_mapped_counts[1].load(Ordering::Acquire),
+            2,
+            "remapping an already-mapped page must not double-count l0_mapped_counts"
+        );
+        mm.unmap(l0_1_va, PAGE_SIZE);
+        assert_eq!(mm.l0_mapped_counts[1].load(Ordering::Acquire), 1);
+        mm.unmap(l0_1_va + PAGE_SIZE, PAGE_SIZE);
+        assert_eq!(mm.l0_mapped_counts[1].load(Ordering::Acquire), 0);
+        assert!(
+            mm.page_table[1].get().is_some(),
+            "L1 table remains allocated after unmap"
+        );
+        assert_eq!(mm.translate_first_mapped(l0_span, l0_span), PTE_UNMAPPED);
+
+        // Map a single page deep in L0=3 and scan across unallocated L0=0,
+        // emptied-but-allocated L0=1, unallocated L0=2, into sparse L0=3.
+        let l0_3_va = 3 * l0_span + 0x5000;
+        mm.map(0x8000, l0_3_va, PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(mm.l0_mapped_counts[3].load(Ordering::Acquire), 1);
+        assert_eq!(
+            mm.translate_first_mapped(0x123, 4 * l0_span),
+            0x8000,
+            "first mapped page in L0=3 must return exact PA without offset from unmapped start"
+        );
+        // Unaligned start directly on the mapped page preserves the in-page offset.
+        assert_eq!(
+            mm.translate_first_mapped(l0_3_va + 0x345, PAGE_SIZE),
+            0x8345
+        );
+        // Range ending right before the mapped page returns PTE_UNMAPPED.
+        assert_eq!(
+            mm.translate_first_mapped(l0_span, l0_3_va - l0_span),
+            PTE_UNMAPPED
+        );
+    }
+
+    // -- What caches are told about remaps --
+
+    /// A manager of memory that can be tracked, together with that memory.
+    fn make_tracked_mm() -> (Arc<MemoryManager>, Arc<crate::memory::PhysicalMemory>) {
+        let (_, physical, _) = crate::memory::buffer::tests_support::make_test_deps(0x10_0000);
+        let mm = MemoryManager::new(Box::new(Arc::clone(&physical)));
+        (Arc::new(mm), physical)
+    }
+
+    #[test]
+    fn unmaps_are_queued_once_for_all_users_of_a_cache() {
+        let (mm, _) = make_tracked_mm();
+        let (pending, other) = (Arc::default(), Arc::default());
+        // Three channels, two of which share their caches.
+        mm.defer_unmaps_to(&pending);
+        mm.defer_unmaps_to(&pending);
+        mm.defer_unmaps_to(&other);
+        assert_eq!(mm.deferred_unmaps.lock().len(), 2);
+
+        mm.map(0x8000, 0x10_0000, 2 * PAGE_SIZE, PteKind::Pitch);
+        assert!(pending.is_empty());
+        mm.unmap(0x10_1000, PAGE_SIZE);
+        mm.unmap(0x10_0000, PAGE_SIZE);
+        for queue in [&pending, &other] {
+            assert!(!queue.is_empty());
+            let addresses: Vec<u64> = queue
+                .take()
+                .iter()
+                .map(|range| range.get_sub_range(0).address())
+                .collect();
+            assert_eq!(addresses, [0x9000, 0x8000]);
+            assert!(queue.is_empty());
+            assert_eq!(queue.take(), []);
+        }
+    }
+
+    #[test]
+    fn remaps_have_every_channel_reload_its_pools() {
+        let (mm, _) = make_tracked_mm();
+        let flags: [Arc<AtomicBool>; 2] = Default::default();
+        for flag in &flags {
+            mm.add_pool_reload_flag(flag);
+        }
+        let take = || {
+            flags
+                .each_ref()
+                .map(|flag| flag.swap(false, Ordering::AcqRel))
+        };
+
+        mm.map(0x8000, 0x10_0000, PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(take(), [true; 2]);
+        assert_eq!(take(), [false; 2]);
+        mm.unmap(0x10_0000, PAGE_SIZE);
+        assert_eq!(take(), [true; 2]);
+
+        // Nothing is left of channels that are gone.
+        let [first, second] = flags;
+        drop(first);
+        mm.add_pool_reload_flag(&Arc::default());
+        mm.add_pool_reload_flag(&second);
+        assert_eq!(mm.pool_reload_flags.lock().len(), 2);
+        mm.map(0x8000, 0x10_0000, PAGE_SIZE, PteKind::Pitch);
+        assert!(second.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn graphics_code_generation_follows_watched_mappings() {
+        const VA: u64 = 0x10_0000;
+
+        let (mm, _) = make_tracked_mm();
+        mm.map(0x8000, VA, 4 * PAGE_SIZE, PteKind::Pitch);
+        mm.watch_graphics_code_mapping(VA + PAGE_SIZE + 0x100, 0x200);
+        let mut last = mm.graphics_code_generation();
+        let mut has_changed = || {
+            let generation = mm.graphics_code_generation();
+            std::mem::replace(&mut last, generation) != generation
+        };
+
+        mm.map(0x10000, VA, PAGE_SIZE, PteKind::Pitch);
+        mm.unmap(VA + 2 * PAGE_SIZE, 2 * PAGE_SIZE);
+        mm.map(0x10000, VA + 0x100_0000, PAGE_SIZE, PteKind::Pitch);
+        assert!(!has_changed());
+
+        mm.map(0x10000, VA, 4 * PAGE_SIZE, PteKind::Pitch);
+        assert!(has_changed());
+        // Nobody looked at the new code yet.
+        mm.unmap(VA, 4 * PAGE_SIZE);
+        assert!(!has_changed());
+
+        mm.watch_graphics_code_mapping(VA + PAGE_SIZE + 0x100, 0x200);
+        mm.map(0x8000, VA, 4 * PAGE_SIZE, PteKind::Pitch);
+        assert!(has_changed());
+        mm.invalidate_graphics_code();
+        assert!(has_changed());
+    }
+
+    #[test]
+    fn graphics_code_generation_follows_writes_to_tracked_code() {
+        let (mm, physical) = make_tracked_mm();
+        let code = MultiRange::new(vec![MemoryRange::new(0x8000, 0x200)]);
+        let handles = mm.track_graphics_code(&code).expect("memory is tracked");
+        for handle in &handles {
+            handle.reprotect(false);
+        }
+
+        let last = mm.graphics_code_generation();
+        physical.write(0xA000, &[1; 8]);
+        physical.write_untracked(0xA000, &[2; 8]);
+        assert_eq!(mm.graphics_code_generation(), last);
+        physical.write(0x8100, &[1; 8]);
+        let written = mm.graphics_code_generation();
+        assert_ne!(written, last);
+        physical.write_untracked(0x8100, &[2; 8]);
+        assert_ne!(mm.graphics_code_generation(), written);
+
+        // There is no tracking at all with the mock.
+        assert!(make_mm(0x1_0000).track_graphics_code(&code).is_none());
+    }
+
+    #[test]
+    fn graphics_code_ranges_are_joined_and_removed_as_a_whole() {
+        let code = GraphicsCodeRanges::new();
+        assert!(!code.remove_overlapping(0, u64::MAX));
+        code.add(0x1000, 0x1000);
+        assert!(code.ranges.read().is_empty());
+
+        code.add(0x5000, 0x6000);
+        code.add(0x1000, 0x2000);
+        code.add(0x1800, 0x1900);
+        code.add(0x3000, 0x4000);
+        assert_eq!(
+            *code.ranges.read(),
+            [(0x1000, 0x2000), (0x3000, 0x4000), (0x5000, 0x6000)]
+        );
+        code.add(0x1800, 0x3000);
+        assert_eq!(*code.ranges.read(), [(0x1000, 0x4000), (0x5000, 0x6000)]);
+
+        assert!(!code.remove_overlapping(0x4000, 0x5000));
+        assert!(!code.remove_overlapping(0x6000, 0x7000));
+        assert!(code.remove_overlapping(0x3FFF, 0x5000));
+        assert_eq!(*code.ranges.read(), [(0x5000, 0x6000)]);
+        assert!(code.remove_overlapping(0, u64::MAX));
+        assert!(!code.remove_overlapping(0, u64::MAX));
     }
 }

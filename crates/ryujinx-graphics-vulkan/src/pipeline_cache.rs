@@ -10,7 +10,9 @@
 //! `STENCIL_COMPARE_MASK`, `STENCIL_WRITE_MASK`, `STENCIL_REFERENCE`) so
 //! changing dynamic parameters never causes a pipeline-cache miss.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -26,8 +28,8 @@ use crate::cb_pool::DeferredResource;
 use crate::compile_gate::{CompileGate, trim_process_heap};
 use crate::compute_prewarm::ComputePrewarmer;
 use crate::device::{
-    BlendState, DepthStencilState, DynamicStateCaps, Eds3Features, RasterizerState, StepContext,
-    VulkanDevice, VulkanError,
+    BlendState, DepthStencilState, DynamicStateCaps, Eds3Features, ForegroundCompiles,
+    RasterizerState, StepContext, VulkanDevice, VulkanError,
 };
 use crate::driver_cache::{CacheLease, DriverPipelineCache, PsoWork, VramPressure};
 use crate::graphics_prewarm::GraphicsGplPrewarmer;
@@ -485,6 +487,69 @@ impl LayoutUsage {
     }
 }
 
+/// Inline sampled/storage image bindings declared in sets 0..4 of a pipeline layout.
+///
+/// Textures bound for earlier programs stay in place, and transitioning those would
+/// split render passes for nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InlineImageUsage {
+    /// Bindings accessed as sampled images or samplers.
+    pub sampled: [u128; 2],
+    /// Bindings accessed as storage images.
+    pub storage: u128,
+}
+
+impl InlineImageUsage {
+    /// Usage of a program without layout information.
+    pub const ANY: Self = Self {
+        sampled: [u128::MAX; 2],
+        storage: u128::MAX,
+    };
+
+    /// Collect the inline image usage declared by `key`.
+    #[must_use]
+    pub(crate) fn from_key(key: &PipelineLayoutKey) -> Self {
+        let mut usage = Self {
+            sampled: [0; 2],
+            storage: 0,
+        };
+        for spec in key.sets.iter().take(4).flatten() {
+            let end = spec.binding.saturating_add(spec.count.max(1));
+            match spec.descriptor_type() {
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER | vk::DescriptorType::SAMPLED_IMAGE => {
+                    for binding in spec.binding..end.min(2 * u128::BITS) {
+                        usage.sampled[(binding / u128::BITS) as usize] |=
+                            1u128 << (binding % u128::BITS);
+                    }
+                }
+                vk::DescriptorType::STORAGE_IMAGE => {
+                    for binding in spec.binding..end.min(u128::BITS) {
+                        usage.storage |= 1u128 << binding;
+                    }
+                }
+                _ => {}
+            }
+        }
+        usage
+    }
+
+    /// Whether `binding` is accessed as a sampled image or combined sampler.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn uses_sampled(&self, binding: u32) -> bool {
+        binding >= 2 * u128::BITS
+            || self.sampled[(binding / u128::BITS) as usize] & (1u128 << (binding % u128::BITS))
+                != 0
+    }
+
+    /// Whether `binding` is accessed as a storage image.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn uses_storage(&self, binding: u32) -> bool {
+        LayoutUsage::has_binding(self.storage, binding)
+    }
+}
+
 /// Flat per-descriptor entry passed to `vkUpdateDescriptorSetWithTemplate`
 /// for Set-2 image/sampler/texel-buffer updates.
 #[repr(C)]
@@ -527,6 +592,8 @@ pub struct PipelineLayoutEntry {
     pub set0_binding_mask: u32,
     /// Which bindings the shaders behind this layout can actually access.
     pub usage: LayoutUsage,
+    /// Precomputed inline sampled/storage image bindings in sets 0..4.
+    pub inline_images: InlineImageUsage,
     /// Optional Vulkan 1.1 `VkDescriptorUpdateTemplate` for Set 1
     /// (`STORAGE_BUFFER`), matching `key.sets[1]` in spec iteration order using
     /// flat `vk::DescriptorBufferInfo` slots.
@@ -1112,6 +1179,7 @@ impl PipelineLayoutCache {
             set0_is_shared,
             set0_binding_mask,
             usage: LayoutUsage::from_key(&key),
+            inline_images: InlineImageUsage::from_key(&key),
             set1_update_template,
             set1_template_slots,
             set2_update_template,
@@ -2038,6 +2106,216 @@ enum FullSubgroupsSupport {
     Supported(u32),
 }
 
+/// Lets others wait until a compile that one thread does for all of them is over.
+#[derive(Default)]
+struct InFlightSlot {
+    is_done: Mutex<bool>,
+    done: Condvar,
+}
+
+impl InFlightSlot {
+    fn wait(&self) {
+        let mut is_done = self.is_done.lock();
+        while !*is_done {
+            self.done.wait(&mut is_done);
+        }
+    }
+}
+
+/// Keys of the pipelines that are being compiled right now, while [`PipelineCacheStore`] is
+/// unlocked. Threads that need one of those wait for it instead of compiling it again.
+///
+/// Nothing else is locked while `slots` is.
+struct InFlightCompiles<K> {
+    slots: Mutex<HashMap<K, Arc<InFlightSlot>>>,
+}
+
+impl<K> Default for InFlightCompiles<K> {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> InFlightCompiles<K> {
+    /// Have this thread compile `key`, unless another one does already. What to wait for is
+    /// returned as an error then.
+    fn begin(&self, key: &K) -> Result<InFlightCompile<'_, K>, Arc<InFlightSlot>> {
+        let slot = match self.slots.lock().entry(key.clone()) {
+            Entry::Occupied(slot) => return Err(Arc::clone(slot.get())),
+            Entry::Vacant(vacant) => Arc::clone(vacant.insert(Arc::default())),
+        };
+        Ok(InFlightCompile {
+            compiles: self,
+            key: key.clone(),
+            slot,
+        })
+    }
+}
+
+/// RAII guard of the thread that compiles `key`. However that ends, it lets those who wait
+/// for it continue: they look for the pipeline again, and compile it themselves if need be.
+struct InFlightCompile<'a, K: Clone + Eq + Hash> {
+    compiles: &'a InFlightCompiles<K>,
+    key: K,
+    slot: Arc<InFlightSlot>,
+}
+
+impl<K: Clone + Eq + Hash> Drop for InFlightCompile<'_, K> {
+    fn drop(&mut self) {
+        self.compiles.slots.lock().remove(&self.key);
+        *self.slot.is_done.lock() = true;
+        self.slot.done.notify_all();
+    }
+}
+
+/// Cache `new` for `key`, unless there is a pipeline already, and return the one that is
+/// cached. Others may be using that one right now, so `new` is the one to go to `retired`.
+fn keep_first<K: Eq + Hash>(
+    pipelines: &mut HashMap<K, vk::Pipeline>,
+    key: K,
+    new: vk::Pipeline,
+    retired: &mut Vec<DeferredResource>,
+) -> vk::Pipeline {
+    match pipelines.entry(key) {
+        Entry::Occupied(kept) => {
+            let kept = *kept.get();
+            if kept != new {
+                retired.push(DeferredResource::Pipeline(new));
+            }
+            kept
+        }
+        Entry::Vacant(vacant) => *vacant.insert(new),
+    }
+}
+
+/// Wait until a background thread may compile a library: `lock_turn` is what it takes turns
+/// with, and `lto_guard` keeps the shader modules alive.
+///
+/// This never waits for one while it has the other. The render thread may have `lto_guard`
+/// while it waits for its turn, and a thread that waits to evict something keeps others from
+/// getting `lto_guard` meanwhile.
+fn background_library_turn<'a, T>(
+    lock_turn: impl Fn() -> Option<T>,
+    foreground: &ForegroundCompiles,
+    lto_guard: &'a RwLock<()>,
+    destroyed: &AtomicBool,
+) -> (Option<T>, RwLockReadGuard<'a, ()>) {
+    loop {
+        let turn = foreground.background_gpl_turn(&lock_turn, destroyed);
+        if let Some(read) = lto_guard.try_read() {
+            return (turn, read);
+        }
+        drop(turn);
+        drop(lto_guard.read());
+    }
+}
+
+/// The locked [`PipelineCacheStore`] of a device.
+///
+/// Everything that gets the driver to compile something is done through this, because it
+/// unlocks the store meanwhile: a compile can take hundreds of milliseconds, and other threads
+/// often only need to look something up. Whatever else was read from the store before such a
+/// call may be outdated afterwards.
+pub struct PsoCacheGuard<'a> {
+    guard: MutexGuard<'a, PipelineCacheStore>,
+}
+
+impl std::ops::Deref for PsoCacheGuard<'_> {
+    type Target = PipelineCacheStore;
+
+    fn deref(&self) -> &PipelineCacheStore {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for PsoCacheGuard<'_> {
+    fn deref_mut(&mut self) -> &mut PipelineCacheStore {
+        &mut self.guard
+    }
+}
+
+impl<'a> PsoCacheGuard<'a> {
+    pub(crate) fn lock(store: &'a Mutex<PipelineCacheStore>) -> Self {
+        Self {
+            guard: store.lock(),
+        }
+    }
+
+    /// Run `f` with the store unlocked.
+    fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        MutexGuard::unlocked(&mut self.guard, f)
+    }
+
+    /// Have the driver `compile` something that the game waits for, with the store unlocked.
+    fn compile_unlocked<R>(
+        &mut self,
+        device: &VulkanDevice,
+        work: PsoWork,
+        compile: impl FnOnce() -> R,
+    ) -> R {
+        let _fg_local = self.fg_tracker.begin();
+        self.unlocked(|| {
+            let _fg_pso = device.begin_foreground_pso_compile();
+            let _sync_compile = device.begin_sync_pso_compile();
+            let started = Instant::now();
+            let compiled = compile();
+            device
+                .driver_cache()
+                .stats()
+                .record(work, started.elapsed());
+            compiled
+        })
+    }
+
+    /// The result of `look_up`, or else of `compile`, which may unlock the store and has to
+    /// leave its result for the next `look_up`. While one thread compiles `key`, others that
+    /// need the same one wait for it with the store unlocked.
+    fn single_flight<K: Clone + Eq + Hash, T, E>(
+        &mut self,
+        in_flight: &InFlightCompiles<K>,
+        key: &K,
+        look_up: impl Fn(&mut Self) -> Option<T>,
+        compile: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if let Some(found) = look_up(self) {
+            return Ok(found);
+        }
+        // Keeps shader modules and libraries alive meanwhile. Whoever evicts those locks the
+        // store next, so this must not wait for them with the store locked.
+        let lto_guard = Arc::clone(&self.lto_guard);
+        let _read = self.unlocked(|| lto_guard.read_recursive());
+        loop {
+            // Another thread may have been faster while the store was unlocked.
+            if let Some(found) = look_up(self) {
+                return Ok(found);
+            }
+            match in_flight.begin(key) {
+                Ok(_compiling) => return compile(self),
+                Err(slot) => self.unlocked(|| slot.wait()),
+            }
+        }
+    }
+
+    /// Evict all cached graphics and compute pipelines referencing `program_id`
+    /// (called from `VulkanProgram::drop`), returning them for deferred destruction.
+    /// Waits for everything that is being compiled.
+    pub fn evict_program(&mut self, program_id: u64) -> Vec<DeferredResource> {
+        let lto_guard = Arc::clone(&self.lto_guard);
+        let _write = self.unlocked(|| lto_guard.write());
+        self.evict_entries(program_id)
+    }
+
+    /// Destroy all cached pipelines (device must be idle).
+    pub fn destroy(&mut self, device: &VulkanDevice) {
+        self.stop_lto_worker();
+        let lto_guard = Arc::clone(&self.lto_guard);
+        let _write = self.unlocked(|| lto_guard.write());
+        self.destroy_entries(device);
+    }
+}
+
 /// Application-level cache of compiled graphics and compute `VkPipeline`s,
 /// backed by the device's `VkPipelineCache` and optional
 /// `VK_EXT_graphics_pipeline_library` fast-link + bounded hot-pipeline LTO.
@@ -2102,8 +2380,15 @@ pub struct PipelineCacheStore {
     /// Fast-link pipelines superseded by background LTO pipelines, queued for
     /// deferred destruction once the GPU command buffer finishes.
     retired_replaced: Vec<DeferredResource>,
-    /// Shared RW lock: background LTO workers hold read lock; `evict_program` /
-    /// `destroy` take write lock before retiring any GPL library or shader module.
+    /// Graphics pipelines that are being compiled while the store is unlocked.
+    graphics_in_flight: Arc<InFlightCompiles<GraphicsPipelineKey>>,
+    /// Compute pipelines that are being compiled while the store is unlocked.
+    compute_in_flight: Arc<InFlightCompiles<ComputePipelineKey>>,
+    /// Shared RW lock: whoever compiles, on any thread, holds the read lock;
+    /// [`PsoCacheGuard::evict_program`] / [`PsoCacheGuard::destroy`] take the write lock
+    /// before retiring any GPL library or shader module.
+    ///
+    /// This comes before the lock of the store, which has to be unlocked to wait for it.
     lto_guard: Arc<RwLock<()>>,
     /// Evicted `program_id`s checked by queued LTO workers before touching handles.
     evicted_programs: Arc<Mutex<HashSet<u64>>>,
@@ -2141,6 +2426,8 @@ impl Default for PipelineCacheStore {
             frag_shader_submitted: HashSet::new(),
             failed_frag_shader: Arc::new(Mutex::new(HashSet::new())),
             retired_replaced: Vec::new(),
+            graphics_in_flight: Arc::new(InFlightCompiles::default()),
+            compute_in_flight: Arc::new(InFlightCompiles::default()),
             lto_guard: Arc::new(RwLock::new(())),
             evicted_programs: Arc::new(Mutex::new(HashSet::new())),
             destroyed: Arc::new(AtomicBool::new(false)),
@@ -2462,18 +2749,19 @@ impl PipelineCacheStore {
             let mut ready_pre = self.ready_pre_rast.lock();
             for (key, lib) in ready_pre.drain(..) {
                 self.pre_rast_submitted.remove(&key);
-                if let Some(old) = self.gpl_pre_rast.insert(key, lib) {
-                    self.retired_replaced.push(DeferredResource::Pipeline(old));
-                }
+                keep_first(&mut self.gpl_pre_rast, key, lib, &mut self.retired_replaced);
             }
         }
         {
             let mut ready_fs = self.ready_frag_shader.lock();
             for (key, lib) in ready_fs.drain(..) {
                 self.frag_shader_submitted.remove(&key);
-                if let Some(old) = self.gpl_frag_shader.insert(key, lib) {
-                    self.retired_replaced.push(DeferredResource::Pipeline(old));
-                }
+                keep_first(
+                    &mut self.gpl_frag_shader,
+                    key,
+                    lib,
+                    &mut self.retired_replaced,
+                );
             }
         }
         let mut swapped_any = false;
@@ -2511,6 +2799,33 @@ impl PipelineCacheStore {
         )
     }
 
+    /// The cached graphics pipeline for `key`, which is canonical already. Counts as a hit
+    /// towards [`HOT_LTO_HIT_THRESHOLD`] if it is still a fast-link pipeline.
+    fn hit_graphics(
+        &mut self,
+        device: &VulkanDevice,
+        key: &GraphicsPipelineKey,
+        inputs: &GraphicsPipelineCreateInputs<'_>,
+        use_dynamic_rendering: bool,
+    ) -> Option<vk::Pipeline> {
+        let pipe = *self.graphics.get(key)?;
+        if self.graphics_gpl_fast.contains(key) {
+            let hits = self.graphics_hit_counts.entry(key.clone()).or_insert(0);
+            *hits = hits.saturating_add(1);
+            if *hits == HOT_LTO_HIT_THRESHOLD
+                && !self.submit_monolithic_lto_for_key(device, key, inputs, use_dynamic_rendering)
+            {
+                // Bounded LTO queue is full; retry after another wave of hits.
+                if let Some(h) = self.graphics_hit_counts.get_mut(key) {
+                    *h = 0;
+                }
+            }
+        }
+        Some(pipe)
+    }
+}
+
+impl PsoCacheGuard<'_> {
     /// Get or compile a graphics `VkPipeline` matching `key`, returning
     /// `Ok(None)` when `device.skip_draw_while_compiling()` is enabled and a
     /// brand-new GPL shader library was queued onto the background worker pool.
@@ -2525,85 +2840,71 @@ impl PipelineCacheStore {
         inputs: &GraphicsPipelineCreateInputs<'_>,
     ) -> Result<Option<vk::Pipeline>, VulkanError> {
         let (use_dynamic_rendering, caps, has_vertex, has_fragment) =
-            Self::canonicalize_key_for_inputs(device, &mut key, inputs);
-        self.absorb_ready_lto();
-        if let Some(&pipe) = self.graphics.get(&key) {
-            if self.graphics_gpl_fast.contains(&key) {
-                let hits = self.graphics_hit_counts.entry(key.clone()).or_insert(0);
-                *hits = hits.saturating_add(1);
-                if *hits == HOT_LTO_HIT_THRESHOLD
-                    && !self.submit_monolithic_lto_for_key(
-                        device,
-                        &key,
-                        inputs,
-                        use_dynamic_rendering,
-                    )
-                {
-                    // Bounded LTO queue is full; retry after another wave of hits.
-                    if let Some(h) = self.graphics_hit_counts.get_mut(&key) {
-                        *h = 0;
-                    }
+            PipelineCacheStore::canonicalize_key_for_inputs(device, &mut key, inputs);
+        let in_flight = Arc::clone(&self.graphics_in_flight);
+        self.single_flight(
+            &in_flight,
+            &key,
+            |cache| {
+                cache.absorb_ready_lto();
+                match cache.hit_graphics(device, &key, inputs, use_dynamic_rendering) {
+                    Some(pipe) => Some(Some(pipe)),
+                    None => cache.failed_graphics.contains(&key).then_some(None),
                 }
-            }
-            return Ok(Some(pipe));
-        }
-        if self.failed_graphics.contains(&key) {
-            return Ok(None);
-        }
-
-        let prof_t0 =
-            ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
-        // Under dynamic rendering + EDS2, `rasterizer_discard` on VS+FS programs
-        // was canonicalized to `false` above (dynamic `RASTERIZER_DISCARD_ENABLE`),
-        // keeping discard-toggle draws GPL-eligible! Depth-only (`!has_fragment`)
-        // passes with `!rasterizer_discard` are also GPL-eligible (0-stage FS lib).
-        if device.graphics_pipeline_library_supported()
-            && device.async_pipeline_compile()
-            && !key.rasterizer_discard
-            && has_vertex
-        {
-            match self.try_create_graphics_gpl(
-                device,
-                &key,
-                inputs,
-                use_dynamic_rendering,
-                caps,
-                has_fragment,
-            ) {
-                Ok(Some(pipe)) => {
+            },
+            |cache| {
+                let prof_t0 = ryujinx_common::performance_counter::perf_prof::enabled()
+                    .then(std::time::Instant::now);
+                let record_compile = || {
                     if let Some(t0) = prof_t0 {
                         ryujinx_common::performance_counter::perf_prof::record_vk_pso_compile(
                             u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
                         );
                     }
-                    self.graphics.insert(key.clone(), pipe);
-                    self.graphics_gpl_fast.insert(key.clone());
-                    self.graphics_gpl_fast_handles.insert(pipe);
-                    self.graphics_hit_counts.insert(key, 1);
-                    return Ok(Some(pipe));
+                };
+                // Under dynamic rendering + EDS2, `rasterizer_discard` on VS+FS programs
+                // was canonicalized to `false` above (dynamic `RASTERIZER_DISCARD_ENABLE`),
+                // keeping discard-toggle draws GPL-eligible! Depth-only (`!has_fragment`)
+                // passes with `!rasterizer_discard` are also GPL-eligible (0-stage FS lib).
+                if device.graphics_pipeline_library_supported()
+                    && device.async_pipeline_compile()
+                    && !key.rasterizer_discard
+                    && has_vertex
+                {
+                    match cache.try_create_graphics_gpl(
+                        device,
+                        &key,
+                        inputs,
+                        use_dynamic_rendering,
+                        caps,
+                        has_fragment,
+                    ) {
+                        Ok(Some(pipe)) => {
+                            record_compile();
+                            return Ok(Some(cache.keep_fast_link(&key, pipe)));
+                        }
+                        Ok(None) => return Ok(None),
+                        Err(e) => {
+                            tracing::debug!(
+                                "GPL graphics pipeline creation failed (program_id={}): {e}; falling back to monolithic",
+                                key.program_id
+                            );
+                        }
+                    }
                 }
-                Ok(None) => return Ok(None),
-                Err(e) => {
-                    tracing::debug!(
-                        "GPL graphics pipeline creation failed (program_id={}): {e}; falling back to monolithic",
-                        key.program_id
-                    );
-                }
-            }
-        }
 
-        let res = self
-            .create_graphics_monolithic(device, key.clone(), inputs, use_dynamic_rendering)
-            .map(Some);
-        if res.is_err() {
-            self.failed_graphics.insert(key);
-        }
-        if let Some(t0) = prof_t0 {
-            ryujinx_common::performance_counter::perf_prof::record_vk_pso_compile(
-                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
-        }
-        res
+                let res = cache
+                    .create_graphics_monolithic(device, key.clone(), inputs, use_dynamic_rendering)
+                    .map(Some);
+                if let Err(ref e) = res {
+                    if !is_oom_error(e) {
+                        cache.failed_graphics.insert(key.clone());
+                    }
+                }
+                record_compile();
+                res
+            },
+        )
     }
 
     /// Get or compile a graphics `VkPipeline` matching `key` synchronously
@@ -2619,50 +2920,76 @@ impl PipelineCacheStore {
         inputs: &GraphicsPipelineCreateInputs<'_>,
     ) -> Result<vk::Pipeline, VulkanError> {
         let (use_dynamic_rendering, caps, has_vertex, has_fragment) =
-            Self::canonicalize_key_for_inputs(device, &mut key, inputs);
-        self.absorb_ready_lto();
-        if let Some(&pipe) = self.graphics.get(&key) {
-            if self.graphics_gpl_fast.contains(&key) {
-                let hits = self.graphics_hit_counts.entry(key.clone()).or_insert(0);
-                *hits = hits.saturating_add(1);
-                if *hits == HOT_LTO_HIT_THRESHOLD
-                    && !self.submit_monolithic_lto_for_key(
+            PipelineCacheStore::canonicalize_key_for_inputs(device, &mut key, inputs);
+        let in_flight = Arc::clone(&self.graphics_in_flight);
+        self.single_flight(
+            &in_flight,
+            &key,
+            |cache| {
+                cache.absorb_ready_lto();
+                cache.hit_graphics(device, &key, inputs, use_dynamic_rendering)
+            },
+            |cache| {
+                if device.graphics_pipeline_library_supported()
+                    && device.async_pipeline_compile()
+                    && !key.rasterizer_discard
+                    && has_vertex
+                {
+                    if let Ok(Some(pipe)) = cache.try_create_graphics_gpl_sync(
                         device,
                         &key,
                         inputs,
                         use_dynamic_rendering,
-                    )
-                {
-                    if let Some(h) = self.graphics_hit_counts.get_mut(&key) {
-                        *h = 0;
+                        caps,
+                        has_fragment,
+                    ) {
+                        return Ok(cache.keep_fast_link(&key, pipe));
                     }
                 }
-            }
-            return Ok(pipe);
-        }
 
-        if device.graphics_pipeline_library_supported()
-            && device.async_pipeline_compile()
-            && !key.rasterizer_discard
-            && has_vertex
-        {
-            if let Ok(Some(pipe)) = self.try_create_graphics_gpl_sync(
-                device,
-                &key,
-                inputs,
-                use_dynamic_rendering,
-                caps,
-                has_fragment,
-            ) {
-                self.graphics.insert(key.clone(), pipe);
-                self.graphics_gpl_fast.insert(key.clone());
-                self.graphics_gpl_fast_handles.insert(pipe);
-                self.graphics_hit_counts.insert(key, 1);
-                return Ok(pipe);
-            }
-        }
+                cache.create_graphics_monolithic(device, key.clone(), inputs, use_dynamic_rendering)
+            },
+        )
+    }
 
-        self.create_graphics_monolithic(device, key, inputs, use_dynamic_rendering)
+    /// Cache the pipeline that was just linked for `key`, as one that is worth optimizing
+    /// once it is hot.
+    fn keep_fast_link(&mut self, key: &GraphicsPipelineKey, pipe: vk::Pipeline) -> vk::Pipeline {
+        let store = &mut *self.guard;
+        let kept = keep_first(
+            &mut store.graphics,
+            key.clone(),
+            pipe,
+            &mut store.retired_replaced,
+        );
+        if kept == pipe {
+            store.graphics_gpl_fast.insert(key.clone());
+            store.graphics_gpl_fast_handles.insert(pipe);
+            store.graphics_hit_counts.insert(key.clone(), 1);
+        }
+        kept
+    }
+
+    /// Cache the pre-rasterization library that was just compiled for `key`.
+    fn keep_pre_rast(&mut self, key: GplPreRastKey, lib: vk::Pipeline) -> vk::Pipeline {
+        let store = &mut *self.guard;
+        keep_first(
+            &mut store.gpl_pre_rast,
+            key,
+            lib,
+            &mut store.retired_replaced,
+        )
+    }
+
+    /// Cache the fragment shader library that was just compiled for `key`.
+    fn keep_frag_shader(&mut self, key: GplFragShaderKey, lib: vk::Pipeline) -> vk::Pipeline {
+        let store = &mut *self.guard;
+        keep_first(
+            &mut store.gpl_frag_shader,
+            key,
+            lib,
+            &mut store.retired_replaced,
+        )
     }
 
     fn create_graphics_monolithic(
@@ -2673,28 +3000,28 @@ impl PipelineCacheStore {
         use_dynamic_rendering: bool,
     ) -> Result<vk::Pipeline, VulkanError> {
         let caps = MonolithicPipelineCaps::from_device(device, use_dynamic_rendering);
-        let _fg_pso = device.begin_foreground_pso_compile();
-        let _fg_local = self.fg_tracker.begin();
-        let started = Instant::now();
         let driver_cache = device.driver_cache();
-        let pipeline = driver_cache.create_pipeline(key.program_id, |cache, flags| {
-            build_graphics_monolithic_pipeline(
-                device.device(),
-                cache,
-                &key,
-                inputs.stages,
-                inputs.render_pass,
-                caps,
-                flags,
-            )
-        });
-        driver_cache
-            .stats()
-            .record(PsoWork::GfxMono, started.elapsed());
-        let pipeline = pipeline?;
-        self.graphics.insert(key, pipeline);
+        let pipeline = self.compile_unlocked(device, PsoWork::GfxMono, || {
+            driver_cache.create_pipeline(key.program_id, |cache, flags| {
+                build_graphics_monolithic_pipeline(
+                    device.device(),
+                    cache,
+                    &key,
+                    inputs.stages,
+                    inputs.render_pass,
+                    caps,
+                    flags,
+                )
+            })
+        })?;
         device.record_pipeline_compiled();
-        Ok(pipeline)
+        let store = &mut *self.guard;
+        Ok(keep_first(
+            &mut store.graphics,
+            key,
+            pipeline,
+            &mut store.retired_replaced,
+        ))
     }
 
     /// Builds or reuses the 4 `VK_EXT_graphics_pipeline_library` parts, fast-links
@@ -2871,10 +3198,13 @@ impl PipelineCacheStore {
             if !vi_dyn.is_empty() {
                 pipe_info = pipe_info.dynamic_state(&vi_dynamic_state);
             }
-            let lib = driver_cache
-                .create_shared_library(|cache| {
-                    // SAFETY: valid GPL vertex-input library create info.
-                    unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
+            let lib = self
+                .unlocked(|| {
+                    let _first = device.begin_foreground_gpl();
+                    driver_cache.create_shared_library(|cache| {
+                        // SAFETY: valid GPL vertex-input library create info.
+                        unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
+                    })
                 })
                 .map_err(|(_, e)| VulkanError::Vk(e))?[0];
             if lib == vk::Pipeline::null() {
@@ -2884,8 +3214,13 @@ impl PipelineCacheStore {
                 );
                 return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
             }
-            self.gpl_vertex_input.insert(vi_key, lib);
-            lib
+            let store = &mut *self.guard;
+            keep_first(
+                &mut store.gpl_vertex_input,
+                vi_key,
+                lib,
+                &mut store.retired_replaced,
+            )
         };
 
         // 2 & 3. Pre-Rasterization Shaders and Fragment Shader libraries.
@@ -2963,7 +3298,6 @@ impl PipelineCacheStore {
             )
         };
         let fill_non_solid = device.fill_mode_non_solid_supported();
-        let stats = driver_cache.stats();
         // Fast dual-stage parallel compile: when BOTH shader libraries miss in
         // synchronous mode (and there is a fragment shader), compile pre-rasterization
         // on the dedicated normal-priority sync worker while compiling fragment
@@ -2976,9 +3310,6 @@ impl PipelineCacheStore {
             && fs_lib_opt.is_none()
             && !driver_cache.serializes_gpl()
         {
-            let _fg_pso = device.begin_foreground_pso_compile();
-            let _fg_local = self.fg_tracker.begin();
-            let started = Instant::now();
             let pre_stages_owned: Vec<(vk::ShaderStageFlags, vk::ShaderModule)> = inputs
                 .stages
                 .iter()
@@ -3011,80 +3342,80 @@ impl PipelineCacheStore {
             let bg_dev = dev.clone();
             let bg_pre_key = pre_key.clone();
             let bg_driver_cache = Arc::clone(driver_cache);
-            device.spawn_sync_gpl(Box::new(move || {
-                let res = bg_driver_cache.create_library(program_id, |cache, flags| {
+            let (pre_res, fs_res) = self.compile_unlocked(device, PsoWork::GfxLib, || {
+                device.spawn_sync_gpl(Box::new(move || {
+                    let res = bg_driver_cache.create_library(program_id, |cache, flags| {
+                        if use_dynamic_rendering {
+                            build_gpl_pre_rast_library_formatless(
+                                &bg_dev,
+                                cache,
+                                lib_flags | flags,
+                                &bg_pre_key,
+                                &pre_stages_owned,
+                                caps,
+                                fill_non_solid,
+                            )
+                        } else {
+                            build_gpl_pre_rast_library_legacy(
+                                &bg_dev,
+                                cache,
+                                lib_flags | flags,
+                                &bg_pre_key,
+                                &pre_stages_owned,
+                                render_pass,
+                                caps.depth_clip_control,
+                                fill_non_solid,
+                                caps.depth_clamp,
+                                caps.wide_lines,
+                                caps.eds1,
+                                caps.eds2,
+                            )
+                        }
+                    });
+                    let _ = tx.send(res);
+                }));
+                let fs_res = driver_cache.create_library(program_id, |cache, flags| {
                     if use_dynamic_rendering {
-                        build_gpl_pre_rast_library_formatless(
-                            &bg_dev,
+                        build_gpl_frag_shader_library_formatless(
+                            dev,
                             cache,
                             lib_flags | flags,
-                            &bg_pre_key,
-                            &pre_stages_owned,
+                            &fs_key,
+                            &fs_stages_owned,
                             caps,
-                            fill_non_solid,
                         )
                     } else {
-                        build_gpl_pre_rast_library_legacy(
-                            &bg_dev,
+                        build_gpl_frag_shader_library_legacy(
+                            dev,
                             cache,
                             lib_flags | flags,
-                            &bg_pre_key,
-                            &pre_stages_owned,
+                            &fs_key,
+                            &fs_stages_owned,
                             render_pass,
-                            caps.depth_clip_control,
-                            fill_non_solid,
-                            caps.depth_clamp,
-                            caps.wide_lines,
+                            caps.alpha_to_one,
                             caps.eds1,
-                            caps.eds2,
                         )
                     }
                 });
-                let _ = tx.send(res);
-            }));
-            let fs_res = driver_cache.create_library(program_id, |cache, flags| {
-                if use_dynamic_rendering {
-                    build_gpl_frag_shader_library_formatless(
-                        dev,
-                        cache,
-                        lib_flags | flags,
-                        &fs_key,
-                        &fs_stages_owned,
-                        caps,
-                    )
-                } else {
-                    build_gpl_frag_shader_library_legacy(
-                        dev,
-                        cache,
-                        lib_flags | flags,
-                        &fs_key,
-                        &fs_stages_owned,
-                        render_pass,
-                        caps.alpha_to_one,
-                        caps.eds1,
-                    )
-                }
+                let pre_res = rx
+                    .recv()
+                    .unwrap_or(Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN)));
+                (pre_res, fs_res)
             });
-            let pre_res = rx
-                .recv()
-                .unwrap_or(Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN)));
-            stats.record(PsoWork::GfxLib, started.elapsed());
             match (pre_res, fs_res) {
                 (Ok(pre_lib), Ok(fs_lib)) => {
-                    self.gpl_pre_rast.insert(pre_key, pre_lib);
-                    self.gpl_frag_shader.insert(fs_key, fs_lib);
-                    pre_lib_opt = Some(pre_lib);
-                    fs_lib_opt = Some(fs_lib);
+                    pre_lib_opt = Some(self.keep_pre_rast(pre_key, pre_lib));
+                    fs_lib_opt = Some(self.keep_frag_shader(fs_key, fs_lib));
                 }
                 (Ok(pre_lib), Err(e)) => {
-                    self.gpl_pre_rast.insert(pre_key, pre_lib);
+                    self.keep_pre_rast(pre_key, pre_lib);
                     if !is_oom(&e) {
                         self.failed_frag_shader.lock().insert(fs_key);
                     }
                     return Err(e);
                 }
                 (Err(e), Ok(fs_lib)) => {
-                    self.gpl_frag_shader.insert(fs_key, fs_lib);
+                    self.keep_frag_shader(fs_key, fs_lib);
                     if !is_oom(&e) {
                         self.failed_pre_rast.lock().insert(pre_key);
                     }
@@ -3138,6 +3469,7 @@ impl PipelineCacheStore {
                         let bg_failed = Arc::clone(&self.failed_pre_rast);
                         let bg_guard = Arc::clone(&self.lto_guard);
                         let bg_driver_cache = Arc::clone(driver_cache);
+                        let bg_foreground = Arc::clone(device.foreground_compiles());
                         let bg_evicted = Arc::clone(&self.evicted_programs);
                         let bg_destroyed = Arc::clone(&self.destroyed);
                         let bg_prog_id = pre_key.program_id;
@@ -3151,9 +3483,12 @@ impl PipelineCacheStore {
                                 }
                             }
                             let _dec = DecGuard(compiling_counter);
-                            // Before `bg_guard`, which the render thread may wait for.
-                            let _turn = bg_driver_cache.lock_gpl_compile();
-                            let _read = bg_guard.read();
+                            let (_turn, _read) = background_library_turn(
+                                || bg_driver_cache.lock_gpl_compile(),
+                                &bg_foreground,
+                                &bg_guard,
+                                &bg_destroyed,
+                            );
                             if bg_destroyed.load(Ordering::Acquire)
                                 || bg_evicted.lock().contains(&bg_prog_id)
                             {
@@ -3196,44 +3531,45 @@ impl PipelineCacheStore {
                                     tracing::warn!(
                                         "background GPL pre-raster library failed (program_id={bg_prog_id}): {e}"
                                     );
-                                    bg_failed.lock().insert(bg_key);
+                                    if !is_oom_error(&e) {
+                                        bg_failed.lock().insert(bg_key);
+                                    }
                                 }
                             }
                         }));
                     }
                 } else {
-                    let _fg_pso = device.begin_foreground_pso_compile();
-                    let _fg_local = self.fg_tracker.begin();
-                    let started = Instant::now();
-                    let res = driver_cache.create_library(program_id, |cache, flags| {
-                        if use_dynamic_rendering {
-                            build_gpl_pre_rast_library_formatless(
-                                dev,
-                                cache,
-                                lib_flags | flags,
-                                &pre_key,
-                                &pre_stages_owned,
-                                caps,
-                                fill_non_solid,
-                            )
-                        } else {
-                            build_gpl_pre_rast_library_legacy(
-                                dev,
-                                cache,
-                                lib_flags | flags,
-                                &pre_key,
-                                &pre_stages_owned,
-                                render_pass,
-                                caps.depth_clip_control,
-                                fill_non_solid,
-                                caps.depth_clamp,
-                                caps.wide_lines,
-                                caps.eds1,
-                                caps.eds2,
-                            )
-                        }
+                    let res = self.compile_unlocked(device, PsoWork::GfxLib, || {
+                        let _first = device.begin_foreground_gpl();
+                        driver_cache.create_library(program_id, |cache, flags| {
+                            if use_dynamic_rendering {
+                                build_gpl_pre_rast_library_formatless(
+                                    dev,
+                                    cache,
+                                    lib_flags | flags,
+                                    &pre_key,
+                                    &pre_stages_owned,
+                                    caps,
+                                    fill_non_solid,
+                                )
+                            } else {
+                                build_gpl_pre_rast_library_legacy(
+                                    dev,
+                                    cache,
+                                    lib_flags | flags,
+                                    &pre_key,
+                                    &pre_stages_owned,
+                                    render_pass,
+                                    caps.depth_clip_control,
+                                    fill_non_solid,
+                                    caps.depth_clamp,
+                                    caps.wide_lines,
+                                    caps.eds1,
+                                    caps.eds2,
+                                )
+                            }
+                        })
                     });
-                    stats.record(PsoWork::GfxLib, started.elapsed());
                     let lib = match res {
                         Ok(lib) => lib,
                         Err(e) => {
@@ -3243,8 +3579,7 @@ impl PipelineCacheStore {
                             return Err(e);
                         }
                     };
-                    self.gpl_pre_rast.insert(pre_key, lib);
-                    pre_lib_opt = Some(lib);
+                    pre_lib_opt = Some(self.keep_pre_rast(pre_key, lib));
                 }
             }
 
@@ -3270,6 +3605,7 @@ impl PipelineCacheStore {
                         let bg_failed = Arc::clone(&self.failed_frag_shader);
                         let bg_guard = Arc::clone(&self.lto_guard);
                         let bg_driver_cache = Arc::clone(driver_cache);
+                        let bg_foreground = Arc::clone(device.foreground_compiles());
                         let bg_evicted = Arc::clone(&self.evicted_programs);
                         let bg_destroyed = Arc::clone(&self.destroyed);
                         let bg_prog_id = fs_key.program_id;
@@ -3283,9 +3619,12 @@ impl PipelineCacheStore {
                                 }
                             }
                             let _dec = DecGuard(compiling_counter);
-                            // Before `bg_guard`, which the render thread may wait for.
-                            let _turn = bg_driver_cache.lock_gpl_compile();
-                            let _read = bg_guard.read();
+                            let (_turn, _read) = background_library_turn(
+                                || bg_driver_cache.lock_gpl_compile(),
+                                &bg_foreground,
+                                &bg_guard,
+                                &bg_destroyed,
+                            );
                             if bg_destroyed.load(Ordering::Acquire)
                                 || bg_evicted.lock().contains(&bg_prog_id)
                             {
@@ -3323,39 +3662,40 @@ impl PipelineCacheStore {
                                     tracing::warn!(
                                         "background GPL fragment library failed (program_id={bg_prog_id}): {e}"
                                     );
-                                    bg_failed.lock().insert(bg_key);
+                                    if !is_oom_error(&e) {
+                                        bg_failed.lock().insert(bg_key);
+                                    }
                                 }
                             }
                         }));
                     }
                 } else {
-                    let _fg_pso = device.begin_foreground_pso_compile();
-                    let _fg_local = self.fg_tracker.begin();
-                    let started = Instant::now();
-                    let res = driver_cache.create_library(program_id, |cache, flags| {
-                        if use_dynamic_rendering {
-                            build_gpl_frag_shader_library_formatless(
-                                dev,
-                                cache,
-                                lib_flags | flags,
-                                &fs_key,
-                                &fs_stages_owned,
-                                caps,
-                            )
-                        } else {
-                            build_gpl_frag_shader_library_legacy(
-                                dev,
-                                cache,
-                                lib_flags | flags,
-                                &fs_key,
-                                &fs_stages_owned,
-                                render_pass,
-                                caps.alpha_to_one,
-                                caps.eds1,
-                            )
-                        }
+                    let res = self.compile_unlocked(device, PsoWork::GfxLib, || {
+                        let _first = device.begin_foreground_gpl();
+                        driver_cache.create_library(program_id, |cache, flags| {
+                            if use_dynamic_rendering {
+                                build_gpl_frag_shader_library_formatless(
+                                    dev,
+                                    cache,
+                                    lib_flags | flags,
+                                    &fs_key,
+                                    &fs_stages_owned,
+                                    caps,
+                                )
+                            } else {
+                                build_gpl_frag_shader_library_legacy(
+                                    dev,
+                                    cache,
+                                    lib_flags | flags,
+                                    &fs_key,
+                                    &fs_stages_owned,
+                                    render_pass,
+                                    caps.alpha_to_one,
+                                    caps.eds1,
+                                )
+                            }
+                        })
                     });
-                    stats.record(PsoWork::GfxLib, started.elapsed());
                     let lib = match res {
                         Ok(lib) => lib,
                         Err(e) => {
@@ -3365,8 +3705,7 @@ impl PipelineCacheStore {
                             return Err(e);
                         }
                     };
-                    self.gpl_frag_shader.insert(fs_key, lib);
-                    fs_lib_opt = Some(lib);
+                    fs_lib_opt = Some(self.keep_frag_shader(fs_key, lib));
                 }
             }
         }
@@ -3462,10 +3801,13 @@ impl PipelineCacheStore {
             } else {
                 pipe_info = pipe_info.render_pass(inputs.render_pass);
             }
-            let lib = driver_cache
-                .create_shared_library(|cache| {
-                    // SAFETY: valid GPL fragment-output library create info.
-                    unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
+            let lib = self
+                .unlocked(|| {
+                    let _first = device.begin_foreground_gpl();
+                    driver_cache.create_shared_library(|cache| {
+                        // SAFETY: valid GPL fragment-output library create info.
+                        unsafe { dev.create_graphics_pipelines(cache, &[pipe_info], None) }
+                    })
                 })
                 .map_err(|(_, e)| VulkanError::Vk(e))?[0];
             if lib == vk::Pipeline::null() {
@@ -3475,8 +3817,13 @@ impl PipelineCacheStore {
                 );
                 return Err(VulkanError::Vk(vk::Result::ERROR_UNKNOWN));
             }
-            self.gpl_frag_output.insert(frag_out_key, lib);
-            lib
+            let store = &mut *self.guard;
+            keep_first(
+                &mut store.gpl_frag_output,
+                frag_out_key,
+                lib,
+                &mut store.retired_replaced,
+            )
         };
 
         if vi_lib == vk::Pipeline::null()
@@ -3501,12 +3848,19 @@ impl PipelineCacheStore {
         let fast_gp = vk::GraphicsPipelineCreateInfo::default()
             .layout(key.pipeline_layout)
             .push_next(&mut link_info);
-        let started = Instant::now();
-        let linked = driver_cache.create_shared_library(|cache| {
-            // SAFETY: all 4 libraries and `pipeline_layout` are live.
-            unsafe { dev.create_graphics_pipelines(cache, &[fast_gp], None) }
+        let linked = self.unlocked(|| {
+            let _first = device.begin_foreground_gpl();
+            let started = Instant::now();
+            let linked = driver_cache.create_shared_library(|cache| {
+                // SAFETY: all 4 libraries and `pipeline_layout` are live. Cached libraries are
+                // never replaced, and evicting them waits for this thread, see `lto_guard`.
+                unsafe { dev.create_graphics_pipelines(cache, &[fast_gp], None) }
+            });
+            driver_cache
+                .stats()
+                .record(PsoWork::GfxFastLink, started.elapsed());
+            linked
         });
-        stats.record(PsoWork::GfxFastLink, started.elapsed());
         let fast_pipe = linked.map_err(|(_, e)| VulkanError::Vk(e))?[0];
         if fast_pipe == vk::Pipeline::null() {
             tracing::warn!(
@@ -3533,10 +3887,23 @@ impl PipelineCacheStore {
         module: vk::ShaderModule,
         uses_subgroups: bool,
     ) -> Result<vk::Pipeline, VulkanError> {
-        if let Some(&pipe) = self.compute.get(&key) {
-            return Ok(pipe);
-        }
+        let in_flight = Arc::clone(&self.compute_in_flight);
+        self.single_flight(
+            &in_flight,
+            &key,
+            |cache| cache.compute.get(&key).copied(),
+            |cache| cache.compile_compute(device, key, module, uses_subgroups),
+        )
+    }
 
+    /// Compiles what [`Self::get_or_create_compute`] did not find.
+    fn compile_compute(
+        &mut self,
+        device: &VulkanDevice,
+        key: ComputePipelineKey,
+        module: vk::ShaderModule,
+        uses_subgroups: bool,
+    ) -> Result<vk::Pipeline, VulkanError> {
         let subgroup_size = device
             .compute_required_subgroup_size()
             .filter(|_| uses_subgroups);
@@ -3555,43 +3922,42 @@ impl PipelineCacheStore {
             *DIAG.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
         };
         let t0 = Instant::now();
-        let _fg_pso = device.begin_foreground_pso_compile();
-        let _fg_local = self.fg_tracker.begin();
-        maybe_dump_pre_compile(
-            "compute",
-            key.program_id,
-            vk::PipelineCreateFlags::empty(),
-            &[vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main")],
-            || {
-                format!(
-                    "uses_subgroups={uses_subgroups}\nsubgroup_size={subgroup_size:?}\nmax_subgroups={max_subgroups:?}\nlocal_size={local_size:?}\nrequire_full_subgroups={require_full_subgroups}"
-                )
-            },
-        );
         let driver_cache = device.driver_cache();
-        let created = compile_compute_with_subgroup_fallback(
-            key.program_id,
-            subgroup_size,
-            require_full_subgroups,
-            |req_sg, full_sg| {
-                driver_cache.create_pipeline(key.program_id, |cache, flags| {
-                    create_compute_pipeline_with_flags(
-                        device.device(),
-                        cache,
-                        module,
-                        key.pipeline_layout,
-                        req_sg,
-                        full_sg,
-                        flags,
+        let created = self.compile_unlocked(device, PsoWork::Compute, || {
+            maybe_dump_pre_compile(
+                "compute",
+                key.program_id,
+                vk::PipelineCreateFlags::empty(),
+                &[vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main")],
+                || {
+                    format!(
+                        "uses_subgroups={uses_subgroups}\nsubgroup_size={subgroup_size:?}\nmax_subgroups={max_subgroups:?}\nlocal_size={local_size:?}\nrequire_full_subgroups={require_full_subgroups}"
                     )
-                })
-            },
-        );
+                },
+            );
+            compile_compute_with_subgroup_fallback(
+                key.program_id,
+                subgroup_size,
+                require_full_subgroups,
+                |req_sg, full_sg| {
+                    driver_cache.create_pipeline(key.program_id, |cache, flags| {
+                        create_compute_pipeline_with_flags(
+                            device.device(),
+                            cache,
+                            module,
+                            key.pipeline_layout,
+                            req_sg,
+                            full_sg,
+                            flags,
+                        )
+                    })
+                },
+            )
+        });
         let elapsed = t0.elapsed();
-        driver_cache.stats().record(PsoWork::Compute, elapsed);
         let pipeline = created.step_ctx(|| {
             format!(
                 "create cached compute pipeline (program_id={})",
@@ -3611,16 +3977,14 @@ impl PipelineCacheStore {
             );
         }
 
-        self.compute.insert(key, pipeline);
         device.record_pipeline_compiled();
-        Ok(pipeline)
-    }
-
-    /// Returns whether a compute `VkPipeline` for `key` previously failed
-    /// compilation on the host driver and was cached as non-compilable.
-    #[must_use]
-    pub fn contains_failed_compute(&self, key: ComputePipelineKey) -> bool {
-        self.failed_compute.contains(&key)
+        let store = &mut *self.guard;
+        Ok(keep_first(
+            &mut store.compute,
+            key,
+            pipeline,
+            &mut store.retired_replaced,
+        ))
     }
 
     /// Get or compile a compute `VkPipeline` matching `key`, returning
@@ -3638,24 +4002,43 @@ impl PipelineCacheStore {
         module: vk::ShaderModule,
         uses_subgroups: bool,
     ) -> Result<Option<vk::Pipeline>, VulkanError> {
-        if let Some(&pipe) = self.compute.get(&key) {
-            return Ok(Some(pipe));
-        }
-        if self.failed_compute.contains(&key) {
-            return Ok(None);
-        }
-        match self.get_or_create_compute(device, key, module, uses_subgroups) {
-            Ok(pipe) => Ok(Some(pipe)),
-            Err(e) if is_device_lost_error(&e) => Err(e),
-            Err(e) => {
-                self.failed_compute.insert(key);
-                tracing::error!(
-                    program_id = key.program_id,
-                    "compute pipeline creation failed ({e}); skipping subsequent dispatches for this pipeline key"
-                );
-                Ok(None)
-            }
-        }
+        let in_flight = Arc::clone(&self.compute_in_flight);
+        self.single_flight(
+            &in_flight,
+            &key,
+            |cache| match cache.compute.get(&key) {
+                Some(&pipe) => Some(Some(pipe)),
+                None => cache.failed_compute.contains(&key).then_some(None),
+            },
+            |cache| match cache.compile_compute(device, key, module, uses_subgroups) {
+                Ok(pipe) => Ok(Some(pipe)),
+                Err(e) if is_device_lost_error(&e) => Err(e),
+                Err(e) if is_oom_error(&e) => {
+                    tracing::warn!(
+                        program_id = key.program_id,
+                        "compute pipeline creation hit OOM ({e}); skipping this dispatch without blacklisting key"
+                    );
+                    Ok(None)
+                }
+                Err(e) => {
+                    cache.failed_compute.insert(key);
+                    tracing::error!(
+                        program_id = key.program_id,
+                        "compute pipeline creation failed ({e}); skipping subsequent dispatches for this pipeline key"
+                    );
+                    Ok(None)
+                }
+            },
+        )
+    }
+}
+
+impl PipelineCacheStore {
+    /// Returns whether a compute `VkPipeline` for `key` previously failed
+    /// compilation on the host driver and was cached as non-compilable.
+    #[must_use]
+    pub fn contains_failed_compute(&self, key: ComputePipelineKey) -> bool {
+        self.failed_compute.contains(&key)
     }
 
     /// Returns whether a compute `VkPipeline` for `key` is already cached.
@@ -3685,18 +4068,17 @@ impl PipelineCacheStore {
         pipeline: vk::Pipeline,
     ) -> Option<vk::Pipeline> {
         match self.compute.entry(key) {
-            std::collections::hash_map::Entry::Occupied(_) => Some(pipeline),
-            std::collections::hash_map::Entry::Vacant(e) => {
+            Entry::Occupied(_) => Some(pipeline),
+            Entry::Vacant(e) => {
                 e.insert(pipeline);
                 None
             }
         }
     }
 
-    /// Evict all cached graphics and compute pipelines referencing `program_id`
-    /// (called from `VulkanProgram::drop`), returning them for deferred destruction.
-    pub fn evict_program(&mut self, program_id: u64) -> Vec<DeferredResource> {
-        let _write = self.lto_guard.write();
+    /// [`PsoCacheGuard::evict_program`], which makes sure that nothing of `program_id` is
+    /// being compiled anymore.
+    fn evict_entries(&mut self, program_id: u64) -> Vec<DeferredResource> {
         self.evicted_programs.lock().insert(program_id);
         self.failed_graphics.retain(|k| k.program_id != program_id);
         self.failed_compute.retain(|k| k.program_id != program_id);
@@ -3798,10 +4180,8 @@ impl PipelineCacheStore {
         self.compute.len()
     }
 
-    /// Destroy all cached pipelines (device must be idle).
-    pub fn destroy(&mut self, device: &VulkanDevice) {
-        self.stop_lto_worker();
-        let _write = self.lto_guard.write();
+    /// [`PsoCacheGuard::destroy`], which makes sure that nothing is being compiled anymore.
+    fn destroy_entries(&mut self, device: &VulkanDevice) {
         self.graphics_gpl_fast.clear();
         self.graphics_gpl_fast_handles.clear();
         self.graphics_hit_counts.clear();
@@ -3844,6 +4224,20 @@ fn is_device_lost_error(err: &VulkanError) -> bool {
     match err {
         VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST) => true,
         VulkanError::Step { source, .. } => is_device_lost_error(source),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `err` (or any wrapped `VulkanError::Step` source) is a
+/// transient out-of-memory error (`ERROR_OUT_OF_HOST_MEMORY` /
+/// `ERROR_OUT_OF_DEVICE_MEMORY`) that should not permanently blacklist a
+/// pipeline key for the remainder of the session.
+fn is_oom_error(err: &VulkanError) -> bool {
+    match err {
+        VulkanError::Vk(
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        ) => true,
+        VulkanError::Step { source, .. } => is_oom_error(source),
         _ => false,
     }
 }
@@ -4995,17 +5389,20 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ash::vk;
+    use parking_lot::{Mutex, RwLock};
     use ryujinx_graphics_gal::ShaderStage;
 
     use super::{
-        BindingSpec, ColorBlendAttachmentKey, CompilingDecGuard, FgCompileTracker, GplPreRastKey,
-        GraphicsPipelineCreateInputs, LTO_PREWARM_PATIENCE, LayoutUsage, PipelineLayoutKey,
-        make_graphics_pipeline_key, next_lto_job, wait_for_turn, yield_to_prewarm,
+        BindingSpec, ColorBlendAttachmentKey, CompilingDecGuard, ComputePipelineKey,
+        FgCompileTracker, GplPreRastKey, GraphicsPipelineCreateInputs, LTO_PREWARM_PATIENCE,
+        LayoutUsage, PipelineCacheStore, PipelineLayoutKey, PsoCacheGuard, background_library_turn,
+        keep_first, make_graphics_pipeline_key, next_lto_job, wait_for_turn, yield_to_prewarm,
     };
+    use crate::VulkanError;
     use crate::compile_gate::CompileGate;
     use crate::device::{
-        BlendState, DepthStencilState, DynamicStateCaps, Eds3Features, RasterizerState,
-        VulkanDevice,
+        BlendState, DepthStencilState, DynamicStateCaps, Eds3Features, ForegroundCompiles,
+        RasterizerState, VulkanDevice,
     };
     use crate::driver_cache::VramPressure;
     use crate::graphics_prewarm::GraphicsGplJob;
@@ -5073,7 +5470,7 @@ mod tests {
                 let job = GraphicsGplJob {
                     program_id: 1,
                     pipeline_layout,
-                    spirv: Arc::new(Vec::new()),
+                    spirv: crate::program::CompressedSpirv::empty(),
                     samples: vk::SampleCountFlags::TYPE_1,
                     has_tcs_tes: false,
                     has_fragment,
@@ -6691,11 +7088,11 @@ mod tests {
 
     #[test]
     fn failed_compute_caches_failed_keys_and_clears_on_evict_program() {
-        use super::{ComputePipelineKey, PipelineCacheStore, is_device_lost_error};
-        use crate::VulkanError;
+        use super::is_device_lost_error;
         use ash::vk::Handle as _;
 
-        let mut store = PipelineCacheStore::default();
+        let store = Mutex::new(PipelineCacheStore::default());
+        let mut store = PsoCacheGuard::lock(&store);
         let key_a = ComputePipelineKey {
             program_id: 7001,
             pipeline_layout: vk::PipelineLayout::from_raw(0x1111),
@@ -6718,6 +7115,7 @@ mod tests {
         assert_eq!(retired.len(), 0);
         assert!(!store.contains_failed_compute(key_a));
         assert!(store.contains_failed_compute(key_b));
+        drop(store);
 
         // Device-lost errors (direct or wrapped in `Step`) must still propagate.
         assert!(is_device_lost_error(&VulkanError::Vk(
@@ -6730,5 +7128,439 @@ mod tests {
         assert!(!is_device_lost_error(&VulkanError::Vk(
             vk::Result::ERROR_INITIALIZATION_FAILED
         )));
+    }
+
+    /// Much longer than anything in these tests takes, unless it is stuck.
+    const STUCK: Duration = Duration::from_secs(20);
+
+    /// Lock `store` like `VulkanDevice::pso_cache`, unless it is locked while something
+    /// compiles.
+    fn lock_store(store: &Mutex<PipelineCacheStore>) -> PsoCacheGuard<'_> {
+        PsoCacheGuard {
+            guard: store.try_lock_for(STUCK).expect("the store stays locked"),
+        }
+    }
+
+    fn compute_key(program_id: u64) -> ComputePipelineKey {
+        ComputePipelineKey {
+            program_id,
+            pipeline_layout: vk::PipelineLayout::null(),
+        }
+    }
+
+    fn fake_pipeline(raw: u64) -> vk::Pipeline {
+        ash::vk::Handle::from_raw(raw)
+    }
+
+    /// `PsoCacheGuard::get_or_create_compute` with `compile` instead of the driver.
+    fn get_or_compile(
+        store: &Mutex<PipelineCacheStore>,
+        key: ComputePipelineKey,
+        compile: impl FnOnce() -> Result<vk::Pipeline, VulkanError>,
+    ) -> Result<vk::Pipeline, VulkanError> {
+        let mut cache = lock_store(store);
+        let in_flight = Arc::clone(&cache.compute_in_flight);
+        cache.single_flight(
+            &in_flight,
+            &key,
+            |cache| cache.get_compute(key),
+            |cache| {
+                let pipeline = cache.unlocked(compile)?;
+                let store = &mut *cache.guard;
+                Ok(keep_first(
+                    &mut store.compute,
+                    key,
+                    pipeline,
+                    &mut store.retired_replaced,
+                ))
+            },
+        )
+    }
+
+    /// Wait until `count` threads wait for the one that compiles `key`.
+    fn wait_for_waiters(store: &Mutex<PipelineCacheStore>, key: ComputePipelineKey, count: usize) {
+        let in_flight = Arc::clone(&lock_store(store).compute_in_flight);
+        let deadline = Instant::now() + STUCK;
+        loop {
+            let slots = in_flight.slots.lock();
+            let slot = slots.get(&key).expect("nobody compiles it");
+            // The map and the thread that compiles have it too.
+            if Arc::strong_count(slot) == count + 2 {
+                return;
+            }
+            drop(slots);
+            assert!(Instant::now() < deadline, "nobody waits");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_slow_compile_does_not_block_other_keys() {
+        let store = Mutex::new(PipelineCacheStore::default());
+        let (started_tx, started) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| {
+                get_or_compile(&store, compute_key(1), move || {
+                    started_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(STUCK).expect("never finished");
+                    Ok(fake_pipeline(0xa))
+                })
+            });
+            started.recv_timeout(STUCK).expect("never started");
+
+            // Key 1 is still compiling during all of this.
+            assert_eq!(lock_store(&store).get_compute(compute_key(1)), None);
+            let other = get_or_compile(&store, compute_key(2), || Ok(fake_pipeline(0xb)));
+            assert_eq!(other.unwrap(), fake_pipeline(0xb));
+            let cached = get_or_compile(&store, compute_key(2), || panic!("compiled twice"));
+            assert_eq!(cached.unwrap(), fake_pipeline(0xb));
+            let duplicate =
+                lock_store(&store).insert_prewarmed_compute(compute_key(3), fake_pipeline(0xc));
+            assert_eq!(duplicate, None);
+            assert!(!slow.is_finished());
+
+            finish.send(()).unwrap();
+            assert_eq!(slow.join().unwrap().unwrap(), fake_pipeline(0xa));
+        });
+        let store = lock_store(&store);
+        assert_eq!(store.compute_count(), 3);
+        assert_eq!(store.get_compute(compute_key(1)), Some(fake_pipeline(0xa)));
+        assert!(store.compute_in_flight.slots.lock().is_empty());
+    }
+
+    #[test]
+    fn concurrent_requests_for_a_key_compile_it_once() {
+        const WAITERS: usize = 4;
+
+        let store = Mutex::new(PipelineCacheStore::default());
+        let key = compute_key(1);
+        let compiles = AtomicU64::new(0);
+        let (started_tx, started) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let compiles = &compiles;
+            let store = &store;
+            let owner = scope.spawn(move || {
+                get_or_compile(store, key, || {
+                    compiles.fetch_add(1, Ordering::Relaxed);
+                    started_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(STUCK).expect("never finished");
+                    Ok(fake_pipeline(0xa))
+                })
+            });
+            started.recv_timeout(STUCK).expect("never started");
+            let waiters = [(); WAITERS].map(|()| {
+                scope.spawn(move || {
+                    get_or_compile(store, key, || {
+                        compiles.fetch_add(1, Ordering::Relaxed);
+                        Ok(fake_pipeline(0xbad))
+                    })
+                })
+            });
+            wait_for_waiters(store, key, WAITERS);
+            finish.send(()).unwrap();
+            assert_eq!(owner.join().unwrap().unwrap(), fake_pipeline(0xa));
+            for waiter in waiters {
+                assert_eq!(waiter.join().unwrap().unwrap(), fake_pipeline(0xa));
+            }
+        });
+        assert_eq!(compiles.load(Ordering::Relaxed), 1);
+        assert!(lock_store(&store).drain_retired().is_empty());
+        assert!(lock_store(&store).compute_in_flight.slots.lock().is_empty());
+    }
+
+    #[test]
+    fn a_failed_or_panicked_compile_is_left_to_the_next_one_who_waits() {
+        for panics in [false, true] {
+            let store = Mutex::new(PipelineCacheStore::default());
+            let key = compute_key(1);
+            let (started_tx, started) = mpsc::channel();
+            let (finish, finish_rx) = mpsc::channel::<()>();
+            std::thread::scope(|scope| {
+                let store = &store;
+                let owner = scope.spawn(move || {
+                    get_or_compile(store, key, || {
+                        started_tx.send(()).unwrap();
+                        finish_rx.recv_timeout(STUCK).expect("never finished");
+                        assert!(!panics, "the driver panics, as this test expects");
+                        Err(VulkanError::Vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+                    })
+                });
+                started.recv_timeout(STUCK).expect("never started");
+                let waiter =
+                    scope.spawn(move || get_or_compile(store, key, || Ok(fake_pipeline(0xb))));
+                wait_for_waiters(store, key, 1);
+                finish.send(()).unwrap();
+                match owner.join() {
+                    Ok(result) => assert!(!panics && result.is_err()),
+                    Err(_) => assert!(panics),
+                }
+                assert_eq!(waiter.join().unwrap().unwrap(), fake_pipeline(0xb));
+            });
+            assert!(lock_store(&store).compute_in_flight.slots.lock().is_empty());
+        }
+    }
+
+    #[test]
+    fn eviction_waits_for_compiles_without_locking_the_store() {
+        let store = Mutex::new(PipelineCacheStore::default());
+        let lto_guard = Arc::clone(&lock_store(&store).lto_guard);
+        let (started_tx, started) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| {
+                get_or_compile(&store, compute_key(1), move || {
+                    started_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(STUCK).expect("never finished");
+                    Ok(fake_pipeline(0xa))
+                })
+            });
+            started.recv_timeout(STUCK).expect("never started");
+            let evict = scope.spawn(|| lock_store(&store).evict_program(1));
+            // Nobody gets this the normal way anymore once the eviction waits for it.
+            let deadline = Instant::now() + STUCK;
+            while lto_guard.try_read().is_some() {
+                assert!(Instant::now() < deadline, "the eviction does not wait");
+                std::thread::yield_now();
+            }
+            // Even new compiles still get through, which the slow one may depend on.
+            let other = get_or_compile(&store, compute_key(2), || Ok(fake_pipeline(0xb)));
+            assert_eq!(other.unwrap(), fake_pipeline(0xb));
+            assert!(!evict.is_finished());
+
+            finish.send(()).unwrap();
+            assert_eq!(slow.join().unwrap().unwrap(), fake_pipeline(0xa));
+            // The result of the slow one is not left behind.
+            let retired = evict.join().unwrap();
+            assert!(
+                matches!(
+                    retired[..],
+                    [crate::cb_pool::DeferredResource::Pipeline(pipe)] if pipe == fake_pipeline(0xa)
+                ),
+                "{} retired",
+                retired.len()
+            );
+        });
+        let store = lock_store(&store);
+        assert_eq!(store.get_compute(compute_key(1)), None);
+        assert_eq!(store.get_compute(compute_key(2)), Some(fake_pipeline(0xb)));
+    }
+
+    #[test]
+    fn a_duplicate_is_retired_instead_of_the_pipeline_in_use() {
+        let mut pipelines = std::collections::HashMap::new();
+        let mut retired = Vec::new();
+        for (new, expected_retired) in [(0xa, 0), (0xb, 1), (0xa, 1)] {
+            let kept = keep_first(&mut pipelines, 1u32, fake_pipeline(new), &mut retired);
+            assert_eq!(kept, fake_pipeline(0xa));
+            assert_eq!(retired.len(), expected_retired);
+        }
+    }
+
+    #[test]
+    fn foreground_links_go_before_background_libraries() {
+        let foreground = ForegroundCompiles::default();
+        let gpl_lock = Mutex::new(());
+        let lto_guard = RwLock::new(());
+        let destroyed = AtomicBool::new(false);
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let (foreground, gpl_lock, lto_guard) = (&foreground, &gpl_lock, &lto_guard);
+            let (destroyed, order) = (&destroyed, &order);
+            let compiling = gpl_lock.lock();
+            // All of them are waiting for the lock before anyone in the foreground is.
+            let (locking_tx, locking) = mpsc::channel();
+            let background = [(); 3].map(|()| {
+                let locking_tx = locking_tx.clone();
+                scope.spawn(move || {
+                    let turn = background_library_turn(
+                        || {
+                            let _ = locking_tx.send(());
+                            Some(gpl_lock.lock())
+                        },
+                        foreground,
+                        lto_guard,
+                        destroyed,
+                    );
+                    order.lock().push("background");
+                    drop(turn);
+                })
+            });
+            for _ in &background {
+                locking.recv_timeout(STUCK).expect("never locks");
+            }
+            let waiting = foreground.begin_gpl();
+            assert!(foreground.is_busy(), "prewarmers must pause too");
+            drop(compiling);
+            // The render thread links several pipelines, and looks things up in between.
+            for _ in 0..3 {
+                let turn = gpl_lock.try_lock_for(STUCK).expect("never gets its turn");
+                order.lock().push("foreground");
+                drop(turn);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(*order.lock(), ["foreground"; 3]);
+            drop(waiting);
+            assert!(!foreground.is_busy(), "linking has no cooldown");
+            for thread in background {
+                thread.join().unwrap();
+            }
+        });
+        assert_eq!(order.lock()[3..], ["background"; 3]);
+    }
+
+    #[test]
+    fn background_libraries_do_not_wait_for_an_eviction_during_their_turn() {
+        let foreground = ForegroundCompiles::default();
+        let gpl_lock = Mutex::new(());
+        let lto_guard = RwLock::new(());
+        let destroyed = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // The render thread compiles something, and an eviction waits for that.
+            let compiling = lto_guard.read_recursive();
+            let evict = scope.spawn(|| drop(lto_guard.write()));
+            let deadline = Instant::now() + STUCK;
+            while lto_guard.try_read().is_some() {
+                assert!(Instant::now() < deadline, "the eviction does not wait");
+                std::thread::yield_now();
+            }
+            let (locking_tx, locking) = mpsc::channel();
+            let (foreground, gpl_lock, lto_guard) = (&foreground, &gpl_lock, &lto_guard);
+            let destroyed = &destroyed;
+            let background = scope.spawn(move || {
+                let turn = background_library_turn(
+                    || {
+                        let turn = gpl_lock.lock();
+                        let _ = locking_tx.send(());
+                        Some(turn)
+                    },
+                    foreground,
+                    lto_guard,
+                    destroyed,
+                );
+                drop(turn);
+            });
+            locking.recv_timeout(STUCK).expect("never locks");
+            // Now the render thread needs its turn too.
+            let turn = gpl_lock.try_lock_for(STUCK).expect("deadlock");
+            drop(turn);
+            assert!(!background.is_finished());
+            drop(compiling);
+            evict.join().unwrap();
+            background.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn shutdown_ends_waiting_for_the_foreground() {
+        let foreground = ForegroundCompiles::default();
+        let _waiting = foreground.begin_gpl();
+        let lto_guard = RwLock::new(());
+        let destroyed = AtomicBool::new(true);
+        let (turn, _read) =
+            background_library_turn(|| Some(()), &foreground, &lto_guard, &destroyed);
+        assert!(turn.is_some());
+        // Nobody takes turns on this device, so there is nothing to wait for.
+        let destroyed = AtomicBool::new(false);
+        let (turn, _read) =
+            background_library_turn(|| None::<()>, &foreground, &lto_guard, &destroyed);
+        assert!(turn.is_none());
+    }
+
+    #[test]
+    fn threads_of_a_device_share_the_pipelines_they_compile() {
+        const THREADS: usize = 4;
+
+        let Ok(device) = VulkanDevice::new() else {
+            return;
+        };
+        let vert = device.create_shader_module(FXAA_VERT_SPV).unwrap();
+        let frag = device.create_shader_module(PRESENT_BLIT_FRAG_SPV).unwrap();
+        let layout_entry = device
+            .layout_cache()
+            .get_or_create(
+                device.device(),
+                PipelineLayoutKey { sets: vec![vec![]] },
+                false,
+                false,
+                false,
+                0,
+                crate::pipeline_cache::NonUabDescriptorLimits::CONSERVATIVE,
+            )
+            .unwrap();
+        let rp_key = RenderPassKey::single(
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::UNDEFINED,
+            vk::SampleCountFlags::TYPE_1,
+        );
+        let rp = device
+            .rp_cache()
+            .get_or_create_render_pass(device.device(), rp_key)
+            .unwrap();
+        let stages = [(ShaderStage::Vertex, vert), (ShaderStage::Fragment, frag)];
+        let inputs = GraphicsPipelineCreateInputs {
+            stages: &stages,
+            render_pass: rp,
+        };
+        let key = |blend_enable| {
+            let mut blends = [ColorBlendAttachmentKey::from_blend(&BlendState::default());
+                MAX_COLOR_ATTACHMENTS];
+            blends[0].enable = blend_enable;
+            make_graphics_pipeline_key(
+                43,
+                layout_entry.pipeline_layout,
+                rp_key,
+                vk::PrimitiveTopology::TRIANGLE_LIST,
+                false,
+                1,
+                Vec::new(),
+                Vec::new(),
+                &RasterizerState::default(),
+                &DepthStencilState::default(),
+                false,
+                vk::LogicOp::COPY,
+                false,
+                false,
+                blends,
+                1,
+            )
+        };
+        let start = std::sync::Barrier::new(THREADS);
+        // Both pipelines use the same shader libraries, which is where the threads collide.
+        let pipelines: Vec<[vk::Pipeline; 2]> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let (device, inputs, start, key) = (&device, &inputs, &start, &key);
+                    scope.spawn(move || {
+                        start.wait();
+                        let get = |blend_enable| {
+                            device
+                                .pso_cache()
+                                .get_or_create_graphics(device, key(blend_enable), inputs)
+                                .expect("pipeline")
+                        };
+                        if thread % 2 == 0 {
+                            let off = get(false);
+                            [off, get(true)]
+                        } else {
+                            let on = get(true);
+                            [get(false), on]
+                        }
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(pipelines.iter().all(|found| *found == pipelines[0]));
+        assert_ne!(pipelines[0][0], pipelines[0][1]);
+        assert_eq!(device.pso_cache().graphics_count(), 2);
+        assert_eq!(device.pipeline_stats().0, 2, "each was compiled once");
+        let retired = device.pso_cache().evict_program(43);
+        for res in retired {
+            device.recorder().defer_drop(&device, res, 0);
+        }
+        device.destroy_shader_module(vert);
+        device.destroy_shader_module(frag);
     }
 }

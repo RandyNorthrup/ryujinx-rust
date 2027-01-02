@@ -566,6 +566,8 @@ struct SparseTileJobState {
     /// `active_workers > 0` and the submitting thread blocks inside `parallel_for`.
     task_fn: Option<*const (dyn Fn(usize) + Sync)>,
     active_workers: usize,
+    /// Items for which `task_fn` panicked.
+    failed_items: Vec<usize>,
 }
 
 // SAFETY: `task_fn` points to a `Sync` closure on the submitting thread's stack
@@ -575,7 +577,9 @@ unsafe impl Send for SparseTileJobState {}
 /// Persistent zero-spawn worker pool for parallel sparse tile deswizzling and
 /// decoding (avoids per-sync OS thread creation overhead).
 struct SparseTilePool {
-    worker_count: usize,
+    max_workers: usize,
+    /// Workers that could be spawned, each of which takes part in every job.
+    worker_count: AtomicUsize,
     submit_lock: Mutex<()>,
     next_item: AtomicUsize,
     state: Mutex<SparseTileJobState>,
@@ -585,9 +589,9 @@ struct SparseTilePool {
 
 impl SparseTilePool {
     fn with_total_threads(total_threads: usize) -> Self {
-        let worker_count = total_threads.saturating_sub(1);
         Self {
-            worker_count,
+            max_workers: total_threads.saturating_sub(1),
+            worker_count: AtomicUsize::new(0),
             submit_lock: Mutex::new(()),
             next_item: AtomicUsize::new(0),
             state: Mutex::new(SparseTileJobState {
@@ -595,6 +599,7 @@ impl SparseTilePool {
                 item_count: 0,
                 task_fn: None,
                 active_workers: 0,
+                failed_items: Vec::new(),
             }),
             wake_workers: Condvar::new(),
             wake_caller: Condvar::new(),
@@ -606,11 +611,27 @@ impl SparseTilePool {
         Self::with_total_threads(max_tile_workers(cpus))
     }
 
+    fn worker_count(&self) -> usize {
+        self.worker_count.load(Ordering::Acquire)
+    }
+
     fn spawn_workers(pool: &'static Self) {
-        for idx in 0..pool.worker_count {
-            let _ = std::thread::Builder::new()
+        pool.spawn_workers_with(|idx| {
+            std::thread::Builder::new()
                 .name(format!("sparse-tile-{idx}"))
-                .spawn(move || pool.worker_loop());
+                .spawn(move || pool.worker_loop())
+                .map(drop)
+        });
+    }
+
+    fn spawn_workers_with(&self, spawn: impl Fn(usize) -> std::io::Result<()>) {
+        for idx in 0..self.max_workers {
+            match spawn(idx) {
+                Ok(()) => {
+                    self.worker_count.fetch_add(1, Ordering::Release);
+                }
+                Err(error) => tracing::warn!("cannot spawn sparse tile worker {idx}: {error}"),
+            }
         }
     }
 
@@ -630,10 +651,8 @@ impl SparseTilePool {
                 // SAFETY: The submitting thread holds `submit_lock` and blocks on
                 // `wake_caller` (including on panic via `WaitGuard`) until
                 // `active_workers == 0`, so `ptr` stays valid for the duration.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let f: &(dyn Fn(usize) + Sync) = unsafe { &*ptr };
-                    self.drain_items(item_count, f);
-                }));
+                let f: &(dyn Fn(usize) + Sync) = unsafe { &*ptr };
+                self.drain_items(item_count, f);
             }
 
             let mut st = self.state.lock();
@@ -652,16 +671,26 @@ impl SparseTilePool {
             if idx >= item_count {
                 break;
             }
-            f(idx);
+            // A worker that unwinds would never become inactive.
+            if !Self::run_item(idx, f) {
+                self.state.lock().failed_items.push(idx);
+            }
         }
     }
 
-    fn parallel_for(&'static self, item_count: usize, f: &(dyn Fn(usize) + Sync)) {
-        if item_count <= 1 || self.worker_count == 0 {
-            for idx in 0..item_count {
-                f(idx);
-            }
-            return;
+    /// Returns whether `f` did not panic.
+    fn run_item(idx: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(idx))).is_ok()
+    }
+
+    /// Runs `f(0..item_count)` and returns the items for which it panicked, no matter on
+    /// which thread.
+    #[must_use]
+    fn parallel_for(&'static self, item_count: usize, f: &(dyn Fn(usize) + Sync)) -> Vec<usize> {
+        if item_count <= 1 || self.worker_count() == 0 {
+            return (0..item_count)
+                .filter(|&idx| !Self::run_item(idx, f))
+                .collect();
         }
 
         let _submit_guard = self.submit_lock.lock();
@@ -681,7 +710,7 @@ impl SparseTilePool {
             let mut st = self.state.lock();
             st.item_count = item_count;
             st.task_fn = Some(fn_ptr);
-            st.active_workers = self.worker_count;
+            st.active_workers = self.worker_count();
             st.generation = st.generation.wrapping_add(1);
         }
         self.wake_workers.notify_all();
@@ -696,9 +725,11 @@ impl SparseTilePool {
                 st.task_fn = None;
             }
         }
-        let _wait_guard = WaitGuard(self);
+        let wait_guard = WaitGuard(self);
 
         self.drain_items(item_count, f);
+        drop(wait_guard);
+        std::mem::take(&mut self.state.lock().failed_items)
     }
 }
 
@@ -720,6 +751,8 @@ fn sparse_tile_pool() -> &'static SparseTilePool {
 /// Runs `f(0..item_count)` across the shared [`SparseTilePool`] workers
 /// (falling back to a sequential loop if `item_count <= 1` or called
 /// re-entrantly from inside a pool task).
+///
+/// What `f` was supposed to write is missing for items for which it panics on the pool.
 pub fn parallel_for_sparse_pool(item_count: usize, f: &(dyn Fn(usize) + Sync)) {
     if item_count <= 1 || IN_SPARSE_TILE_POOL.with(std::cell::Cell::get) {
         for idx in 0..item_count {
@@ -733,11 +766,14 @@ pub fn parallel_for_sparse_pool(item_count: usize, f: &(dyn Fn(usize) + Sync)) {
             IN_SPARSE_TILE_POOL.with(|c| c.set(false));
         }
     }
-    sparse_tile_pool().parallel_for(item_count, &|idx| {
+    let failed = sparse_tile_pool().parallel_for(item_count, &|idx| {
         IN_SPARSE_TILE_POOL.with(|c| c.set(true));
         let _guard = Guard;
         f(idx);
     });
+    if !failed.is_empty() {
+        tracing::error!("{} of {item_count} texture jobs panicked", failed.len());
+    }
 }
 
 /// Payload bytes for one sparse virtual texture tile upload, keeping cached
@@ -776,6 +812,17 @@ impl SparseTileData {
 
 /// One sparse tile upload region `(layer, level, rect, payload)`.
 pub type SparseTileUpload = (i32, i32, Rectangle<i32>, SparseTileData);
+
+/// `(layer, level, rectangle)` of what is uploaded as a unit.
+pub type SparseTileRegion = (i32, i32, Rectangle<i32>);
+
+/// What [`SparseVirtualTextureState::sync`] found.
+#[derive(Default)]
+pub struct SparseChanges {
+    /// What the guest has nothing mapped for anymore.
+    pub unmapped: Vec<SparseTileRegion>,
+    pub uploads: Vec<SparseTileUpload>,
+}
 
 /// Worker count (including caller) for large full-texture ASTC decodes
 /// (`>= 8,192` blocks, e.g. `1434x1434x46` arrays that otherwise stall
@@ -892,6 +939,23 @@ struct PageEntry {
     handle: Option<RegionHandle>,
 }
 
+/// A [`SparseTileRegion`] and the guest memory with its contents.
+struct TileJob {
+    layer: i32,
+    level: i32,
+    rect: Rectangle<i32>,
+    src_va: u64,
+    src_len: usize,
+    vis_w_blks: i32,
+    vis_h_blks: i32,
+    aligned_w_blks: i32,
+    mip_gob_y: i32,
+}
+
+/// How often tiles are decoded again after a panic, and uploaded again after the host had
+/// no memory for them.
+const MAX_TILE_RETRIES: u32 = 3;
+
 /// Per-texture state managing sparse page-table tracking, DMA invalidations,
 /// GPU-alias coherency, and CPU write-tracking handles for a single sparse
 /// virtual texture.
@@ -932,6 +996,10 @@ pub struct SparseVirtualTextureState {
     /// Pending GPU VA intervals written via `DmaClass` overlapping this texture.
     dma_dirty_va: Mutex<Vec<(u64, u64)>>,
     has_dma_dirty: AtomicBool,
+    /// Syncs in a row after which some tiles were still missing.
+    failed_syncs: u32,
+    /// How often uploads that failed were repeated since pages were mapped or unmapped.
+    upload_retries: u32,
 }
 
 impl Drop for SparseVirtualTextureState {
@@ -981,6 +1049,8 @@ impl SparseVirtualTextureState {
             cpu_dirty: Arc::new(AtomicBool::new(false)),
             dma_dirty_va: Mutex::new(Vec::new()),
             has_dma_dirty: AtomicBool::new(false),
+            failed_syncs: 0,
+            upload_retries: 0,
         }
     }
 
@@ -1044,7 +1114,7 @@ impl SparseVirtualTextureState {
         enable_texture_recompression: bool,
         gpu_mod_pas: &[(u64, u64)],
         flush_pa_range: &mut impl FnMut(u64, u64),
-    ) -> Vec<SparseTileUpload> {
+    ) -> SparseChanges {
         let diag = sparse_diag_stats_enabled();
         let t_scan = diag.then(std::time::Instant::now);
         let tex_end = self.base_va.saturating_add(self.total_size);
@@ -1063,6 +1133,7 @@ impl SparseVirtualTextureState {
         //    O(pages in this L0) instead of O(all mapped pages across 68 layers).
         let mut changed_full = std::mem::take(&mut self.scratch_changed_full);
         let mut partial_pages = std::mem::take(&mut self.scratch_partial_pages);
+        let mut unmapped_pages: Vec<u64> = Vec::new();
         for l0 in self.l0_start..=self.l0_end {
             let slot_idx = l0 - self.l0_start;
             let cur_gen = mm.l0_generation(l0);
@@ -1140,6 +1211,7 @@ impl SparseVirtualTextureState {
                     if (seen_bits[local >> 6] & (1u64 << (local & 63))) != 0 {
                         return true;
                     }
+                    unmapped_pages.push(page_idx);
                     if let Some(old) = mapped_pages.remove(&page_idx) {
                         for &p in old.pa_pages.as_slice() {
                             unreg_pa_pages.push(p);
@@ -1227,9 +1299,13 @@ impl SparseVirtualTextureState {
                             handle: None,
                         },
                     );
-                    if !was_present
-                        && (is_page_aligned || !self.l0_mapped_pages[slot_idx].contains(&page_idx))
-                    {
+                    // Without alignment, it can be there because of another L0 slot.
+                    let is_listed = if is_page_aligned {
+                        was_present
+                    } else {
+                        self.l0_mapped_pages[slot_idx].contains(&page_idx)
+                    };
+                    if !is_listed {
                         self.l0_mapped_pages[slot_idx].push(page_idx);
                     }
                     dirty_pages.push(page_idx);
@@ -1239,6 +1315,10 @@ impl SparseVirtualTextureState {
         changed_full.clear();
         self.scratch_changed_full = changed_full;
         self.scratch_partial_pages = partial_pages;
+        if !reg_pa_pages.is_empty() || !unmapped_pages.is_empty() {
+            self.upload_retries = 0;
+        }
+        let unmapped = self.unmapped_regions(unmapped_pages);
         register_sparse_pa_pages(&reg_pa_pages);
         unregister_sparse_pa_pages(&unreg_pa_pages);
         reg_pa_pages.clear();
@@ -1300,7 +1380,10 @@ impl SparseVirtualTextureState {
 
         if dirty_pages.is_empty() {
             self.scratch_dirty_pages = dirty_pages;
-            return Vec::new();
+            return SparseChanges {
+                unmapped,
+                ..SparseChanges::default()
+            };
         }
 
         let from_remap_cnt = dirty_pages.len();
@@ -1357,144 +1440,11 @@ impl SparseVirtualTextureState {
         // decoding will not spawn nested threads (cuts MKW 8192x8192 sparse
         // tile streaming and mip-tail bursts by 5-8x on multi-core CPUs).
         let t_decode = diag.then(std::time::Instant::now);
-        let bw = i32::from(self.info.format_info.block_width).max(1);
-        let bh = i32::from(self.info.format_info.block_height).max(1);
         let bpp = i32::from(self.info.format_info.bytes_per_pixel).max(1);
         let needs_conv =
             needs_host_tile_conversion(self.info.format_info.format, self.info.target, caps);
 
-        struct TileJob {
-            layer: i32,
-            level: i32,
-            rect: Rectangle<i32>,
-            src_va: u64,
-            src_len: usize,
-            vis_w_blks: i32,
-            vis_h_blks: i32,
-            aligned_w_blks: i32,
-            mip_gob_y: i32,
-        }
-
-        let mut emitted_full_mips: HashSet<(i32, i32)> = HashSet::new();
-        let mut emitted_rob_rows: HashSet<(i32, i32, i32)> = HashSet::new();
-        let mut jobs: Vec<TileJob> = Vec::with_capacity(dirty_pages.len());
-
-        for &page_idx in &dirty_pages {
-            let byte_off = page_idx << SPARSE_PAGE_SHIFT;
-            let layer = (byte_off / self.layer_size) as i32;
-            if layer < 0 || layer >= self.layers {
-                continue;
-            }
-            let layer_rel = byte_off % self.layer_size;
-            let page_end = layer_rel + SPARSE_PAGE_SIZE;
-
-            for mip in &self.mips {
-                let mip_end = mip.mip_offset + mip.level_size;
-                if page_end <= mip.mip_offset || layer_rel >= mip_end {
-                    continue;
-                }
-                match mip.kind {
-                    MipTileKind::Tiled64K {
-                        tile_w_blocks,
-                        tile_h_blocks,
-                    } => {
-                        if layer_rel < mip.mip_offset {
-                            continue;
-                        }
-                        let rel = layer_rel - mip.mip_offset;
-                        let tile_y = (rel / mip.rob_size) as i32;
-                        let tile_x = ((rel % mip.rob_size) / SPARSE_PAGE_SIZE) as i32;
-                        let blk_x = tile_x * tile_w_blocks;
-                        let blk_y = tile_y * tile_h_blocks;
-                        if blk_x >= mip.w_blocks || blk_y >= mip.h_blocks {
-                            continue;
-                        }
-                        let vis_w_blks = tile_w_blocks.min(mip.w_blocks - blk_x);
-                        let vis_h_blks = tile_h_blocks.min(mip.h_blocks - blk_y);
-                        let px_x = blk_x * bw;
-                        let px_y = blk_y * bh;
-                        let px_w = (vis_w_blks * bw).min(mip.mip_w - px_x);
-                        let px_h = (vis_h_blks * bh).min(mip.mip_h - px_y);
-                        if px_w <= 0 || px_h <= 0 {
-                            continue;
-                        }
-                        jobs.push(TileJob {
-                            layer,
-                            level: mip.level,
-                            rect: Rectangle::new(px_x, px_y, px_w, px_h),
-                            src_va: self.base_va + byte_off,
-                            src_len: SPARSE_PAGE_SIZE as usize,
-                            vis_w_blks,
-                            vis_h_blks,
-                            aligned_w_blks: tile_w_blocks,
-                            mip_gob_y: mip.mip_gob_y,
-                        });
-                    }
-                    MipTileKind::FullMip => {
-                        if !emitted_full_mips.insert((layer, mip.level)) {
-                            continue;
-                        }
-                        let len = mip.level_size as usize;
-                        if len == 0 {
-                            continue;
-                        }
-                        let mip_va = self
-                            .base_va
-                            .saturating_add((layer as u64) * self.layer_size)
-                            .saturating_add(mip.mip_offset);
-                        jobs.push(TileJob {
-                            layer,
-                            level: mip.level,
-                            rect: Rectangle::new(0, 0, mip.mip_w, mip.mip_h),
-                            src_va: mip_va,
-                            src_len: len,
-                            vis_w_blks: mip.w_blocks,
-                            vis_h_blks: mip.h_blocks,
-                            aligned_w_blks: mip.aligned_w_blocks,
-                            mip_gob_y: mip.mip_gob_y,
-                        });
-                    }
-                    MipTileKind::RobRows { tile_h_blocks } => {
-                        let ov_start = layer_rel.max(mip.mip_offset) - mip.mip_offset;
-                        let ov_end = page_end.min(mip_end) - mip.mip_offset;
-                        let row0 = (ov_start / mip.rob_size) as i32;
-                        let row1 = ((ov_end - 1) / mip.rob_size) as i32;
-                        for tile_y in row0..=row1 {
-                            if !emitted_rob_rows.insert((layer, mip.level, tile_y)) {
-                                continue;
-                            }
-                            let blk_y = tile_y * tile_h_blocks;
-                            if blk_y >= mip.h_blocks {
-                                continue;
-                            }
-                            let vis_h_blks = tile_h_blocks.min(mip.h_blocks - blk_y);
-                            let px_y = blk_y * bh;
-                            let px_h = (vis_h_blks * bh).min(mip.mip_h - px_y);
-                            if px_h <= 0 {
-                                continue;
-                            }
-                            let len = mip.rob_size as usize;
-                            let row_va = self
-                                .base_va
-                                .saturating_add((layer as u64) * self.layer_size)
-                                .saturating_add(mip.mip_offset)
-                                .saturating_add((tile_y as u64) * mip.rob_size);
-                            jobs.push(TileJob {
-                                layer,
-                                level: mip.level,
-                                rect: Rectangle::new(0, px_y, mip.mip_w, px_h),
-                                src_va: row_va,
-                                src_len: len,
-                                vis_w_blks: mip.w_blocks,
-                                vis_h_blks,
-                                aligned_w_blks: mip.aligned_w_blocks,
-                                mip_gob_y: mip.mip_gob_y,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        let jobs = self.tile_jobs(&dirty_pages);
 
         dirty_pages.clear();
         self.scratch_dirty_pages = dirty_pages;
@@ -1517,6 +1467,15 @@ impl SparseVirtualTextureState {
         }
 
         type TileUpload = SparseTileUpload;
+        let mut failed_tiles: Vec<(u64, u64)> = Vec::new();
+        let mut take_uploads = |slots: Vec<Option<TileUpload>>| -> Vec<TileUpload> {
+            for (job, slot) in jobs.iter().zip(&slots) {
+                if slot.is_none() {
+                    failed_tiles.push((job.src_va, job.src_len as u64));
+                }
+            }
+            slots.into_iter().flatten().collect()
+        };
         let uploads: Vec<TileUpload> = if inner_astc_parallel {
             struct AstcMiss {
                 slot_idx: usize,
@@ -1525,7 +1484,7 @@ impl SparseVirtualTextureState {
                 raw_len: usize,
             }
             let pool = sparse_tile_pool();
-            let total_threads = pool.worker_count + 1;
+            let total_threads = pool.worker_count() + 1;
             let mut slots: Vec<Option<TileUpload>> = (0..jobs.len()).map(|_| None).collect();
             let mut misses: Vec<AstcMiss> = Vec::new();
             let mut miss_raw_arena = std::mem::take(&mut self.scratch_miss_raw);
@@ -1647,11 +1606,11 @@ impl SparseVirtualTextureState {
                 }
             };
 
-            // Phase 2: Small miss batches (`< 2 * total_threads`) decode each tile's
-            // strips across all `SparseTilePool` workers via `decode_astc_parallel`
-            // (eliminating tail idle imbalance on small tile updates); larger miss
-            // batches fan out both GOB deswizzling and banded ASTC decoding across
-            // tiles in a single `parallel_for` barrier.
+            // Phase 2: Large miss batches (`>= 2 * total_threads`) fan out both
+            // GOB deswizzling and banded ASTC decoding across tiles in a single
+            // `parallel_for` barrier; smaller multi-tile batches (`2..2*threads`)
+            // fuse all miss strips into ONE strip-level `parallel_for` barrier
+            // instead of paying one thread-pool barrier per tile.
             if misses.len() >= total_threads * 2 {
                 #[derive(Clone, Copy)]
                 struct SendSlotPtr(*mut Option<TileUpload>);
@@ -1662,7 +1621,8 @@ impl SparseVirtualTextureState {
 
                 let out_ptr = SendSlotPtr(slots.as_mut_ptr());
                 let raw_arena = miss_raw_arena.as_slice();
-                pool.parallel_for(misses.len(), &|m_idx| {
+                // The slots of those that fail stay empty.
+                let _ = pool.parallel_for(misses.len(), &|m_idx| {
                     let miss = &misses[m_idx];
                     let job = &jobs[miss.slot_idx];
                     let raw = &raw_arena[miss.raw_off..miss.raw_off + miss.raw_len];
@@ -1693,6 +1653,150 @@ impl SparseVirtualTextureState {
                             Some((job.layer, job.level, job.rect, host_data));
                     }
                 });
+            } else if misses.len() >= 2 && pool.worker_count() > 0 {
+                struct FusedAstcStrip {
+                    miss_idx: usize,
+                    src_start: usize,
+                    src_end: usize,
+                    out_off: usize,
+                    out_len: usize,
+                    w_lvl: usize,
+                    vis_h: usize,
+                }
+                #[derive(Clone, Copy)]
+                struct SendMutPtr(*mut u8);
+                // SAFETY: Every `FusedAstcStrip` writes a strictly disjoint
+                // `[out_off..out_off + out_len)` range within `outputs[miss_idx]`.
+                unsafe impl Send for SendMutPtr {}
+                unsafe impl Sync for SendMutPtr {}
+
+                let block = astc::BlockSize {
+                    width: block_w,
+                    height: block_h,
+                };
+                let band_px_h = if recompress {
+                    astc_lcm(block.height, 4)
+                } else {
+                    block.height
+                };
+                let rows_per_band = if recompress {
+                    band_px_h / block.height
+                } else {
+                    1
+                };
+                let raw_arena = miss_raw_arena.as_slice();
+                let mut linear_arena: Vec<u8> = Vec::new();
+                let mut outputs: Vec<Vec<u8>> = Vec::with_capacity(misses.len());
+                let mut strips: Vec<FusedAstcStrip> = Vec::with_capacity(misses.len() * 32);
+                let t_batch = std::time::Instant::now();
+
+                SPARSE_LINEAR_BUF.with(|cell| {
+                    let mut linear_buf = cell.borrow_mut();
+                    for (m_idx, miss) in misses.iter().enumerate() {
+                        let job = &jobs[miss.slot_idx];
+                        let raw = &raw_arena[miss.raw_off..miss.raw_off + miss.raw_len];
+                        deswizzle_miss_into(job, raw, &mut linear_buf);
+                        let linear_off = linear_arena.len();
+                        let linear_len = linear_buf.len();
+                        linear_arena.extend_from_slice(&linear_buf);
+
+                        let w_lvl = job.rect.width as usize;
+                        let h_lvl = job.rect.height as usize;
+                        if w_lvl == 0 || h_lvl == 0 {
+                            outputs.push(Vec::new());
+                            continue;
+                        }
+                        let bx = w_lvl.div_ceil(block.width);
+                        let by = h_lvl.div_ceil(block.height);
+                        let astc_row_bytes = bx * 16;
+                        let bc7_row_bytes = w_lvl.div_ceil(4) * 16;
+                        let rgba_row_bytes = w_lvl * 4;
+                        let mut out_cursor = 0usize;
+                        let mut start_by = 0usize;
+                        while start_by < by {
+                            let end_by = (start_by + rows_per_band).min(by);
+                            let band_y0 = start_by * block.height;
+                            let vis_h = h_lvl.saturating_sub(band_y0).min(band_px_h);
+                            let out_len = if recompress {
+                                vis_h.div_ceil(4) * bc7_row_bytes
+                            } else {
+                                vis_h * rgba_row_bytes
+                            };
+                            let src_start =
+                                linear_off + (start_by * astc_row_bytes).min(linear_len);
+                            let src_end = linear_off + (end_by * astc_row_bytes).min(linear_len);
+                            strips.push(FusedAstcStrip {
+                                miss_idx: m_idx,
+                                src_start,
+                                src_end,
+                                out_off: out_cursor,
+                                out_len,
+                                w_lvl,
+                                vis_h,
+                            });
+                            out_cursor += out_len;
+                            start_by = end_by;
+                        }
+                        outputs.push(vec![0u8; out_cursor]);
+                    }
+                });
+
+                let out_ptrs: Vec<SendMutPtr> = outputs
+                    .iter_mut()
+                    .map(|buf| SendMutPtr(buf.as_mut_ptr()))
+                    .collect();
+                let linear_slice = linear_arena.as_slice();
+                let mut failed_misses = HashSet::new();
+                if !strips.is_empty() {
+                    let failed_strips = pool.parallel_for(strips.len(), &|s_idx| {
+                        let s = &strips[s_idx];
+                        if s.src_start >= s.src_end || s.vis_h == 0 || s.out_len == 0 {
+                            return;
+                        }
+                        let ptr = out_ptrs[s.miss_idx];
+                        // SAFETY: `s.out_off + s.out_len <= outputs[s.miss_idx].len()` and
+                        // every strip targets a disjoint byte range.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(ptr.0.add(s.out_off), s.out_len)
+                        };
+                        if recompress {
+                            astc::decode_to_bc7_single_threaded_into(
+                                &linear_slice[s.src_start..s.src_end],
+                                dst,
+                                block,
+                                s.w_lvl,
+                                s.vis_h,
+                            );
+                        } else {
+                            let _ = astc::decode_to_rgba8_single_threaded_into(
+                                &linear_slice[s.src_start..s.src_end],
+                                dst,
+                                block,
+                                s.w_lvl,
+                                s.vis_h,
+                            );
+                        }
+                    });
+                    failed_misses.extend(failed_strips.iter().map(|&s_idx| strips[s_idx].miss_idx));
+                }
+
+                let miss_cnt = (misses.len() as u64).max(1);
+                let per_tile_ns =
+                    u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(0) / miss_cnt;
+                for (m_idx, (miss, decoded)) in misses.into_iter().zip(outputs).enumerate() {
+                    if failed_misses.contains(&m_idx) {
+                        continue;
+                    }
+                    let job = &jobs[miss.slot_idx];
+                    let host_data = if let Some(key) = miss.key {
+                        let arc = Arc::new(decoded);
+                        host_data_cache::insert_miss(key, Arc::clone(&arc), per_tile_ns);
+                        SparseTileData::Shared(arc)
+                    } else {
+                        SparseTileData::Owned(decoded)
+                    };
+                    slots[miss.slot_idx] = Some((job.layer, job.level, job.rect, host_data));
+                }
             } else {
                 let raw_arena = miss_raw_arena.as_slice();
                 SPARSE_LINEAR_BUF.with(|cell| {
@@ -1702,7 +1806,7 @@ impl SparseVirtualTextureState {
                         let raw = &raw_arena[miss.raw_off..miss.raw_off + miss.raw_len];
                         let t_dec = std::time::Instant::now();
                         deswizzle_miss_into(job, raw, &mut linear_buf);
-                        let decoded = decode_astc_parallel(
+                        let Ok(decoded) = try_decode_astc_parallel(
                             &linear_buf,
                             block_w,
                             block_h,
@@ -1712,7 +1816,9 @@ impl SparseVirtualTextureState {
                             1,
                             1,
                             recompress,
-                        );
+                        ) else {
+                            continue;
+                        };
                         let elapsed_ns = u64::try_from(t_dec.elapsed().as_nanos()).unwrap_or(0);
                         let host_data = if let Some(key) = miss.key {
                             let arc = Arc::new(decoded);
@@ -1738,7 +1844,7 @@ impl SparseVirtualTextureState {
                         Some((job.layer, job.level, job.rect, bytes.clone_cheap()));
                 }
             }
-            slots.into_iter().flatten().collect()
+            take_uploads(slots)
         } else {
             let use_parallel = if needs_conv {
                 jobs.len() >= 2
@@ -1857,7 +1963,8 @@ impl SparseVirtualTextureState {
                 unsafe impl Sync for SendSlotPtr {}
 
                 let out_ptr = SendSlotPtr(slots.as_mut_ptr());
-                sparse_tile_pool().parallel_for(jobs.len(), &|idx| {
+                // The slots of those that fail stay empty.
+                let _ = sparse_tile_pool().parallel_for(jobs.len(), &|idx| {
                     let upload = run_one(&jobs[idx]);
                     let ptr = out_ptr;
                     // SAFETY: `idx < jobs.len()` and `idx` is uniquely claimed.
@@ -1865,7 +1972,7 @@ impl SparseVirtualTextureState {
                         *ptr.0.add(idx) = Some(upload);
                     }
                 });
-                slots.into_iter().flatten().collect()
+                take_uploads(slots)
             } else {
                 jobs.iter().map(run_one).collect()
             }
@@ -1931,7 +2038,211 @@ impl SparseVirtualTextureState {
             );
         }
 
-        uploads
+        self.retry_failed_tiles(&failed_tiles);
+        SparseChanges { unmapped, uploads }
+    }
+
+    /// Everything that has a part in `pages`, each once.
+    fn tile_jobs(&self, pages: &[u64]) -> Vec<TileJob> {
+        let bw = i32::from(self.info.format_info.block_width).max(1);
+        let bh = i32::from(self.info.format_info.block_height).max(1);
+        let mut emitted_full_mips: HashSet<(i32, i32)> = HashSet::new();
+        let mut emitted_rob_rows: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut jobs: Vec<TileJob> = Vec::with_capacity(pages.len());
+
+        for &page_idx in pages {
+            let byte_off = page_idx << SPARSE_PAGE_SHIFT;
+            let layer = (byte_off / self.layer_size) as i32;
+            if layer < 0 || layer >= self.layers {
+                continue;
+            }
+            let layer_rel = byte_off % self.layer_size;
+            let page_end = layer_rel + SPARSE_PAGE_SIZE;
+
+            for mip in &self.mips {
+                let mip_end = mip.mip_offset + mip.level_size;
+                if page_end <= mip.mip_offset || layer_rel >= mip_end {
+                    continue;
+                }
+                match mip.kind {
+                    MipTileKind::Tiled64K {
+                        tile_w_blocks,
+                        tile_h_blocks,
+                    } => {
+                        if layer_rel < mip.mip_offset {
+                            continue;
+                        }
+                        let rel = layer_rel - mip.mip_offset;
+                        let tile_y = (rel / mip.rob_size) as i32;
+                        let tile_x = ((rel % mip.rob_size) / SPARSE_PAGE_SIZE) as i32;
+                        let blk_x = tile_x * tile_w_blocks;
+                        let blk_y = tile_y * tile_h_blocks;
+                        if blk_x >= mip.w_blocks || blk_y >= mip.h_blocks {
+                            continue;
+                        }
+                        let vis_w_blks = tile_w_blocks.min(mip.w_blocks - blk_x);
+                        let vis_h_blks = tile_h_blocks.min(mip.h_blocks - blk_y);
+                        let px_x = blk_x * bw;
+                        let px_y = blk_y * bh;
+                        let px_w = (vis_w_blks * bw).min(mip.mip_w - px_x);
+                        let px_h = (vis_h_blks * bh).min(mip.mip_h - px_y);
+                        if px_w <= 0 || px_h <= 0 {
+                            continue;
+                        }
+                        jobs.push(TileJob {
+                            layer,
+                            level: mip.level,
+                            rect: Rectangle::new(px_x, px_y, px_w, px_h),
+                            src_va: self.base_va + byte_off,
+                            src_len: SPARSE_PAGE_SIZE as usize,
+                            vis_w_blks,
+                            vis_h_blks,
+                            aligned_w_blks: tile_w_blocks,
+                            mip_gob_y: mip.mip_gob_y,
+                        });
+                    }
+                    MipTileKind::FullMip => {
+                        if !emitted_full_mips.insert((layer, mip.level)) {
+                            continue;
+                        }
+                        let len = mip.level_size as usize;
+                        if len == 0 {
+                            continue;
+                        }
+                        let mip_va = self
+                            .base_va
+                            .saturating_add((layer as u64) * self.layer_size)
+                            .saturating_add(mip.mip_offset);
+                        jobs.push(TileJob {
+                            layer,
+                            level: mip.level,
+                            rect: Rectangle::new(0, 0, mip.mip_w, mip.mip_h),
+                            src_va: mip_va,
+                            src_len: len,
+                            vis_w_blks: mip.w_blocks,
+                            vis_h_blks: mip.h_blocks,
+                            aligned_w_blks: mip.aligned_w_blocks,
+                            mip_gob_y: mip.mip_gob_y,
+                        });
+                    }
+                    MipTileKind::RobRows { tile_h_blocks } => {
+                        let ov_start = layer_rel.max(mip.mip_offset) - mip.mip_offset;
+                        let ov_end = page_end.min(mip_end) - mip.mip_offset;
+                        let row0 = (ov_start / mip.rob_size) as i32;
+                        let row1 = ((ov_end - 1) / mip.rob_size) as i32;
+                        for tile_y in row0..=row1 {
+                            if !emitted_rob_rows.insert((layer, mip.level, tile_y)) {
+                                continue;
+                            }
+                            let blk_y = tile_y * tile_h_blocks;
+                            if blk_y >= mip.h_blocks {
+                                continue;
+                            }
+                            let vis_h_blks = tile_h_blocks.min(mip.h_blocks - blk_y);
+                            let px_y = blk_y * bh;
+                            let px_h = (vis_h_blks * bh).min(mip.mip_h - px_y);
+                            if px_h <= 0 {
+                                continue;
+                            }
+                            let len = mip.rob_size as usize;
+                            let row_va = self
+                                .base_va
+                                .saturating_add((layer as u64) * self.layer_size)
+                                .saturating_add(mip.mip_offset)
+                                .saturating_add((tile_y as u64) * mip.rob_size);
+                            jobs.push(TileJob {
+                                layer,
+                                level: mip.level,
+                                rect: Rectangle::new(0, px_y, mip.mip_w, px_h),
+                                src_va: row_va,
+                                src_len: len,
+                                vis_w_blks: mip.w_blocks,
+                                vis_h_blks,
+                                aligned_w_blks: mip.aligned_w_blocks,
+                                mip_gob_y: mip.mip_gob_y,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Whether the guest has something mapped in a page.
+    fn is_page_mapped(&self, page_idx: u64) -> bool {
+        if self.mapped_pages.contains_key(&page_idx) {
+            return true;
+        }
+        // A page that two L0 slots have a part of is gone from `mapped_pages` as soon as
+        // one of them has nothing mapped there.
+        let start = self.base_va + (page_idx << SPARSE_PAGE_SHIFT);
+        let slots = [start, start + SPARSE_PAGE_SIZE - 1].map(|va| (va >> L0_SHIFT) as usize);
+        slots[0] != slots[1]
+            && slots.iter().any(|slot| {
+                let pages = self.l0_mapped_pages.get(slot - self.l0_start);
+                pages.is_some_and(|pages| pages.contains(&page_idx))
+            })
+    }
+
+    /// The regions that had something mapped only in `unmapped_pages`.
+    fn unmapped_regions(&self, mut unmapped_pages: Vec<u64>) -> Vec<SparseTileRegion> {
+        unmapped_pages.retain(|&page_idx| !self.is_page_mapped(page_idx));
+        if unmapped_pages.is_empty() {
+            return Vec::new();
+        }
+        self.tile_jobs(&unmapped_pages)
+            .into_iter()
+            .filter(|job| {
+                let start = job.src_va - self.base_va;
+                let last = start + (job.src_len as u64).max(1) - 1;
+                let mut pages = start >> SPARSE_PAGE_SHIFT..=last >> SPARSE_PAGE_SHIFT;
+                !pages.any(|page_idx| self.is_page_mapped(page_idx))
+            })
+            .map(|job| (job.layer, job.level, job.rect))
+            .collect()
+    }
+
+    /// Have the next sync upload `failed` again, which the host had no memory for.
+    ///
+    /// Gives up after a few attempts, until the guest maps or unmaps something.
+    pub(crate) fn retry_failed_uploads(&mut self, failed: &[SparseTileRegion]) {
+        if failed.is_empty() || self.upload_retries >= MAX_TILE_RETRIES {
+            return;
+        }
+        self.upload_retries += 1;
+        let failed: HashSet<SparseTileRegion> = failed.iter().copied().collect();
+        let pages: Vec<u64> = self.mapped_pages.keys().copied().collect();
+        for job in self.tile_jobs(&pages) {
+            if failed.contains(&(job.layer, job.level, job.rect)) {
+                self.mark_dma_va_dirty(job.src_va, job.src_len as u64);
+            }
+        }
+    }
+
+    /// Have the next sync read the tiles in these ranges of GPU addresses again.
+    ///
+    /// Gives up after a few attempts, until something else makes them dirty.
+    fn retry_failed_tiles(&mut self, failed_tiles: &[(u64, u64)]) {
+        if failed_tiles.is_empty() {
+            self.failed_syncs = 0;
+            return;
+        }
+        self.failed_syncs += 1;
+        let is_retried = self.failed_syncs <= MAX_TILE_RETRIES;
+        tracing::error!(
+            "decoding {} tiles of the sparse texture at {:#x} panicked{}",
+            failed_tiles.len(),
+            self.base_va,
+            if is_retried { ", retrying" } else { "" }
+        );
+        if is_retried {
+            for &(va, size) in failed_tiles {
+                self.mark_dma_va_dirty(va, size);
+            }
+        } else {
+            self.failed_syncs = 0;
+        }
     }
 
     fn create_tile_handle(&self, pa: u64) -> RegionHandle {
@@ -1953,12 +2264,29 @@ impl SparseVirtualTextureState {
     }
 }
 
+const fn astc_gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+const fn astc_lcm(a: usize, b: usize) -> usize {
+    (a / astc_gcd(a, b)) * b
+}
+
 /// Parallel ASTC decoder (to BC7 or RGBA8) running across normal-priority
 /// `SparseTilePool` workers (avoiding the lowered thread priority and higher
 /// threshold of `ryujinx_graphics_texture::worker_pool` while `GPU.MainThread`
 /// blocks on the upload).
 ///
-/// Must NOT be called from inside `sparse_tile_pool().parallel_for(...)`.
+/// Safe to call from inside `parallel_for_sparse_pool(...)` — detects
+/// re-entrancy via `IN_SPARSE_TILE_POOL` and runs the strip loop directly on
+/// the current worker thread with zero nested pool submission or deadlock.
+///
+/// Parts for which the decoder panics on a worker are left zeroed.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_astc_parallel(
     linear: &[u8],
@@ -1971,24 +2299,42 @@ pub fn decode_astc_parallel(
     layers: usize,
     recompress: bool,
 ) -> Vec<u8> {
-    const fn gcd(mut a: usize, mut b: usize) -> usize {
-        while b != 0 {
-            let t = b;
-            b = a % b;
-            a = t;
-        }
-        a
-    }
-    const fn lcm(a: usize, b: usize) -> usize {
-        (a / gcd(a, b)) * b
-    }
+    try_decode_astc_parallel(
+        linear,
+        block_width,
+        block_height,
+        width,
+        height,
+        depth,
+        levels,
+        layers,
+        recompress,
+    )
+    .unwrap_or_else(|partial| {
+        tracing::error!("decoding a {width}x{height} ASTC texture panicked");
+        partial
+    })
+}
 
+/// [`decode_astc_parallel`] that returns incomplete data as an error.
+#[allow(clippy::too_many_arguments)]
+fn try_decode_astc_parallel(
+    linear: &[u8],
+    block_width: usize,
+    block_height: usize,
+    width: usize,
+    height: usize,
+    depth: usize,
+    levels: usize,
+    layers: usize,
+    recompress: bool,
+) -> Result<Vec<u8>, Vec<u8>> {
     let block = astc::BlockSize {
         width: block_width.max(1),
         height: block_height.max(1),
     };
     if width == 0 || height == 0 || depth == 0 || levels == 0 || layers == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     struct AstcStrip {
@@ -2002,7 +2348,7 @@ pub fn decode_astc_parallel(
     }
 
     let band_px_h = if recompress {
-        lcm(block.height, 4)
+        astc_lcm(block.height, 4)
     } else {
         block.height
     };
@@ -2060,12 +2406,40 @@ pub fn decode_astc_parallel(
         }
     }
 
+    if IN_SPARSE_TILE_POOL.with(std::cell::Cell::get) {
+        let mut output = vec![0u8; out_cursor];
+        for s in &strips {
+            if s.src_start >= s.src_end || s.vis_h == 0 || s.out_len == 0 {
+                continue;
+            }
+            let dst = &mut output[s.out_off..s.out_off + s.out_len];
+            if recompress {
+                astc::decode_to_bc7_single_threaded_into(
+                    &linear[s.src_start..s.src_end],
+                    dst,
+                    block,
+                    s.w_lvl,
+                    s.vis_h,
+                );
+            } else {
+                let _ = astc::decode_to_rgba8_single_threaded_into(
+                    &linear[s.src_start..s.src_end],
+                    dst,
+                    block,
+                    s.w_lvl,
+                    s.vis_h,
+                );
+            }
+        }
+        return Ok(output);
+    }
+
     if total_blocks < 64 || strips.len() <= 1 {
-        return if recompress {
+        return Ok(if recompress {
             astc::decode_to_bc7(linear, block, width, height, depth, levels, layers)
         } else {
             astc::decode_to_rgba8(linear, block, width, height, depth, levels, layers).data
-        };
+        });
     }
 
     // Large full-texture decodes (>= 8192 ASTC blocks, e.g. 512x512+ or
@@ -2078,17 +2452,17 @@ pub fn decode_astc_parallel(
     } else {
         sparse_tile_pool()
     };
-    if pool.worker_count == 0 {
-        return if recompress {
+    if pool.worker_count() == 0 {
+        return Ok(if recompress {
             astc::decode_to_bc7(linear, block, width, height, depth, levels, layers)
         } else {
             astc::decode_to_rgba8(linear, block, width, height, depth, levels, layers).data
-        };
+        });
     }
 
     // Group strips into block-weighted chunks so Mip 0 and small mip tails
     // balance work evenly across workers instead of skewing by strip count.
-    let total_threads = pool.worker_count + 1;
+    let total_threads = pool.worker_count() + 1;
     let target_blocks = (total_blocks / (total_threads * 8)).clamp(256, 4096);
     let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(total_threads * 10);
     let mut chunk_start = 0usize;
@@ -2114,7 +2488,7 @@ pub fn decode_astc_parallel(
     unsafe impl Sync for SendMutPtr {}
 
     let out_ptr = SendMutPtr(output.as_mut_ptr());
-    pool.parallel_for(chunks.len(), &|chunk_idx| {
+    let failed = pool.parallel_for(chunks.len(), &|chunk_idx| {
         let (start, end) = chunks[chunk_idx];
         let ptr = out_ptr;
         for s in &strips[start..end] {
@@ -2142,7 +2516,11 @@ pub fn decode_astc_parallel(
             }
         }
     });
-    output
+    if failed.is_empty() {
+        Ok(output)
+    } else {
+        Err(output)
+    }
 }
 
 /// Decode a single deswizzled ASTC sparse tile to BC7 or RGBA8 directly into
@@ -2260,6 +2638,7 @@ mod tests {
     use crate::gpu_context::tests::{MockRenderer, make_test_gpu_context};
     use crate::image::texture::Texture;
     use crate::image::{FormatInfo, TextureScaleMode};
+    use crate::memory::PteKind;
     use crate::memory::physical_memory::tests::make_test_physical_memory;
     use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent, Target};
 
@@ -2469,6 +2848,277 @@ mod tests {
         assert!(!super_page_occupied(page));
         assert!(!range_overlaps_sparse_pages(&range(page + 1)));
         assert_eq!(sparse_pa_reg_gen(), registered + 2);
+    }
+
+    #[test]
+    fn tile_pool_does_not_wait_for_workers_that_could_not_be_spawned() {
+        let pool: &'static SparseTilePool =
+            Box::leak(Box::new(SparseTilePool::with_total_threads(4)));
+        let run = || {
+            let runs: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
+            let failed = pool.parallel_for(runs.len(), &|idx| {
+                runs[idx].fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(failed, [] as [usize; 0]);
+            assert!(runs.iter().all(|runs| runs.load(Ordering::Relaxed) == 1));
+        };
+
+        pool.spawn_workers_with(|_| Err(std::io::ErrorKind::OutOfMemory.into()));
+        assert_eq!(pool.worker_count(), 0);
+        run();
+
+        pool.spawn_workers_with(|idx| {
+            if idx != 1 {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            std::thread::Builder::new()
+                .spawn(move || pool.worker_loop())
+                .map(drop)
+        });
+        assert_eq!(pool.worker_count(), 1);
+        run();
+        run();
+    }
+
+    #[test]
+    fn tile_pool_reports_the_items_that_panicked() {
+        for threads in [1, 4] {
+            let pool: &'static SparseTilePool =
+                Box::leak(Box::new(SparseTilePool::with_total_threads(threads)));
+            SparseTilePool::spawn_workers(pool);
+            for item_count in [1, 32] {
+                let done = AtomicUsize::new(0);
+                let mut failed = pool.parallel_for(item_count, &|idx| {
+                    assert_ne!(idx % 10, 0, "expected");
+                    done.fetch_add(1, Ordering::Relaxed);
+                });
+                failed.sort_unstable();
+                let expected: Vec<usize> = (0..item_count).step_by(10).collect();
+                assert_eq!(failed, expected);
+                assert_eq!(done.into_inner(), item_count - expected.len());
+            }
+            // All workers are still there, and the failures are forgotten.
+            assert_eq!(pool.parallel_for(32, &|_| {}), [] as [usize; 0]);
+        }
+    }
+
+    /// A block-linear RGBA8 texture with one level.
+    fn rgba8_info(gpu_address: u64, width: i32, height: i32) -> TextureInfo {
+        TextureInfo {
+            gpu_address,
+            width,
+            height,
+            depth_or_layers: 1,
+            levels: 1,
+            samples_in_x: 1,
+            samples_in_y: 1,
+            stride: 0,
+            is_linear: false,
+            gob_blocks_in_y: 16,
+            gob_blocks_in_z: 1,
+            gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
+            target: Target::Texture2D,
+            format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
+            depth_stencil_mode: DepthStencilMode::Depth,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        }
+    }
+
+    /// A sparse texture without anything mapped, and the address space it is in.
+    fn sparse_state(info: TextureInfo) -> (SparseVirtualTextureState, MemoryManager) {
+        let pm = Arc::new(make_test_physical_memory(0x40_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        let state = SparseVirtualTextureState::new(info, &info.calculate_size_info(0), pm);
+        (state, mm)
+    }
+
+    /// The regions that a sync of `state` finds to be unmapped, and those to upload.
+    fn sync_regions(
+        state: &mut SparseVirtualTextureState,
+        mm: &MemoryManager,
+    ) -> (Vec<SparseTileRegion>, Vec<SparseTileRegion>) {
+        let SparseChanges { unmapped, uploads } =
+            state.sync(mm, &Capabilities::default(), false, &[], &mut |_, _| {});
+        let uploads = uploads.into_iter();
+        let uploaded = uploads.map(|(layer, level, rect, _)| (layer, level, rect));
+        (unmapped, uploaded.collect())
+    }
+
+    #[test]
+    fn unmapped_tiles_are_reported_once() {
+        let _guard = REGISTRY_LOCK.lock();
+        let base_va = 0x10_0000;
+        let (mut state, mm) = sparse_state(rgba8_info(base_va, 1024, 1024));
+        let page_va = |page: u64| base_va + page * SPARSE_PAGE_SIZE;
+        // Tiles are 128x128 pixels, and a row has 8.
+        let tile = |page: i32| {
+            let rect = Rectangle::new(page % 8 * 128, page / 8 * 128, 128, 128);
+            (0, 0, rect)
+        };
+        mm.map(0x1_0000, page_va(0), 3 * SPARSE_PAGE_SIZE, PteKind::Pitch);
+        mm.map(0x8_0000, page_va(9), SPARSE_PAGE_SIZE, PteKind::Pitch);
+        let all = [0, 1, 2, 9].map(tile);
+        assert_eq!(sync_regions(&mut state, &mm), (vec![], all.to_vec()));
+        assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![]));
+
+        mm.unmap(page_va(1), SPARSE_PAGE_SIZE);
+        mm.unmap(page_va(9), SPARSE_PAGE_SIZE);
+        let (mut unmapped, uploads) = sync_regions(&mut state, &mm);
+        unmapped.sort_unstable_by_key(|region| region.2.x + region.2.y);
+        assert_eq!((unmapped, uploads), (vec![tile(1), tile(9)], vec![]));
+        assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![]));
+
+        // A tile that has other memory now is still there. One can also be unmapped while
+        // another one is mapped.
+        mm.unmap(page_va(0), SPARSE_PAGE_SIZE);
+        mm.map(0x9_0000, page_va(0), SPARSE_PAGE_SIZE, PteKind::Pitch);
+        mm.unmap(page_va(2), SPARSE_PAGE_SIZE);
+        mm.map(0x8_0000, page_va(9), SPARSE_PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(
+            sync_regions(&mut state, &mm),
+            (vec![tile(2)], vec![tile(0), tile(9)])
+        );
+    }
+
+    #[test]
+    fn regions_stay_until_all_of_their_pages_are_unmapped() {
+        let _guard = REGISTRY_LOCK.lock();
+        let base_va = 0x10_0000;
+        let page_va = |page: u64| base_va + page * SPARSE_PAGE_SIZE;
+
+        // Rows of 96 KiB, of which the second page has a part of both.
+        let (mut state, mm) = sparse_state(rgba8_info(base_va, 192, 256));
+        assert!(matches!(state.mips[0].kind, MipTileKind::RobRows { .. }));
+        let rows = [0, 128].map(|y| (0, 0, Rectangle::new(0, y, 192, 128)));
+        mm.map(0x1_0000, base_va, 3 * SPARSE_PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(sync_regions(&mut state, &mm), (vec![], rows.to_vec()));
+        mm.unmap(page_va(0), SPARSE_PAGE_SIZE);
+        assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![]));
+        mm.unmap(page_va(1), SPARSE_PAGE_SIZE);
+        assert_eq!(sync_regions(&mut state, &mm), (vec![rows[0]], vec![]));
+        mm.unmap(page_va(2), SPARSE_PAGE_SIZE);
+        assert_eq!(sync_regions(&mut state, &mm), (vec![rows[1]], vec![]));
+
+        // A level that is uploaded as a whole.
+        let (mut state, mm) = sparse_state(rgba8_info(base_va, 64, 1024));
+        assert!(matches!(state.mips[0].kind, MipTileKind::FullMip));
+        let level = (0, 0, Rectangle::new(0, 0, 64, 1024));
+        mm.map(0x1_0000, base_va, 4 * SPARSE_PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![level]));
+        mm.unmap(page_va(1), 3 * SPARSE_PAGE_SIZE);
+        assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![]));
+        mm.unmap(page_va(0), SPARSE_PAGE_SIZE);
+        assert_eq!(sync_regions(&mut state, &mm), (vec![level], vec![]));
+
+        // A tile that is in the ranges of two L0 entries.
+        let base_va = (4 << L0_SHIFT) - 0x8000;
+        let (mut state, mm) = sparse_state(rgba8_info(base_va, 128, 128));
+        let tile = (0, 0, Rectangle::new(0, 0, 128, 128));
+        for (first, second) in [(0, 0x8000), (0x8000, 0)] {
+            mm.map(0x1_0000, base_va, SPARSE_PAGE_SIZE, PteKind::Pitch);
+            assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![tile]));
+            mm.unmap(base_va + first, 0x8000);
+            assert_eq!(sync_regions(&mut state, &mm).0, []);
+            mm.unmap(base_va + second, 0x8000);
+            assert_eq!(sync_regions(&mut state, &mm), (vec![tile], vec![]));
+        }
+    }
+
+    #[test]
+    fn failed_uploads_are_repeated_a_few_times() {
+        // Every retry advances the dirty generation that other tests compare.
+        let _guard = REGISTRY_LOCK.lock();
+        let base_va = 0x10_0000;
+        let (mut state, mm) = sparse_state(rgba8_info(base_va, 1024, 1024));
+        let tile = |page: i32| (0, 0, Rectangle::new(page * 128, 0, 128, 128));
+        let page_va = |page: u64| base_va + page * SPARSE_PAGE_SIZE;
+        mm.map(0x1_0000, base_va, 2 * SPARSE_PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(
+            sync_regions(&mut state, &mm),
+            (vec![], vec![tile(0), tile(1)])
+        );
+
+        for page in [3, 4] {
+            // Nothing is mapped for the last one anymore.
+            let failed = [tile(1), tile(7)];
+            for _ in 0..MAX_TILE_RETRIES {
+                state.retry_failed_uploads(&failed);
+                assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![tile(1)]));
+                // It can take a while until the result is known.
+                state.retry_failed_uploads(&[]);
+                assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![]));
+            }
+            state.retry_failed_uploads(&failed);
+            assert_eq!(sync_regions(&mut state, &mm), (vec![], vec![]));
+
+            // There could be memory again after a change.
+            mm.map(0x8_0000, page_va(page), SPARSE_PAGE_SIZE, PteKind::Pitch);
+            assert_eq!(sync_regions(&mut state, &mm).1, [tile(page as i32)]);
+        }
+    }
+
+    #[test]
+    fn sparse_textures_pass_unmapped_and_failed_tiles_to_the_host() {
+        let _guard = REGISTRY_LOCK.lock();
+        let base_va = 0x10_0000;
+        let info = rgba8_info(base_va, 1024, 1024);
+        let pm = Arc::new(make_test_physical_memory(0x40_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let tex = Texture::<MockRenderer>::new_sparse(ctx, pm, info, info.calculate_size_info(0));
+        tex.create_sparse_host_texture();
+        let host = tex.host_texture().expect("host texture");
+        let tile = |page: i32| (0, 0, Rectangle::new(page * 128, 0, 128, 128));
+        let sync = || {
+            tex.sync_sparse(&mm, &[], &mut |_, _| {});
+            let mut calls = host.sparse_calls();
+            let uploaded = std::mem::take(&mut calls.uploaded);
+            (std::mem::take(&mut calls.unbound), uploaded)
+        };
+        mm.map(0x1_0000, base_va, 2 * SPARSE_PAGE_SIZE, PteKind::Pitch);
+        assert_eq!(sync(), (vec![], vec![tile(0), tile(1)]));
+
+        host.sparse_calls().failed = vec![tile(1)];
+        mm.unmap(base_va, SPARSE_PAGE_SIZE);
+        assert_eq!(sync(), (vec![tile(0)], vec![tile(1)]));
+        assert_eq!(sync(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn tiles_that_panicked_are_dirty_again_for_a_few_syncs() {
+        // Every retry advances the dirty generation that other tests compare.
+        let _guard = REGISTRY_LOCK.lock();
+        let base_va = 0x10_0000;
+        let info = rgba8_info(base_va, 1024, 1024);
+        let pm = Arc::new(make_test_physical_memory(0x1_0000));
+        let mut state = SparseVirtualTextureState::new(info, &info.calculate_size_info(0), pm);
+        let tile = (base_va + SPARSE_PAGE_SIZE, SPARSE_PAGE_SIZE);
+        let take_dirty = |state: &SparseVirtualTextureState| {
+            let is_dirty = state.has_dma_dirty.swap(false, Ordering::AcqRel);
+            let ranges = std::mem::take(&mut *state.dma_dirty_va.lock());
+            assert_eq!(is_dirty, !ranges.is_empty());
+            ranges
+        };
+
+        for _ in 0..2 {
+            for _ in 0..MAX_TILE_RETRIES {
+                let dirty_gen = global_sparse_dirty_gen();
+                state.retry_failed_tiles(&[tile]);
+                assert!(global_sparse_dirty_gen() > dirty_gen);
+                assert_eq!(take_dirty(&state), [(tile.0, tile.0 + tile.1)]);
+            }
+            state.retry_failed_tiles(&[tile]);
+            assert_eq!(take_dirty(&state), [] as [(u64, u64); 0]);
+        }
+
+        state.retry_failed_tiles(&[tile]);
+        state.retry_failed_tiles(&[]);
+        assert_eq!(state.failed_syncs, 0);
     }
 
     #[test]

@@ -26,7 +26,6 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use ryujinx_graphics_gal::ShaderStage;
 
 use crate::compile_gate::{CompileGate, MAX_TURNS, trim_heap_after_compile};
 use crate::device::{DynamicStateCaps, Eds3Features, ForegroundCompiles};
@@ -35,6 +34,7 @@ use crate::pipeline_cache::{
     GplFragShaderKey, GplPreRastKey, StencilOpKey, build_gpl_frag_shader_library_formatless,
     build_gpl_pre_rast_library_formatless, shader_stage_to_vk,
 };
+use crate::program::CompressedSpirv;
 
 /// Maximum number of prewarmed graphics programs whose live GPL `VkPipeline`
 /// handles are kept resident in memory on GPUs with plenty of it; the device
@@ -99,8 +99,8 @@ pub struct GraphicsGplJob {
     pub program_id: u64,
     /// Pipeline layout handle (kept alive by `layout_cache` until teardown).
     pub pipeline_layout: vk::PipelineLayout,
-    /// Per-stage SPIR-V bytes.
-    pub spirv: Arc<Vec<(ShaderStage, Vec<u8>)>>,
+    /// LZ4-compressed per-stage SPIR-V bytes.
+    pub(crate) spirv: CompressedSpirv,
     /// Clamped MSAA sample count for the fragment-shader library.
     pub samples: vk::SampleCountFlags,
     /// Whether this program includes both tessellation control and evaluation stages.
@@ -1145,12 +1145,13 @@ impl GraphicsGplPrewarmer {
         only_look_up: bool,
     ) -> Libraries {
         let _turn = self.file.lock_gpl_compile_for(job.program_id);
-        let mut created_modules: Vec<vk::ShaderModule> = Vec::with_capacity(job.spirv.len());
+        let stages = job.spirv.decompress_stages();
+        let mut created_modules: Vec<vk::ShaderModule> = Vec::with_capacity(stages.len());
         let mut pre_stages: Vec<(vk::ShaderStageFlags, vk::ShaderModule)> = Vec::new();
         let mut fs_module: Option<vk::ShaderModule> = None;
 
-        for (stage, bytes) in job.spirv.iter() {
-            let flag = shader_stage_to_vk(*stage);
+        for (stage, bytes) in stages {
+            let flag = shader_stage_to_vk(stage);
             if flag == vk::ShaderStageFlags::COMPUTE {
                 continue;
             }
@@ -1286,7 +1287,7 @@ mod tests {
         GraphicsGplJob {
             program_id,
             pipeline_layout: vk::PipelineLayout::null(),
-            spirv: Arc::new(Vec::new()),
+            spirv: crate::program::CompressedSpirv::empty(),
             samples: vk::SampleCountFlags::TYPE_1,
             has_tcs_tes: false,
             has_fragment: true,
@@ -2224,7 +2225,10 @@ mod tests {
                         };
                         compute.compile_now(&ComputeJob {
                             key,
-                            spirv: Arc::new(vec![(ShaderStage::Compute, vec![0; 20])]),
+                            spirv: crate::program::CompressedSpirv::from_stages(&[(
+                                ShaderStage::Compute,
+                                vec![0; 20],
+                            )]),
                             subgroup_size: None,
                             require_full_subgroups: false,
                         });
@@ -2288,7 +2292,7 @@ mod tests {
         }
         GraphicsGplJob {
             pipeline_layout: vk::PipelineLayout::from_raw(program_id),
-            spirv: Arc::new(spirv),
+            spirv: crate::program::CompressedSpirv::from_stages(&spirv),
             has_fragment,
             ..dummy_job(program_id)
         }
@@ -2495,7 +2499,7 @@ mod tests {
             GraphicsGplJob {
                 program_id,
                 pipeline_layout: layout_entry.pipeline_layout,
-                spirv: Arc::new(vec![
+                spirv: crate::program::CompressedSpirv::from_stages(&[
                     (
                         ShaderStage::Vertex,
                         bytes(crate::shaders::TRIANGLE_VERT_SPV),
@@ -2582,7 +2586,7 @@ mod tests {
             .expect("empty layout");
         let spirv_bytes =
             |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
-        let spirv = Arc::new(vec![
+        let spirv_stages = vec![
             (
                 ShaderStage::Vertex,
                 spirv_bytes(crate::shaders::TRIANGLE_VERT_SPV),
@@ -2591,7 +2595,8 @@ mod tests {
                 ShaderStage::Fragment,
                 spirv_bytes(crate::shaders::TRIANGLE_FRAG_SPV),
             ),
-        ]);
+        ];
+        let spirv = crate::program::CompressedSpirv::from_stages(&spirv_stages);
         let caps = device.dynamic_state_caps();
         // The device's own prewarmer keeps no libraries while its VRAM cap is 0.
         let prewarm = real_prewarmer(&device, 8);
@@ -2600,7 +2605,7 @@ mod tests {
         let job1 = GraphicsGplJob {
             program_id: 9001,
             pipeline_layout: layout_entry.pipeline_layout,
-            spirv: Arc::clone(&spirv),
+            spirv: spirv.clone(),
             samples: vk::SampleCountFlags::TYPE_1,
             has_tcs_tes: false,
             has_fragment: true,
@@ -2676,7 +2681,7 @@ mod tests {
         // 4. A depth-only program is a single library.
         let job4 = GraphicsGplJob {
             program_id: 9004,
-            spirv: Arc::new(vec![job3.spirv[0].clone()]),
+            spirv: crate::program::CompressedSpirv::from_stages(&[spirv_stages[0].clone()]),
             has_fragment: false,
             ..job3
         };

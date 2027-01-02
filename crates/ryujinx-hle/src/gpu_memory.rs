@@ -457,10 +457,13 @@ impl GuestCpuMemory {
                 // drops and wakes sibling waiters before reacquiring the core.
                 let _fault_core_scope = crate::exec::GuestFaultCoreScope::enter();
                 // Fault-driven events are guest-originated (C# passes
-                // `guest: true` from the signal handler path).
-                consult_inner
+                // `guest: true` from the signal handler path). Break out of
+                // unrecoverable reprotect-refusal fault loops once retries are
+                // exhausted (`SAFE-5`).
+                let handled = consult_inner
                     .tracking
-                    .virtual_memory_event(va, size, write, false, None, true)
+                    .virtual_memory_event(va, size, write, false, None, true);
+                handled && !consult_inner.view.fault_retries_exhausted(va)
             });
         ryujinx_cpu::guest_fault::install(
             inner.view.native_memory_base(),
@@ -658,6 +661,10 @@ impl CpuMemoryBackend for GuestCpuMemory {
 
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         self.inner.view.commit_backing_range(backing_offset, len)
+    }
+
+    fn release_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+        self.inner.view.release_backing_range(backing_offset, len)
     }
 
     fn has_host_tracked_page(&self, va: u64) -> bool {

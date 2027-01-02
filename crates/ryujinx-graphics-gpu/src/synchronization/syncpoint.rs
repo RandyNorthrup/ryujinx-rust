@@ -12,19 +12,19 @@ struct Waiter {
     handle: SyncpointWaiterHandle,
 }
 
-/// Sentinel in [`Syncpoint::min_waiter_threshold`] indicating no cached
-/// fast-skip threshold is active (empty queue, exact `u32::MAX` threshold,
-/// already-expired waiter, or wrap-around distance `>= 0x4000_0000`). Forces
-/// the slow `waiters.lock()` check whenever `waiter_count != 0`.
+/// Sentinel in `WaiterAndPublishState::min_waiter_threshold` indicating no
+/// cached fast-skip threshold is active (empty queue, exact `u32::MAX`
+/// threshold, already-expired waiter, or wrap-around distance `>= 0x4000_0000`).
+/// Forces the slow `waiters.lock()` check whenever `waiter_count != 0`.
 const MIN_THRESHOLD_FALLBACK: u32 = u32::MAX;
 
-/// Bit 32 of [`Syncpoint::publish_state`]: a value has been published at least once.
+/// Bit 32 of `WaiterAndPublishState::publish_state`: a value has been published at least once.
 const PUBLISH_HAS_VALUE: u64 = 1u64 << 32;
-/// Bit 33 of [`Syncpoint::publish_state`]: uncontended lock-free publisher owns the observer.
+/// Bit 33 of `WaiterAndPublishState::publish_state`: uncontended lock-free publisher owns the observer.
 const PUBLISH_BUSY: u64 = 1u64 << 33;
-/// Bit 34 of [`Syncpoint::publish_state`]: contended/forced `publish_lock` holder owns the observer.
+/// Bit 34 of `WaiterAndPublishState::publish_state`: contended/forced `publish_lock` holder owns the observer.
 const PUBLISH_LOCKED: u64 = 1u64 << 34;
-/// Exclusivity mask in [`Syncpoint::publish_state`] preventing concurrent observer invocations.
+/// Exclusivity mask in `WaiterAndPublishState::publish_state` preventing concurrent observer invocations.
 const PUBLISH_ACTIVE_MASK: u64 = PUBLISH_BUSY | PUBLISH_LOCKED;
 
 /// RAII guard restoring `publish_state` if an observer panics mid-publish.
@@ -43,6 +43,37 @@ impl Drop for PublishGuard<'_> {
     }
 }
 
+/// Cache-line-aligned wrapper isolating hot atomics from waiter/observer
+/// metadata so frequent GPU syncpoint increments avoid cross-core false sharing.
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+/// Waiter fast-path and observer publish state placed on a separate 64-byte
+/// cache line from `Syncpoint::value`.
+struct WaiterAndPublishState {
+    /// Live count of entries in `waiters`, paired with `value` and
+    /// `min_waiter_threshold` via `SeqCst` Dekker ordering so
+    /// `Syncpoint::increment_and_publish` skips locking `waiters` when no
+    /// waiter is registered or when the earliest registered threshold is not
+    /// yet reached.
+    waiter_count: AtomicUsize,
+    /// Cached earliest upcoming waiter threshold ahead of `value` in modular
+    /// `u32` order, or `MIN_THRESHOLD_FALLBACK` when empty / ambiguous / near
+    /// wrap boundary. Written exclusively under `waiters.lock()` and paired
+    /// with `value` via `SeqCst` Dekker ordering.
+    min_waiter_threshold: AtomicU32,
+    /// Packed monotonic publish state: bits `0..32` store the last published
+    /// `u32` value, bit 32 is `PUBLISH_HAS_VALUE`, bit 33 is `PUBLISH_BUSY`,
+    /// and bit 34 is `PUBLISH_LOCKED`. Allows uncontended single-writer
+    /// increments to publish without locking `publish_lock`.
+    publish_state: AtomicU64,
+    waiters: Mutex<Vec<Waiter>>,
+    /// Token of the next waiter. Never reused, unlike positions in `waiters`.
+    next_token: AtomicU64,
+    /// Slow-path mutex serializing contended or forced observer publications.
+    publish_lock: Mutex<()>,
+}
+
 /// A GPU hardware syncpoint.
 ///
 /// Tracks a monotonically incrementing value and fires callbacks when
@@ -51,30 +82,14 @@ impl Drop for PublishGuard<'_> {
 pub struct Syncpoint {
     /// Syncpoint ID.
     pub id: u32,
-    value: AtomicU32,
-    waiters: Mutex<Vec<Waiter>>,
-    /// Live count of entries in `waiters`, paired with `value` and
-    /// `min_waiter_threshold` via `SeqCst` Dekker ordering so
-    /// [`Self::increment_and_publish`] skips locking `waiters` when no waiter
-    /// is registered or when the earliest registered threshold is not yet
-    /// reached.
-    waiter_count: AtomicUsize,
-    /// Cached earliest upcoming waiter threshold ahead of `value` in modular
-    /// `u32` order, or [`MIN_THRESHOLD_FALLBACK`] when empty / ambiguous /
-    /// near wrap boundary. Written exclusively under `waiters.lock()` and
-    /// paired with `value` via `SeqCst` Dekker ordering.
-    min_waiter_threshold: AtomicU32,
-    /// Token of the next waiter. Never reused, unlike positions in `waiters`.
-    next_token: AtomicU64,
-    /// Packed monotonic publish state: bits `0..32` store the last published
-    /// `u32` value, bit 32 is [`PUBLISH_HAS_VALUE`], bit 33 is [`PUBLISH_BUSY`],
-    /// and bit 34 is [`PUBLISH_LOCKED`]. Allows uncontended single-writer
-    /// increments to publish without locking [`Self::publish_lock`].
-    publish_state: AtomicU64,
-    /// Slow-path mutex serializing contended or forced observer publications.
-    publish_lock: Mutex<()>,
     /// Who made the last increments, see [`IncrementRun`].
     last_run: AtomicU64,
+    /// Hot monotonically incrementing syncpoint counter, isolated on its own
+    /// 64-byte cache line from `waiter_and_publish`.
+    value: CacheAligned<AtomicU32>,
+    /// Waiter registration and SHM observer publication state on a separate
+    /// 64-byte cache line from `value`.
+    waiter_and_publish: CacheAligned<WaiterAndPublishState>,
 }
 
 /// Identifies who increments a syncpoint, so that whoever waits for it can tell
@@ -129,14 +144,16 @@ impl Syncpoint {
     pub const fn new(id: u32) -> Self {
         Self {
             id,
-            value: AtomicU32::new(0),
-            waiters: Mutex::new(Vec::new()),
-            waiter_count: AtomicUsize::new(0),
-            min_waiter_threshold: AtomicU32::new(MIN_THRESHOLD_FALLBACK),
-            next_token: AtomicU64::new(0),
-            publish_state: AtomicU64::new(0),
-            publish_lock: Mutex::new(()),
             last_run: AtomicU64::new(0),
+            value: CacheAligned(AtomicU32::new(0)),
+            waiter_and_publish: CacheAligned(WaiterAndPublishState {
+                waiter_count: AtomicUsize::new(0),
+                min_waiter_threshold: AtomicU32::new(MIN_THRESHOLD_FALLBACK),
+                publish_state: AtomicU64::new(0),
+                waiters: Mutex::new(Vec::new()),
+                next_token: AtomicU64::new(0),
+                publish_lock: Mutex::new(()),
+            }),
         }
     }
 
@@ -185,7 +202,7 @@ impl Syncpoint {
     /// Returns the current syncpoint value.
     #[must_use]
     pub fn value(&self) -> u32 {
-        self.value.load(Ordering::Acquire)
+        self.value.0.load(Ordering::Acquire)
     }
 
     /// Whether `threshold` was reached.
@@ -203,9 +220,9 @@ impl Syncpoint {
         threshold: u32,
         callback: Arc<dyn Fn(Option<&SyncpointWaiterHandle>) + Send + Sync>,
     ) -> Option<u64> {
-        let mut waiters = self.waiters.lock();
+        let mut waiters = self.waiter_and_publish.0.waiters.lock();
 
-        let base = self.value.load(Ordering::Acquire);
+        let base = self.value.0.load(Ordering::Acquire);
         if is_threshold_reached(base, threshold) {
             drop(waiters);
             callback(None);
@@ -221,20 +238,35 @@ impl Syncpoint {
         // until we push) or its increment is observed by our `value.load(SeqCst)`
         // below.
         let new_min = Self::compute_min_threshold(&waiters, Some(threshold), base);
-        self.min_waiter_threshold.store(new_min, Ordering::SeqCst);
-        self.waiter_count.fetch_add(1, Ordering::SeqCst);
-        if is_threshold_reached(self.value.load(Ordering::SeqCst), threshold) {
+        self.waiter_and_publish
+            .0
+            .min_waiter_threshold
+            .store(new_min, Ordering::SeqCst);
+        self.waiter_and_publish
+            .0
+            .waiter_count
+            .fetch_add(1, Ordering::SeqCst);
+        if is_threshold_reached(self.value.0.load(Ordering::SeqCst), threshold) {
             let rollback_min =
-                Self::compute_min_threshold(&waiters, None, self.value.load(Ordering::Acquire));
-            self.min_waiter_threshold
+                Self::compute_min_threshold(&waiters, None, self.value.0.load(Ordering::Acquire));
+            self.waiter_and_publish
+                .0
+                .min_waiter_threshold
                 .store(rollback_min, Ordering::SeqCst);
-            self.waiter_count.fetch_sub(1, Ordering::Release);
+            self.waiter_and_publish
+                .0
+                .waiter_count
+                .fetch_sub(1, Ordering::Release);
             drop(waiters);
             callback(None);
             return None;
         }
 
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let token = self
+            .waiter_and_publish
+            .0
+            .next_token
+            .fetch_add(1, Ordering::Relaxed);
         waiters.push(Waiter {
             token,
             handle: SyncpointWaiterHandle {
@@ -248,13 +280,19 @@ impl Syncpoint {
     /// Removes the waiter registered with `token`. Does nothing if it fired or
     /// was removed already.
     pub fn unregister_callback(&self, token: u64) {
-        let mut waiters = self.waiters.lock();
+        let mut waiters = self.waiter_and_publish.0.waiters.lock();
         if let Some(index) = waiters.iter().position(|waiter| waiter.token == token) {
             waiters.swap_remove(index);
             let next_min =
-                Self::compute_min_threshold(&waiters, None, self.value.load(Ordering::Acquire));
-            self.min_waiter_threshold.store(next_min, Ordering::SeqCst);
-            self.waiter_count.fetch_sub(1, Ordering::Release);
+                Self::compute_min_threshold(&waiters, None, self.value.0.load(Ordering::Acquire));
+            self.waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .store(next_min, Ordering::SeqCst);
+            self.waiter_and_publish
+                .0
+                .waiter_count
+                .fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -278,7 +316,7 @@ impl Syncpoint {
     /// [`Self::increment`] by `origin`, passing `(self, current)` to `publish`
     /// after the value advanced and before any waiter is notified so
     /// single-writer increments publish directly via [`Self::publish_value_hint`]
-    /// without acquiring [`Self::publish_lock`].
+    /// without acquiring `WaiterAndPublishState::publish_lock`.
     pub(super) fn increment_and_publish_value(
         &self,
         origin: SyncpointOrigin,
@@ -303,17 +341,27 @@ impl Syncpoint {
                 Err(actual) => run = actual,
             }
         }
-        let current = self.value.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let current = self.value.0.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         publish(self, current);
 
         // Dekker fast-path: `value.fetch_add(1, SeqCst)` precedes these loads.
         // Skip locking `self.waiters` completely when zero waiters are
         // registered OR when the earliest upcoming waiter threshold has not
         // yet been reached.
-        if self.waiter_count.load(Ordering::SeqCst) == 0 {
+        if self
+            .waiter_and_publish
+            .0
+            .waiter_count
+            .load(Ordering::SeqCst)
+            == 0
+        {
             return current;
         }
-        let min_threshold = self.min_waiter_threshold.load(Ordering::SeqCst);
+        let min_threshold = self
+            .waiter_and_publish
+            .0
+            .min_waiter_threshold
+            .load(Ordering::SeqCst);
         if min_threshold != MIN_THRESHOLD_FALLBACK && !is_threshold_reached(current, min_threshold)
         {
             return current;
@@ -326,7 +374,7 @@ impl Syncpoint {
         let mut inline_len = 0usize;
         let mut overflow_expired: Vec<Waiter> = Vec::new();
         {
-            let mut waiters = self.waiters.lock();
+            let mut waiters = self.waiter_and_publish.0.waiters.lock();
             let mut i = 0;
             while i < waiters.len() {
                 if is_threshold_reached(current, waiters[i].handle.threshold) {
@@ -341,12 +389,17 @@ impl Syncpoint {
                     i += 1;
                 }
             }
-            let latest = self.value.load(Ordering::Acquire);
+            let latest = self.value.0.load(Ordering::Acquire);
             let next_min = Self::compute_min_threshold(&waiters, None, latest);
-            self.min_waiter_threshold.store(next_min, Ordering::SeqCst);
+            self.waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .store(next_min, Ordering::SeqCst);
             let total_expired = inline_len + overflow_expired.len();
             if total_expired != 0 {
-                self.waiter_count
+                self.waiter_and_publish
+                    .0
+                    .waiter_count
                     .fetch_sub(total_expired, Ordering::Release);
             }
         }
@@ -375,12 +428,18 @@ impl Syncpoint {
     /// monotonicity.
     #[inline]
     pub(super) fn publish_value_hint(&self, hint: u32, observer: impl FnOnce(u32)) {
-        let state = self.publish_state.load(Ordering::Acquire);
+        let state = self
+            .waiter_and_publish
+            .0
+            .publish_state
+            .load(Ordering::Acquire);
         if (state & PUBLISH_ACTIVE_MASK) == 0 {
             if (state & PUBLISH_HAS_VALUE) != 0 && is_threshold_reached(state as u32, hint) {
                 return;
             }
             if self
+                .waiter_and_publish
+                .0
                 .publish_state
                 .compare_exchange(
                     state,
@@ -391,12 +450,14 @@ impl Syncpoint {
                 .is_ok()
             {
                 let mut guard = PublishGuard {
-                    state: &self.publish_state,
+                    state: &self.waiter_and_publish.0.publish_state,
                     rollback: state,
                     committed: false,
                 };
                 observer(hint);
-                self.publish_state
+                self.waiter_and_publish
+                    .0
+                    .publish_state
                     .store(PUBLISH_HAS_VALUE | u64::from(hint), Ordering::Release);
                 guard.committed = true;
                 return;
@@ -406,7 +467,7 @@ impl Syncpoint {
     }
 
     /// Unconditionally passes the latest syncpoint value to `observer` under
-    /// [`Self::publish_lock`] (used when installing a new SHM observer so it
+    /// `WaiterAndPublishState::publish_lock` (used when installing a new SHM observer so it
     /// always receives the initial value even if unchanged).
     pub(super) fn publish_value_forced(&self, observer: impl FnOnce(u32)) {
         self.publish_value_slow(true, observer);
@@ -415,14 +476,20 @@ impl Syncpoint {
     #[cold]
     #[inline(never)]
     fn publish_value_slow(&self, force: bool, observer: impl FnOnce(u32)) {
-        let _lock = self.publish_lock.lock();
+        let _lock = self.waiter_and_publish.0.publish_lock.lock();
         let prev_state = loop {
-            let state = self.publish_state.load(Ordering::Acquire);
+            let state = self
+                .waiter_and_publish
+                .0
+                .publish_state
+                .load(Ordering::Acquire);
             if (state & PUBLISH_BUSY) != 0 {
                 std::hint::spin_loop();
                 continue;
             }
             if self
+                .waiter_and_publish
+                .0
                 .publish_state
                 .compare_exchange_weak(
                     state,
@@ -436,7 +503,7 @@ impl Syncpoint {
             }
         };
         let mut guard = PublishGuard {
-            state: &self.publish_state,
+            state: &self.waiter_and_publish.0.publish_state,
             rollback: prev_state,
             committed: false,
         };
@@ -450,22 +517,30 @@ impl Syncpoint {
             observer(current);
             PUBLISH_HAS_VALUE | u64::from(current)
         };
-        self.publish_state.store(next_state, Ordering::Release);
+        self.waiter_and_publish
+            .0
+            .publish_state
+            .store(next_state, Ordering::Release);
         guard.committed = true;
     }
 
     /// Number of waiters that neither fired nor were unregistered.
     #[cfg(test)]
     fn waiter_count(&self) -> usize {
-        self.waiters.lock().len()
+        self.waiter_and_publish.0.waiters.lock().len()
     }
 
     /// Sets the value without firing waiters.
     #[cfg(test)]
     pub(super) fn set_value(&self, value: u32) {
-        self.value.store(value, Ordering::Release);
-        self.publish_state.store(0, Ordering::Release);
-        self.min_waiter_threshold
+        self.value.0.store(value, Ordering::Release);
+        self.waiter_and_publish
+            .0
+            .publish_state
+            .store(0, Ordering::Release);
+        self.waiter_and_publish
+            .0
+            .min_waiter_threshold
             .store(MIN_THRESHOLD_FALLBACK, Ordering::SeqCst);
     }
 }
@@ -553,7 +628,14 @@ mod tests {
         assert_eq!(fired.load(Ordering::SeqCst), 0);
         assert_eq!(syncpoint.increment(), 1);
         assert_eq!(fired.load(Ordering::SeqCst), 1);
-        assert_eq!(syncpoint.waiter_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .waiter_count
+                .load(Ordering::SeqCst),
+            0
+        );
     }
 
     #[test]
@@ -564,7 +646,14 @@ mod tests {
         // Sequential increments with zero waiters hit the lock-free fast path.
         for expected in 1..=16u32 {
             assert_eq!(syncpoint.increment(), expected);
-            assert_eq!(syncpoint.waiter_count.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                syncpoint
+                    .waiter_and_publish
+                    .0
+                    .waiter_count
+                    .load(Ordering::SeqCst),
+                0
+            );
         }
 
         // Concurrent register + increment stress across many rounds: every
@@ -592,7 +681,14 @@ mod tests {
 
         assert_eq!(fired.load(Ordering::SeqCst), ROUNDS);
         assert_eq!(syncpoint.waiter_count(), 0);
-        assert_eq!(syncpoint.waiter_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .waiter_count
+                .load(Ordering::SeqCst),
+            0
+        );
     }
 
     #[test]
@@ -616,14 +712,32 @@ mod tests {
         assert_eq!(syncpoint.last_run(), first_run);
         assert_eq!(fired.load(Ordering::SeqCst), 7);
         assert_eq!(syncpoint.waiter_count(), 1);
-        assert_eq!(syncpoint.waiter_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .waiter_count
+                .load(Ordering::SeqCst),
+            1
+        );
 
         assert_eq!(syncpoint.increment_and_publish(origin, |_| {}), 3);
         assert_eq!(fired.load(Ordering::SeqCst), 8);
         assert_eq!(syncpoint.waiter_count(), 0);
-        assert_eq!(syncpoint.waiter_count.load(Ordering::SeqCst), 0);
         assert_eq!(
-            syncpoint.min_waiter_threshold.load(Ordering::SeqCst),
+            syncpoint
+                .waiter_and_publish
+                .0
+                .waiter_count
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
             MIN_THRESHOLD_FALLBACK
         );
     }
@@ -638,15 +752,36 @@ mod tests {
         let tok_far = syncpoint
             .register_callback(10, counting(&fired_far))
             .unwrap();
-        assert_eq!(syncpoint.min_waiter_threshold.load(Ordering::SeqCst), 10);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
+            10
+        );
         let tok_near = syncpoint
             .register_callback(5, counting(&fired_near))
             .unwrap();
-        assert_eq!(syncpoint.min_waiter_threshold.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
+            5
+        );
 
         // Unregistering the earlier waiter promotes the cached min back to 10.
         syncpoint.unregister_callback(tok_near);
-        assert_eq!(syncpoint.min_waiter_threshold.load(Ordering::SeqCst), 10);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
+            10
+        );
 
         // Re-register threshold 4; increments 1..=3 hit the lock-free skip.
         assert!(
@@ -654,7 +789,14 @@ mod tests {
                 .register_callback(4, counting(&fired_near))
                 .is_some()
         );
-        assert_eq!(syncpoint.min_waiter_threshold.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
+            4
+        );
         for expected in 1..=3u32 {
             assert_eq!(syncpoint.increment(), expected);
             assert_eq!(fired_near.load(Ordering::SeqCst), 0);
@@ -663,11 +805,22 @@ mod tests {
         assert_eq!(syncpoint.increment(), 4);
         assert_eq!(fired_near.load(Ordering::SeqCst), 1);
         assert_eq!(fired_far.load(Ordering::SeqCst), 0);
-        assert_eq!(syncpoint.min_waiter_threshold.load(Ordering::SeqCst), 10);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
+            10
+        );
 
         syncpoint.unregister_callback(tok_far);
         assert_eq!(
-            syncpoint.min_waiter_threshold.load(Ordering::SeqCst),
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
             MIN_THRESHOLD_FALLBACK
         );
 
@@ -682,21 +835,39 @@ mod tests {
                 .register_callback(2, counting(&fired_wrap))
                 .is_some()
         );
-        assert_eq!(syncpoint.min_waiter_threshold.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
+            2
+        );
         assert!(
             syncpoint
                 .register_callback(u32::MAX, counting(&fired_max))
                 .is_some()
         );
         assert_eq!(
-            syncpoint.min_waiter_threshold.load(Ordering::SeqCst),
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
             MIN_THRESHOLD_FALLBACK
         );
 
         assert_eq!(syncpoint.increment(), u32::MAX);
         assert_eq!(fired_max.load(Ordering::SeqCst), 1);
         assert_eq!(fired_wrap.load(Ordering::SeqCst), 0);
-        assert_eq!(syncpoint.min_waiter_threshold.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
+            2
+        );
 
         assert_eq!(syncpoint.increment(), 0);
         assert_eq!(syncpoint.increment(), 1);
@@ -704,7 +875,11 @@ mod tests {
         assert_eq!(syncpoint.increment(), 2);
         assert_eq!(fired_wrap.load(Ordering::SeqCst), 1);
         assert_eq!(
-            syncpoint.min_waiter_threshold.load(Ordering::SeqCst),
+            syncpoint
+                .waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
             MIN_THRESHOLD_FALLBACK
         );
     }
@@ -748,7 +923,13 @@ mod tests {
         });
         assert_eq!(mirror.load(Ordering::SeqCst), 2000);
         assert_eq!(far_fired.load(Ordering::SeqCst), 0);
-        assert_eq!(sp.min_waiter_threshold.load(Ordering::SeqCst), 10_000);
+        assert_eq!(
+            sp.waiter_and_publish
+                .0
+                .min_waiter_threshold
+                .load(Ordering::SeqCst),
+            10_000
+        );
 
         // Uncontended single-writer `publish_value_hint` skips `publish_lock`
         // completely (even if `publish_lock` is held externally!), skips stale
@@ -757,7 +938,7 @@ mod tests {
         lf.set_value(0xFFFF_FFFE);
         let mut out = Vec::new();
         {
-            let _held = lf.publish_lock.lock();
+            let _held = lf.waiter_and_publish.0.publish_lock.lock();
             for _ in 0..4 {
                 lf.increment_and_publish_value(SyncpointOrigin::OTHER, |s, cur| {
                     s.publish_value_hint(cur, |v| out.push(v));
@@ -771,5 +952,30 @@ mod tests {
         let mut forced = None;
         lf.publish_value_forced(|v| forced = Some(v));
         assert_eq!(forced, Some(2));
+    }
+
+    #[test]
+    fn value_is_cache_line_padded_separately_from_waiter_and_publish_state() {
+        let value_off = core::mem::offset_of!(Syncpoint, value);
+        let wp_off = core::mem::offset_of!(Syncpoint, waiter_and_publish);
+        assert!(
+            value_off.abs_diff(wp_off) >= 64,
+            "value ({value_off}) and waiter_and_publish ({wp_off}) must occupy distinct 64-byte cache lines"
+        );
+        assert_eq!(core::mem::align_of::<Syncpoint>(), 64);
+
+        // Increment with no observer callback leaves `publish_state` untouched (0).
+        let sp = Syncpoint::new(16);
+        assert_eq!(
+            sp.increment_and_publish_value(SyncpointOrigin::OTHER, |_, _| {}),
+            1
+        );
+        assert_eq!(
+            sp.waiter_and_publish
+                .0
+                .publish_state
+                .load(Ordering::Acquire),
+            0
+        );
     }
 }

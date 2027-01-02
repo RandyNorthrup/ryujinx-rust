@@ -17,9 +17,12 @@ use ryujinx_audio::integration::{AudioMemoryManager, HardwareDeviceDriver};
 
 use crate::applets::AppletContext;
 use crate::services::account::{AccountService, UserId};
-use crate::services::am::{AppletStateMachine, SharedApplet};
+use crate::services::am::{
+    AccountSaveSizeSlot, AppletStateMachine, DEFAULT_ACCOUNT_SAVE_SIZES, SharedApplet,
+};
 use crate::services::am_proxy::{
-    AppletProxyState, IAllSystemAppletProxiesService, IApplicationProxyService,
+    AppletProxyState, DEFAULT_LANGUAGE_CODE, IAllSystemAppletProxiesService,
+    IApplicationProxyService, resolve_desired_language, system_language_code,
 };
 use crate::services::amiibo::{AmiiboBridge, SharedAmiiboBridge};
 use crate::services::aoc::{AddOnContentManager, SharedAocRegistry};
@@ -80,8 +83,8 @@ pub struct ApplicationControl {
     /// `CacheStorageDataAndJournalSizeMax` reported by `am`'s `GetCacheStorageMax` (cmd 29).
     pub cache_storage_data_and_journal_size_max: i64,
     /// `SupportedLanguageFlag` bitmask from `control.nacp`, used by `am`'s
-    /// `GetDesiredLanguage` to fall back to a supported language when `en-US`
-    /// is absent (e.g. `en-GB` in Xenoblade Chronicles 3).
+    /// `GetDesiredLanguage` to fall back to a supported language when the system
+    /// language is absent (e.g. `en-GB` in Xenoblade Chronicles 3).
     pub supported_language_flag: u32,
 }
 
@@ -185,6 +188,9 @@ pub struct BootConfig {
     /// Optional default text supplied to the Software Keyboard (`swkbd`) applet
     /// (typically the active user's profile nickname instead of `"Ryujinx"`).
     pub keyboard_default_text: Option<String>,
+    /// Optional system language name from the emulator settings (e.g. `"Japanese"`),
+    /// reported by `set`, `set:sys` and `am`. `None` or an unknown name is `en-US`.
+    pub system_language: Option<String>,
     /// Optional host elementary-stream video decoder factory backing Switch 2
     /// (`Ounce`) `GSV` `VideoDecoderSession` (`H.264`, `VP8`, `HEVC`, `VP9`, `AV1`).
     pub gsv_video_decoder: Option<crate::services::gsv::GsvVideoDecoderFactory>,
@@ -238,6 +244,7 @@ impl Default for BootConfig {
             gamepad_driver: None,
             user_channel: None,
             keyboard_default_text: None,
+            system_language: None,
             gsv_video_decoder: None,
             switch2: false,
         }
@@ -271,6 +278,9 @@ pub struct ServiceHost {
     /// save-attribute resolution; the loader sets it via
     /// [`bind_application`](Self::bind_application).
     program_id: ProgramIdSlot,
+    /// The running application's NACP account-save sizes, shared with `am`'s
+    /// `EnsureSaveData`.
+    account_save_sizes: AccountSaveSizeSlot,
     /// The first registered user (the launch account for
     /// [`bind_application`](Self::bind_application)'s save-ensure).
     default_user: UserId,
@@ -335,6 +345,17 @@ fn build_display_stack(config: &BootConfig) -> (SharedDisplay, ServiceEvent) {
     (displays, vsync_event)
 }
 
+/// The packed `LanguageCode` of the system language named in the settings.
+fn configured_language(name: Option<&str>) -> u64 {
+    let Some(name) = name else {
+        return DEFAULT_LANGUAGE_CODE;
+    };
+    system_language_code(name).unwrap_or_else(|| {
+        tracing::warn!(language = name, "unknown system language; using en-US");
+        DEFAULT_LANGUAGE_CODE
+    })
+}
+
 impl ServiceHost {
     /// Boot the service host with `config`: create the service manager and run
     /// the system-service registration sequence.
@@ -390,10 +411,14 @@ impl ServiceHost {
         // binds the program id via `bind_application`.
         let save_data: SharedSaveData = Arc::new(SaveDataStore::new(config.data_root.clone()));
         let program_id: ProgramIdSlot = Arc::new(parking_lot::Mutex::new(0));
+        let account_save_sizes: AccountSaveSizeSlot =
+            Arc::new(parking_lot::Mutex::new(DEFAULT_ACCOUNT_SAVE_SIZES));
         let default_user = config.users.first().copied().unwrap_or(0);
+        let system_language = configured_language(config.system_language.as_deref());
         let mut applet_proxy_state = AppletProxyState::new(applet.clone(), applet_context)
             .with_displays(Arc::clone(&displays))
-            .with_desired_language(crate::services::am_proxy::resolve_desired_language(
+            .with_desired_language(resolve_desired_language(
+                system_language,
                 config.app_control.supported_language_flag,
             ))
             .with_display_version(config.app_control.display_version.clone())
@@ -401,7 +426,8 @@ impl ServiceHost {
                 config.app_control.cache_storage_index_max,
                 config.app_control.cache_storage_data_and_journal_size_max,
             )
-            .with_save_data(Arc::clone(&save_data), Arc::clone(&program_id));
+            .with_save_data(Arc::clone(&save_data), Arc::clone(&program_id))
+            .with_account_save_sizes(Arc::clone(&account_save_sizes));
         if let Some(ref uc) = config.user_channel {
             applet_proxy_state = applet_proxy_state.with_user_channel(Arc::clone(uc));
         }
@@ -410,9 +436,14 @@ impl ServiceHost {
             &mut server,
             &mut boot_order,
             "set:sys",
-            Box::new(SetSys::new(config.version)),
+            Box::new(SetSys::new(config.version).with_language(system_language)),
         );
-        register(&mut server, &mut boot_order, "set", Box::new(Set::new()));
+        register(
+            &mut server,
+            &mut boot_order,
+            "set",
+            Box::new(Set::new().with_language(system_language)),
+        );
         let time_shared = register_time(
             &mut server,
             &mut boot_order,
@@ -696,6 +727,7 @@ impl ServiceHost {
             vsync_event,
             save_data,
             program_id,
+            account_save_sizes,
             default_user,
             time_shared,
             nvmap,
@@ -858,6 +890,14 @@ impl ServiceHost {
         control: &ApplicationSaveSizes,
     ) -> Result<(), u32> {
         *self.program_id.lock() = title_id;
+        *self.account_save_sizes.lock() = if control.user_account_save_data_size > 0 {
+            (
+                control.user_account_save_data_size,
+                control.user_account_save_data_journal_size,
+            )
+        } else {
+            DEFAULT_ACCOUNT_SAVE_SIZES
+        };
         // Multi-program titles (e.g. Super Mario 3D All-Stars) run sub-programs
         // with program_id = application_id | program_index, while all save data
         // is keyed by the base application id (low nibble cleared).
@@ -1506,7 +1546,7 @@ pub fn firmware_dir_from_env() -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BootConfig, ServiceHost};
+    use super::{ApplicationSaveSizes, BootConfig, DEFAULT_ACCOUNT_SAVE_SIZES, ServiceHost};
     use crate::services::account::command as acc_cmd;
     use crate::services::set_sys::command as set_cmd;
     use crate::services::time::command as time_cmd;
@@ -1521,6 +1561,43 @@ mod tests {
             ..HipcMessage::default()
         }
         .encode()
+    }
+
+    #[test]
+    fn a_service_tick_publishes_exactly_one_sample_of_the_latest_input() {
+        use crate::services::hid::npad_devices::{MotionInput, controller_type};
+
+        let host = ServiceHost::boot(BootConfig::default());
+        let hid = host.hid_state();
+        {
+            let mut hid = hid.lock();
+            hid.npads.active = true;
+            hid.npads.configure(0, controller_type::PRO_CONTROLLER);
+            hid.keyboard_as_player1 = true;
+            hid.motion[0] = Some(MotionInput {
+                angular_velocity: [0.0, 0.25, 0.0],
+                ..MotionInput::default()
+            });
+        }
+        let server = host.into_server();
+        server.tick();
+        let latest = || {
+            let hid = hid.lock();
+            let npad = &hid.shared_memory.npads[0];
+            let motion = npad.full_key_six_axis.latest();
+            let buttons = npad.full_key.latest().buttons;
+            drop(hid);
+            (motion.sampling_number, motion.delta_time, buttons)
+        };
+        let (first, _, released) = latest();
+        assert!(released.is_empty());
+
+        // A key pressed between two ticks is there on the next one.
+        hid.lock().keyboard.set_pressed(ryujinx_input::Key::Z, true);
+        server.tick();
+        let (second, delta_time, pressed) = latest();
+        assert_eq!((second, delta_time), (first + 1, 5_000));
+        assert!(!pressed.is_empty());
     }
 
     /// Resolve `name` to a session handle through `sm`.
@@ -1553,6 +1630,69 @@ mod tests {
         let handle = handle_of(host, name);
         let (result, output, _) = invoke(host, handle, command_id, args);
         (result, output)
+    }
+
+    #[test]
+    fn system_language_reaches_settings_and_the_application() {
+        let languages = |system_language: Option<&str>, supported_language_flag: u32| {
+            let mut config = BootConfig {
+                system_language: system_language.map(str::to_owned),
+                ..BootConfig::default()
+            };
+            config.app_control.supported_language_flag = supported_language_flag;
+            let mut host = ServiceHost::boot(config);
+            let set = call(&mut host, "set", 0, &[]).1;
+            let set_sys = call(&mut host, "set:sys", 0, &[]).1;
+            let applet_oe = handle_of(&mut host, "appletOE");
+            let proxy = invoke(&mut host, applet_oe, 0, &[]).2; // OpenApplicationProxy
+            let functions = invoke(&mut host, proxy[0], 20, &[]).2; // GetApplicationFunctions
+            let (result, desired, _) = invoke(
+                &mut host,
+                functions[0],
+                crate::services::am::af_command::GET_DESIRED_LANGUAGE,
+                &[],
+            );
+            assert_eq!(result, 0);
+            [set, set_sys, desired].map(|code| {
+                let end = code.iter().position(|&b| b == 0).unwrap_or(code.len());
+                String::from_utf8(code[..end].to_vec()).unwrap()
+            })
+        };
+
+        assert_eq!(languages(Some("Japanese"), 0b111), ["ja", "ja", "ja"]);
+        // The title lacks Japanese: only its own language falls back.
+        assert_eq!(languages(Some("Japanese"), 0b11), ["ja", "ja", "en-US"]);
+        // No setting, or one nobody recognises.
+        assert_eq!(languages(None, 0), ["en-US"; 3]);
+        assert_eq!(languages(Some("Klingon"), 0), ["en-US"; 3]);
+    }
+
+    #[test]
+    fn bind_application_shares_the_nacp_account_save_sizes() {
+        let root =
+            std::env::temp_dir().join(format!("switchemu-boot-save-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let host = ServiceHost::boot(BootConfig {
+            data_root: root.clone(),
+            ..BootConfig::default()
+        });
+        assert_eq!(*host.account_save_sizes.lock(), DEFAULT_ACCOUNT_SAVE_SIZES);
+
+        let mut sizes = ApplicationSaveSizes {
+            user_account_save_data_size: 0x40_0000,
+            user_account_save_data_journal_size: 0x10_0000,
+            ..ApplicationSaveSizes::default()
+        };
+        host.bind_application(0x0100_0000_0001_0000, &sizes)
+            .expect("bind");
+        assert_eq!(*host.account_save_sizes.lock(), (0x40_0000, 0x10_0000));
+
+        // A title that declares no account save keeps the defaults.
+        sizes.user_account_save_data_size = 0;
+        host.bind_application(0x0100_0000_0001_0000, &sizes)
+            .expect("bind");
+        assert_eq!(*host.account_save_sizes.lock(), DEFAULT_ACCOUNT_SAVE_SIZES);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -103,6 +103,11 @@ pub trait CpuMemoryBackend: Send + Sync {
     fn commit_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
         false
     }
+    /// Reverts one [`Self::commit_backing_range`] of the same range, once the GPU has no
+    /// access to it anymore. Returns `false` if nothing was pinned.
+    fn release_backing_range(&self, _backing_offset: usize, _len: usize) -> bool {
+        false
+    }
     /// Optional lock-free, zero-copy check of whether every mapped byte in
     /// `[va, va + len)` is zero (bypassing intermediate copy buffers).
     fn is_range_zero(&self, _va: u64, _len: usize) -> Option<bool> {
@@ -386,12 +391,13 @@ impl UntrackedWriteWatch {
 static NEXT_PHYSICAL_MEMORY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Number of direct-mapped entries in the thread-local `ReportPageCache`
-/// (power of two; 64 entries cover 256 KiB of active report/semaphore pages).
-const REPORT_PAGE_CACHE_SIZE: usize = 64;
+/// (power of two; 256 entries cover 1 MiB of active report/semaphore pages).
+const REPORT_PAGE_CACHE_SIZE: usize = 256;
 
 /// Cached report page mapping `(pm_id, pa_page)` at `(tracked_gen, remap_gen)`
 /// directly to its unprotected linear host DRAM page pointer (`host_page_ptr`),
-/// tagging whether the page is host-tracked (`is_tracked`).
+/// tagging whether the page is host-tracked (`is_tracked`) and whether the
+/// Linux BDA hole-wake notification already ran for this page (`notified_bda_hole`).
 #[derive(Clone, Copy)]
 struct ReportPageCacheEntry {
     pm_id: u64,
@@ -400,6 +406,7 @@ struct ReportPageCacheEntry {
     remap_gen: u64,
     host_page_ptr: usize,
     is_tracked: bool,
+    notified_bda_hole: bool,
 }
 
 impl ReportPageCacheEntry {
@@ -410,6 +417,7 @@ impl ReportPageCacheEntry {
         remap_gen: 0,
         host_page_ptr: 0,
         is_tracked: false,
+        notified_bda_hole: false,
     };
 
     #[inline]
@@ -423,7 +431,7 @@ impl ReportPageCacheEntry {
 }
 
 /// Thread-local cache of verified report/semaphore page host DRAM pointers
-/// (1-entry MRU front + 64-entry direct-mapped table).
+/// (1-entry MRU front + 256-entry direct-mapped table).
 struct ReportPageCache {
     mru: Cell<ReportPageCacheEntry>,
     entries: [Cell<ReportPageCacheEntry>; REPORT_PAGE_CACHE_SIZE],
@@ -440,7 +448,7 @@ impl ReportPageCache {
     #[inline]
     const fn slot_index(pa_page: u64) -> usize {
         let page_idx = pa_page >> 12;
-        ((page_idx ^ (page_idx >> 6)) as usize) & (REPORT_PAGE_CACHE_SIZE - 1)
+        ((page_idx ^ (page_idx >> 8)) as usize) & (REPORT_PAGE_CACHE_SIZE - 1)
     }
 
     #[inline]
@@ -450,15 +458,19 @@ impl ReportPageCache {
         pa_page: u64,
         tracked_gen: u64,
         remap_gen: u64,
-    ) -> Option<(usize, bool)> {
+    ) -> Option<(usize, bool, bool)> {
         let mru = self.mru.get();
         if mru.matches(pm_id, pa_page, tracked_gen, remap_gen) {
-            return Some((mru.host_page_ptr, mru.is_tracked));
+            return Some((mru.host_page_ptr, mru.is_tracked, mru.notified_bda_hole));
         }
         let entry = self.entries[Self::slot_index(pa_page)].get();
         if entry.matches(pm_id, pa_page, tracked_gen, remap_gen) {
             self.mru.set(entry);
-            return Some((entry.host_page_ptr, entry.is_tracked));
+            return Some((
+                entry.host_page_ptr,
+                entry.is_tracked,
+                entry.notified_bda_hole,
+            ));
         }
         None
     }
@@ -571,7 +583,7 @@ impl ContigRunCache {
 /// `[dst_addr, dst_addr + data.len())` must lie within a live, writable,
 /// unprotected linear host DRAM backing page for the duration of this call.
 #[inline]
-unsafe fn write_report_bytes_direct(dst_addr: usize, data: &[u8]) {
+pub(crate) unsafe fn write_report_bytes_direct(dst_addr: usize, data: &[u8]) {
     let len = data.len();
     if len == 4 && (dst_addr & 3) == 0 {
         let val = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
@@ -963,7 +975,9 @@ impl PhysicalMemory {
             .cpu_memory
             .get_span(address, std::mem::size_of::<T>(), true);
         assert!(bytes.len() >= std::mem::size_of::<T>());
-        unsafe { std::ptr::read(bytes.as_ptr().cast::<T>()) }
+        // SAFETY: `bytes` has at least `size_of::<T>()` initialized bytes and
+        // `read_unaligned` handles arbitrary byte-buffer alignment safely.
+        unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) }
     }
 
     /// Gets a span of data from physical memory.
@@ -1176,7 +1190,7 @@ impl PhysicalMemory {
     /// `pa_page`, returning `None` if linear backing is unavailable, unmapped,
     /// unaligned, or out of bounds.
     #[inline]
-    fn resolve_report_page_host_ptr(&self, pa_page: u64) -> Option<usize> {
+    pub(crate) fn resolve_report_page_host_ptr(&self, pa_page: u64) -> Option<usize> {
         let (base, backing_size) = self.cpu_memory.backing_host_info()?;
         if base == 0 {
             return None;
@@ -1191,6 +1205,55 @@ impl PhysicalMemory {
             return None;
         }
         base.checked_add(backing_off)
+    }
+
+    /// Cached lookup/resolution of a 4 KiB report page's direct unprotected
+    /// linear host DRAM pointer via the thread-local [`ReportPageCache`].
+    ///
+    /// When `require_untracked` is `true`, returns `None` if the page is
+    /// host-tracked so callers fall back to `write_report_pa` / tracked writes.
+    #[inline]
+    fn resolve_report_page_host_ptr_cached(
+        &self,
+        pa_page: u64,
+        require_untracked: bool,
+    ) -> Option<usize> {
+        let remap_gen = self.cpu_memory.cpu_remap_generation();
+        if remap_gen == 0 {
+            return None;
+        }
+        let tracked_gen = self.host_tracked_gen.load(Ordering::Acquire);
+        if let Some((cached_ptr, is_tracked, _)) =
+            REPORT_PAGE_CACHE.with(|cache| cache.lookup(self.id, pa_page, tracked_gen, remap_gen))
+        {
+            if require_untracked && is_tracked {
+                return None;
+            }
+            return Some(cached_ptr);
+        }
+        let is_tracked = self.has_host_tracked_page_fast(pa_page);
+        if require_untracked && is_tracked {
+            return None;
+        }
+        let host_page_ptr = self.resolve_report_page_host_ptr(pa_page)?;
+        if self.cpu_memory.cpu_remap_generation() == remap_gen
+            && self.host_tracked_gen.load(Ordering::Acquire) == tracked_gen
+        {
+            REPORT_PAGE_CACHE.with(|cache| {
+                cache.insert(ReportPageCacheEntry {
+                    pm_id: self.id,
+                    pa_page,
+                    tracked_gen,
+                    remap_gen,
+                    host_page_ptr,
+                    is_tracked,
+                    notified_bda_hole: false,
+                });
+            });
+            Some(host_page_ptr)
+        } else {
+            None
+        }
     }
 
     /// Writes single-page report/semaphore data at `pa`, using the thread-local
@@ -1216,7 +1279,7 @@ impl PhysicalMemory {
             let pa_page = pa & !PAGE_MASK;
             let cached = REPORT_PAGE_CACHE
                 .with(|cache| cache.lookup(self.id, pa_page, tracked_gen, remap_gen));
-            if let Some((cached_ptr, is_tracked)) = cached {
+            if let Some((cached_ptr, is_tracked, notified_bda_hole)) = cached {
                 if is_tracked {
                     self.cpu_memory
                         .signal_memory_tracking(pa, len as u64, true, true, None);
@@ -1226,7 +1289,9 @@ impl PhysicalMemory {
                 // backing page owned by `self.cpu_memory`, and
                 // `page_off + len <= 4096`.
                 unsafe { write_report_bytes_direct(cached_ptr + page_off, data) };
-                self.notify_linux_bda_untracked_write(pa, len);
+                if !notified_bda_hole {
+                    self.notify_linux_bda_untracked_write(pa, len);
+                }
                 if self.code_writes.has_any_in_range(pa, len) {
                     self.code_writes.note_write_locked(pa, len);
                 }
@@ -1235,6 +1300,7 @@ impl PhysicalMemory {
         }
         if self.has_host_tracked_page_fast(pa) {
             self.write_tracked_resource(pa, data);
+            self.notify_linux_bda_untracked_write(pa, len);
             if single_page && remap_gen != 0 {
                 let pa_page = pa & !PAGE_MASK;
                 if let Some(host_page_ptr) = self.resolve_report_page_host_ptr(pa_page) {
@@ -1249,6 +1315,7 @@ impl PhysicalMemory {
                                 remap_gen,
                                 host_page_ptr,
                                 is_tracked: true,
+                                notified_bda_hole: true,
                             });
                         });
                     }
@@ -1261,6 +1328,12 @@ impl PhysicalMemory {
                     if self.cpu_memory.cpu_remap_generation() == remap_gen
                         && self.host_tracked_gen.load(Ordering::Acquire) == tracked_gen
                     {
+                        // SAFETY: `host_page_ptr` is a live, committed,
+                        // page-aligned 4 KiB page inside `self.cpu_memory`'s
+                        // unprotected linear DRAM backing view, and
+                        // `page_off + len <= 4096`.
+                        unsafe { write_report_bytes_direct(host_page_ptr + page_off, data) };
+                        self.notify_linux_bda_untracked_write(pa, len);
                         REPORT_PAGE_CACHE.with(|cache| {
                             cache.insert(ReportPageCacheEntry {
                                 pm_id: self.id,
@@ -1269,14 +1342,9 @@ impl PhysicalMemory {
                                 remap_gen,
                                 host_page_ptr,
                                 is_tracked: false,
+                                notified_bda_hole: true,
                             });
                         });
-                        // SAFETY: `host_page_ptr` is a live, committed,
-                        // page-aligned 4 KiB page inside `self.cpu_memory`'s
-                        // unprotected linear DRAM backing view, and
-                        // `page_off + len <= 4096`.
-                        unsafe { write_report_bytes_direct(host_page_ptr + page_off, data) };
-                        self.notify_linux_bda_untracked_write(pa, len);
                         if self.code_writes.has_any_in_range(pa, len) {
                             self.code_writes.note_write_locked(pa, len);
                         }
@@ -1510,6 +1578,15 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
         self.write_report_pa(pa, data);
     }
 
+    fn resolve_report_page_host_ptr(&self, pa_page: u64, require_untracked: bool) -> Option<usize> {
+        self.resolve_report_page_host_ptr_cached(pa_page, require_untracked)
+    }
+
+    fn finish_direct_report_page_writes(&self, pa_start: u64, len: usize) {
+        self.notify_linux_bda_untracked_write(pa_start, len);
+        self.code_writes.note_write(pa_start, len);
+    }
+
     fn write_with_redundancy_check(&self, pa: u64, data: &[u8]) -> bool {
         self.write_with_redundancy_check(pa, data)
     }
@@ -1545,6 +1622,10 @@ impl super::memory_manager::PhysicalMemoryOps for PhysicalMemory {
 
     fn commit_backing_range(&self, backing_offset: usize, len: usize) -> bool {
         self.cpu_memory.commit_backing_range(backing_offset, len)
+    }
+
+    fn release_backing_range(&self, backing_offset: usize, len: usize) -> bool {
+        self.cpu_memory.release_backing_range(backing_offset, len)
     }
 
     fn backing_range_has_data(&self, backing_pa: u64, size: usize) -> bool {

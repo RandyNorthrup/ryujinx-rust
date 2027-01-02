@@ -14,9 +14,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -34,7 +34,8 @@ use ryujinx_graphics_shader::translation::target::TranslationFlags;
 use ryujinx_graphics_shader::translation::translation_options::TranslationOptions;
 use ryujinx_graphics_shader::translation::translator;
 use ryujinx_graphics_shader::translation::translator_context::TranslatorContext;
-use ryujinx_memory::range::AddressRange;
+use ryujinx_memory::range::{AddressRange, MultiRange};
+use ryujinx_memory::tracking::RegionHandle;
 
 use crate::constants::{AMPERE_ROOT_TABLE_BYTES, TOTAL_GP_UNIFORM_BUFFERS};
 use crate::gpu_context::GpuContext;
@@ -90,6 +91,9 @@ const MAX_PROGRAMS_TO_SAVE: usize = 64;
 /// Number of shader stages (Vertex, `TessControl`, `TessEval`, Geometry, Fragment).
 const SHADER_STAGES: usize = 5;
 
+/// Size in bytes of the header at the start of each graphics shader.
+const SHADER_HEADER_SIZE: i32 = 0x50;
+
 /// Number of graphics programs that may wait for an async translation thread.
 const ASYNC_GRAPHICS_QUEUE_CAPACITY: usize = 256;
 
@@ -120,13 +124,14 @@ struct ProgramToSave {
 
 impl ProgramToSave {
     /// Copies what has to be saved of `program`, which was compiled from `sources`.
+    #[cfg(test)]
     fn new(program: &CachedShaderProgram, sources: &[ShaderSource], api: TargetApi) -> Self {
         let shaders = program
             .shaders
             .iter()
             .map(|s| {
                 s.as_ref().map(|stage| {
-                    CachedShaderStage::new(
+                    CachedShaderStage::new_shared(
                         stage.info.clone(),
                         stage.code.clone(),
                         stage.cb1_data.clone(),
@@ -139,6 +144,37 @@ impl ProgramToSave {
             shaders,
             specialization_state: program.specialization_state.clone(),
             host_program: Arc::clone(&program.host_program),
+            binary_code: (api == TargetApi::Vulkan).then(|| pack_shader_binaries(sources)),
+        }
+    }
+
+    /// Builds a saveable snapshot by moving per-stage `cb1_data` out of `shaders`
+    /// and sharing each stage's `Arc<[u8]>` code buffer, leaving `cb1_data = None`
+    /// on the long-lived `CachedShaderProgram` stages.
+    fn from_stages_taking_cb1(
+        shaders: &mut [Option<CachedShaderStage>],
+        specialization_state: &ShaderSpecializationState,
+        host_program: &Arc<dyn Program>,
+        sources: &[ShaderSource],
+        api: TargetApi,
+    ) -> Self {
+        let save_shaders = shaders
+            .iter_mut()
+            .map(|s| {
+                s.as_mut().map(|stage| {
+                    CachedShaderStage::new_shared(
+                        stage.info.clone(),
+                        stage.code.clone(),
+                        stage.cb1_data.take(),
+                    )
+                })
+            })
+            .collect();
+
+        Self {
+            shaders: save_shaders,
+            specialization_state: specialization_state.clone(),
+            host_program: Arc::clone(host_program),
             binary_code: (api == TargetApi::Vulkan).then(|| pack_shader_binaries(sources)),
         }
     }
@@ -230,11 +266,15 @@ struct TranslatedGraphics {
     shaders: Vec<Option<CachedShaderStage>>,
 }
 
-/// Compiles `sources` and completes the program they belong to.
+/// Compiles `sources`, captures a saveable `ProgramToSave` (when `save` is
+/// enabled and the program was not converted to compute), strips transient
+/// `cb1_data` from long-lived stages, and completes the program.
 fn create_graphics_program<R: Renderer>(
     renderer: &R,
     translated: TranslatedGraphics,
-) -> (Arc<CachedShaderProgram>, Vec<ShaderSource>)
+    save: bool,
+    api: TargetApi,
+) -> (Arc<CachedShaderProgram>, Option<ProgramToSave>)
 where
     R::Program: 'static,
 {
@@ -244,9 +284,22 @@ where
         vertex_as_compute,
         geometry_as_compute,
         specialization_state,
-        shaders,
+        mut shaders,
     } = translated;
     let host_program = Arc::new(renderer.create_program(&sources, info)) as Arc<dyn Program>;
+    // Don't cache shaders that have been converted to compute.
+    let to_save = (save && vertex_as_compute.is_none()).then(|| {
+        ProgramToSave::from_stages_taking_cb1(
+            &mut shaders,
+            &specialization_state,
+            &host_program,
+            &sources,
+            api,
+        )
+    });
+    for stage in shaders.iter_mut().flatten() {
+        stage.cb1_data = None;
+    }
     let program = Arc::new(CachedShaderProgram::with_compute_variants(
         host_program,
         vertex_as_compute,
@@ -254,7 +307,7 @@ where
         specialization_state,
         shaders,
     ));
-    (program, sources)
+    (program, to_save)
 }
 
 // ---------------------------------------------------------------------------
@@ -771,6 +824,346 @@ struct ComputeVariants {
     code: ShaderCodeWatch,
 }
 
+/// Guest code of one graphics shader stage.
+struct WatchedStage {
+    /// Size of the watched code in bytes.
+    size: u64,
+    /// Physical memory holding the code.
+    range: MultiRange,
+    /// [`MemoryManager::snapshot_va_mapping_stamp`] for which `range` is valid.
+    mapping_stamp: (u64, u64, u64),
+    /// Write tracking of each mapped part of `range`, if the memory supports it.
+    handles: Option<Vec<RegionHandle>>,
+    /// Untracked write generation that `version` is valid for.
+    untracked_writes: u64,
+    /// CPU remap generation that `version` is valid for.
+    cpu_remaps: u64,
+    /// [`MemoryManager::graphics_code_generation`] that `version` is valid for, which
+    /// saves checking all of the above.
+    generation: u64,
+    /// See [`GraphicsCodeWatch::version`].
+    version: u64,
+}
+
+impl WatchedStage {
+    /// Starts watching. `generation` and `version` are left to the caller.
+    fn new(memory_manager: &MemoryManager, gpu_va: u64, size: u64) -> Self {
+        memory_manager.watch_graphics_code_mapping(gpu_va, size);
+        // Both are taken before what they guard is read.
+        let cpu_remaps = memory_manager.physical().cpu_remap_generation();
+        let mapping_stamp = memory_manager.snapshot_va_mapping_stamp(gpu_va, size);
+        let range = memory_manager.get_physical_regions(gpu_va, size);
+        let mut stage = Self {
+            size,
+            handles: memory_manager.track_graphics_code(&range),
+            range,
+            mapping_stamp,
+            untracked_writes: 0,
+            cpu_remaps,
+            generation: 0,
+            version: 0,
+        };
+        stage.arm(memory_manager);
+        stage
+    }
+
+    /// Has writes from now on noticed.
+    fn arm(&mut self, memory_manager: &MemoryManager) {
+        self.untracked_writes = memory_manager.physical().untracked_write_generation();
+        for handle in self.handles.iter().flatten() {
+            handle.reprotect(false);
+        }
+    }
+
+    /// Whether `gpu_va` still maps the watched memory, which is watched again if so.
+    fn is_mapped_same(&mut self, memory_manager: &MemoryManager, gpu_va: u64) -> bool {
+        memory_manager.watch_graphics_code_mapping(gpu_va, self.size);
+        if self.cpu_remaps != memory_manager.physical().cpu_remap_generation() {
+            return false;
+        }
+        if memory_manager.is_va_mapping_unchanged(gpu_va, self.size, self.mapping_stamp) {
+            return true;
+        }
+        // Something close by was remapped, which usually is unrelated.
+        let stamp = memory_manager.snapshot_va_mapping_stamp(gpu_va, self.size);
+        if memory_manager.get_physical_regions(gpu_va, self.size) != self.range {
+            return false;
+        }
+        self.mapping_stamp = stamp;
+        true
+    }
+
+    /// Whether nothing was written since the last [`Self::arm`].
+    fn is_unwritten(&self, memory_manager: &MemoryManager) -> bool {
+        self.untracked_writes == memory_manager.physical().untracked_write_generation()
+            && self
+                .handles
+                .as_ref()
+                .is_some_and(|handles| handles.iter().all(|handle| !handle.dirty()))
+    }
+}
+
+/// Notices changes of the guest code that graphics programs were compiled from.
+///
+/// Graphics programs are looked up by the addresses of all of their stages, and many
+/// of them share some. That is why, unlike [`ShaderCodeWatch`] for compute, this tells
+/// the versions of a stage apart, and leaves it to [`GraphicsVariants`] to remember
+/// which programs were compiled from them.
+///
+/// Every stage is watched from its first use. Until the
+/// [`MemoryManager::graphics_code_generation`] changes, draws can reuse the program
+/// that they found last without asking again.
+#[derive(Default)]
+struct GraphicsCodeWatch {
+    /// Address spaces that `stages` has code of.
+    memory_managers: Vec<(u64, Weak<MemoryManager>)>,
+    /// Stages by the address space and the GPU virtual address that they are in.
+    stages: HashMap<(u64, u64), WatchedStage, BuildHasherDefault<FxHasher>>,
+    /// Version that was assigned last. None is ever used twice.
+    last_version: u64,
+}
+
+impl GraphicsCodeWatch {
+    /// Returns a number that stays the same for as long as the `size` bytes of code at
+    /// `gpu_va` definitely do.
+    ///
+    /// Later changes of the code are noticed even if the caller only reads it after
+    /// this returns.
+    fn version(&mut self, memory_manager: &Arc<MemoryManager>, gpu_va: u64, size: u64) -> u64 {
+        let generation = memory_manager.graphics_code_generation();
+        let key = (memory_manager.id(), gpu_va);
+        let stage = match self.stages.get_mut(&key) {
+            Some(stage) if stage.size >= size => {
+                let is_tracked = stage.handles.is_some();
+                if is_tracked && stage.generation == generation {
+                    return stage.version;
+                }
+                if is_tracked && stage.is_mapped_same(memory_manager, gpu_va) {
+                    if stage.is_unwritten(memory_manager) {
+                        stage.generation = generation;
+                        return stage.version;
+                    }
+                    stage.arm(memory_manager);
+                } else {
+                    *stage = WatchedStage::new(memory_manager, gpu_va, stage.size);
+                }
+                stage
+            }
+            Some(stage) => {
+                *stage = WatchedStage::new(memory_manager, gpu_va, size);
+                stage
+            }
+            None => {
+                self.add_memory_manager(memory_manager);
+                self.stages
+                    .entry(key)
+                    .or_insert_with(|| WatchedStage::new(memory_manager, gpu_va, size))
+            }
+        };
+        if stage.handles.is_none() {
+            // Writes are not going to be noticed, so nothing may rely on it.
+            memory_manager.invalidate_graphics_code();
+        }
+        self.last_version += 1;
+        stage.generation = generation;
+        stage.version = self.last_version;
+        stage.version
+    }
+
+    /// Makes room for the stages of an address space by dropping those of the ones that
+    /// do not exist anymore.
+    fn add_memory_manager(&mut self, memory_manager: &Arc<MemoryManager>) {
+        let id = memory_manager.id();
+        if self.memory_managers.iter().any(|&(known, _)| known == id) {
+            return;
+        }
+        self.memory_managers
+            .retain(|(_, memory_manager)| memory_manager.strong_count() != 0);
+        let alive = &self.memory_managers;
+        self.stages
+            .retain(|(stage_id, _), _| alive.iter().any(|(id, _)| id == stage_id));
+        self.memory_managers
+            .push((id, Arc::downgrade(memory_manager)));
+    }
+}
+
+/// Graphics shader programs that were used at the same GPU virtual addresses.
+#[derive(Default)]
+struct GraphicsVariants {
+    /// Programs for the different code and specialization states, most recently
+    /// used first.
+    programs: Vec<Arc<CachedShaderProgram>>,
+    /// Tells which of `programs` match the guest code without reading it.
+    code: ComparedGraphicsCode,
+}
+
+/// Remembers which of the programs in [`GraphicsVariants`] match the guest code.
+#[derive(Default)]
+struct ComparedGraphicsCode {
+    /// Size of the largest code of each stage.
+    sizes: [u64; SHADER_STAGES + 1],
+    /// [`GraphicsCodeWatch::version`] of each stage that `compared` is valid for.
+    versions: [u64; SHADER_STAGES + 1],
+    /// Programs (by address) that were compared with the current code. They are never
+    /// removed from the variants, so addresses are not reused.
+    compared: Vec<(usize, bool)>,
+}
+
+impl ComparedGraphicsCode {
+    /// Drops all comparisons if the guest code might have changed since.
+    fn refresh(
+        &mut self,
+        watch: &mut GraphicsCodeWatch,
+        memory_manager: &Arc<MemoryManager>,
+        addresses: &[u64; SHADER_STAGES + 1],
+    ) {
+        for (index, &address) in addresses.iter().enumerate() {
+            if address == 0 || self.sizes[index] == 0 {
+                continue;
+            }
+            let version = watch.version(memory_manager, address, self.sizes[index]);
+            if self.versions[index] != version {
+                self.versions[index] = version;
+                self.compared.clear();
+            }
+        }
+    }
+
+    /// Whether `program` was compiled from the guest code as of the last
+    /// [`Self::refresh`], if that is known already.
+    fn known(&self, program: &Arc<CachedShaderProgram>) -> Option<bool> {
+        let key = Arc::as_ptr(program) as usize;
+        self.compared
+            .iter()
+            .find(|&&(compared, _)| compared == key)
+            .map(|&(_, equal)| equal)
+    }
+
+    /// Whether `program` was compiled from the guest code, which is only read if that
+    /// was not found out since the last [`Self::refresh`].
+    fn is_equal(
+        &mut self,
+        memory_manager: &MemoryManager,
+        addresses: &[u64; SHADER_STAGES + 1],
+        program: &Arc<CachedShaderProgram>,
+    ) -> bool {
+        self.known(program).unwrap_or_else(|| {
+            let equal = program
+                .shaders
+                .iter()
+                .zip(addresses)
+                .all(|(stage, &address)| {
+                    is_code_equal(
+                        stage,
+                        &ShaderCodeAccessor::new_lazy(memory_manager, address),
+                    )
+                });
+            self.compared.push((Arc::as_ptr(program) as usize, equal));
+            equal
+        })
+    }
+}
+
+impl GraphicsVariants {
+    /// Returns the program for the guest code at `addresses` that `is_state_equal`
+    /// accepts, and makes it the most recently used one.
+    fn find(
+        &mut self,
+        watch: &mut GraphicsCodeWatch,
+        memory_manager: &Arc<MemoryManager>,
+        addresses: &[u64; SHADER_STAGES + 1],
+        is_state_equal: impl Fn(&CachedShaderProgram) -> bool,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        let Self { programs, code } = self;
+        code.refresh(watch, memory_manager, addresses);
+        // The state is much cheaper to check than code that was not compared yet.
+        let idx = programs.iter().position(|program| {
+            code.known(program) != Some(false)
+                && is_state_equal(program)
+                && code.is_equal(memory_manager, addresses, program)
+        })?;
+        if idx != 0 {
+            programs.swap(0, idx);
+        }
+        Some(Arc::clone(&programs[0]))
+    }
+
+    /// Number of programs for the guest code as of the last lookup.
+    fn count_current(
+        &mut self,
+        memory_manager: &MemoryManager,
+        addresses: &[u64; SHADER_STAGES + 1],
+    ) -> usize {
+        let Self { programs, code } = self;
+        programs
+            .iter()
+            .filter(|program| code.is_equal(memory_manager, addresses, program))
+            .count()
+    }
+
+    /// Adds a program, whether it matches the current guest code or not.
+    fn insert(&mut self, program: &Arc<CachedShaderProgram>) {
+        for (size, stage) in self.code.sizes.iter_mut().zip(&program.shaders) {
+            let code = stage.as_ref().and_then(|stage| stage.code.as_ref());
+            *size = code.map_or(0, |code| code.len() as u64).max(*size);
+        }
+        insert_unique_variant(&mut self.programs, Arc::clone(program));
+    }
+
+    /// Adds a program for the guest code at `addresses`, and returns whether that
+    /// still is what it was compiled from. Later changes of the code are noticed.
+    fn insert_current(
+        &mut self,
+        watch: &mut GraphicsCodeWatch,
+        memory_manager: &Arc<MemoryManager>,
+        addresses: &[u64; SHADER_STAGES + 1],
+        program: &Arc<CachedShaderProgram>,
+    ) -> bool {
+        self.insert(program);
+        self.code.refresh(watch, memory_manager, addresses);
+        let is_current = self.code.is_equal(memory_manager, addresses, program);
+        if !is_current {
+            // The guest was faster. This draw came before that, but the next one must
+            // not use the same program only because its addresses match.
+            memory_manager.invalidate_graphics_code();
+        }
+        is_current
+    }
+}
+
+/// Inserts a variant at the front (MRU) of a per-address bucket if not
+/// already present by pointer identity.
+fn insert_unique_variant(
+    variants: &mut Vec<Arc<CachedShaderProgram>>,
+    program: Arc<CachedShaderProgram>,
+) {
+    if let Some(idx) = variants.iter().position(|p| Arc::ptr_eq(p, &program)) {
+        if idx != 0 {
+            variants.swap(0, idx);
+        }
+        return;
+    }
+    variants.push(program);
+    let last = variants.len() - 1;
+    if last != 0 {
+        variants.swap(0, last);
+    }
+}
+
+/// Checks if the code of a cached shader stage matches the code accessor.
+fn is_code_equal(shader: &Option<CachedShaderStage>, accessor: &ShaderCodeAccessor<'_>) -> bool {
+    match shader {
+        None => true,
+        Some(stage) => {
+            if let Some(ref code) = stage.code {
+                accessor.get_span(0, code.len()).as_ref() == code.as_ref()
+            } else {
+                true
+            }
+        }
+    }
+}
+
 /// Runtime shader cache.
 ///
 /// Manages compilation, caching and retrieval of GPU shader programs.
@@ -788,10 +1181,11 @@ pub struct ShaderCache<R: Renderer> {
     cp_programs: HashMap<u64, ComputeVariants>,
     /// Graphics shader programs keyed by shader addresses (multi-variant to
     /// prevent specialization ping-pong across pipeline/attribute/texture permutations).
-    gp_programs:
-        HashMap<ShaderAddresses, Vec<Arc<CachedShaderProgram>>, BuildHasherDefault<FxHasher>>,
+    gp_programs: HashMap<ShaderAddresses, GraphicsVariants, BuildHasherDefault<FxHasher>>,
     /// Ampere Task+Mesh shader programs keyed by stage VAs and mesh config registers.
-    mesh_programs: HashMap<AmpereMeshKey, Vec<Arc<CachedShaderProgram>>>,
+    mesh_programs: HashMap<AmpereMeshKey, GraphicsVariants>,
+    /// Watches the guest code of `gp_programs` and `mesh_programs`.
+    graphics_code: GraphicsCodeWatch,
     /// Queue of programs awaiting disk cache save.
     programs_to_save_queue: VecDeque<ProgramToSave>,
     /// In-memory compute shader cache hash table.
@@ -869,6 +1263,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             cp_programs: HashMap::new(),
             gp_programs: HashMap::default(),
             mesh_programs: HashMap::new(),
+            graphics_code: GraphicsCodeWatch::default(),
             programs_to_save_queue: VecDeque::new(),
             compute_shader_cache: Arc::new(Mutex::new(ComputeShaderCacheHashTable::new())),
             graphics_shader_cache: Arc::new(Mutex::new(ShaderCacheHashTable::new())),
@@ -1302,7 +1697,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                     true,
                     cb_use_mask_provider,
                 ) && code.is_code_equal(memory_manager, gpu_va, cached, || {
-                    Self::is_code_equal(&cached.shaders[0], code_accessor)
+                    is_code_equal(&cached.shaders[0], code_accessor)
                 }) {
                     if idx != 0 {
                         programs.swap(0, idx);
@@ -1321,7 +1716,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                 compute_state,
                 cb_use_mask_provider,
             ) {
-                Self::insert_unique_variant(
+                insert_unique_variant(
                     &mut self.cp_programs.entry(gpu_va).or_default().programs,
                     Arc::clone(&program),
                 );
@@ -1391,12 +1786,28 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             );
         }
 
-        let shader_stage = CachedShaderStage::new(Some(program.info), code, Some(cb1_data));
+        let mut shaders = vec![Some(CachedShaderStage::new_shared(
+            Some(program.info),
+            code,
+            Some(cb1_data),
+        ))];
+        let to_save = self.disk_cache_host_storage.cache_enabled().then(|| {
+            ProgramToSave::from_stages_taking_cb1(
+                &mut shaders,
+                &spec_state,
+                &host_program,
+                &shader_sources,
+                capabilities.api,
+            )
+        });
+        for stage in shaders.iter_mut().flatten() {
+            stage.cb1_data = None;
+        }
 
         let cp_shader = Arc::new(CachedShaderProgram::new(
             Arc::clone(&host_program),
             spec_state,
-            vec![Some(shader_stage)],
+            shaders,
         ));
 
         {
@@ -1404,8 +1815,10 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             cache.add(Arc::clone(&cp_shader));
         }
 
-        self.enqueue_program_to_save(&cp_shader, &shader_sources);
-        Self::insert_unique_variant(
+        if let Some(to_save) = to_save {
+            self.queue_program_to_save(to_save);
+        }
+        insert_unique_variant(
             &mut self.cp_programs.entry(gpu_va).or_default().programs,
             Arc::clone(&cp_shader),
         );
@@ -1418,16 +1831,22 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     // -----------------------------------------------------------------------
 
     /// Looks for a graphics program that was used at `addresses` before and
-    /// matches the current state.
+    /// matches the current guest code and state.
     ///
     /// Unlike [`Self::get_graphics_shader`], which has to be called on a miss,
     /// this does not need any of the state that only matters for compiling.
+    ///
+    /// The program can be used at the same addresses for as long as the
+    /// [`MemoryManager::graphics_code_generation`] from before the call does not change.
+    #[allow(clippy::too_many_arguments)]
     pub fn find_used_graphics_shader(
         &mut self,
         capabilities: &Capabilities,
         pool_state: &GpuChannelPoolState,
         graphics_state: &GpuChannelGraphicsState,
         addresses: &ShaderAddresses,
+        transform_feedback_descriptors: Option<&[TransformFeedbackDescriptor]>,
+        memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
     ) -> Option<Arc<CachedShaderProgram>> {
         if Self::dump_glsl_targets().is_some() {
@@ -1439,35 +1858,46 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             pool_state,
             graphics_state,
             addresses,
+            transform_feedback_descriptors,
+            memory_manager,
             cb_use_mask_provider,
         )
     }
 
     /// Direct multi-variant lookup (MRU-ordered).
+    #[allow(clippy::too_many_arguments)]
     fn find_graphics_variant(
         &mut self,
         capabilities: &Capabilities,
         pool_state: &GpuChannelPoolState,
         graphics_state: &GpuChannelGraphicsState,
         addresses: &ShaderAddresses,
+        transform_feedback_descriptors: Option<&[TransformFeedbackDescriptor]>,
+        memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
     ) -> Option<Arc<CachedShaderProgram>> {
         let may_convert = Self::may_convert_vtg_to_compute(capabilities);
-        let variants = self.gp_programs.get_mut(addresses)?;
-        let idx = variants.iter().position(|cached| {
-            Self::is_graphics_shader_equal(
-                capabilities,
-                pool_state,
-                graphics_state,
-                cached,
-                may_convert,
-                cb_use_mask_provider,
-            )
-        })?;
-        if idx != 0 {
-            variants.swap(0, idx);
-        }
-        Some(Arc::clone(&variants[0]))
+        self.gp_programs.get_mut(addresses)?.find(
+            &mut self.graphics_code,
+            memory_manager,
+            &addresses.as_array(),
+            |cached| {
+                Self::is_transform_feedback_equal(
+                    cached
+                        .specialization_state
+                        .transform_feedback_descriptors
+                        .as_deref(),
+                    transform_feedback_descriptors,
+                ) && Self::is_graphics_shader_equal(
+                    capabilities,
+                    pool_state,
+                    graphics_state,
+                    cached,
+                    may_convert,
+                    cb_use_mask_provider,
+                )
+            },
+        )
     }
 
     /// Whether translated shaders are dumped as GLSL, which only the regular path
@@ -1521,6 +1951,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             pool_state,
             graphics_state,
             addresses,
+            transform_feedback_descriptors.as_deref(),
             memory_manager,
             cb_use_mask_provider,
         ) {
@@ -1583,19 +2014,29 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             pool_state,
             graphics_state,
             addresses,
+            None,
             memory_manager,
             cb_use_mask_provider,
         ) {
             return Some(program);
         }
 
+        let variants = self.gp_programs.entry(addresses).or_default();
         let finished = self.async_finished.get(&key);
         if let Some(Some(program)) = finished {
             // This is the program for this state even if the lookup disagrees.
-            // Compiling it again would not change that.
-            return Some(Arc::clone(program));
+            // Compiling it again would not change that, unless it was for other code.
+            if variants.insert_current(
+                &mut self.graphics_code,
+                memory_manager,
+                &addresses.as_array(),
+                program,
+            ) {
+                return Some(Arc::clone(program));
+            }
         }
-        let failed = finished.is_some();
+        let failed = matches!(finished, Some(None));
+        let variants = variants.count_current(memory_manager, &addresses.as_array());
 
         let input = GraphicsTranslation {
             capabilities: capabilities.clone(),
@@ -1609,7 +2050,6 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             is_ampere,
             ampere_root_table,
         };
-        let variants = self.gp_programs.get(&addresses).map_or(0, Vec::len);
         let input = if failed || variants >= MAX_ASYNC_GRAPHICS_VARIANTS {
             input
         } else {
@@ -1772,16 +2212,14 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             return None;
         }
 
-        let (program, sources) = create_graphics_program(renderer, translated);
+        let (program, to_save) =
+            create_graphics_program(renderer, translated, save, input.capabilities.api);
         if !cancel.load(Ordering::Acquire) {
             let samples = input
                 .pipeline
                 .map_or(1, |pipeline| pipeline.samples_count.max(1) as u32);
             program.host_program.prewarm_graphics_pipeline(samples);
         }
-        // Don't cache shaders that have been converted to compute.
-        let to_save = (save && program.vertex_as_compute.is_none())
-            .then(|| ProgramToSave::new(&program, &sources, input.capabilities.api));
         Some(AsyncGraphicsProgram { program, to_save })
     }
 
@@ -1807,12 +2245,12 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         }
         for AsyncMeshResult { key, program } in mesh_results {
             self.async_mesh_in_flight.remove(&key);
-            let program = program.inspect(|compiled| {
-                Self::insert_unique_variant(
-                    self.mesh_programs.entry(key.key).or_default(),
-                    Arc::clone(compiled),
-                );
-            });
+            if let Some(program) = &program {
+                self.mesh_programs
+                    .entry(key.key)
+                    .or_default()
+                    .insert(program);
+            }
             self.async_mesh_finished.insert(key, program);
         }
     }
@@ -1830,19 +2268,22 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         let AsyncGraphicsProgram { program, to_save } = compiled;
         let accessors: [Option<ShaderCodeAccessor<'_>>; 6] = std::array::from_fn(|index| {
             let stage = program.shaders.get(index)?.as_ref()?;
-            Some(ShaderCodeAccessor::from_bytes(stage.code.clone()?))
+            Some(ShaderCodeAccessor::from_bytes(
+                stage.code.as_deref()?.to_vec(),
+            ))
         });
         let spec = &program.specialization_state;
         let capabilities = self.context.capabilities();
         let existing = {
             let mut cache = self.graphics_shader_cache.lock();
-            let (existing, _) = cache.try_find(
+            let existing = Self::find_graphics_shader_by_code(
+                &cache,
                 capabilities,
                 // Programs do not depend on it.
                 &GpuChannelPoolState::new(0, 0, 0),
                 &spec.graphics_state,
+                spec.transform_feedback_descriptors.as_deref(),
                 &std::array::from_fn(|index| accessors[index].as_ref()),
-                Self::may_convert_vtg_to_compute(capabilities),
                 &|_, stage| spec.constant_buffer_use[stage],
             );
             if existing.is_none() {
@@ -1859,22 +2300,25 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             }
             program
         };
-        Self::insert_unique_variant(
-            self.gp_programs.entry(addresses).or_default(),
-            Arc::clone(&program),
-        );
+        // The guest may have replaced the code by now, which the next lookup finds out.
+        self.gp_programs
+            .entry(addresses)
+            .or_default()
+            .insert(&program);
         program
     }
 
     /// Looks for a graphics program that matches the guest code at `addresses`
     /// and the current state.
+    #[allow(clippy::too_many_arguments)]
     fn find_graphics_shader(
         &mut self,
         capabilities: &Capabilities,
         pool_state: &GpuChannelPoolState,
         graphics_state: &GpuChannelGraphicsState,
         addresses: ShaderAddresses,
-        memory_manager: &MemoryManager,
+        transform_feedback_descriptors: Option<&[TransformFeedbackDescriptor]>,
+        memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
     ) -> Option<Arc<CachedShaderProgram>> {
         // Fast path: programs already used at these addresses.
@@ -1883,6 +2327,8 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             pool_state,
             graphics_state,
             &addresses,
+            transform_feedback_descriptors,
+            memory_manager,
             cb_use_mask_provider,
         ) {
             return Some(program);
@@ -1893,20 +2339,97 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             std::array::from_fn(|index| owned_accessors[index].as_ref());
 
         // Check hash table cache.
-        let (found, _cached_guest_code) = self.graphics_shader_cache.lock().try_find(
+        let program = Self::find_graphics_shader_by_code(
+            &self.graphics_shader_cache.lock(),
             capabilities,
             pool_state,
             graphics_state,
+            transform_feedback_descriptors,
             &code_accessors,
-            Self::may_convert_vtg_to_compute(capabilities),
+            cb_use_mask_provider,
+        )?;
+        self.insert_current_graphics_shader(addresses, &program, memory_manager);
+        Some(program)
+    }
+
+    /// Looks for a graphics program for the guest code behind `code_accessors` and the
+    /// passed state, whatever address it was used at.
+    fn find_graphics_shader_by_code(
+        cache: &ShaderCacheHashTable,
+        capabilities: &Capabilities,
+        pool_state: &GpuChannelPoolState,
+        graphics_state: &GpuChannelGraphicsState,
+        transform_feedback_descriptors: Option<&[TransformFeedbackDescriptor]>,
+        code_accessors: &[Option<&ShaderCodeAccessor<'_>>; 6],
+        cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
+    ) -> Option<Arc<CachedShaderProgram>> {
+        let may_convert = Self::may_convert_vtg_to_compute(capabilities);
+        let (found, _cached_guest_code) = cache.try_find(
+            capabilities,
+            pool_state,
+            graphics_state,
+            code_accessors,
+            may_convert,
             cb_use_mask_provider,
         );
-        let program = found?;
-        Self::insert_unique_variant(
-            self.gp_programs.entry(addresses).or_default(),
-            Arc::clone(&program),
-        );
-        Some(program)
+        let has_same_transform_feedback = |program: &CachedShaderProgram| {
+            Self::is_transform_feedback_equal(
+                program
+                    .specialization_state
+                    .transform_feedback_descriptors
+                    .as_deref(),
+                transform_feedback_descriptors,
+            )
+        };
+        let found = found?;
+        if has_same_transform_feedback(&found) {
+            return Some(found);
+        }
+
+        // The table does not tell programs that only differ in transform feedback apart.
+        // There usually is at most one of them for the same code, and it only is looked
+        // for until it was used at these addresses.
+        cache
+            .get_programs()
+            .find(|program| {
+                has_same_transform_feedback(program)
+                    && Self::is_graphics_shader_equal(
+                        capabilities,
+                        pool_state,
+                        graphics_state,
+                        program,
+                        may_convert,
+                        cb_use_mask_provider,
+                    )
+                    && program
+                        .shaders
+                        .iter()
+                        .zip(code_accessors)
+                        .all(|(stage, accessor)| match accessor {
+                            Some(accessor) => stage.is_some() && is_code_equal(stage, accessor),
+                            None => stage.is_none(),
+                        })
+            })
+            .cloned()
+    }
+
+    /// Adds a program for the guest code at `addresses` to those that are found there
+    /// without hashing the code.
+    fn insert_current_graphics_shader(
+        &mut self,
+        addresses: ShaderAddresses,
+        program: &Arc<CachedShaderProgram>,
+        memory_manager: &Arc<MemoryManager>,
+    ) {
+        self.gp_programs
+            .entry(addresses)
+            .or_default()
+            .insert_current(
+                &mut self.graphics_code,
+                memory_manager,
+                &addresses.as_array(),
+                program,
+            );
     }
 
     /// Lazy guest code accessors, one per non-zero stage address: only the
@@ -1941,8 +2464,10 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         }
 
         let t_prog = prof.then(Instant::now);
-        let (gp_shader, shader_sources) =
-            create_graphics_program(self.context.renderer(), translated);
+        let save = self.disk_cache_host_storage.cache_enabled();
+        let api = self.context.capabilities().api;
+        let (gp_shader, to_save) =
+            create_graphics_program(self.context.renderer(), translated, save, api);
         if let Some(t0) = t_prog {
             ryujinx_common::performance_counter::perf_prof::record_shader_create_prog(
                 u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1954,15 +2479,11 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             cache.add(Arc::clone(&gp_shader));
         }
 
-        // Don't cache shaders that have been converted to compute.
-        if gp_shader.vertex_as_compute.is_none() {
-            self.enqueue_program_to_save(&gp_shader, &shader_sources);
+        if let Some(to_save) = to_save {
+            self.queue_program_to_save(to_save);
         }
 
-        Self::insert_unique_variant(
-            self.gp_programs.entry(addresses).or_default(),
-            Arc::clone(&gp_shader),
-        );
+        self.insert_current_graphics_shader(addresses, &gp_shader, memory_manager);
 
         gp_shader
     }
@@ -2201,8 +2722,8 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                         current.size(),
                     );
 
-                    shaders[0] = Some(CachedShaderStage::new(None, code_a, Some(cb1_a)));
-                    shaders[1] = Some(CachedShaderStage::new(
+                    shaders[0] = Some(CachedShaderStage::new_shared(None, code_a, Some(cb1_a)));
+                    shaders[1] = Some(CachedShaderStage::new_shared(
                         Some(translated.info.clone()),
                         code_b,
                         Some(cb1_b),
@@ -2233,7 +2754,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                         current.size(),
                     );
 
-                    shaders[stage_index + 1] = Some(CachedShaderStage::new(
+                    shaders[stage_index + 1] = Some(CachedShaderStage::new_shared(
                         Some(translated.info.clone()),
                         code,
                         Some(cb1_data),
@@ -2350,25 +2871,37 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         mesh_graphics_state
     }
 
+    /// Addresses of the guest code that each of the stages of an Ampere Task + Mesh
+    /// program is compared with.
+    const fn mesh_code_addresses(key: &AmpereMeshKey) -> [u64; SHADER_STAGES + 1] {
+        // See `compile_ampere_mesh_shader_inner` for where the stages go.
+        if key.task_va != 0 {
+            [0, key.task_va, 0, key.mesh_va, key.gs_sph_va, key.frag_va]
+        } else {
+            [0, key.mesh_va, 0, 0, key.gs_sph_va, key.frag_va]
+        }
+    }
+
     /// Looks for an Ampere Task + Mesh program that was used with `key` before
-    /// and matches the current state.
+    /// and matches the current guest code and state.
     ///
     /// Unlike [`Self::get_ampere_mesh_shader`], which has to be called on a miss,
     /// this does not need any of the state that only matters for compiling.
-    #[must_use]
     pub fn find_used_ampere_mesh_shader(
-        &self,
+        &mut self,
         capabilities: &Capabilities,
         pool_state: &GpuChannelPoolState,
         graphics_state: &GpuChannelGraphicsState,
         key: &AmpereMeshKey,
+        memory_manager: &Arc<MemoryManager>,
         cb_use_mask_provider: &dyn Fn(bool, usize) -> u32,
     ) -> Option<Arc<CachedShaderProgram>> {
         let mesh_graphics_state = Self::mesh_graphics_state(graphics_state);
-        self.mesh_programs
-            .get(key)?
-            .iter()
-            .find(|existing| {
+        self.mesh_programs.get_mut(key)?.find(
+            &mut self.graphics_code,
+            memory_manager,
+            &Self::mesh_code_addresses(key),
+            |existing| {
                 Self::is_graphics_shader_equal(
                     capabilities,
                     pool_state,
@@ -2377,8 +2910,23 @@ impl<R: Renderer + 'static> ShaderCache<R> {
                     false,
                     cb_use_mask_provider,
                 )
-            })
-            .cloned()
+            },
+        )
+    }
+
+    /// Adds a program for the guest code that `key` refers to.
+    fn insert_current_mesh_shader(
+        &mut self,
+        key: AmpereMeshKey,
+        program: &Arc<CachedShaderProgram>,
+        memory_manager: &Arc<MemoryManager>,
+    ) {
+        self.mesh_programs.entry(key).or_default().insert_current(
+            &mut self.graphics_code,
+            memory_manager,
+            &Self::mesh_code_addresses(&key),
+            program,
+        );
     }
 
     /// Gets an Ampere (`NVC797`) Task + Mesh shader program from the cache, or
@@ -2414,16 +2962,27 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             pool_state,
             graphics_state,
             &key,
+            memory_manager,
             cb_use_mask_provider,
         ) {
             return Some(program);
         }
 
+        let code_addresses = Self::mesh_code_addresses(&key);
+        let variants = self.mesh_programs.entry(key).or_default();
         let finished = self.async_mesh_finished.get(&async_key);
         if let Some(Some(program)) = finished {
-            return Some(Arc::clone(program));
+            if variants.insert_current(
+                &mut self.graphics_code,
+                memory_manager,
+                &code_addresses,
+                program,
+            ) {
+                return Some(Arc::clone(program));
+            }
         }
-        let failed = finished.is_some();
+        let failed = matches!(finished, Some(None));
+        let variants = variants.count_current(memory_manager, &code_addresses);
 
         let input = AmpereMeshTranslation {
             capabilities: capabilities.clone(),
@@ -2435,7 +2994,6 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             buffer_manager: Arc::new(buffer_manager.clone_uniform_binding_state()),
             ampere_root_table,
         };
-        let variants = self.mesh_programs.get(&key).map_or(0, Vec::len);
         let input = if failed || variants >= MAX_ASYNC_GRAPHICS_VARIANTS {
             input
         } else {
@@ -2451,10 +3009,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             &|| false,
         )
         .expect("synchronous Ampere mesh compilation cannot cancel");
-        Self::insert_unique_variant(
-            self.mesh_programs.entry(key).or_default(),
-            Arc::clone(&cached),
-        );
+        self.insert_current_mesh_shader(key, &cached, memory_manager);
         Some(cached)
     }
 
@@ -2480,6 +3035,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             pool_state,
             graphics_state,
             &key,
+            memory_manager,
             cb_use_mask_provider,
         ) {
             return program;
@@ -2501,10 +3057,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             &|| false,
         )
         .expect("synchronous Ampere mesh compilation cannot cancel");
-        Self::insert_unique_variant(
-            self.mesh_programs.entry(key).or_default(),
-            Arc::clone(&cached),
-        );
+        self.insert_current_mesh_shader(key, &cached, memory_manager);
         cached
     }
 
@@ -2571,6 +3124,9 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             .resource_counts
             .initialize_reserved_counts(capabilities.supports_transform_feedback, false, true);
 
+        let mut shaders: Vec<Option<CachedShaderStage>> =
+            (0..=SHADER_STAGES).map(|_| None).collect();
+
         // Probe Mesh SPH (and optional GS SPH for per-primitive attributes).
         let probe_acc = GpuAccessor::new_graphics(
             capabilities.clone(),
@@ -2583,6 +3139,10 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         let mesh_hdr = ShaderHeader::new(&probe_acc, key.mesh_va);
         let vertex_comps = mesh_hdr.collect_vtg_output_components();
         let prim_comps = if key.gs_sph_va != 0 {
+            // Only kept to notice when the guest replaces it.
+            let header =
+                Self::read_shader_code(memory_manager, None, key.gs_sph_va, SHADER_HEADER_SIZE);
+            shaders[4] = Some(CachedShaderStage::new_shared(None, header, None));
             ShaderHeader::new(&probe_acc, key.gs_sph_va).collect_vtg_output_components()
         } else {
             Vec::new()
@@ -2598,9 +3158,6 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             capabilities.supports_layer_vertex_tessellation,
             capabilities.supports_viewport_index_vertex_tessellation,
         );
-
-        let mut shaders: Vec<Option<CachedShaderStage>> =
-            (0..=SHADER_STAGES).map(|_| None).collect();
 
         // 1. Optional Task shader (binding group 0 = Vertex).
         let mut task_as_compute: Option<ShaderAsCompute> = None;
@@ -2652,14 +3209,12 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             task_smem_total = task_layout.total_smem_bytes;
             payload_stride_words = task_layout.payload_words.max(32);
 
-            let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(0, 1);
-            let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, task_ctx.cb1_data_size());
             let code =
                 Self::read_shader_code(memory_manager, None, task_ctx.address(), task_ctx.size());
-            shaders[1] = Some(CachedShaderStage::new(
+            shaders[1] = Some(CachedShaderStage::new_shared(
                 Some(task_prog.info.clone()),
                 code,
-                Some(cb1_data),
+                None,
             ));
 
             let task_src = ShaderSource {
@@ -2739,14 +3294,12 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             return None;
         }
 
-        let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(mesh_stage_idx, 1);
-        let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, mesh_ctx.cb1_data_size());
         let code =
             Self::read_shader_code(memory_manager, None, mesh_ctx.address(), mesh_ctx.size());
-        shaders[mesh_stage_idx + 1] = Some(CachedShaderStage::new(
+        shaders[mesh_stage_idx + 1] = Some(CachedShaderStage::new_shared(
             Some(mesh_prog.info.clone()),
             code,
-            Some(cb1_data),
+            None,
         ));
 
         let mesh_src = ShaderSource {
@@ -2796,14 +3349,12 @@ impl<R: Renderer + 'static> ShaderCache<R> {
             if must_stop() {
                 return None;
             }
-            let cb1_addr = buffer_manager.get_graphics_uniform_buffer_address(4, 1);
-            let cb1_data = Self::read_cb1_data(memory_manager, cb1_addr, fs_ctx.cb1_data_size());
             let code =
                 Self::read_shader_code(memory_manager, None, fs_ctx.address(), fs_ctx.size());
-            shaders[5] = Some(CachedShaderStage::new(
+            shaders[5] = Some(CachedShaderStage::new_shared(
                 Some(fs_prog.info.clone()),
                 code,
-                Some(cb1_data),
+                None,
             ));
             shader_sources.push(Self::create_shader_source(&fs_prog));
             info_builder.add_stage_info(&fs_prog.info, false);
@@ -2928,18 +3479,20 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         code_accessor: Option<&ShaderCodeAccessor<'_>>,
         address: u64,
         size: i32,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Arc<[u8]>> {
         if size > 0 {
             let len = size as usize;
             if let Some(acc) = code_accessor {
                 let span = acc.get_span(0, len);
                 if span.len() >= len {
-                    return Some(span.into_owned());
+                    return Some(Arc::from(span.into_owned()));
                 }
             }
-            return Some(memory_manager.get_span_mapped(address, len, false));
+            return Some(Arc::from(
+                memory_manager.get_span_mapped(address, len, false),
+            ));
         }
-        code_accessor.map(|a| a.data().to_vec())
+        code_accessor.map(|a| Arc::from(a.data().to_vec()))
     }
 
     /// Decodes a compute shader into a translator context.
@@ -3007,6 +3560,7 @@ impl<R: Renderer + 'static> ShaderCache<R> {
     // -----------------------------------------------------------------------
 
     /// Enqueues a program for background saving to disk cache.
+    #[cfg(test)]
     fn enqueue_program_to_save(&mut self, program: &CachedShaderProgram, sources: &[ShaderSource]) {
         if self.disk_cache_host_storage.cache_enabled() {
             let api = self.context.capabilities().api;
@@ -3057,42 +3611,6 @@ impl<R: Renderer + 'static> ShaderCache<R> {
         )
     }
 
-    /// Inserts a variant at the front (MRU) of a per-address bucket if not
-    /// already present by pointer identity.
-    fn insert_unique_variant(
-        variants: &mut Vec<Arc<CachedShaderProgram>>,
-        program: Arc<CachedShaderProgram>,
-    ) {
-        if let Some(idx) = variants.iter().position(|p| Arc::ptr_eq(p, &program)) {
-            if idx != 0 {
-                variants.swap(0, idx);
-            }
-            return;
-        }
-        variants.push(program);
-        let last = variants.len() - 1;
-        if last != 0 {
-            variants.swap(0, last);
-        }
-    }
-
-    /// Checks if the code of a cached shader stage matches the code accessor.
-    fn is_code_equal(
-        shader: &Option<CachedShaderStage>,
-        accessor: &ShaderCodeAccessor<'_>,
-    ) -> bool {
-        match shader {
-            None => true,
-            Some(stage) => {
-                if let Some(ref code) = stage.code {
-                    accessor.get_span(0, code.len()).as_ref() == code.as_slice()
-                } else {
-                    true
-                }
-            }
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Stage conversion removed -- ShaderStage and TargetLanguage are now
     // the same type in both shader and GAL crates (re-exported from GAL).
@@ -3117,6 +3635,29 @@ impl<R: Renderer + 'static> ShaderCache<R> {
 }
 
 impl<R: Renderer> ShaderCache<R> {
+    /// Whether programs that were translated for `cached` transform feedback also work for
+    /// `current`.
+    pub(crate) fn is_transform_feedback_equal(
+        cached: Option<&[TransformFeedbackDescriptor]>,
+        current: Option<&[TransformFeedbackDescriptor]>,
+    ) -> bool {
+        match (cached, current) {
+            (None, None) => true,
+            (Some(cached), Some(current)) => {
+                cached.len() == current.len()
+                    && cached.iter().zip(current).all(|(cached, current)| {
+                        // The rest does not matter for buffers that nothing is written to.
+                        cached.varying_count == current.varying_count
+                            && (cached.varying_count == 0
+                                || (cached.buffer_index == current.buffer_index
+                                    && cached.stride == current.stride
+                                    && cached.as_bytes() == current.as_bytes()))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the number of shaders that failed to load during the most recent
     /// [`Self::initialize`] pass.
     #[must_use]
@@ -4148,6 +4689,53 @@ mod tests {
             }
         }
 
+        /// Another one that does nothing either, of the same size.
+        fn other_code() -> Vec<u8> {
+            const NOP: u64 = 0x50b0_0000_0007_0f00;
+
+            let mut code = Self::code();
+            code[11 * 8..12 * 8].copy_from_slice(&NOP.to_le_bytes());
+            code
+        }
+
+        /// What a draw does that must not be skipped.
+        fn get(
+            &mut self,
+            addresses: ShaderAddresses,
+            transform_feedback: Option<&[TransformFeedbackDescriptor]>,
+        ) -> Arc<CachedShaderProgram> {
+            self.cache.get_graphics_shader(
+                &default_capabilities(),
+                &Self::pool_state(),
+                &GpuChannelGraphicsState::default(),
+                addresses,
+                0,
+                None,
+                transform_feedback.map(<[_]>::to_vec),
+                &self.buffer_manager,
+                &self.memory_manager,
+                &|_, _| 0,
+                false,
+                None,
+            )
+        }
+
+        /// What a draw does before that.
+        fn find_used(
+            &mut self,
+            transform_feedback: Option<&[TransformFeedbackDescriptor]>,
+        ) -> Option<Arc<CachedShaderProgram>> {
+            self.cache.find_used_graphics_shader(
+                &default_capabilities(),
+                &Self::pool_state(),
+                &GpuChannelGraphicsState::default(),
+                &Self::ADDRESSES,
+                transform_feedback,
+                &self.memory_manager,
+                &|_, _| 0,
+            )
+        }
+
         /// Adds programs for the same code but other state.
         fn add_other_variants(&mut self, count: usize) {
             let state = GpuChannelGraphicsState {
@@ -4155,13 +4743,13 @@ mod tests {
                 ..GpuChannelGraphicsState::default()
             };
             let variants = self.cache.gp_programs.entry(Self::ADDRESSES).or_default();
-            variants.extend((0..count).map(|_| {
-                Arc::new(CachedShaderProgram::new(
+            for _ in 0..count {
+                variants.insert(&Arc::new(CachedShaderProgram::new(
                     Arc::new(MockProgram),
                     ShaderSpecializationState::new_graphics(&state, None, None),
                     (0..=SHADER_STAGES).map(|_| None).collect(),
-                ))
-            }));
+                )));
+            }
         }
     }
 
@@ -4406,6 +4994,8 @@ mod tests {
             &AsyncFixture::pool_state(),
             &state,
             &AsyncFixture::ADDRESSES,
+            None,
+            &fx.memory_manager,
             &|_, _| 0,
         );
         assert!(used.is_some_and(|used| Arc::ptr_eq(&used, &program)));
@@ -4461,7 +5051,8 @@ mod tests {
         let second = fx.cache.add_async_graphics(AsyncFixture::ADDRESSES, second);
         assert!(Arc::ptr_eq(&second, &expected));
 
-        assert_eq!(fx.cache.gp_programs[&AsyncFixture::ADDRESSES].len(), 1);
+        let variants = &fx.cache.gp_programs[&AsyncFixture::ADDRESSES];
+        assert_eq!(variants.programs.len(), 1);
         assert_eq!(fx.cache.programs_to_save_queue.len(), 1);
     }
 
@@ -4496,6 +5087,244 @@ mod tests {
         fx.add_other_variants(MAX_ASYNC_GRAPHICS_VARIANTS);
         assert!(fx.try_get(&state, AsyncFixture::ADDRESSES, 1).is_some());
         assert!(fx.cache.async_in_flight.is_empty());
+    }
+
+    /// The guest may replace the code while a program is being compiled from it.
+    #[test]
+    fn async_programs_are_not_used_for_code_that_was_replaced_meanwhile() {
+        let mut fx = AsyncFixture::new();
+        let state = GpuChannelGraphicsState::default();
+        let compiled = ShaderCache::<MockRenderer>::run_async_graphics_job(
+            &MockRenderer,
+            fx.job(),
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let outdated = Arc::clone(&compiled.program);
+        fx.physical
+            .write_untracked(CODE_PA, &AsyncFixture::other_code());
+        fx.cache.async_in_flight.insert(AsyncFixture::key(0));
+        fx.cache.async_ready.lock().push(AsyncGraphicsResult {
+            key: AsyncFixture::key(0),
+            program: Some(compiled),
+        });
+        fx.cache.async_ready_flag.store(true, Ordering::Release);
+
+        // Another program is compiled, for the code that is there now.
+        assert!(fx.try_get(&state, AsyncFixture::ADDRESSES, 0).is_none());
+        assert_eq!(fx.cache.async_in_flight.len(), 1);
+        let program = fx.wait_for_program(&state, 0);
+        assert!(!Arc::ptr_eq(&program, &outdated));
+
+        // The guest may also go back to the previous code.
+        fx.physical.write(CODE_PA, &AsyncFixture::code());
+        let program = fx.try_get(&state, AsyncFixture::ADDRESSES, 0);
+        assert!(program.is_some_and(|program| Arc::ptr_eq(&program, &outdated)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Graphics programs by address
+    // -----------------------------------------------------------------------
+
+    /// Games load other shaders to the same address all the time.
+    #[test]
+    fn graphics_programs_are_only_used_for_the_code_they_were_compiled_from() {
+        const OTHER_PA: u64 = 0x4_0000;
+
+        let mut fx = AsyncFixture::new();
+        let is_used = |fx: &mut AsyncFixture, program: &Arc<CachedShaderProgram>| {
+            fx.find_used(None)
+                .is_some_and(|used| Arc::ptr_eq(&used, program))
+        };
+        let first = fx.get(AsyncFixture::ADDRESSES, None);
+        assert!(is_used(&mut fx, &first));
+
+        // Written by an engine, which memory tracking does not notice.
+        let generation = fx.memory_manager.graphics_code_generation();
+        fx.physical
+            .write_untracked(CODE_PA, &AsyncFixture::other_code());
+        assert_ne!(fx.memory_manager.graphics_code_generation(), generation);
+        assert!(fx.find_used(None).is_none());
+        let second = fx.get(AsyncFixture::ADDRESSES, None);
+        assert!(!Arc::ptr_eq(&second, &first));
+
+        // Written by the guest. Both programs are still there.
+        for (code, program) in [
+            (AsyncFixture::code(), &first),
+            (AsyncFixture::other_code(), &second),
+            (AsyncFixture::code(), &first),
+        ] {
+            let generation = fx.memory_manager.graphics_code_generation();
+            fx.physical.write(CODE_PA, &code);
+            assert_ne!(fx.memory_manager.graphics_code_generation(), generation);
+            assert!(is_used(&mut fx, program));
+        }
+
+        // Replaced without writing to it.
+        fx.physical
+            .write_untracked(OTHER_PA, &AsyncFixture::other_code());
+        for (pa, program) in [(OTHER_PA, &second), (CODE_PA, &first)] {
+            let generation = fx.memory_manager.graphics_code_generation();
+            fx.memory_manager
+                .map(pa, CODE_VA, PAGE_SIZE, PteKind::Pitch);
+            assert_ne!(fx.memory_manager.graphics_code_generation(), generation);
+            assert!(is_used(&mut fx, program));
+        }
+
+        // Nothing changes by itself, so that draws do not have to ask again.
+        let generation = fx.memory_manager.graphics_code_generation();
+        assert!(is_used(&mut fx, &first));
+        fx.physical.write(UNIFORM_PA, &[0x33; 0x100]);
+        fx.physical.write_untracked(POOL_PA, &[0x33; 0x40]);
+        assert_eq!(fx.memory_manager.graphics_code_generation(), generation);
+    }
+
+    /// The previous contents of a page may be back before the next draw.
+    #[test]
+    fn graphics_programs_survive_writes_of_the_same_code() {
+        let mut fx = AsyncFixture::new();
+        let program = fx.get(AsyncFixture::ADDRESSES, None);
+        fx.physical.write(CODE_PA, &AsyncFixture::code());
+        // Next to the code, but on the same page.
+        fx.physical.write_untracked(CODE_PA + 0x800, &[1; 8]);
+        let used = fx.find_used(None);
+        assert!(used.is_some_and(|used| Arc::ptr_eq(&used, &program)));
+        assert_eq!(
+            fx.cache.gp_programs[&AsyncFixture::ADDRESSES]
+                .programs
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn mesh_programs_are_only_used_for_the_code_they_were_compiled_from() {
+        let mut fx = AsyncFixture::new();
+        let state = GpuChannelGraphicsState::default();
+        let key = AmpereMeshKey {
+            task_va: 0,
+            mesh_va: CODE_VA,
+            gs_sph_va: 0,
+            frag_va: 0,
+            mesh_shader_a: 0,
+            mesh_shader_b: 0,
+            mesh_init_shader: 0,
+        };
+        let compile = |code: Vec<u8>| {
+            let mut shaders: Vec<_> = (0..=SHADER_STAGES).map(|_| None).collect();
+            shaders[1] = Some(CachedShaderStage::new(None, Some(code), None));
+            Arc::new(CachedShaderProgram::new(
+                Arc::new(MockProgram),
+                ShaderSpecializationState::new_graphics(&state, None, None),
+                shaders,
+            ))
+        };
+        let find = |fx: &mut AsyncFixture| {
+            fx.cache.find_used_ampere_mesh_shader(
+                &default_capabilities(),
+                &AsyncFixture::pool_state(),
+                &state,
+                &key,
+                &fx.memory_manager,
+                &|_, _| 0,
+            )
+        };
+
+        let first = compile(AsyncFixture::code());
+        fx.cache
+            .insert_current_mesh_shader(key, &first, &fx.memory_manager);
+        assert!(find(&mut fx).is_some_and(|used| Arc::ptr_eq(&used, &first)));
+
+        fx.physical
+            .write_untracked(CODE_PA, &AsyncFixture::other_code());
+        assert!(find(&mut fx).is_none());
+        let second = compile(AsyncFixture::other_code());
+        fx.cache
+            .insert_current_mesh_shader(key, &second, &fx.memory_manager);
+        assert!(find(&mut fx).is_some_and(|used| Arc::ptr_eq(&used, &second)));
+
+        fx.physical.write(CODE_PA, &AsyncFixture::code());
+        assert!(find(&mut fx).is_some_and(|used| Arc::ptr_eq(&used, &first)));
+
+        // One that is outdated by the time it is added is not used for the next draw.
+        let generation = fx.memory_manager.graphics_code_generation();
+        let outdated = compile(AsyncFixture::other_code());
+        fx.cache
+            .insert_current_mesh_shader(key, &outdated, &fx.memory_manager);
+        assert_ne!(fx.memory_manager.graphics_code_generation(), generation);
+        assert!(find(&mut fx).is_some_and(|used| Arc::ptr_eq(&used, &first)));
+    }
+
+    #[test]
+    fn transform_feedback_programs_do_not_alias_others() {
+        let feedback = |stride| {
+            let mut locations = [0; 32];
+            locations[0] = 0x1F1E_1D1C; // Position
+            let unused = TransformFeedbackDescriptor::new(0, 0, 0, [0; 32]);
+            let mut descriptors = [unused; 4];
+            descriptors[0] = TransformFeedbackDescriptor::new(0, stride, 4, locations);
+            descriptors
+        };
+        let (narrow, wide) = (feedback(16), feedback(32));
+        let all = [None, Some(&narrow[..]), Some(&wide[..])];
+
+        let mut fx = AsyncFixture::new();
+        let programs = all.map(|descriptors| {
+            assert!(fx.find_used(descriptors).is_none());
+            fx.get(AsyncFixture::ADDRESSES, descriptors)
+        });
+        for (index, program) in programs.iter().enumerate() {
+            assert!(
+                programs[..index]
+                    .iter()
+                    .all(|other| !Arc::ptr_eq(other, program))
+            );
+        }
+
+        // The code is the same in another place, so this goes by its hash.
+        let other_va = CODE_VA + 0x40_0000;
+        fx.memory_manager
+            .map(CODE_PA, other_va, PAGE_SIZE, PteKind::Pitch);
+        let moved = ShaderAddresses {
+            vertex_b: other_va,
+            ..AsyncFixture::ADDRESSES
+        };
+        for (descriptors, program) in all.into_iter().zip(&programs) {
+            let used = fx.find_used(descriptors);
+            assert!(used.is_some_and(|used| Arc::ptr_eq(&used, program)));
+            assert!(Arc::ptr_eq(&fx.get(moved, descriptors), program));
+        }
+    }
+
+    #[test]
+    fn transform_feedback_is_compared_by_what_programs_depend_on() {
+        let new = TransformFeedbackDescriptor::new;
+        let is_equal = |a: &[TransformFeedbackDescriptor], b: &[TransformFeedbackDescriptor]| {
+            ShaderCache::<MockRenderer>::is_transform_feedback_equal(Some(a), Some(b))
+        };
+        let locations = [0x0302_0100; 32];
+        let reference = [new(0, 16, 4, locations)];
+
+        assert!(is_equal(&reference, &reference));
+        assert!(!is_equal(&reference, &[new(1, 16, 4, locations)]));
+        assert!(!is_equal(&reference, &[new(0, 32, 4, locations)]));
+        assert!(!is_equal(&reference, &[new(0, 16, 3, locations)]));
+        assert!(!is_equal(&reference, &[new(0, 16, 4, [0; 32])]));
+        assert!(!is_equal(&reference, &[]));
+        // Locations after the last varying and buffers without any do not matter.
+        let mut other_locations = [0; 32];
+        other_locations[0] = locations[0];
+        assert!(is_equal(&reference, &[new(0, 16, 4, other_locations)]));
+        assert!(is_equal(
+            &[new(0, 16, 0, locations)],
+            &[new(1, 4, 0, [0; 32])]
+        ));
+
+        let is_equal = ShaderCache::<MockRenderer>::is_transform_feedback_equal;
+        assert!(is_equal(None, None));
+        assert!(!is_equal(None, Some(&reference)));
+        assert!(!is_equal(Some(&reference), None));
     }
 
     // -----------------------------------------------------------------------
@@ -4569,7 +5398,7 @@ mod tests {
     #[test]
     fn is_code_equal_none_shader() {
         let accessor = ShaderCodeAccessor::from_bytes(vec![1, 2, 3]);
-        assert!(ShaderCache::<MockRenderer>::is_code_equal(&None, &accessor));
+        assert!(is_code_equal(&None, &accessor));
     }
 
     #[test]
@@ -4577,20 +5406,14 @@ mod tests {
         let data = vec![0xDE, 0xAD, 0xBE, 0xEF];
         let stage = CachedShaderStage::new(None, Some(data.clone()), None);
         let accessor = ShaderCodeAccessor::from_bytes(data);
-        assert!(ShaderCache::<MockRenderer>::is_code_equal(
-            &Some(stage),
-            &accessor
-        ));
+        assert!(is_code_equal(&Some(stage), &accessor));
     }
 
     #[test]
     fn is_code_equal_mismatching() {
         let stage = CachedShaderStage::new(None, Some(vec![1, 2, 3]), None);
         let accessor = ShaderCodeAccessor::from_bytes(vec![4, 5, 6]);
-        assert!(!ShaderCache::<MockRenderer>::is_code_equal(
-            &Some(stage),
-            &accessor
-        ));
+        assert!(!is_code_equal(&Some(stage), &accessor));
     }
 
     #[test]
@@ -4599,20 +5422,14 @@ mod tests {
         let stage = CachedShaderStage::new(None, Some(code), None);
         // Simulate a guest GPU memory mapping larger than the shader itself.
         let accessor = ShaderCodeAccessor::from_bytes(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11]);
-        assert!(ShaderCache::<MockRenderer>::is_code_equal(
-            &Some(stage),
-            &accessor
-        ));
+        assert!(is_code_equal(&Some(stage), &accessor));
     }
 
     #[test]
     fn is_code_equal_no_code_in_stage() {
         let stage = CachedShaderStage::new(None, None, None);
         let accessor = ShaderCodeAccessor::from_bytes(vec![1, 2]);
-        assert!(ShaderCache::<MockRenderer>::is_code_equal(
-            &Some(stage),
-            &accessor
-        ));
+        assert!(is_code_equal(&Some(stage), &accessor));
     }
 
     // -----------------------------------------------------------------------
@@ -4655,5 +5472,54 @@ mod tests {
             "stop_background_prewarm must detach cleanly instead of blocking exit on slow driver compiles"
         );
         assert!(cache.bg_prewarm_worker.is_none());
+    }
+
+    #[test]
+    fn create_graphics_program_strips_cb1_and_shares_code_arc_with_program_to_save() {
+        let code: Arc<[u8]> = Arc::from([0x10u8, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]);
+        let cb1 = vec![0xAA, 0xBB, 0xCC, 0xDD];
+        let spec = ShaderSpecializationState::new_graphics(
+            &GpuChannelGraphicsState::default(),
+            None,
+            None,
+        );
+        let translated = TranslatedGraphics {
+            sources: Vec::new(),
+            info: ShaderInfoBuilder::new(Capabilities::default(), false, false).build(None, false),
+            vertex_as_compute: None,
+            geometry_as_compute: None,
+            specialization_state: spec,
+            shaders: vec![
+                None,
+                Some(CachedShaderStage::new_shared(
+                    None,
+                    Some(Arc::clone(&code)),
+                    Some(cb1.clone()),
+                )),
+                None,
+                None,
+                None,
+                None,
+            ],
+        };
+        let (program, to_save) =
+            create_graphics_program(&MockRenderer, translated, true, TargetApi::Vulkan);
+        let to_save = to_save.expect("ProgramToSave built when save=true");
+
+        let live_stage = program.shaders[1].as_ref().unwrap();
+        let save_stage = to_save.shaders[1].as_ref().unwrap();
+        assert!(
+            live_stage.cb1_data.is_none(),
+            "long-lived CachedShaderProgram stage must strip cb1_data"
+        );
+        assert_eq!(save_stage.cb1_data.as_deref(), Some(cb1.as_slice()));
+        assert!(
+            Arc::ptr_eq(live_stage.code.as_ref().unwrap(), &code),
+            "live stage must share original code Arc"
+        );
+        assert!(
+            Arc::ptr_eq(save_stage.code.as_ref().unwrap(), &code),
+            "ProgramToSave stage must share code Arc without copying"
+        );
     }
 }

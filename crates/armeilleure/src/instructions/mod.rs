@@ -106,8 +106,8 @@ pub use inst_emit_csel::{emit_csel, emit_csinc, emit_csinv, emit_csneg};
 pub use inst_emit_div::{emit_sdiv, emit_udiv};
 pub use inst_emit_exception::{emit_brk, emit_svc, emit_und};
 pub use inst_emit_flow::{
-    emit_b, emit_b_cond, emit_bl, emit_blr, emit_br, emit_cbnz, emit_cbz, emit_ret, emit_tbnz,
-    emit_tbz,
+    emit_b, emit_b_cond, emit_bl, emit_blr, emit_br, emit_br_to_case, emit_cbnz, emit_cbz,
+    emit_ret, emit_tbnz, emit_tbz,
 };
 pub use inst_emit_flow_helper::{
     emit_bx_write_pc, emit_call, emit_call_depth_check_and_increment, emit_cond_branch,
@@ -133,7 +133,7 @@ pub use inst_emit_memory_ex::{
     emit_cas, emit_casp, emit_clrex, emit_dmb, emit_dsb, emit_ldadd, emit_ldar, emit_ldaxp,
     emit_ldaxr, emit_ldclr, emit_ldeor, emit_ldset, emit_ldsmax, emit_ldsmin, emit_ldumax,
     emit_ldumin, emit_ldxp, emit_ldxr, emit_pacga, emit_stlr, emit_stlxp, emit_stlxr, emit_stxp,
-    emit_stxr, emit_swp,
+    emit_stxr, emit_swp, try_emit_exclusive_rmw,
 };
 pub use inst_emit_move::{emit_movk, emit_movn, emit_movz};
 pub use inst_emit_mul::{
@@ -237,7 +237,7 @@ pub use inst_emit_simd_shift::{
     emit_urshr_s, emit_urshr_v, emit_ursra_s, emit_ursra_v, emit_ushl_s, emit_ushl_v, emit_ushll_v,
     emit_ushr_s, emit_ushr_v, emit_usra_s, emit_usra_v,
 };
-pub use inst_emit_system::{emit_mrs, emit_msr, emit_sys};
+pub use inst_emit_system::{emit_mrs, emit_msr, emit_sys, emit_yield};
 
 /// Crate-internal re-exports of all `AArch32` / Thumb instruction emitters.
 pub(crate) mod a32 {

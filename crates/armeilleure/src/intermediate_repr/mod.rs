@@ -18,6 +18,7 @@ mod intrinsic;
 mod multiplier;
 mod operand;
 mod operand_kind;
+mod operand_list;
 mod operand_type;
 mod operation;
 mod register_type;
@@ -32,6 +33,7 @@ pub use operand::{
     MemoryOperand, OperandData, OperandId, Symbol, SymbolType, factory as operand_factory,
 };
 pub use operand_kind::OperandKind;
+pub use operand_list::{IntoIter as OperandListIntoIter, OperandList};
 pub use operand_type::OperandType;
 pub use operation::{OperationData, OperationId, factory as operation_factory};
 pub use register_type::{Register, RegisterType};

@@ -88,7 +88,11 @@ pub trait GpuChannelBackend: Send + Sync + std::fmt::Debug {
     /// `NvHostAsGpuDeviceFile`'s constructor at `/dev/nvhost-as-gpu` open).
     fn create_address_space(&self) -> u64;
 
-    /// Destroy a GPU address space when its `/dev/nvhost-as-gpu` fd is closed.
+    /// Destroy a GPU address space when its `/dev/nvhost-as-gpu` fd is closed, or when
+    /// that adopts the one of a GSV object instead.
+    ///
+    /// Channels that are bound to it can go on using it until they are closed. There is
+    /// nothing to free for backends that do not keep any, which is the default.
     fn destroy_address_space(&self, _as_id: u64) {}
 
     /// Map `size` bytes of guest memory at `cpu_va` to `gpu_va` in the address

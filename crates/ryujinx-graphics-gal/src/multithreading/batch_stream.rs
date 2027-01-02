@@ -15,7 +15,7 @@
 
 #![allow(clippy::wildcard_imports)]
 
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, OnceLock};
@@ -316,12 +316,9 @@ pub enum RenderCmd<R: BackendRenderer + 'static, F: CmdForm = Packed> {
     DeleteBuffer(BufferHandle),
 
     // -- Program, render targets, resource bindings --
-    SetProgram {
-        program: Arc<R::Program>,
-        /// The one [`BatchState::last_program`] held before. It is only here to be
-        /// dropped on the render thread, in case nothing else holds it anymore.
-        _previous: Option<Arc<R::Program>>,
-    },
+    SetProgram(Arc<R::Program>),
+    /// Releases the render-thread-owned bound program on stream shutdown/drop.
+    ClearBoundProgram,
     SetRenderTargets {
         colors: ArenaSlice,
         depth_stencil: Option<Arc<R::Texture>>,
@@ -330,6 +327,10 @@ pub enum RenderCmd<R: BackendRenderer + 'static, F: CmdForm = Packed> {
         stage: ShaderStage,
         binding: i32,
         texture: Arc<R::Texture>,
+    },
+    SetImages {
+        stage: ShaderStage,
+        binds: ArenaSlice,
     },
     SetImageArray {
         stage: ShaderStage,
@@ -370,6 +371,10 @@ pub enum RenderCmd<R: BackendRenderer + 'static, F: CmdForm = Packed> {
         index: i32,
         images: ArenaSlice,
     },
+    ImageArrayClearImages {
+        array: F::Big<Arc<R::ImageArray>>,
+        indices: F::Big<Box<[i32]>>,
+    },
     TextureArraySetSamplers {
         array: Arc<R::TextureArray>,
         index: i32,
@@ -387,6 +392,10 @@ pub enum RenderCmd<R: BackendRenderer + 'static, F: CmdForm = Packed> {
     TextureArraySetTexturesSparse {
         array: Arc<R::TextureArray>,
         updates: ArenaSlice,
+    },
+    TextureArrayClearTextures {
+        array: F::Big<Arc<R::TextureArray>>,
+        indices: F::Big<Box<[i32]>>,
     },
     SetStorageBuffers(ArenaSlice),
     SetUniformBuffers(ArenaSlice),
@@ -1249,6 +1258,32 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
         }
     }
 
+    /// Stage an inline uniform buffer update directly into `self.bytes` via
+    /// `write_fn` with zero intermediate allocation or copy.
+    #[inline]
+    pub(crate) fn push_ubo_inline_with(
+        &mut self,
+        buffer: BufferHandle,
+        offset: usize,
+        size: usize,
+        write_fn: &mut dyn FnMut(&mut [u8]),
+    ) {
+        if size == 0 {
+            return;
+        }
+        let Ok(offset_i32) = i32::try_from(offset) else {
+            return;
+        };
+        let start = self.bytes.len();
+        self.bytes.resize(start + size, 0);
+        write_fn(&mut self.bytes[start..start + size]);
+        self.cmds.push(RenderCmd::SetBufferDataUboInline {
+            buffer,
+            offset: offset_i32,
+            bytes: ArenaSlice::new(start, size),
+        });
+    }
+
     #[inline]
     pub(crate) fn push_stencil_test(&mut self, stencil_test: StencilTestDescriptor) -> u32 {
         push_item(&mut self.stencil_tests, stencil_test)
@@ -1614,8 +1649,14 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 bytes,
             } => r.set_buffer_data_ubo_inline(buffer, offset, &self.bytes[bytes.range()]),
             RenderCmd::DeleteBuffer(buffer) => r.delete_buffer(buffer),
-            RenderCmd::SetProgram { program, .. } => {
+            RenderCmd::SetProgram(program) => {
                 pipeline!(set_program | set_program_mut(&program));
+                let shared_addr = std::ptr::from_ref(shared).addr();
+                set_render_bound_program::<R>(shared_addr, program);
+            }
+            RenderCmd::ClearBoundProgram => {
+                let shared_addr = std::ptr::from_ref(shared).addr();
+                clear_render_bound_program(shared_addr);
             }
             RenderCmd::SetRenderTargets {
                 colors,
@@ -1640,6 +1681,11 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 binding,
                 texture,
             } => pipeline!(set_image | set_image_mut(stage, binding, &texture)),
+            RenderCmd::SetImages { stage, binds } => {
+                with_sparse_refs(&self.sparse_textures[binds.range()], |refs| {
+                    pipeline!(set_images | set_images_mut(stage, refs));
+                });
+            }
             RenderCmd::SetImageArray {
                 stage,
                 binding,
@@ -1691,6 +1737,9 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
             } => with_refs(&self.textures[images.range()], |refs| {
                 array.set_images(index, refs);
             }),
+            RenderCmd::ImageArrayClearImages { array, indices } => {
+                F::get(array).clear_images(&F::get(indices));
+            }
             RenderCmd::TextureArraySetSamplers {
                 array,
                 index,
@@ -1714,6 +1763,9 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
                 with_sparse_refs(&self.sparse_textures[updates.range()], |refs| {
                     array.set_textures_sparse(refs);
                 });
+            }
+            RenderCmd::TextureArrayClearTextures { array, indices } => {
+                F::get(array).clear_textures(&F::get(indices));
             }
             RenderCmd::SetStorageBuffers(s) => {
                 let buffers = &self.buf_assigns[s.range()];
@@ -2037,7 +2089,11 @@ impl<R: BackendRenderer + 'static> CommandBatch<R> {
             RenderCmd::TextureRelease(texture) => texture.release(),
             RenderCmd::DropTexture(t) => drop(t),
             RenderCmd::DropSampler(s) => drop(s),
-            RenderCmd::DropProgram(p) => drop(p),
+            RenderCmd::DropProgram(p) => {
+                let shared_addr = std::ptr::from_ref(shared).addr();
+                clear_render_bound_program_if_eq::<R>(shared_addr, &p);
+                drop(p);
+            }
             RenderCmd::DropCounter(c) => drop(c),
             RenderCmd::DropImageArray(a) => drop(a),
             RenderCmd::DropTextureArray(a) => drop(a),
@@ -2055,6 +2111,64 @@ thread_local! {
     /// re-entrant push (e.g. a drop callback queueing `DropTexture`) never
     /// blocks waiting for itself in [`BatchBackpressure::wait_below_resume`].
     static IN_RENDER_BATCH: Cell<bool> = const { Cell::new(false) };
+
+    /// Currently bound `Arc<R::Program>` kept alive on the render thread per
+    /// active [`StreamShared`] (keyed by `shared_addr: usize`), halving
+    /// cross-core `Arc` refcount traffic on shader switches.
+    static RENDER_BOUND_PROGRAMS: RefCell<Vec<(usize, Arc<dyn std::any::Any + Send + Sync>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn set_render_bound_program<R: BackendRenderer + 'static>(
+    shared_addr: usize,
+    program: Arc<R::Program>,
+) {
+    let erased: Arc<dyn std::any::Any + Send + Sync> = program;
+    let prev = RENDER_BOUND_PROGRAMS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        for (addr, slot) in &mut *slots {
+            if *addr == shared_addr {
+                return Some(std::mem::replace(slot, erased));
+            }
+        }
+        slots.push((shared_addr, erased));
+        None
+    });
+    drop(prev);
+}
+
+#[inline]
+fn clear_render_bound_program_if_eq<R: BackendRenderer + 'static>(
+    shared_addr: usize,
+    program: &Arc<R::Program>,
+) {
+    let target_ptr = Arc::as_ptr(program).addr();
+    let prev = RENDER_BOUND_PROGRAMS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        slots
+            .iter()
+            .position(|(addr, slot)| {
+                *addr == shared_addr
+                    && slot
+                        .downcast_ref::<R::Program>()
+                        .is_some_and(|p| std::ptr::from_ref(p).addr() == target_ptr)
+            })
+            .map(|pos| slots.swap_remove(pos).1)
+    });
+    drop(prev);
+}
+
+#[inline]
+fn clear_render_bound_program(shared_addr: usize) {
+    let prev = RENDER_BOUND_PROGRAMS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        slots
+            .iter()
+            .position(|(addr, _)| *addr == shared_addr)
+            .map(|pos| slots.swap_remove(pos).1)
+    });
+    drop(prev);
 }
 
 impl<R: BackendRenderer + 'static> RenderBatch<R> for CommandBatch<R> {
@@ -2980,12 +3094,12 @@ struct ProducerShadow {
     /// Last `(stage, tex_addr)` per storage image binding `0..32` (graphics & compute).
     images_gfx: [Option<(ShaderStage, usize)>; 32],
     images_comp: [Option<(ShaderStage, usize)>; 32],
-    /// Last `(stage, array_addr)` per separate texture array set `0..8`.
-    tex_arrays_sep_gfx: [Option<(ShaderStage, usize)>; 8],
-    tex_arrays_sep_comp: [Option<(ShaderStage, usize)>; 8],
-    /// Last `(stage, array_addr)` per separate image array set `0..8`.
-    img_arrays_sep_gfx: [Option<(ShaderStage, usize)>; 8],
-    img_arrays_sep_comp: [Option<(ShaderStage, usize)>; 8],
+    /// Last `(stage, array_addr, mutation_seq)` per separate texture array set `0..8`.
+    tex_arrays_sep_gfx: [Option<(ShaderStage, usize, u64)>; 8],
+    tex_arrays_sep_comp: [Option<(ShaderStage, usize, u64)>; 8],
+    /// Last `(stage, array_addr, mutation_seq)` per separate image array set `0..8`.
+    img_arrays_sep_gfx: [Option<(ShaderStage, usize, u64)>; 8],
+    img_arrays_sep_comp: [Option<(ShaderStage, usize, u64)>; 8],
     topology: Option<PrimitiveTopology>,
     depth_bias: Option<(PolygonModeMask, u32, u32, u32)>,
     depth_clamp: Option<bool>,
@@ -3012,6 +3126,11 @@ struct ProducerShadow {
     viewports: [ViewportShadow; 16],
     /// Active prefix length in `viewports`, or `u8::MAX` when invalidated.
     viewports_len: u8,
+    /// Monotonic [`ThreadedProgram::id`](super::ThreadedProgram::id) bound by
+    /// the last [`RenderCmd::SetProgram`], or `0` if none / dropped since.
+    /// Intentionally NOT cleared by [`Self::invalidate_all`] because nothing
+    /// else binds programs on the backend pipeline.
+    last_program_id: u64,
     user_clip: [Option<bool>; 8],
 }
 
@@ -3059,6 +3178,7 @@ impl ProducerShadow {
             scissors_len: u8::MAX,
             viewports: [ViewportShadow::ZERO; 16],
             viewports_len: u8::MAX,
+            last_program_id: 0,
             user_clip: [None; 8],
         }
     }
@@ -3216,7 +3336,13 @@ impl ProducerShadow {
     }
 
     #[inline]
-    fn update_tex_array_sep(&mut self, stage: ShaderStage, set_index: i32, addr: usize) -> bool {
+    fn update_tex_array_sep(
+        &mut self,
+        stage: ShaderStage,
+        set_index: i32,
+        addr: usize,
+        mutation_seq: u64,
+    ) -> bool {
         let Ok(idx) = usize::try_from(set_index) else {
             return true;
         };
@@ -3228,7 +3354,7 @@ impl ProducerShadow {
         } else {
             &mut self.tex_arrays_sep_gfx
         };
-        let next = Some((stage, addr));
+        let next = Some((stage, addr, mutation_seq));
         if table[idx] == next {
             return false;
         }
@@ -3237,7 +3363,13 @@ impl ProducerShadow {
     }
 
     #[inline]
-    fn update_img_array_sep(&mut self, stage: ShaderStage, set_index: i32, addr: usize) -> bool {
+    fn update_img_array_sep(
+        &mut self,
+        stage: ShaderStage,
+        set_index: i32,
+        addr: usize,
+        mutation_seq: u64,
+    ) -> bool {
         let Ok(idx) = usize::try_from(set_index) else {
             return true;
         };
@@ -3249,12 +3381,38 @@ impl ProducerShadow {
         } else {
             &mut self.img_arrays_sep_gfx
         };
-        let next = Some((stage, addr));
+        let next = Some((stage, addr, mutation_seq));
         if table[idx] == next {
             return false;
         }
         table[idx] = next;
         true
+    }
+
+    #[inline]
+    fn on_inline_texture_array(&mut self, stage: ShaderStage, binding: i32) {
+        let start = usize::try_from(binding).unwrap_or(0);
+        let table = if stage == ShaderStage::Compute {
+            &mut self.tex_binds_comp
+        } else {
+            &mut self.tex_binds_gfx
+        };
+        if start < table.len() {
+            table[start..].fill(None);
+        }
+    }
+
+    #[inline]
+    fn on_inline_image_array(&mut self, stage: ShaderStage, binding: i32) {
+        let start = usize::try_from(binding).unwrap_or(0);
+        let table = if stage == ShaderStage::Compute {
+            &mut self.images_comp
+        } else {
+            &mut self.images_gfx
+        };
+        if start < table.len() {
+            table[start..].fill(None);
+        }
     }
 
     #[inline]
@@ -3333,11 +3491,6 @@ impl ProducerShadow {
 /// What the producer side of a [`BatchStream`] appends to.
 struct BatchState<R: BackendRenderer + 'static> {
     batch: Box<CommandBatch<R>>,
-    /// Program bound by the last [`RenderCmd::SetProgram`], unless it was dropped since.
-    ///
-    /// Batches execute in order, and nothing but this command changes the program of the
-    /// backend. So it stays bound when a batch is shipped, and need not be bound again.
-    last_program: Option<Arc<R::Program>>,
     /// Producer-side shadow for deduplicating unchanged pipeline state and bindings.
     shadow: Box<ProducerShadow>,
     /// Set when `ship_current` crosses the active in-flight batch cap so
@@ -3365,7 +3518,6 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
             thread,
             current: ProducerLock::new(BatchState {
                 batch: Box::new(CommandBatch::new()),
-                last_program: None,
                 shadow: Box::new(ProducerShadow::new()),
                 pending_backpressure: false,
                 last_shipped_had_readback: false,
@@ -3507,10 +3659,6 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
             if drops_img_array {
                 cur.shadow.on_image_array_dropped();
             }
-            if let RenderCmd::DropProgram(program) = &cmd {
-                // Never the last reference, as there is still the one in `cmd`.
-                cur.last_program.take_if(|last| Arc::ptr_eq(last, program));
-            }
             cur.batch.cmds.push(cmd);
             if cur.batch.should_flush() {
                 self.ship_current(cur);
@@ -3532,23 +3680,38 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         });
     }
 
-    /// Queue a [`RenderCmd::SetProgram`], unless `program` is bound already.
+    /// Queue a [`RenderCmd::SetProgram`], unless `program_id` is bound already.
     #[inline]
-    pub(crate) fn push_set_program(&self, program: &Arc<R::Program>) {
+    pub(crate) fn push_set_program(&self, program_id: u64, program: &Arc<R::Program>) {
         if self.thread.is_closed() {
             return;
         }
         self.with_current(|cur| {
-            let last = &mut cur.last_program;
-            if last.as_ref().is_some_and(|last| Arc::ptr_eq(last, program)) {
+            if program_id != 0 && cur.shadow.last_program_id == program_id {
                 return;
             }
-            let previous = last.replace(Arc::clone(program));
-            cur.batch.cmds.push(RenderCmd::SetProgram {
-                program: Arc::clone(program),
-                _previous: previous,
-            });
+            cur.shadow.last_program_id = program_id;
+            cur.batch
+                .cmds
+                .push(RenderCmd::SetProgram(Arc::clone(program)));
             if cur.batch.should_flush_cmds() {
+                self.ship_current(cur);
+            }
+        });
+    }
+
+    /// Queue [`RenderCmd::DropProgram`] and clear `last_program_id` if this
+    /// program is the currently bound one.
+    pub(crate) fn push_drop_program(&self, program_id: u64, program: Arc<R::Program>) {
+        if self.thread.is_closed() {
+            return;
+        }
+        self.with_current(|cur| {
+            if program_id != 0 && cur.shadow.last_program_id == program_id {
+                cur.shadow.last_program_id = 0;
+            }
+            cur.batch.cmds.push(RenderCmd::DropProgram(program));
+            if cur.batch.should_flush() {
                 self.ship_current(cur);
             }
         });
@@ -3628,20 +3791,107 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         });
     }
 
-    /// Queue [`RenderCmd::SetImageArraySeparate`] unless `(stage, set_index, array)` matches.
+    /// Filter unchanged storage image bindings from `bindings` before cloning
+    /// `Arc`s and queuing [`RenderCmd::SetImages`].
+    #[inline]
+    pub(crate) fn push_set_images(
+        &self,
+        stage: ShaderStage,
+        bindings: &[(i32, &ThreadedTexture<R>)],
+    ) {
+        if bindings.is_empty() || self.thread.is_closed() {
+            return;
+        }
+        self.with_current(|cur| {
+            let start = cur.batch.sparse_textures.len();
+            for &(binding, texture) in bindings {
+                let tex_inner = texture.inner();
+                let tex_addr = Arc::as_ptr(tex_inner).addr();
+                if cur.shadow.update_image(stage, binding, tex_addr) {
+                    cur.batch
+                        .sparse_textures
+                        .push((binding, Arc::clone(tex_inner)));
+                }
+            }
+            let count = cur.batch.sparse_textures.len() - start;
+            if count > 0 {
+                cur.batch.cmds.push(RenderCmd::SetImages {
+                    stage,
+                    binds: ArenaSlice::new(start, count),
+                });
+                if cur.batch.should_flush_cmds() {
+                    self.ship_current(cur);
+                }
+            }
+        });
+    }
+
+    /// Queue [`RenderCmd::SetImageArray`] and invalidate covered inline image shadow slots.
+    #[inline]
+    pub(crate) fn push_set_image_array(
+        &self,
+        stage: ShaderStage,
+        binding: i32,
+        array: &Arc<R::ImageArray>,
+    ) {
+        if self.thread.is_closed() {
+            return;
+        }
+        self.with_current(|cur| {
+            cur.shadow.on_inline_image_array(stage, binding);
+            cur.batch.cmds.push(RenderCmd::SetImageArray {
+                stage,
+                binding,
+                array: Arc::clone(array),
+            });
+            if cur.batch.should_flush() {
+                self.ship_current(cur);
+            }
+        });
+    }
+
+    /// Queue [`RenderCmd::SetTextureArray`] and invalidate covered inline texture shadow slots.
+    #[inline]
+    pub(crate) fn push_set_texture_array(
+        &self,
+        stage: ShaderStage,
+        binding: i32,
+        array: &Arc<R::TextureArray>,
+    ) {
+        if self.thread.is_closed() {
+            return;
+        }
+        self.with_current(|cur| {
+            cur.shadow.on_inline_texture_array(stage, binding);
+            cur.batch.cmds.push(RenderCmd::SetTextureArray {
+                stage,
+                binding,
+                array: Arc::clone(array),
+            });
+            if cur.batch.should_flush() {
+                self.ship_current(cur);
+            }
+        });
+    }
+
+    /// Queue [`RenderCmd::SetImageArraySeparate`] unless `(stage, set_index, array, seq)` matches.
     #[inline]
     pub(crate) fn push_set_image_array_separate(
         &self,
         stage: ShaderStage,
         set_index: i32,
         array: &Arc<R::ImageArray>,
+        mutation_seq: u64,
     ) {
         if self.thread.is_closed() {
             return;
         }
         let addr = Arc::as_ptr(array).addr();
         self.with_current(|cur| {
-            if !cur.shadow.update_img_array_sep(stage, set_index, addr) {
+            if !cur
+                .shadow
+                .update_img_array_sep(stage, set_index, addr, mutation_seq)
+            {
                 return;
             }
             cur.batch.cmds.push(RenderCmd::SetImageArraySeparate {
@@ -3655,20 +3905,24 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
         });
     }
 
-    /// Queue [`RenderCmd::SetTextureArraySeparate`] unless `(stage, set_index, array)` matches.
+    /// Queue [`RenderCmd::SetTextureArraySeparate`] unless `(stage, set_index, array, seq)` matches.
     #[inline]
     pub(crate) fn push_set_texture_array_separate(
         &self,
         stage: ShaderStage,
         set_index: i32,
         array: &Arc<R::TextureArray>,
+        mutation_seq: u64,
     ) {
         if self.thread.is_closed() {
             return;
         }
         let addr = Arc::as_ptr(array).addr();
         self.with_current(|cur| {
-            if !cur.shadow.update_tex_array_sep(stage, set_index, addr) {
+            if !cur
+                .shadow
+                .update_tex_array_sep(stage, set_index, addr, mutation_seq)
+            {
                 return;
             }
             cur.batch.cmds.push(RenderCmd::SetTextureArraySeparate {
@@ -4609,9 +4863,11 @@ impl<R: BackendRenderer + 'static> BatchStream<R> {
     /// Flush pending commands, let go of the program, and wake any blocked waiters.
     fn finish(&self) {
         self.current.with(|cur| {
-            // Through the stream, because this may be the last reference.
-            if let Some(program) = cur.last_program.take() {
-                cur.batch.cmds.push(RenderCmd::DropProgram(program));
+            // Release the render-thread-owned bound program on `gal-render`,
+            // because this may be its last strong reference.
+            if cur.shadow.last_program_id != 0 {
+                cur.shadow.last_program_id = 0;
+                cur.batch.cmds.push(RenderCmd::ClearBoundProgram);
             }
             self.ship_current(cur);
         });
@@ -5552,7 +5808,7 @@ mod tests {
         // Dropping the bound one frees it as well, and the next one is bound again.
         assert_eq!(weak_a.strong_count(), 2, "the proxy and the stream");
         drop(a);
-        assert!(stream.current.with(|cur| cur.last_program.is_none()));
+        assert_eq!(stream.current.with(|cur| cur.shadow.last_program_id), 0);
         assert_eq!(logged(&stream, &log), bound(&[]));
         assert_eq!(weak_a.strong_count(), 0);
         let (c, weak_c) = create(3);
@@ -5578,14 +5834,14 @@ mod tests {
 
         // The proxy of a program can also drop it without going through the stream.
         let first = program(1);
-        stream.push_set_program(&first);
+        stream.push_set_program(1, &first);
         stream.flush();
         stream.thread().run(move |_| drop(first));
         stream.invoke(|_| {});
         assert_eq!(drops(), [] as [&str; 0], "the stream still has it");
 
         // Then the command that replaces it takes it to the render thread.
-        stream.push_set_program(&program(2));
+        stream.push_set_program(2, &program(2));
         assert_eq!(drops(), [] as [&str; 0], "still in the batch");
         stream.invoke(|_| {});
         assert_eq!(drops(), [r#"drop(#1, "gal-render")"#]);

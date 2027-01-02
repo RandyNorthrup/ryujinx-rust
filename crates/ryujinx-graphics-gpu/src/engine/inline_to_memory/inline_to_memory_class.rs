@@ -10,6 +10,7 @@
 //! block-linear destination layouts.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ryujinx_common::utilities::bit_utils::align_up;
 use ryujinx_graphics_device::DeviceState;
@@ -24,13 +25,18 @@ use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::gpu_channel::GpuChannel;
 use crate::gpu_context::GpuContext;
 use crate::image::texture_cache::TextureCache;
-use crate::memory::{BufferCache, MemoryManager, PTE_UNMAPPED};
+use crate::memory::{
+    BufferCache, MemoryManager, PAGE_MASK, PTE_UNMAPPED, PhysicalMemory, ResourceKind,
+};
 
 /// Maximum bytes of a transfer, all of which are buffered (safety guard, 64 MiB). Only
 /// malformed commands ask for more.
 const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
 /// Bytes of a line that are always contiguous in a block-linear surface.
 const SECTOR_BYTES: usize = 16;
+/// Pages to remember, by the lower bits of their number. Constants and the QMDs that use
+/// them are uploaded in turns.
+const CACHED_PAGES: usize = 8;
 
 /// Register byte offsets for fields that trigger handler callbacks.
 pub(crate) mod offsets {
@@ -38,6 +44,79 @@ pub(crate) mod offsets {
     pub const LAUNCH_DMA: i32 = 0x1B0;
     /// Load inline data register.
     pub const LOAD_INLINE_DATA: i32 = 0x1B4;
+}
+
+/// Where a page of GPU virtual memory is, which does not have to be looked up again for
+/// each of the transfers to it.
+#[derive(Clone, Copy, Debug)]
+struct CachedPage {
+    /// GPU virtual address of the page.
+    gpu_va: u64,
+    /// [`MemoryManager::id`] and [`MemoryManager::remap_generation`] of the mapping.
+    mapping: (u64, u64),
+    /// [`PhysicalMemory::cpu_remap_generation`] that `host_address` is for.
+    cpu_remap_generation: u64,
+    /// Physical address, or [`PTE_UNMAPPED`].
+    address: u64,
+    /// Address within the host view of guest memory that is never protected, if there is
+    /// one.
+    host_address: Option<usize>,
+    /// The [`TextureCache::generation`] at which no cached texture overlapped the page.
+    without_textures_at: Option<u64>,
+}
+
+impl CachedPage {
+    /// Does not stand for any page.
+    const EMPTY: Self = Self {
+        gpu_va: u64::MAX,
+        mapping: (0, 0),
+        cpu_remap_generation: 0,
+        address: PTE_UNMAPPED,
+        host_address: None,
+        without_textures_at: None,
+    };
+
+    /// Looks up the page at `gpu_va` in `mm`. `memory` is what the caches watch.
+    fn new(
+        gpu_va: u64,
+        mapping: (u64, u64),
+        cpu_remap_generation: u64,
+        mm: &MemoryManager,
+        memory: &PhysicalMemory,
+    ) -> Self {
+        let address = mm.translate(gpu_va);
+        let host_address = if address == PTE_UNMAPPED || cpu_remap_generation == 0 {
+            None
+        } else {
+            memory
+                .resolve_report_page_host_ptr(address)
+                .filter(|host| host % align_of::<AtomicU32>() == 0)
+                // Nobody would be told about writes to any other memory.
+                .filter(|&host| {
+                    mm.physical().resolve_report_page_host_ptr(address, false) == Some(host)
+                })
+                .filter(|_| memory.cpu_remap_generation() == cpu_remap_generation)
+        };
+        Self {
+            gpu_va,
+            mapping,
+            cpu_remap_generation,
+            address,
+            host_address,
+            without_textures_at: None,
+        }
+    }
+
+    /// Whether any cached texture overlaps the page.
+    fn has_textures<R: Renderer + 'static>(&mut self, texture_cache: &TextureCache<R>) -> bool {
+        let generation = Some(texture_cache.generation());
+        if self.without_textures_at == generation {
+            return false;
+        }
+        let has_textures = texture_cache.has_overlap_range(self.address, PAGE_MASK + 1);
+        self.without_textures_at = if has_textures { None } else { generation };
+        has_textures
+    }
 }
 
 /// Inline-to-Memory engine class.
@@ -54,9 +133,8 @@ pub struct InlineToMemoryClass<R: Renderer> {
     state: DeviceState<InlineToMemoryClassState>,
     /// Where finished transfers are recorded.
     guest_writes: Arc<GuestWriteJournal>,
-    /// Physical page of the last transfer that no cached texture overlaps, and
-    /// the [`TextureCache::generation`] this was found at.
-    last_non_texture_page: Option<(u64, u64)>,
+    /// Pages that single lines were written to.
+    pages: [CachedPage; CACHED_PAGES],
 
     // -- Transfer state --
     /// Whether the destination layout is linear.
@@ -111,7 +189,7 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
             channel,
             state: DeviceState::new(),
             guest_writes: Arc::default(),
-            last_non_texture_page: None,
+            pages: [CachedPage::EMPTY; CACHED_PAGES],
             is_linear: false,
             offset: 0,
             size: 0,
@@ -209,6 +287,16 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
     ) {
         if self.finished {
             return;
+        }
+
+        let word_count = self.size / 4;
+        if self.offset == 0 && self.is_single_line() && data.len() >= word_count {
+            // All of the data is here already, so there is no need to gather it.
+            if let Some(mm) = self.channel.memory_manager() {
+                self.write_single_line(&mm, &data[..word_count], caches);
+                self.finished = true;
+                return;
+            }
         }
 
         let copy_size = data.len().min(self.buffer.len() - self.offset);
@@ -329,49 +417,16 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
             None => return,
         };
 
-        // Reinterpret the i32 buffer as bytes.
         let word_count = self.size / 4;
-        let data: &[u8] = bytemuck_cast_slice(&self.buffer[..word_count], self.size);
-
         if self.is_single_line() {
-            // Fast path: single linear line.
-            let has_caches = caches.is_some();
-            let len = self.line_length_in as usize;
-            let dst_gpu_va = self.dst_gpu_va;
-            mm.write_tracked_resource(dst_gpu_va, &data[..len]);
-            let len = len as u64;
-            if len != 0 && (dst_gpu_va ^ dst_gpu_va.wrapping_add(len - 1)) < 0x1000 {
-                // Constants uploaded ahead of a draw or dispatch: within a page, so
-                // that one translation serves everything below.
-                let address = mm.translate(dst_gpu_va);
-                if address != PTE_UNMAPPED {
-                    if let Some((buffer_cache, texture_cache)) = caches {
-                        buffer_cache.force_dirty_range(address, len);
-                        self.invalidate_textures_in_page(address, len, texture_cache);
-                    }
-                    self.guest_writes.record(address, len);
-                }
-            } else {
-                if let Some((buffer_cache, texture_cache)) = caches {
-                    let range = mm.get_physical_regions(dst_gpu_va, len);
-                    for i in 0..range.count() {
-                        let sub = range.get_sub_range(i);
-                        if sub.address() != PTE_UNMAPPED {
-                            buffer_cache.force_dirty_range(sub.address(), sub.size());
-                            texture_cache.invalidate_overlapping_range(sub.address(), sub.size());
-                        }
-                    }
-                }
-                self.guest_writes.record_gpu_va(&mm, dst_gpu_va, len);
-            }
-            // When caches were supplied, `force_dirty_range`, `write_tracked_resource`
-            // (Pool precise action), texture invalidation, and `guest_writes.record`
-            // already notified every affected consumer without churning global `cur_seq`.
-            if !has_caches {
-                self.guest_writes.advance_sequence(&self.context);
-            }
+            let buffer = std::mem::take(&mut self.buffer);
+            self.write_single_line(&mm, &buffer[..word_count], caches);
+            self.buffer = buffer;
         } else {
             // Block-linear (or multi-line linear) path.
+            // Reinterpret the i32 buffer as bytes.
+            let data: &[u8] = bytemuck_cast_slice(&self.buffer[..word_count], self.size);
+
             // Try direct texture region upload for block-linear destinations
             // (C# InlineToMemoryClass.cs:186-209).
             if !self.is_linear {
@@ -503,6 +558,143 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
         self.finished = true;
     }
 
+    /// Writes a transfer of a single linear line, `words` being all of its data.
+    fn write_single_line(
+        &mut self,
+        mm: &MemoryManager,
+        words: &[i32],
+        caches: Option<(&mut BufferCache, &mut TextureCache<R>)>,
+    ) {
+        let dst_gpu_va = self.dst_gpu_va;
+        let data = bytemuck_cast_slice(words, self.line_length_in as usize);
+        let len = data.len() as u64;
+
+        let Some((buffer_cache, texture_cache)) = caches else {
+            mm.write_tracked_resource(dst_gpu_va, data);
+            self.guest_writes.record_gpu_va(mm, dst_gpu_va, len);
+            self.guest_writes.advance_sequence(&self.context);
+            return;
+        };
+
+        // When caches were supplied, `force_dirty_range`, `write_tracked_resource`
+        // (Pool precise action), texture invalidation, and `guest_writes.record`
+        // notify every affected consumer without churning global `cur_seq`.
+        let offset = dst_gpu_va & PAGE_MASK;
+        if offset + len > PAGE_MASK + 1 {
+            mm.write_tracked_resource(dst_gpu_va, data);
+            let range = mm.get_physical_regions(dst_gpu_va, len);
+            for i in 0..range.count() {
+                let sub = range.get_sub_range(i);
+                if sub.address() != PTE_UNMAPPED {
+                    buffer_cache.force_dirty_range(sub.address(), sub.size());
+                    texture_cache.invalidate_overlapping_range(sub.address(), sub.size());
+                }
+            }
+            self.guest_writes.record_gpu_va(mm, dst_gpu_va, len);
+            return;
+        }
+
+        // Constants uploaded ahead of a draw or dispatch: within a page, so that one
+        // translation serves everything below.
+        let memory = texture_cache.physical_memory();
+        let page = self.cached_page(dst_gpu_va - offset, mm, memory);
+        if page.address == PTE_UNMAPPED {
+            return;
+        }
+        let has_textures = page.has_textures(texture_cache);
+        let page = *page;
+        if !has_textures && self.write_words_directly(&page, offset, words, memory, buffer_cache) {
+            return;
+        }
+
+        let address = page.address + offset;
+        mm.physical().write_tracked_resource(address, data);
+        buffer_cache.force_dirty_range(address, len);
+        if has_textures {
+            texture_cache.invalidate_overlapping_range(address, len);
+        }
+        self.guest_writes.record(address, len);
+    }
+
+    /// Returns the page at `gpu_va`.
+    fn cached_page(
+        &mut self,
+        gpu_va: u64,
+        mm: &MemoryManager,
+        memory: &PhysicalMemory,
+    ) -> &mut CachedPage {
+        // Before looking at any of the mappings that these vouch for.
+        let mapping = (mm.id(), mm.remap_generation());
+        let cpu_remap_generation = memory.cpu_remap_generation();
+        let page = &mut self.pages[(gpu_va >> 12) as usize % CACHED_PAGES];
+        if (page.gpu_va, page.mapping, page.cpu_remap_generation)
+            != (gpu_va, mapping, cpu_remap_generation)
+        {
+            *page = CachedPage::new(gpu_va, mapping, cpu_remap_generation, mm, memory);
+        }
+        page
+    }
+
+    /// Writes `words` to `offset` within a page that no texture overlaps, by way of the
+    /// host view of guest memory that is never protected.
+    ///
+    /// There is nothing to do for anyone if the memory holds the same already, which is
+    /// common for constants.
+    ///
+    /// Returns `false` if nothing was written, as it takes a write that is tracked.
+    fn write_words_directly(
+        &self,
+        page: &CachedPage,
+        offset: u64,
+        words: &[i32],
+        memory: &PhysicalMemory,
+        buffer_cache: &mut BufferCache,
+    ) -> bool {
+        let Some(host_address) = page.host_address else {
+            return false;
+        };
+        let address = page.address + offset;
+        let len = self.line_length_in as u64;
+        // What the memory holds is of no interest as long as that of a buffer is newer.
+        if (offset | len) % 4 != 0 || buffer_cache.may_range_be_modified(address, len) {
+            return false;
+        }
+
+        // SAFETY: `host_address` is that of a whole page, which stays mapped along with
+        // `memory`. Both that and `offset` are aligned, and the transfer does not leave the
+        // page. The guest may access it at any time, hence the atomics.
+        let dst = unsafe {
+            std::slice::from_raw_parts(
+                (host_address + offset as usize) as *const AtomicU32,
+                words.len(),
+            )
+        };
+        let is_same = dst
+            .iter()
+            .zip(words)
+            .all(|(dst, &word)| dst.load(Ordering::Relaxed) == word as u32);
+        if is_same {
+            return true;
+        }
+
+        // For pools, shader code and anything else that is not a buffer. Buffers are dealt
+        // with below, and do not need the tracking to be locked.
+        memory.cpu_memory().signal_memory_tracking(
+            address,
+            len,
+            true,
+            true,
+            Some(ResourceKind::Buffer as i32),
+        );
+        for (dst, &word) in dst.iter().zip(words) {
+            dst.store(word as u32, Ordering::Relaxed);
+        }
+        // Buffers consist of whole pages, so there is no more than one.
+        buffer_cache.force_dirty(address, len);
+        self.guest_writes.record(address, len);
+        true
+    }
+
     /// Writes all lines in `data` to guest memory, with as few writes as possible.
     fn write_lines(&self, mm: &MemoryManager, dst_calc: &OffsetCalculator, data: &[u8]) {
         // Lines must be 4-byte aligned (data pushed one word at a time).
@@ -564,28 +756,6 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
         sectors.clear();
     }
 
-    /// Marks textures overlapping a written range within a physical page dirty.
-    ///
-    /// Consecutive uploads usually go to the same page of a ring buffer, which
-    /// does not have to be looked up again until another texture is cached.
-    fn invalidate_textures_in_page(
-        &mut self,
-        address: u64,
-        size: u64,
-        texture_cache: &TextureCache<R>,
-    ) {
-        let page = address >> 12;
-        let key = Some((page, texture_cache.generation()));
-        if self.last_non_texture_page == key {
-            return;
-        }
-        if texture_cache.has_overlap_range(page << 12, 0x1000) {
-            texture_cache.invalidate_overlapping_range(address, size);
-        } else {
-            self.last_non_texture_page = key;
-        }
-    }
-
     /// Provides read access to the backing state.
     #[must_use]
     pub const fn state(&self) -> &InlineToMemoryClassState {
@@ -618,7 +788,7 @@ fn bytemuck_cast_slice(words: &[i32], max_len: usize) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
     use crate::engine::test_utils::MockRenderer;
@@ -629,7 +799,15 @@ mod tests {
     // Helpers
     // -----------------------------------------------------------------------
 
-    use crate::memory::PhysicalMemoryOps;
+    use crate::memory::buffer::tests_support::{MockContextOps, MockCpuMemory, MockRendererOps};
+    use crate::memory::buffer::{Buffer, BufferRendererOps};
+    use crate::memory::physical_memory::CpuMemoryBackend;
+    use crate::memory::{BufferStage, PhysicalMemoryOps};
+    use ryujinx_memory::range::HostMemoryRange;
+    use ryujinx_memory::tracking::{
+        MultiRegionHandle, RegionFlags, RegionHandle, SmartMultiRegionHandle,
+    };
+    use ryujinx_memory::writable_region::WritableRegion;
 
     /// Simple physical memory mock backed by a byte array.
     struct MockPhysicalMem {
@@ -723,6 +901,268 @@ mod tests {
         channel.bind_memory(mm.clone());
 
         (channel, mm, writes)
+    }
+
+    /// Caches a texture at 0x2000 that is smaller than a page.
+    fn cache_texture(
+        texture_cache: &mut TextureCache<MockRenderer>,
+    ) -> Arc<crate::image::texture::Texture<MockRenderer>> {
+        use crate::image::{FormatInfo, TextureInfo, TextureSearchFlags};
+        use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent, Target};
+        use ryujinx_memory::range::MultiRange;
+
+        let info = TextureInfo {
+            gpu_address: 0x2000,
+            width: 16,
+            height: 8,
+            depth_or_layers: 1,
+            levels: 1,
+            samples_in_x: 1,
+            samples_in_y: 1,
+            stride: 0,
+            is_linear: false,
+            gob_blocks_in_y: 1,
+            gob_blocks_in_z: 1,
+            gob_blocks_in_tile_x: 1,
+            ampere_gob: false,
+            target: Target::Texture2D,
+            format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
+            depth_stencil_mode: DepthStencilMode::Depth,
+            swizzle_r: SwizzleComponent::Red,
+            swizzle_g: SwizzleComponent::Green,
+            swizzle_b: SwizzleComponent::Blue,
+            swizzle_a: SwizzleComponent::Alpha,
+        };
+        texture_cache
+            .find_or_create_texture(
+                0x2000,
+                info,
+                TextureSearchFlags::NONE,
+                Some(MultiRange::single(0x2000, 0x200)),
+                0,
+            )
+            .expect("texture created")
+    }
+
+    /// Guest memory with a host view that is never protected, like that of the emulator.
+    struct BackedMemory {
+        inner: MockCpuMemory,
+        /// Number of writes that did not go to the host view directly.
+        writes: Arc<AtomicUsize>,
+        /// Number of times that all of the memory was remapped, each to the next
+        /// [`Self::SIZE`] bytes of the backing memory.
+        remaps: Arc<AtomicU64>,
+    }
+
+    impl BackedMemory {
+        const SIZE: u64 = 0x8000;
+
+        fn new() -> Self {
+            Self {
+                inner: MockCpuMemory::new(2 * Self::SIZE as usize),
+                writes: Arc::default(),
+                remaps: Arc::default(),
+            }
+        }
+
+        fn backing_address(&self, va: u64) -> u64 {
+            assert!(va < Self::SIZE);
+            self.remaps.load(Ordering::Relaxed) * Self::SIZE + va
+        }
+    }
+
+    impl CpuMemoryBackend for BackedMemory {
+        fn read(&self, va: u64, data: &mut [u8]) {
+            self.inner.read(self.backing_address(va), data);
+        }
+
+        fn write(&self, va: u64, data: &[u8]) {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.write(self.backing_address(va), data);
+        }
+
+        fn write_untracked(&self, va: u64, data: &[u8]) {
+            self.write(va, data);
+        }
+
+        fn get_span(&self, va: u64, size: usize, tracked: bool) -> Vec<u8> {
+            self.inner.get_span(self.backing_address(va), size, tracked)
+        }
+
+        fn get_host_regions(&self, va: u64, size: u64) -> Vec<HostMemoryRange> {
+            self.inner.get_host_regions(va, size)
+        }
+
+        fn is_mapped(&self, va: u64) -> bool {
+            va < Self::SIZE
+        }
+
+        fn signal_memory_tracking(
+            &self,
+            va: u64,
+            size: u64,
+            write: bool,
+            precise: bool,
+            exempt_id: Option<i32>,
+        ) {
+            self.inner
+                .signal_memory_tracking(va, size, write, precise, exempt_id);
+        }
+
+        fn get_writable_region(&self, va: u64, size: usize, tracked: bool) -> WritableRegion {
+            WritableRegion::unmanaged(self.get_span(va, size, tracked))
+        }
+
+        fn write_with_redundancy_check(&self, va: u64, data: &[u8]) -> bool {
+            self.write(va, data);
+            true
+        }
+
+        fn begin_tracking(&self, va: u64, size: u64, id: i32, flags: RegionFlags) -> RegionHandle {
+            self.inner.begin_tracking(va, size, id, flags)
+        }
+
+        fn begin_granular_tracking(
+            &self,
+            va: u64,
+            size: u64,
+            handles: Option<Vec<RegionHandle>>,
+            granularity: u64,
+            id: i32,
+            flags: RegionFlags,
+        ) -> MultiRegionHandle {
+            self.inner
+                .begin_granular_tracking(va, size, handles, granularity, id, flags)
+        }
+
+        fn begin_smart_granular_tracking(
+            &self,
+            va: u64,
+            size: u64,
+            granularity: u64,
+            id: i32,
+        ) -> SmartMultiRegionHandle {
+            self.inner
+                .begin_smart_granular_tracking(va, size, granularity, id)
+        }
+
+        fn backing_host_info(&self) -> Option<(usize, usize)> {
+            let mut data = self.inner.data.lock().unwrap();
+            Some((data.as_mut_ptr().expose_provenance(), data.len()))
+        }
+
+        fn translate_to_backing_pa(&self, va: u64) -> Option<u64> {
+            (va < Self::SIZE).then(|| self.backing_address(va))
+        }
+
+        fn cpu_remap_generation(&self) -> u64 {
+            self.remaps.load(Ordering::Relaxed) + 1
+        }
+    }
+
+    /// An engine along with caches of the same [`BackedMemory`], all of which is mapped
+    /// at [`Self::VA`].
+    struct BackedEngine {
+        engine: InlineToMemoryClass<MockRenderer>,
+        ctx: Arc<GpuContext<MockRenderer>>,
+        journal: Arc<GuestWriteJournal>,
+        mm: Arc<MemoryManager>,
+        memory: Arc<PhysicalMemory>,
+        writes: Arc<AtomicUsize>,
+        remaps: Arc<AtomicU64>,
+        renderer: Arc<MockRendererOps>,
+        buffer_ctx: Arc<MockContextOps>,
+        buffer_cache: BufferCache,
+        texture_cache: TextureCache<MockRenderer>,
+    }
+
+    impl BackedEngine {
+        const VA: u64 = 0x10_0000;
+
+        fn new() -> Self {
+            use crate::engine::gpfifo::gpfifo_device::GPFifoDevice;
+            use crate::memory::PteKind;
+
+            let backend = BackedMemory::new();
+            let writes = Arc::clone(&backend.writes);
+            let remaps = Arc::clone(&backend.remaps);
+            let memory = Arc::new(PhysicalMemory::new(Box::new(backend)));
+            let mm = Arc::new(MemoryManager::new(Box::new(Arc::clone(&memory))));
+            mm.map(0, Self::VA, BackedMemory::SIZE, PteKind::Pitch);
+            let channel = Arc::new(GpuChannel::new(Arc::new(GPFifoDevice::new())));
+            channel.bind_memory(Arc::clone(&mm));
+
+            let renderer = Arc::new(MockRendererOps::new());
+            let buffer_ctx = Arc::new(MockContextOps::new());
+            let buffer_cache =
+                BufferCache::new(renderer.clone(), Arc::clone(&memory), buffer_ctx.clone());
+            let ctx = make_context();
+            ctx.set_gpu_thread();
+            let texture_cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&memory));
+            let journal = Arc::new(GuestWriteJournal::default());
+            let mut engine = InlineToMemoryClass::new(Arc::clone(&ctx), channel, true);
+            engine.share_guest_writes(Arc::clone(&journal));
+            Self {
+                engine,
+                ctx,
+                journal,
+                mm,
+                memory,
+                writes,
+                remaps,
+                renderer,
+                buffer_ctx,
+                buffer_cache,
+                texture_cache,
+            }
+        }
+
+        /// Creates a buffer for the page at `address` that shaders have the address of.
+        fn expose_buffer(&mut self, address: u64) -> Arc<Buffer> {
+            self.buffer_cache
+                .create_buffer(address, 0x1000, BufferStage::None);
+            let buffer = self
+                .buffer_cache
+                .find_buffer_arc(address, 0x1000)
+                .expect("buffer");
+            self.buffer_cache.expose_buffer_to_bda(&buffer);
+            self.synchronize_bda_buffers();
+            buffer.synchronize_memory(address, 0x1000);
+            assert!(!buffer.has_pending_cpu_sync());
+            buffer
+        }
+
+        /// Uploads what was recorded for the buffers that shaders have the address of.
+        fn synchronize_bda_buffers(&mut self) {
+            let sequence = self.journal.prepare_bda_sync(&self.ctx, &self.buffer_cache);
+            self.buffer_cache.synchronize_bda_buffers(sequence);
+        }
+
+        /// Starts a transfer of a line of `size` bytes.
+        fn launch(&mut self, va: u64, size: u32) {
+            let state = self.engine.state.state_mut();
+            state.line_length_in = size;
+            state.line_count = 1;
+            state.offset_out = va as u32;
+            self.engine.write(offsets::LAUNCH_DMA, 1);
+        }
+
+        /// Transfers `words`, and returns the number of writes that took.
+        fn upload(&mut self, va: u64, words: &[i32]) -> usize {
+            self.launch(va, words.len() as u32 * 4);
+            self.load(words)
+        }
+
+        /// Sends `words`, and returns the number of writes that took.
+        fn load(&mut self, words: &[i32]) -> usize {
+            let before = self.writes.load(Ordering::Relaxed);
+            self.engine.load_inline_data_with_caches(
+                words,
+                &mut self.buffer_cache,
+                &mut self.texture_cache,
+            );
+            self.writes.load(Ordering::Relaxed) - before
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -891,11 +1331,8 @@ mod tests {
 
     #[test]
     fn upload_looks_up_textures_once_per_page_until_another_is_cached() {
-        use crate::image::{FormatInfo, TextureInfo, TextureSearchFlags};
         use crate::memory::buffer::tests_support::make_test_deps;
         use crate::memory::physical_memory::tests::make_test_physical_memory;
-        use ryujinx_graphics_gal::{DepthStencilMode, Format, SwizzleComponent, Target};
-        use ryujinx_memory::range::MultiRange;
 
         let (renderer, phys, buffer_ctx) = make_test_deps(0x10000);
         let mut buffer_cache = BufferCache::new(renderer, phys, buffer_ctx);
@@ -913,55 +1350,193 @@ mod tests {
             engine.write(offsets::LAUNCH_DMA, 1);
             engine.load_inline_data_with_caches(&[value], &mut buffer_cache, texture_cache);
             assert_eq!(mm.get_span(u64::from(va), 4, false), value.to_le_bytes());
-            engine.last_non_texture_page
+            engine.pages[(va >> 12) as usize % CACHED_PAGES].without_textures_at
         };
 
-        assert_eq!(upload(0x1010, 1, &mut texture_cache), Some((1, 0)));
-        assert_eq!(upload(0x1020, 2, &mut texture_cache), Some((1, 0)));
-        assert_eq!(upload(0x2FFC, 3, &mut texture_cache), Some((2, 0)));
+        assert_eq!(upload(0x1010, 1, &mut texture_cache), Some(0));
+        assert_eq!(upload(0x1020, 2, &mut texture_cache), Some(0));
+        assert_eq!(upload(0x2FFC, 3, &mut texture_cache), Some(0));
 
-        let info = TextureInfo {
-            gpu_address: 0x2000,
-            width: 16,
-            height: 8,
-            depth_or_layers: 1,
-            levels: 1,
-            samples_in_x: 1,
-            samples_in_y: 1,
-            stride: 0,
-            is_linear: false,
-            gob_blocks_in_y: 1,
-            gob_blocks_in_z: 1,
-            gob_blocks_in_tile_x: 1,
-            ampere_gob: false,
-            target: Target::Texture2D,
-            format_info: FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4),
-            depth_stencil_mode: DepthStencilMode::Depth,
-            swizzle_r: SwizzleComponent::Red,
-            swizzle_g: SwizzleComponent::Green,
-            swizzle_b: SwizzleComponent::Blue,
-            swizzle_a: SwizzleComponent::Alpha,
-        };
-        let texture = texture_cache
-            .find_or_create_texture(
-                0x2000,
-                info,
-                TextureSearchFlags::NONE,
-                Some(MultiRange::single(0x2000, 0x200)),
-                0,
-            )
-            .expect("texture created");
+        let texture = cache_texture(&mut texture_cache);
         let generation = texture_cache.generation();
         assert_ne!(generation, 0);
 
         // Not on the texture, but in its page, which thus is not remembered.
         texture.signal_modified();
-        assert_eq!(upload(0x2800, 4, &mut texture_cache), Some((2, 0)));
+        assert_eq!(upload(0x2800, 4, &mut texture_cache), None);
         assert!(texture.is_gpu_modified());
         // On the texture, right after an upload elsewhere.
-        assert_eq!(upload(0x1000, 5, &mut texture_cache), Some((1, generation)));
-        assert_eq!(upload(0x2100, 6, &mut texture_cache), Some((1, generation)));
+        assert_eq!(upload(0x1000, 5, &mut texture_cache), Some(generation));
+        assert_eq!(upload(0x2100, 6, &mut texture_cache), None);
         assert!(!texture.is_gpu_modified());
+    }
+
+    /// Lines within a page do not need a tracked write, yet whoever depends on the memory
+    /// hears about them, as long as they change anything.
+    #[test]
+    fn single_lines_are_written_directly_if_they_change_anything() {
+        const WORDS: [i32; 4] = [1, -2, 3, -4];
+        let data: Vec<u8> = WORDS.into_iter().flat_map(i32::to_le_bytes).collect();
+
+        let mut backed = BackedEngine::new();
+        let buffer = backed.expose_buffer(0x3000);
+        // A pool, and shader code.
+        let handles = [ResourceKind::Pool, ResourceKind::None].map(|kind| {
+            let memory = backed.memory.cpu_memory();
+            memory.begin_tracking(0x3000, 0x1000, kind as i32, RegionFlags::NONE)
+        });
+        let reset_handles = || handles.iter().for_each(|handle| handle.reprotect(false));
+        reset_handles();
+
+        assert_eq!(backed.upload(BackedEngine::VA + 0x3010, &WORDS), 0);
+        assert!(backed.engine.finished);
+        // There was no need to gather the data.
+        assert!(backed.engine.buffer.iter().all(|&word| word == 0));
+        assert_eq!(backed.memory.get_span(0x3010, 16, false), data);
+        assert!(
+            handles
+                .iter()
+                .all(ryujinx_memory::tracking::RegionHandle::dirty)
+        );
+        assert!(buffer.has_pending_cpu_sync());
+        backed.synchronize_bda_buffers();
+        let uploaded = backed.renderer.get_buffer_data(buffer.handle(), 0x10, 16);
+        assert_eq!(uploaded, data);
+
+        // The same once more, as a whole and word by word.
+        reset_handles();
+        backed
+            .renderer
+            .set_buffer_data(buffer.handle(), 0x10, &[0xFF; 16]);
+        assert_eq!(backed.upload(BackedEngine::VA + 0x3010, &WORDS), 0);
+        backed.launch(BackedEngine::VA + 0x3010, 16);
+        for word in WORDS {
+            assert!(!backed.engine.finished);
+            assert_eq!(backed.load(&[word]), 0);
+        }
+        assert!(backed.engine.finished);
+        assert!(
+            !handles
+                .iter()
+                .any(ryujinx_memory::tracking::RegionHandle::dirty)
+        );
+        assert!(!buffer.has_pending_cpu_sync());
+        backed.synchronize_bda_buffers();
+        let uploaded = backed.renderer.get_buffer_data(buffer.handle(), 0x10, 16);
+        assert_eq!(uploaded, [0xFF; 16]);
+
+        // Another value for one of the words.
+        backed.launch(BackedEngine::VA + 0x3010, 16);
+        for word in [1, -2, 5, -4] {
+            assert_eq!(backed.load(&[word]), 0);
+        }
+        assert_eq!(backed.memory.get_span(0x3018, 4, false), 5i32.to_le_bytes());
+        assert!(
+            handles
+                .iter()
+                .all(ryujinx_memory::tracking::RegionHandle::dirty)
+        );
+        assert!(buffer.has_pending_cpu_sync());
+    }
+
+    /// What guest memory holds says nothing about buffers that the GPU may have written.
+    #[test]
+    fn single_lines_replace_what_the_gpu_wrote() {
+        const WORDS: [i32; 2] = [7, 8];
+        let data: Vec<u8> = WORDS.into_iter().flat_map(i32::to_le_bytes).collect();
+
+        let mut backed = BackedEngine::new();
+        let buffer = backed.expose_buffer(0x3000);
+        assert_eq!(backed.upload(BackedEngine::VA + 0x3000, &WORDS), 0);
+        buffer.synchronize_memory(0x3000, 0x1000);
+
+        for is_bda in [false, true] {
+            backed
+                .renderer
+                .set_buffer_data(buffer.handle(), 0, &[0xFF; 0x20]);
+            if is_bda {
+                backed
+                    .buffer_ctx
+                    .bda_write_epoch
+                    .fetch_add(1, Ordering::Release);
+            } else {
+                buffer.signal_modified(0x3000, 0x1000, BufferStage::Compute);
+            }
+            assert!(backed.buffer_cache.may_range_be_modified(0x3000, 8));
+
+            assert_eq!(backed.upload(BackedEngine::VA + 0x3000, &WORDS), 1);
+            assert!(buffer.has_pending_cpu_sync());
+            backed.synchronize_bda_buffers();
+            let mut expected = data.clone();
+            expected.extend([0xFF; 0x18]);
+            assert_eq!(
+                backed.renderer.get_buffer_data(buffer.handle(), 0, 0x20),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn single_lines_next_to_textures_are_tracked() {
+        let mut backed = BackedEngine::new();
+        assert_eq!(backed.upload(BackedEngine::VA + 0x2800, &[1]), 0);
+        let texture = cache_texture(&mut backed.texture_cache);
+        texture.signal_modified();
+        assert_eq!(backed.upload(BackedEngine::VA + 0x2800, &[1]), 1);
+        assert!(texture.is_gpu_modified());
+        assert_eq!(backed.upload(BackedEngine::VA + 0x2100, &[1]), 1);
+        assert!(!texture.is_gpu_modified());
+        // Other pages are not affected.
+        assert_eq!(backed.upload(BackedEngine::VA + 0x3000, &[1]), 0);
+    }
+
+    #[test]
+    fn single_lines_follow_remapped_pages() {
+        use crate::memory::PteKind;
+
+        let mut backed = BackedEngine::new();
+        let read = |memory: &PhysicalMemory, address| {
+            i32::from_le_bytes(memory.get_span(address, 4, false).try_into().unwrap())
+        };
+        assert_eq!(backed.upload(BackedEngine::VA + 0x3000, &[1]), 0);
+
+        // By the GPU.
+        backed
+            .mm
+            .map(0x5000, BackedEngine::VA + 0x3000, 0x1000, PteKind::Pitch);
+        assert_eq!(backed.upload(BackedEngine::VA + 0x3000, &[2]), 0);
+        assert_eq!(read(&backed.memory, 0x3000), 1);
+        assert_eq!(read(&backed.memory, 0x5000), 2);
+
+        // By the CPU.
+        backed.remaps.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(read(&backed.memory, 0x5000), 0);
+        assert_eq!(backed.upload(BackedEngine::VA + 0x3000, &[2]), 0);
+        assert_eq!(read(&backed.memory, 0x5000), 2);
+
+        // Nothing is left to write to.
+        backed.mm.unmap(BackedEngine::VA + 0x3000, 0x1000);
+        assert_eq!(backed.upload(BackedEngine::VA + 0x3000, &[3]), 0);
+        assert!(backed.engine.finished);
+        assert_eq!(read(&backed.memory, 0x5000), 2);
+    }
+
+    /// Lines that are not made up of whole words, or that do not fit in a page.
+    #[test]
+    fn other_single_lines_are_written_in_full() {
+        let mut backed = BackedEngine::new();
+        let buffers = [0x3000, 0x4000].map(|address| backed.expose_buffer(address));
+
+        backed.launch(BackedEngine::VA + 0x3000, 5);
+        assert_eq!(backed.load(&[-1, -1]), 1);
+        let expected = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0];
+        assert_eq!(backed.memory.get_span(0x3000, 8, false), expected);
+        assert!(buffers[0].has_pending_cpu_sync());
+        buffers[0].synchronize_memory(0x3000, 0x1000);
+
+        assert_ne!(backed.upload(BackedEngine::VA + 0x3FFC, &[-1, -1]), 0);
+        assert_eq!(backed.memory.get_span(0x3FFC, 8, false), [0xFF; 8]);
+        assert!(buffers.iter().all(|buffer| buffer.has_pending_cpu_sync()));
     }
 
     #[test]

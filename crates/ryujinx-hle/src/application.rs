@@ -2274,6 +2274,43 @@ pub struct NupRomFsStorage {
     cache: parking_lot::Mutex<NupExtentCache>,
 }
 
+/// Computes the RAM LRU byte cap for `NupExtentCache` from total host RAM.
+///
+/// Tight hosts (`<= 18 GiB`, e.g. 12–16 GiB machines running 12 GiB Switch 2
+/// titles) cap `.nup` extent caching to `128–192 MiB` so host RAM stays free
+/// for guest DRAM and GPU driver allocations; larger hosts use `total_ram / 32`
+/// clamped to `256–512 MiB`.
+const fn nup_extent_cache_max_bytes(total_ram_bytes: u64) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    const TIGHT_HOST_RAM_BYTES: u64 = 18 * GIB;
+    let bytes = if total_ram_bytes == 0 {
+        192 * MIB
+    } else if total_ram_bytes <= TIGHT_HOST_RAM_BYTES {
+        let scaled = total_ram_bytes / 96;
+        if scaled < 128 * MIB {
+            128 * MIB
+        } else if scaled > 192 * MIB {
+            192 * MIB
+        } else {
+            scaled
+        }
+    } else {
+        let scaled = total_ram_bytes / 32;
+        if scaled < 256 * MIB {
+            256 * MIB
+        } else if scaled > 512 * MIB {
+            512 * MIB
+        } else {
+            scaled
+        }
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        bytes as usize
+    }
+}
+
 impl NupRomFsStorage {
     fn make_disk_slots(count: usize) -> Box<[OnceLock<Arc<CachedNupExtent>>]> {
         (0..count)
@@ -2286,10 +2323,9 @@ impl NupRomFsStorage {
     /// an in-memory or memory-mapped buffer.
     #[must_use]
     pub fn new(location: NupRomFsLocation, package: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Self {
-        let total_ram =
-            usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
-                .unwrap_or(16 * 1024 * 1024 * 1024);
-        let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
+        let max_bytes = nup_extent_cache_max_bytes(
+            ryujinx_common::system_interop::total_physical_memory_bytes(),
+        );
         Self::with_cache_limits(location, package, max_bytes, NUP_DISK_CACHE_THRESHOLD_BYTES)
     }
 
@@ -2298,10 +2334,9 @@ impl NupRomFsStorage {
     /// Switch 2 `.nup` files into the process working set).
     #[must_use]
     pub fn from_file(location: NupRomFsLocation, file: std::fs::File, file_len: u64) -> Self {
-        let total_ram =
-            usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
-                .unwrap_or(16 * 1024 * 1024 * 1024);
-        let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
+        let max_bytes = nup_extent_cache_max_bytes(
+            ryujinx_common::system_interop::total_physical_memory_bytes(),
+        );
         let disk_slots = Self::make_disk_slots(location.layout.extents.len());
         Self {
             storage_id: next_nup_storage_id(),
@@ -2328,10 +2363,9 @@ impl NupRomFsStorage {
     pub fn from_path(location: NupRomFsLocation, path: &Path) -> std::io::Result<Self> {
         let pool = ReadFilePool::open_path(path)?;
         let file_len = pool.get().metadata()?.len();
-        let total_ram =
-            usize::try_from(ryujinx_common::system_interop::total_physical_memory_bytes())
-                .unwrap_or(16 * 1024 * 1024 * 1024);
-        let max_bytes = (total_ram / 32).clamp(256 * 1024 * 1024, 512 * 1024 * 1024);
+        let max_bytes = nup_extent_cache_max_bytes(
+            ryujinx_common::system_interop::total_physical_memory_bytes(),
+        );
         let disk_slots = Self::make_disk_slots(location.layout.extents.len());
         Ok(Self {
             storage_id: next_nup_storage_id(),
@@ -4939,6 +4973,22 @@ mod tests {
         assert_eq!(&out_a3[..], &plain_a[256..512]);
     }
 
+    #[test]
+    fn nup_extent_cache_max_bytes_caps_tight_hosts() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(super::nup_extent_cache_max_bytes(8 * GIB), 128 * MIB);
+        assert_eq!(super::nup_extent_cache_max_bytes(12 * GIB), 128 * MIB);
+        let cap_16g = super::nup_extent_cache_max_bytes(16 * GIB);
+        assert!(
+            (128 * MIB..=192 * MIB).contains(&cap_16g),
+            "16 GiB host cap {cap_16g} should stay in 128..=192 MiB"
+        );
+        assert_eq!(super::nup_extent_cache_max_bytes(18 * GIB), 192 * MIB);
+        assert_eq!(super::nup_extent_cache_max_bytes(24 * GIB), 512 * MIB);
+        assert_eq!(super::nup_extent_cache_max_bytes(32 * GIB), 512 * MIB);
+    }
+
     const MAIN_BUILD_ID: u8 = 0xA1;
     const SDK_BUILD_ID: u8 = 0x5D;
 
@@ -4978,7 +5028,9 @@ mod tests {
     /// Writes `patch` as `exefs_patches/<stem>.ips` in a fresh mod directory and
     /// applies it, returning the record count and the patched program bytes.
     fn apply_ips_file(stem: &str, patch: &[u8]) -> (usize, Vec<u8>) {
-        let dir = std::env::temp_dir().join(format!("ryujinx_ips_{}", std::process::id()));
+        static NEXT_DIR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_DIR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ryujinx_ips_{}_{}", std::process::id(), seq));
         let _ = std::fs::remove_dir_all(&dir);
         let patches = dir.join("exefs_patches");
         std::fs::create_dir_all(&patches).unwrap();

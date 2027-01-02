@@ -59,7 +59,7 @@ use crate::config::{
 use crate::crash_report::{
     CrashDumpRecord, DIAGNOSTIC_DUMP_API_URL, DISCORD_INVITE_URL, DiagnosticDumpBundle,
     DiagnosticDumpKind, GITHUB_ISSUES_URL, GITHUB_REPO_URL, UploadedDumpReceipt, WEBSITE_URL,
-    WIKI_URL, clear_pending_crash_marker, crash_dumps_dir, list_local_dumps,
+    WIKI_URL, clear_pending_crash_marker, crash_dumps_dir, latest_log_path, list_local_dumps,
     load_pending_crash_dump,
 };
 use crate::emulator::{LibraryEntry, scan_game_library, verify_rom_package};
@@ -767,6 +767,23 @@ enum UpdateInstallEvent {
     Stage(String),
     Done(Box<AppliedUpdate>),
     Failed(String),
+}
+
+/// What to tell the user about a game process that did not exit cleanly.
+fn game_exit_failure(status: std::process::ExitStatus, data_dir: &Path) -> Option<String> {
+    if status.success() {
+        return None;
+    }
+    // Windows reports crashes as `NTSTATUS` values, which are only known in hex.
+    let code = match status.code() {
+        Some(code) if (0..=0xFFFF).contains(&code) => format!("exit code {code}"),
+        Some(code) => format!("exit code 0x{code:08X}"),
+        None => status.to_string(),
+    };
+    Some(format!(
+        "Game stopped unexpectedly ({code}). Log: {}",
+        latest_log_path(data_dir).display()
+    ))
 }
 
 struct RunningGameProcess {
@@ -1874,11 +1891,12 @@ impl SwitchEmuGui {
     }
 
     fn poll_running_game(&mut self) {
-        let exited = self
-            .running_game
-            .as_mut()
-            .is_some_and(|g| matches!(g.child.try_wait(), Ok(Some(_)) | Err(_)));
-        if exited {
+        let exited = match self.running_game.as_mut().map(|g| g.child.try_wait()) {
+            None | Some(Ok(None)) => None,
+            Some(Ok(Some(status))) => Some(Some(status)),
+            Some(Err(_)) => Some(None),
+        };
+        if let Some(exit_status) = exited {
             if let Some(game) = self.running_game.take() {
                 let _ = std::fs::remove_file(&game.control_file);
             }
@@ -1888,6 +1906,13 @@ impl SwitchEmuGui {
                 } else {
                     self.status = format!("Input recording ended ({})", rec_path.display());
                 }
+            }
+            if let Some(failure) =
+                exit_status.and_then(|status| game_exit_failure(status, &self.data_dir))
+            {
+                tracing::error!(status = %failure, "the game process failed");
+                self.big_picture.banner = Some(failure.clone());
+                self.status = failure;
             }
         }
     }
@@ -6961,6 +6986,55 @@ mod tests {
             channel: UpdateChannel::Stable,
             current_label: "v0.5.0".to_owned(),
         }
+    }
+
+    #[test]
+    fn a_crashed_game_replaces_the_launched_status() {
+        let dir =
+            std::env::temp_dir().join(format!("switchemu_gui_exit_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let config = EmulatorConfig {
+            game_dirs: Vec::new(),
+            check_updates_on_startup: false,
+            ..EmulatorConfig::default()
+        };
+        let mut gui = test_gui(dir.clone(), config, None);
+        let mut run = |code: i32| {
+            let mut child = if cfg!(windows) {
+                let mut cmd = Command::new("cmd");
+                cmd.args(["/C", &format!("exit {code}")]);
+                cmd
+            } else {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", &format!("exit {code}")]);
+                cmd
+            }
+            .spawn()
+            .expect("spawn child");
+            child.wait().expect("wait for child");
+            "Launched game".clone_into(&mut gui.status);
+            gui.big_picture.banner = None;
+            gui.running_game = Some(RunningGameProcess {
+                child,
+                title_id: None,
+                control_file: dir.join("control.txt"),
+            });
+            gui.poll_running_game();
+            assert!(gui.running_game.is_none());
+            (gui.status.clone(), gui.big_picture.banner.clone())
+        };
+
+        assert_eq!(run(0), ("Launched game".to_owned(), None));
+        let log = dir.join("logs").join("latest.log");
+        let crashed = format!(
+            "Game stopped unexpectedly (exit code 101). Log: {}",
+            log.display()
+        );
+        assert_eq!(run(101), (crashed.clone(), Some(crashed)));
+        #[cfg(windows)]
+        assert!(run(-1_073_741_819).0.contains("exit code 0xC0000005"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -945,6 +945,7 @@ impl PreparedSession {
         boot_config.clock_offset_secs = rtc_offset_secs;
         boot_config.data_root = data_dir.to_path_buf();
         boot_config.app_control = app.application_control();
+        boot_config.system_language = Some(config.system_language.clone());
         boot_config.audio_driver = Arc::clone(&audio_driver);
         boot_config.audio_memory = Arc::new(GuestAudioMemory::new(view.clone()));
         if !config.active_profile.trim().is_empty() {
@@ -1379,6 +1380,9 @@ impl PreparedSession {
     }
 }
 
+/// How long a session that was told to stop may take to save its caches and exit.
+pub const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Runs a ROM headlessly (with optional wall-clock timeout via `exec_cap_ms`).
 ///
 /// # Errors
@@ -1451,7 +1455,7 @@ pub fn run_headless(
                     );
                 }
                 stop.store(true, std::sync::atomic::Ordering::Release);
-                let grace = std::time::Instant::now() + Duration::from_secs(15);
+                let grace = std::time::Instant::now() + SESSION_STOP_TIMEOUT;
                 while !handle.is_finished() && std::time::Instant::now() < grace {
                     std::thread::sleep(Duration::from_millis(10));
                 }

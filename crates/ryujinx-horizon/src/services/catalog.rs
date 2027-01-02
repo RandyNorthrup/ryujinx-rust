@@ -89,7 +89,8 @@ impl IpcService for Lbl {
 pub mod ptm_command {
     /// `GetTemperatureRange(location: u8) -> (i32 min, i32 max)`.
     pub const GET_TEMPERATURE_RANGE: u32 = 0;
-    /// `GetTemperature(location: u8) -> i32`.
+    /// `GetTemperature(location: u8) -> i32`, in whole degrees Celsius (the unit
+    /// of `GetTemperatureRange`).
     pub const GET_TEMPERATURE: u32 = 1;
     /// `SetMeasurementMode(location: u8, mode: u8)`.
     pub const SET_MEASUREMENT_MODE: u32 = 2;
@@ -126,7 +127,10 @@ impl IpcService for Ptm {
                 out.extend_from_slice(&100i32.to_le_bytes());
                 ServiceReply::ok(out)
             }
-            ptm_command::GET_TEMPERATURE | ptm_command::GET_TEMPERATURE_MILLI_C => {
+            ptm_command::GET_TEMPERATURE => {
+                ServiceReply::ok((self.milli_celsius / 1000).to_le_bytes().to_vec())
+            }
+            ptm_command::GET_TEMPERATURE_MILLI_C => {
                 ServiceReply::ok(self.milli_celsius.to_le_bytes().to_vec())
             }
             ptm_command::SET_MEASUREMENT_MODE => ServiceReply::ok(vec![]),
@@ -625,7 +629,71 @@ pub mod fatal_command {
     pub const THROW_FATAL_WITH_POLICY: u32 = 1;
 }
 
-/// The fatal-error service: records the last reported fatal result.
+/// The registers `ThrowFatalWithCpuContext` reports for a 64-bit guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FatalCpuContext {
+    pc: u64,
+    lr: u64,
+    sp: u64,
+    far: u64,
+}
+
+impl FatalCpuContext {
+    /// Byte offset of `is_aarch32`, which follows the register union.
+    const IS_AARCH32_OFFSET: usize = 0x248;
+
+    /// Parse the `nn::fatal::CpuContext` input buffer. `None` when it is too short
+    /// or holds 32-bit registers.
+    fn parse(data: &[u8]) -> Option<Self> {
+        if *data.get(Self::IS_AARCH32_OFFSET)? != 0 {
+            return None;
+        }
+        let register = |offset: usize| {
+            data.get(offset..offset + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_le_bytes)
+        };
+        Some(Self {
+            lr: register(0xF0)?,
+            sp: register(0xF8)?,
+            pc: register(0x100)?,
+            far: register(0x128)?,
+        })
+    }
+}
+
+/// Format a result the way the console shows it, e.g. `2168-0002`.
+fn result_error_code(result: u32) -> String {
+    format!(
+        "{:04}-{:04}",
+        2000 + (result & 0x1FF),
+        (result >> 9) & 0x1FFF
+    )
+}
+
+/// Log a guest-reported fatal error, so a crash log names its cause.
+fn log_fatal(result: u32, ctx: &ServiceContext) {
+    let registers = ctx
+        .request
+        .send_data
+        .iter()
+        .find_map(|data| FatalCpuContext::parse(data));
+    tracing::error!(
+        result = format_args!("{result:#010x}"),
+        error_code = %result_error_code(result),
+        policy = ?(ctx.command_id != fatal_command::THROW_FATAL)
+            .then(|| ctx.input.get(4..8))
+            .flatten()
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes),
+        pid = ?ctx.request.send_pid,
+        thread = std::thread::current().name().unwrap_or("<unnamed>"),
+        registers = ?registers,
+        "the guest reported a fatal error"
+    );
+}
+
+/// The fatal-error service: logs and records the last reported fatal result.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Fatal {
     last: Option<u32>,
@@ -646,7 +714,9 @@ impl IpcService for Fatal {
             | fatal_command::THROW_FATAL_WITH_POLICY
             | fatal_command::THROW_FATAL_WITH_CPU_CONTEXT => {
                 if ctx.input.len() >= 4 {
-                    self.last = Some(u32::from_le_bytes(ctx.input[0..4].try_into().expect("4")));
+                    let result = u32::from_le_bytes(ctx.input[0..4].try_into().expect("4"));
+                    log_fatal(result, ctx);
+                    self.last = Some(result);
                 }
                 ServiceReply::ok(vec![])
             }
@@ -711,8 +781,8 @@ impl IpcService for InitAckService {
 #[cfg(test)]
 mod tests {
     use super::{
-        Caps, Fatal, InitAckService, Lbl, Prepo, Psm, Ptm, caps_command, fatal_command,
-        lbl_command, prepo_command, psm_command, ptm_command,
+        Caps, Fatal, FatalCpuContext, InitAckService, Lbl, Prepo, Psm, Ptm, caps_command,
+        fatal_command, lbl_command, prepo_command, psm_command, ptm_command, result_error_code,
     };
     use crate::sf::hipc::HipcMessage;
     use crate::sf::service::{IpcService, ServiceContext, ServiceReply};
@@ -741,11 +811,59 @@ mod tests {
     #[test]
     fn ptm_reports_temperature() {
         let mut ptm = Ptm::default();
-        let r = call(&mut ptm, ptm_command::GET_TEMPERATURE, &[0]);
+        let mut read = |id: u32| {
+            let r = call(&mut ptm, id, &[0]);
+            assert_eq!(r.result, 0);
+            <[u8; 4]>::try_from(&r.output[0..4]).unwrap()
+        };
+        // Whole degrees, inside the range the service itself reports.
+        let celsius = i32::from_le_bytes(read(ptm_command::GET_TEMPERATURE));
+        assert_eq!(celsius, 35);
+        assert!((0..=100).contains(&celsius));
+        // The millidegree and float variants keep their own units.
         assert_eq!(
-            i32::from_le_bytes(r.output[0..4].try_into().unwrap()),
+            i32::from_le_bytes(read(ptm_command::GET_TEMPERATURE_MILLI_C)),
             35_000
         );
+        let float = f32::from_le_bytes(read(ptm_command::GET_TEMPERATURE_F32));
+        assert!((float - 35.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn fatal_reports_decode_the_error_code_and_registers() {
+        // am NoMessages: module 128, description 3.
+        assert_eq!(result_error_code(0x680), "2128-0003");
+        assert_eq!(result_error_code(0), "2000-0000");
+
+        let mut context = vec![0u8; 0x250];
+        for (offset, value) in [(0xF0, 2u64), (0xF8, 3), (0x100, 1), (0x128, 4)] {
+            context[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(
+            FatalCpuContext::parse(&context),
+            Some(FatalCpuContext {
+                pc: 1,
+                lr: 2,
+                sp: 3,
+                far: 4,
+            })
+        );
+        // A truncated or 32-bit context is not decoded as 64-bit registers.
+        assert_eq!(FatalCpuContext::parse(&context[..0x100]), None);
+        context[FatalCpuContext::IS_AARCH32_OFFSET] = 1;
+        assert_eq!(FatalCpuContext::parse(&context), None);
+
+        // An undecodable context still records the result.
+        let mut request = HipcMessage::default();
+        request.send_data.push(vec![0u8; 8]);
+        let mut fatal = Fatal::default();
+        let reply = fatal.dispatch(&ServiceContext {
+            command_id: fatal_command::THROW_FATAL_WITH_CPU_CONTEXT,
+            input: &0x680u32.to_le_bytes(),
+            request: &request,
+        });
+        assert_eq!(reply.result, 0);
+        assert_eq!(fatal.last_fatal(), Some(0x680));
     }
 
     #[test]

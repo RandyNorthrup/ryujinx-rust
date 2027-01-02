@@ -64,6 +64,83 @@ pub(crate) fn take_note_modifying_diag() -> (u64, u64, u64, u64, u64, u64, u64) 
 /// skip scanning hundreds of clean bindless textures on every draw in O(1).
 static GLOBAL_TEXTURE_DIRTY_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Total bytes retained across all live `TextureState::current_data`
+/// byte-comparison snapshots.
+static CURRENT_DATA_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+const CURRENT_DATA_TIGHT_HOST_RAM_BYTES: u64 = 18 * 1024 * 1024 * 1024;
+const MAX_BYTE_CMP_BYTES_BL_TIGHT: usize = 16 * 1024 * 1024;
+const MAX_BYTE_CMP_BYTES_LINEAR_TIGHT: usize = 32 * 1024 * 1024;
+const MAX_BYTE_CMP_BYTES_BL_DEFAULT: usize = 64 * 1024 * 1024;
+const MAX_BYTE_CMP_BYTES_LINEAR_DEFAULT: usize = 128 * 1024 * 1024;
+const CURRENT_DATA_GLOBAL_CAP_TIGHT_BYTES: u64 = 128 * 1024 * 1024;
+const CURRENT_DATA_GLOBAL_CAP_DEFAULT_BYTES: u64 = 512 * 1024 * 1024;
+
+#[inline]
+const fn current_data_limits_for_host_ram(host_ram_bytes: u64) -> (usize, usize, u64) {
+    if host_ram_bytes > 0 && host_ram_bytes <= CURRENT_DATA_TIGHT_HOST_RAM_BYTES {
+        (
+            MAX_BYTE_CMP_BYTES_BL_TIGHT,
+            MAX_BYTE_CMP_BYTES_LINEAR_TIGHT,
+            CURRENT_DATA_GLOBAL_CAP_TIGHT_BYTES,
+        )
+    } else {
+        (
+            MAX_BYTE_CMP_BYTES_BL_DEFAULT,
+            MAX_BYTE_CMP_BYTES_LINEAR_DEFAULT,
+            CURRENT_DATA_GLOBAL_CAP_DEFAULT_BYTES,
+        )
+    }
+}
+
+#[inline]
+fn host_current_data_limits() -> (usize, usize, u64) {
+    static LIMITS: OnceLock<(usize, usize, u64)> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        current_data_limits_for_host_ram(
+            ryujinx_common::system_interop::total_physical_memory_bytes(),
+        )
+    })
+}
+
+#[inline]
+fn current_data_add_bytes(bytes: usize) {
+    if bytes != 0 {
+        CURRENT_DATA_TOTAL_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn current_data_sub_bytes(bytes: usize) {
+    if bytes != 0 {
+        let b = bytes as u64;
+        let mut cur = CURRENT_DATA_TOTAL_BYTES.load(Ordering::Relaxed);
+        while let Err(next) = CURRENT_DATA_TOTAL_BYTES.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(b),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
+    }
+}
+
+/// Total bytes currently held across all live `TextureState::current_data`
+/// byte-comparison snapshots.
+#[inline]
+#[must_use]
+pub(crate) fn current_data_total_bytes() -> u64 {
+    CURRENT_DATA_TOTAL_BYTES.load(Ordering::Relaxed)
+}
+
+/// Global byte cap for `TextureState::current_data` snapshots on this host.
+#[inline]
+#[must_use]
+pub(crate) fn current_data_global_cap_bytes() -> u64 {
+    host_current_data_limits().2
+}
+
 /// Monotonic generation bumped ONLY when a texture exposed in a direct-from-pool
 /// bindless array is dirtied or receives a deferred copy, so unrelated render
 /// target / single-texture writes never trigger O(3,600) bindless array scans.
@@ -342,7 +419,7 @@ pub(crate) fn global_direct_bindless_dirty_gen() -> u64 {
 }
 
 /// Number of buckets in [`TEXTURE_BUCKET_DIRTY_GENS`].
-pub(crate) const DIRTY_BUCKETS: usize = 512;
+pub(crate) const DIRTY_BUCKETS: usize = 2048;
 
 const _: () = assert!(DIRTY_BUCKETS.is_power_of_two() && DIRTY_BUCKETS <= 0xFFFF);
 
@@ -351,6 +428,23 @@ const _: () = assert!(DIRTY_BUCKETS.is_power_of_two() && DIRTY_BUCKETS <= 0xFFFF
 /// dirtied one.
 static TEXTURE_BUCKET_DIRTY_GENS: [AtomicU64; DIRTY_BUCKETS] =
     [const { AtomicU64::new(1) }; DIRTY_BUCKETS];
+
+/// CPU-only per-bucket dirty generation (bumped by [`bump_texture_dirty_gens`],
+/// NEVER by [`bump_texture_gpu_dirty_gens`]) so static sampler-only `db=1`
+/// textures in `DirtyTextureFilter` are isolated from RT / copy-linked /
+/// storage-write GPU deferred-copy dirty bumps.
+static TEXTURE_BUCKET_CPU_DIRTY_GENS: [AtomicU64; DIRTY_BUCKETS] =
+    [const { AtomicU64::new(1) }; DIRTY_BUCKETS];
+
+/// GPU-only per-bucket dirty generation (bumped solely by
+/// [`bump_texture_gpu_dirty_gens`]).
+static TEXTURE_BUCKET_GPU_DIRTY_GENS: [AtomicU64; DIRTY_BUCKETS] =
+    [const { AtomicU64::new(1) }; DIRTY_BUCKETS];
+
+/// Monotonic generation bumped the first time any texture transitions from
+/// static sampler-only to receiving a GPU deferred copy so `DirtyTextureFilter`
+/// promotes it into the mutable bucket partition without missing a sync.
+static GLOBAL_GPU_DIRTY_PROMOTE_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// The bucket of all textures that share `sync_flags`: a storage texture, its group
 /// and its views.
@@ -372,6 +466,29 @@ pub(crate) fn bucket_dirty_gen(bucket: usize) -> u64 {
     TEXTURE_BUCKET_DIRTY_GENS[bucket & (DIRTY_BUCKETS - 1)].load(Ordering::Acquire)
 }
 
+/// Read the CPU-write-only dirty generation of one bucket. It is never zero.
+#[inline]
+#[must_use]
+pub(crate) fn bucket_cpu_dirty_gen(bucket: usize) -> u64 {
+    TEXTURE_BUCKET_CPU_DIRTY_GENS[bucket & (DIRTY_BUCKETS - 1)].load(Ordering::Acquire)
+}
+
+/// Read the GPU-deferred-copy-only dirty generation of one bucket. It is never zero.
+#[inline]
+#[must_use]
+pub(crate) fn bucket_gpu_dirty_gen(bucket: usize) -> u64 {
+    TEXTURE_BUCKET_GPU_DIRTY_GENS[bucket & (DIRTY_BUCKETS - 1)].load(Ordering::Acquire)
+}
+
+/// Read the global generation bumped whenever a texture first acquires a
+/// GPU deferred copy (used by `DirtyTextureFilter` to promote static entries
+/// into the mutable bucket partition).
+#[inline]
+#[must_use]
+pub(crate) fn global_gpu_dirty_promote_gen() -> u64 {
+    GLOBAL_GPU_DIRTY_PROMOTE_GEN.load(Ordering::Acquire)
+}
+
 /// Bump the global dirty generation in tests (maps to bucket 0).
 #[cfg(test)]
 pub(crate) fn bump_global_texture_dirty_gen() {
@@ -387,6 +504,7 @@ pub(crate) fn bump_global_texture_dirty_gen() {
 #[inline]
 pub(crate) fn bump_texture_dirty_gens(bucket: u16, in_direct_bindless: bool) {
     let idx = usize::from(bucket) & (DIRTY_BUCKETS - 1);
+    TEXTURE_BUCKET_CPU_DIRTY_GENS[idx].fetch_add(1, Ordering::Release);
     TEXTURE_BUCKET_DIRTY_GENS[idx].fetch_add(1, Ordering::Release);
     record_tex_cpu_dirty_bucket(idx as u32);
     GLOBAL_TEXTURE_CPU_DIRTY_GEN.fetch_add(1, Ordering::Release);
@@ -401,8 +519,9 @@ pub(crate) fn bump_texture_dirty_gens(bucket: u16, in_direct_bindless: bool) {
 /// [`GLOBAL_TEXTURE_CPU_DIRTY_GEN`].
 #[inline]
 fn bump_texture_gpu_dirty_gens(bucket: u16, in_direct_bindless: bool) {
-    TEXTURE_BUCKET_DIRTY_GENS[usize::from(bucket) & (DIRTY_BUCKETS - 1)]
-        .fetch_add(1, Ordering::Release);
+    let idx = usize::from(bucket) & (DIRTY_BUCKETS - 1);
+    TEXTURE_BUCKET_GPU_DIRTY_GENS[idx].fetch_add(1, Ordering::Release);
+    TEXTURE_BUCKET_DIRTY_GENS[idx].fetch_add(1, Ordering::Release);
     GLOBAL_TEXTURE_DIRTY_GEN.fetch_add(1, Ordering::Release);
     if in_direct_bindless {
         GLOBAL_DIRECT_BINDLESS_DIRTY_GEN.fetch_add(1, Ordering::Release);
@@ -633,7 +752,7 @@ use ryujinx_graphics_texture::pixel_converter::{
     convert_r5g5b5_to_r8g8b8a8, convert_r5g6b5_to_r8g8b8a8,
 };
 use ryujinx_graphics_texture::size_info::SizeInfo;
-use ryujinx_memory::range::{AddressRange, MultiRange};
+use ryujinx_memory::range::{AddressRange, MemoryRange, MultiRange};
 use ryujinx_memory::tracking::{
     RegionHandle, ReprotectBatch, TrackedAccess, current_tracked_access,
 };
@@ -645,6 +764,7 @@ use crate::image::partial_upload::{
     self, BlockLayout, ChangedBlocks, DirtyParts, PartialUpdateTracker,
 };
 use crate::image::read_buffer;
+use crate::image::sparse_virtual_texture::SparseChanges;
 use crate::image::texture_compatibility;
 use crate::image::texture_create_info_factory::get_create_info_with_recompression_and_mip_drop;
 use crate::image::texture_group::{
@@ -685,6 +805,10 @@ const MAX_LINEAR_SNAPSHOT_SIZE: u64 = 4 * 1024 * 1024;
 
 /// Syncs that a linear texture may have snapshots in flight for.
 const MAX_IN_FLIGHT_LINEAR_SNAPSHOTS: u32 = 8;
+
+/// Number of frames until moving a texture back to VRAM is attempted again after there was
+/// no memory for it. Each attempt is an allocation of its full size.
+const PROMOTE_RETRY_FRAMES: u64 = 30;
 
 /// Longest time a retired snapshot waits for the GPU thread to protect the memory it
 /// goes to. That directly follows creating the sync, so it is about to happen.
@@ -916,6 +1040,9 @@ pub(crate) fn async_evict_in_flight_count() -> usize {
 const EVICT_SYNC_PENDING: u8 = 0;
 const EVICT_SYNC_SUBMITTED: u8 = 1;
 const EVICT_SYNC_ABORTED: u8 = 2;
+/// Like [`EVICT_SYNC_PENDING`], but the snapshot failed already. Whoever submits the sync
+/// has to read the data synchronously.
+const EVICT_SYNC_PENDING_FAILED: u8 = 3;
 
 type SyncEvictionReader =
     Arc<dyn Fn(u64, BufferHandle, usize, &AtomicBool) -> Vec<u8> + Send + Sync>;
@@ -1022,6 +1149,111 @@ fn lookup_async_eviction_sync_reader(ctx_id: usize) -> Option<SyncEvictionReader
     async_evict_readers().read().get(&ctx_id).map(Arc::clone)
 }
 
+/// Physical addresses, as sorted ranges that neither overlap nor touch each other.
+#[derive(Clone, Default)]
+pub(super) struct AddressRanges(Vec<(u64, u64)>);
+
+impl AddressRanges {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn add(&mut self, mut start: u64, mut end: u64) {
+        let first = self.0.partition_point(|&(_, other_end)| other_end < start);
+        let last = self
+            .0
+            .partition_point(|&(other_start, _)| other_start <= end);
+        if first < last {
+            start = start.min(self.0[first].0);
+            end = end.max(self.0[last - 1].1);
+        }
+        self.0.splice(first..last, [(start, end)]);
+    }
+
+    /// Adds what is in both `range` and `other`.
+    pub(super) fn add_overlap(&mut self, range: &MultiRange, other: &MultiRange) {
+        for sub in mapped_ranges(range) {
+            for other_sub in mapped_ranges(other) {
+                let start = sub.address().max(other_sub.address());
+                let end = sub.end_address().min(other_sub.end_address());
+                if start < end {
+                    self.add(start, end);
+                }
+            }
+        }
+    }
+
+    pub(super) fn total_size(&self) -> u64 {
+        self.0.iter().map(|&(start, end)| end - start).sum()
+    }
+
+    /// Whether all of `range` that is mapped is in here.
+    pub(super) fn cover(&self, range: &MultiRange) -> bool {
+        mapped_ranges(range).all(|sub| {
+            let next = self.0.partition_point(|&(_, end)| end <= sub.address());
+            self.0
+                .get(next)
+                .is_some_and(|&(start, end)| start <= sub.address() && end >= sub.end_address())
+        })
+    }
+
+    /// Calls `f` with each part of `start..end` that is not in here.
+    fn for_each_outside(&self, mut start: u64, end: u64, mut f: impl FnMut(u64, u64)) {
+        for &(other_start, other_end) in &self.0 {
+            if other_start >= end {
+                break;
+            }
+            if other_start > start {
+                f(start, other_start);
+            }
+            start = start.max(other_end);
+        }
+        if start < end {
+            f(start, end);
+        }
+    }
+}
+
+fn mapped_ranges(range: &MultiRange) -> impl Iterator<Item = &MemoryRange> {
+    range
+        .ranges()
+        .iter()
+        .filter(|sub| sub.address() != PTE_UNMAPPED && sub.size() > 0)
+}
+
+/// Whether the guest memory of a texture has bytes that belong to no texel, like the rest
+/// of the GOBs that the edges of a mip level are in, or what layers are aligned with.
+/// Converting host data leaves these alone, so they have to be there already before it is
+/// written back.
+fn has_guest_padding(info: &TextureInfo, size_info: &SizeInfo) -> bool {
+    if info.target == Target::TextureBuffer {
+        return false;
+    }
+    let fmt = info.format_info;
+    let blocks = |size: i32, level: i32, block_size: u8| {
+        let size = (size >> level).max(1);
+        u64::from(div_round_up_i32(size, i32::from(block_size).max(1)).unsigned_abs())
+    };
+    let texel_bytes: u64 = (0..info.levels.max(1))
+        .map(|level| {
+            let slices = if info.target == Target::Texture3D {
+                (info.get_depth() >> level).max(1)
+            } else {
+                info.get_layers().max(1)
+            };
+            blocks(info.width, level, fmt.block_width)
+                * blocks(info.height, level, fmt.block_height)
+                * u64::from(slices.unsigned_abs())
+                * u64::from(fmt.bytes_per_pixel)
+        })
+        .sum();
+    texel_bytes < size_info.total_size_u64
+}
+
 struct ChunkAssembly {
     buf: Vec<u8>,
     failed: bool,
@@ -1034,6 +1266,8 @@ struct PendingAsyncEviction {
     info: TextureInfo,
     size_info: SizeInfo,
     physical_memory: Arc<PhysicalMemory>,
+    /// What not to write to, because it has the data of newer textures.
+    overwritten: AddressRanges,
     sync: u64,
     staging_buf: BufferHandle,
     staging_size: usize,
@@ -1063,20 +1297,15 @@ impl Drop for PendingAsyncEviction {
             ));
             RETIRED_EVICTION_BUF_COUNT.fetch_add(1, Ordering::Release);
         }
+        // Backends may drop the callback without calling it.
+        self.release_accounting_once();
     }
 }
 
 impl PendingAsyncEviction {
     fn swizzle_host_to_guest(&self, host_data: &[u8]) -> Vec<u8> {
         let info = &self.info;
-        let preserve_gob_padding = !info.is_linear
-            && info.target != Target::TextureBuffer
-            && (info
-                .width
-                .saturating_mul(i32::from(info.format_info.bytes_per_pixel)))
-                % 64
-                != 0;
-        let mut output = if preserve_gob_padding {
+        let mut output = if has_guest_padding(info, &self.size_info) {
             self.physical_memory.get_span_multi(&self.range, false)
         } else {
             vec![0u8; self.range.total_size() as usize]
@@ -1150,12 +1379,13 @@ impl PendingAsyncEviction {
                 if sub.address() != PTE_UNMAPPED {
                     let first = clip_start.max(sub.address());
                     let last = clip_end.min(sub.end_address());
-                    if first < last {
-                        let from = (offset + (first - sub.address())) as usize;
-                        let len = (last - first) as usize;
-                        self.physical_memory
-                            .write_untracked(first, &region_bytes[from..from + len]);
-                    }
+                    self.overwritten
+                        .for_each_outside(first, last, |first, last| {
+                            let from = (offset + (first - sub.address())) as usize;
+                            let len = (last - first) as usize;
+                            self.physical_memory
+                                .write_untracked(first, &region_bytes[from..from + len]);
+                        });
                 }
                 offset += sub.size();
             }
@@ -1181,7 +1411,7 @@ impl PendingAsyncEviction {
         reader_override: Option<&dyn Fn(u64, BufferHandle, usize, &AtomicBool) -> Vec<u8>>,
     ) -> Option<Vec<u8>> {
         let mut sync_state = self.sync_state.load(Ordering::Acquire);
-        while sync_state == EVICT_SYNC_PENDING {
+        while matches!(sync_state, EVICT_SYNC_PENDING | EVICT_SYNC_PENDING_FAILED) {
             std::thread::yield_now();
             sync_state = self.sync_state.load(Ordering::Acquire);
         }
@@ -1287,8 +1517,49 @@ impl PendingAsyncEviction {
         }
     }
 
-    /// Background callback fired once Vulkan's readback ring snapshot retires.
+    /// Reads the staging bytes synchronously because their snapshot failed.
+    ///
+    /// Returns `None` if the sync to wait for is not submitted yet. This may be the thread
+    /// that is going to, which retires the eviction right after.
+    fn read_after_failed_snapshot(&self) -> Option<Vec<u8>> {
+        if self
+            .sync_state
+            .compare_exchange(
+                EVICT_SYNC_PENDING,
+                EVICT_SYNC_PENDING_FAILED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return None;
+        }
+        let address = self.range.get_sub_range(0).address();
+        tracing::warn!(
+            "Readback of the evicted texture at {address:#x} failed, reading it synchronously."
+        );
+        let host_data = self
+            .read_host_data_for_retire_sync(None)
+            .unwrap_or_default();
+        if host_data.is_empty() && !self.written.load(Ordering::Acquire) {
+            tracing::error!("The data of the evicted texture at {address:#x} is lost.");
+        }
+        Some(host_data)
+    }
+
+    /// Background callback fired once Vulkan's readback ring snapshot retires. `data` is
+    /// empty if that failed.
     fn retire_from_snapshot(&self, data: &[u8]) {
+        let fallback;
+        let data = if data.is_empty() && !self.written.load(Ordering::Acquire) {
+            let Some(host_data) = self.read_after_failed_snapshot() else {
+                return;
+            };
+            fallback = host_data;
+            &fallback[..]
+        } else {
+            data
+        };
         if self.written.load(Ordering::Acquire) || data.is_empty() {
             {
                 let _guard = self.write_lock.lock();
@@ -2110,7 +2381,38 @@ struct DeferredSliceCopy<R: Renderer> {
     src_uid: u64,
     src_layer: i32,
     src_level: i32,
+    /// [`Texture::copy_write_seq`] of `src` as of the last time this was executed, which
+    /// is repeated for as long as `src` is bound. `None` if it was not yet.
+    write_seq: Option<CopyWriteSeq>,
 }
+
+/// See [`Texture::copy_write_seq`].
+type CopyWriteSeq = (i64, u64);
+
+/// A [`DeferredSliceCopy`] with its source kept alive.
+struct PendingSliceCopy<R: Renderer> {
+    dst_layer: i32,
+    dst_level: i32,
+    src: Arc<Texture<R>>,
+    src_layer: i32,
+    src_level: i32,
+    /// Whether the host texture still has what an earlier execution copied, and `src` was
+    /// not written since.
+    is_current: bool,
+}
+
+/// What the deferred copies of a storage texture come down to, slice by slice.
+struct DeferredCopyPlan<R: Renderer> {
+    copies: Vec<PendingSliceCopy<R>>,
+    /// Slices as `(layer, level)` that the guest CPU wrote to after their copy was
+    /// deferred, which have to be loaded from guest memory instead.
+    superseded: Vec<(i32, i32)>,
+}
+
+/// Flag of [`Texture::superseded`]: none of the content is needed anymore.
+const SUPERSEDED_ALL: u8 = 1;
+/// Flag of [`Texture::superseded`]: [`Texture::overwritten`] belongs to other textures.
+const SUPERSEDED_PARTS: u8 = 2;
 
 /// Where a single slice of a texture is in its guest memory.
 struct GuestSlice {
@@ -2325,8 +2627,9 @@ thread_local! {
     static HOST_PROMOTIONS: Cell<u32> = const { Cell::new(0) };
 }
 
-/// How often [`Texture::ensure_host_capabilities`] replaced a host texture on this
-/// thread. Anything bound before the count changed might be one that was released.
+/// How often [`Texture::ensure_host_capabilities`] or [`Texture::restore_placeholder`]
+/// replaced a host texture on this thread. Anything bound before the count changed might
+/// be one that was released.
 pub(crate) fn host_promotion_count() -> u32 {
     HOST_PROMOTIONS.get()
 }
@@ -2524,6 +2827,10 @@ pub struct Texture<R: Renderer> {
     state: RwLock<TextureState<R>>,
 
     // -- Warm / cold lock-free metadata --
+    /// Presented frame in which a direct bindless array with this texture (or a view of
+    /// it) was last bound. Kept apart from `last_used_frame`, because which textures of
+    /// such an array are really sampled is unknown.
+    last_direct_bind_frame: AtomicU64,
     /// Cached result of checking `range` against the resident sparse tiles, as
     /// `(sparse_pa_reg_gen << 1) | overlaps` (`0`: never checked). One word, so
     /// that a result is never paired with the generation of another. `range` is
@@ -2554,6 +2861,9 @@ pub struct Texture<R: Renderer> {
     /// Lock-free GPU modification sequence updated by repeated compute storage
     /// image writes and render-target binds that bypass locking [`TextureGroup`].
     storage_modified_seq: AtomicI64,
+    /// Modification sequence number at which this storage last loaded data from guest
+    /// memory, or `0`. What the GPU wrote to other textures before is older than that.
+    loaded_seq: AtomicI64,
     /// Last `modified_sequence()` whose completed GPU contents were already
     /// written back to guest RAM (both block-linear and linear), or `0` if none
     /// or invalidated by a subsequent host upload.
@@ -2631,6 +2941,13 @@ pub struct Texture<R: Renderer> {
     /// Whether this `Target::TextureBuffer` is currently parked in
     /// `TextureCache::tbo_reuse` (outside cache line 0).
     in_tbo_reuse_cache: AtomicBool,
+    /// Whether this native sparse virtual texture is currently parked in
+    /// `TextureCache::sparse_reuse` (outside cache line 0).
+    in_sparse_reuse_cache: AtomicBool,
+    /// Latched `true` once any deferred GPU copy has been queued onto this
+    /// texture so `DirtyTextureFilter` permanently promotes it to its mutable
+    /// bucket partition (outside cache line 0).
+    ever_gpu_deferred: AtomicBool,
     /// Validated host `VkBufferView` backing state for a `Target::TextureBuffer`,
     /// preserved across TIC slot rotation and `TboReuseCache` reuse (outside cache line 0).
     tbo_backing: Mutex<Option<TextureTboBacking>>,
@@ -2745,6 +3062,9 @@ pub struct Texture<R: Renderer> {
     /// `discard_contents == true`, so a later [`Self::promote_to_vram_slow`]
     /// skips the unnecessary `PCIe` copy from system RAM back into VRAM.
     sysram_contents_discarded: AtomicBool,
+    /// Frame before which moving this texture from system memory back to VRAM is not
+    /// attempted again, as there was no room for it.
+    promote_retry_frame: AtomicU64,
     /// Set when [`Self::evict_to_placeholder`] replaced this texture's backing
     /// host image in-place with a tiny `1x1x1` placeholder (`0` VRAM + `0` RAM)
     /// while keeping pool ownership and direct-bindless descriptors live.
@@ -2753,14 +3073,21 @@ pub struct Texture<R: Renderer> {
     /// (provably dead/superseded contents), so a later [`Self::ensure_vram_resident`]
     /// skips restoring dead bytes from guest RAM.
     placeholder_contents_discarded: AtomicBool,
-    /// Set when an incompatible newer texture overwrote this non-active texture's
-    /// physical memory range, marking it eligible for Tier-0 placeholder eviction
-    /// once idle. Cleared on reuse/modification.
-    superseded: AtomicBool,
+    /// [`SUPERSEDED_ALL`] is set when an incompatible newer texture overwrote this
+    /// non-active texture's physical memory range, marking it eligible for Tier-0
+    /// placeholder eviction once idle. Cleared on reuse/modification.
+    superseded: AtomicU8,
+    /// What newer textures overwrote since the GPU last wrote to this one. Outdated
+    /// unless [`SUPERSEDED_PARTS`] is set.
+    overwritten: Mutex<AddressRanges>,
 }
 
 impl<R: Renderer> Drop for Texture<R> {
     fn drop(&mut self) {
+        if let Some(buf) = self.state.get_mut().current_data.take() {
+            current_data_sub_bytes(buf.len());
+        }
+        self.set_evicted_placeholder(false);
         if !*self.disposed.get_mut() {
             if *self.ever_settled.get_mut() {
                 bump_texture_invalidate_gen_for_bucket(self.dirty_bucket());
@@ -2779,6 +3106,14 @@ impl<R: Renderer> Drop for Texture<R> {
             self.context.renderer().delete_buffer(fb);
         }
     }
+}
+
+/// How many storage textures are only placeholders.
+static EVICTED_PLACEHOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether any texture is only a placeholder, so that arrays may have some to restore.
+pub(crate) fn has_evicted_placeholders() -> bool {
+    EVICTED_PLACEHOLDERS.load(Ordering::Acquire) != 0
 }
 
 /// Process-unique monotonic identifier generator for [`Texture::uid`].
@@ -3033,6 +3368,7 @@ impl<R: Renderer> Texture<R> {
             has_copy_links: AtomicBool::new(false),
             has_written_format: AtomicBool::new(false),
             gpu_modified_fast: AtomicBool::new(false),
+            last_direct_bind_frame: AtomicU64::new(0),
             sparse_overlap: AtomicU64::new(0),
             self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
@@ -3070,6 +3406,7 @@ impl<R: Renderer> Texture<R> {
             dropped_mips: AtomicU8::new(0),
             staging_used_frame: AtomicU64::new(0),
             storage_modified_seq: AtomicI64::new(0),
+            loaded_seq: AtomicI64::new(0),
             last_flushed_mod_seq: AtomicI64::new(0),
             modified_clear_gen: AtomicU64::new(1),
             subresource_modified_mask: AtomicU64::new(0),
@@ -3091,6 +3428,8 @@ impl<R: Renderer> Texture<R> {
             ever_settled: AtomicBool::new(false),
             cached_in_bindings: AtomicBool::new(false),
             in_tbo_reuse_cache: AtomicBool::new(false),
+            in_sparse_reuse_cache: AtomicBool::new(false),
+            ever_gpu_deferred: AtomicBool::new(false),
             tbo_backing: Mutex::new(None),
             direct_bindless_refs: AtomicU32::new(0),
             view_records_written_format: false,
@@ -3101,9 +3440,11 @@ impl<R: Renderer> Texture<R> {
             has_unrestricted_mutable: AtomicBool::new(true),
             in_system_memory: AtomicBool::new(false),
             sysram_contents_discarded: AtomicBool::new(false),
+            promote_retry_frame: AtomicU64::new(0),
             evicted_placeholder: AtomicBool::new(false),
             placeholder_contents_discarded: AtomicBool::new(false),
-            superseded: AtomicBool::new(false),
+            superseded: AtomicU8::new(0),
+            overwritten: Mutex::default(),
         });
 
         // Self-referential: storage points to self.
@@ -3185,6 +3526,7 @@ impl<R: Renderer> Texture<R> {
             has_copy_links: AtomicBool::new(false),
             has_written_format: AtomicBool::new(false),
             gpu_modified_fast: AtomicBool::new(false),
+            last_direct_bind_frame: AtomicU64::new(0),
             sparse_overlap: AtomicU64::new(0),
             self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
@@ -3222,6 +3564,7 @@ impl<R: Renderer> Texture<R> {
             dropped_mips: AtomicU8::new(0),
             staging_used_frame: AtomicU64::new(0),
             storage_modified_seq: AtomicI64::new(0),
+            loaded_seq: AtomicI64::new(0),
             last_flushed_mod_seq: AtomicI64::new(0),
             modified_clear_gen: AtomicU64::new(1),
             subresource_modified_mask: AtomicU64::new(0),
@@ -3243,6 +3586,8 @@ impl<R: Renderer> Texture<R> {
             ever_settled: AtomicBool::new(false),
             cached_in_bindings: AtomicBool::new(false),
             in_tbo_reuse_cache: AtomicBool::new(false),
+            in_sparse_reuse_cache: AtomicBool::new(false),
+            ever_gpu_deferred: AtomicBool::new(false),
             tbo_backing: Mutex::new(None),
             direct_bindless_refs: AtomicU32::new(0),
             view_records_written_format: false,
@@ -3253,9 +3598,11 @@ impl<R: Renderer> Texture<R> {
             has_unrestricted_mutable: AtomicBool::new(true),
             in_system_memory: AtomicBool::new(false),
             sysram_contents_discarded: AtomicBool::new(false),
+            promote_retry_frame: AtomicU64::new(0),
             evicted_placeholder: AtomicBool::new(false),
             placeholder_contents_discarded: AtomicBool::new(false),
-            superseded: AtomicBool::new(false),
+            superseded: AtomicU8::new(0),
+            overwritten: Mutex::default(),
         });
 
         *tex.self_weak.write() = Arc::downgrade(&tex);
@@ -3340,6 +3687,7 @@ impl<R: Renderer> Texture<R> {
             has_copy_links: AtomicBool::new(false),
             has_written_format: AtomicBool::new(false),
             gpu_modified_fast: AtomicBool::new(false),
+            last_direct_bind_frame: AtomicU64::new(0),
             sparse_overlap: AtomicU64::new(0),
             self_weak: RwLock::new(Weak::new()),
             view_storage: RwLock::new(std::ptr::null()),
@@ -3377,6 +3725,7 @@ impl<R: Renderer> Texture<R> {
             dropped_mips: AtomicU8::new(0),
             staging_used_frame: AtomicU64::new(0),
             storage_modified_seq: AtomicI64::new(0),
+            loaded_seq: AtomicI64::new(0),
             last_flushed_mod_seq: AtomicI64::new(0),
             modified_clear_gen: AtomicU64::new(1),
             subresource_modified_mask: AtomicU64::new(0),
@@ -3398,6 +3747,8 @@ impl<R: Renderer> Texture<R> {
             ever_settled: AtomicBool::new(false),
             cached_in_bindings: AtomicBool::new(false),
             in_tbo_reuse_cache: AtomicBool::new(false),
+            in_sparse_reuse_cache: AtomicBool::new(false),
+            ever_gpu_deferred: AtomicBool::new(false),
             tbo_backing: Mutex::new(None),
             direct_bindless_refs: AtomicU32::new(0),
             view_records_written_format,
@@ -3408,9 +3759,11 @@ impl<R: Renderer> Texture<R> {
             has_unrestricted_mutable: AtomicBool::new(true),
             in_system_memory: AtomicBool::new(false),
             sysram_contents_discarded: AtomicBool::new(false),
+            promote_retry_frame: AtomicU64::new(0),
             evicted_placeholder: AtomicBool::new(false),
             placeholder_contents_discarded: AtomicBool::new(false),
-            superseded: AtomicBool::new(false),
+            superseded: AtomicU8::new(0),
+            overwritten: Mutex::default(),
         });
 
         *tex.self_weak.write() = Arc::downgrade(&tex);
@@ -3489,6 +3842,31 @@ impl<R: Renderer> Texture<R> {
         group_seq.max(self.storage_modified_seq.load(Ordering::Acquire))
     }
 
+    /// Modification sequence number at which this texture's storage last loaded data from
+    /// guest memory, or `0`.
+    pub(crate) fn loaded_sequence(&self) -> i64 {
+        if self.is_view_texture {
+            return self
+                .parent_storage
+                .read()
+                .as_deref()
+                .map_or(0, Self::loaded_sequence);
+        }
+        self.loaded_seq.load(Ordering::Acquire)
+    }
+
+    /// Take note that this texture's storage loads data from guest memory.
+    fn note_loaded(&self) {
+        if self.is_view_texture {
+            if let Some(storage) = self.parent_storage.read().as_deref() {
+                storage.note_loaded();
+            }
+            return;
+        }
+        let sequence = self.context.get_modified_sequence();
+        self.loaded_seq.store(sequence, Ordering::Release);
+    }
+
     /// Set `state.scale_mode` and publish it to lock-free readers.
     #[inline]
     fn store_scale_mode(&self, state: &mut TextureState<R>, mode: TextureScaleMode) {
@@ -3497,20 +3875,58 @@ impl<R: Renderer> Texture<R> {
             .store(encode_scale_mode(mode), Ordering::Release);
     }
 
-    /// Set `state.current_data` alongside its lock-free mirror.
+    /// Set `state.current_data` alongside its lock-free mirror and global
+    /// byte counter.
     #[inline]
     fn set_current_data(&self, state: &mut TextureState<R>, data: Option<Vec<u8>>) {
+        let old_len = state.current_data.as_ref().map_or(0, Vec::len);
+        let new_len = data.as_ref().map_or(0, Vec::len);
         let is_some = data.is_some();
         state.current_data = data;
         self.has_current_data.store(is_some, Ordering::Release);
+        if new_len > old_len {
+            current_data_add_bytes(new_len - old_len);
+        } else if old_len > new_len {
+            current_data_sub_bytes(old_len - new_len);
+        }
     }
 
-    /// Take `state.current_data` alongside clearing its lock-free mirror.
+    /// Take `state.current_data` alongside clearing its lock-free mirror and
+    /// global byte counter.
     #[inline]
     fn take_current_data(&self, state: &mut TextureState<R>) -> Option<Vec<u8>> {
         let prev = state.current_data.take();
         self.has_current_data.store(false, Ordering::Release);
+        if let Some(ref buf) = prev {
+            current_data_sub_bytes(buf.len());
+        }
         prev
+    }
+
+    /// Releases `state.current_data` if this texture has been idle for at least
+    /// `min_idle_frames` presented frames, returning the number of bytes freed.
+    ///
+    /// Fast-exits on the lock-free `has_current_data` atomic so textures without
+    /// a comparison snapshot pay zero lock overhead.
+    #[must_use]
+    pub fn release_current_data_if_idle(&self, cur_frame: u64, min_idle_frames: u64) -> usize {
+        if !self.has_current_data.load(Ordering::Acquire) {
+            return 0;
+        }
+        if cur_frame.saturating_sub(self.last_used_frame()) < min_idle_frames {
+            return 0;
+        }
+        let dropped = {
+            let mut state = self.state.write();
+            if cur_frame.saturating_sub(self.last_used_frame()) < min_idle_frames {
+                None
+            } else {
+                self.take_current_data(&mut state)
+            }
+        };
+        let len = dropped.as_ref().map_or(0, Vec::len);
+        drop(dropped);
+        len
     }
 
     /// Invalidate cached readback modification-sequence stamps after a host
@@ -3844,18 +4260,34 @@ impl<R: Renderer> Texture<R> {
         self.evicted_placeholder.load(Ordering::Acquire)
     }
 
+    /// Change what [`Self::is_evicted_placeholder`] returns, and count it unless this is a
+    /// view, which only follows its storage.
+    fn set_evicted_placeholder(&self, is_placeholder: bool) {
+        let was_placeholder = self
+            .evicted_placeholder
+            .swap(is_placeholder, Ordering::AcqRel);
+        if self.is_view_texture || was_placeholder == is_placeholder {
+            return;
+        }
+        if is_placeholder {
+            EVICTED_PLACEHOLDERS.fetch_add(1, Ordering::AcqRel);
+        } else {
+            EVICTED_PLACEHOLDERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     /// Whether this texture's root storage was explicitly marked superseded by
     /// an incompatible overlapping texture.
     #[inline]
     #[must_use]
     pub(crate) fn is_marked_superseded(&self) -> bool {
         if !self.is_view_texture {
-            return self.superseded.load(Ordering::Acquire);
+            return self.superseded.load(Ordering::Acquire) & SUPERSEDED_ALL != 0;
         }
         self.parent_storage
             .read()
             .as_deref()
-            .is_some_and(|s| s.superseded.load(Ordering::Acquire))
+            .is_some_and(Self::is_marked_superseded)
     }
 
     /// Mark this texture's root storage as superseded so Tier-0 placeholder
@@ -3863,33 +4295,79 @@ impl<R: Renderer> Texture<R> {
     #[inline]
     pub(crate) fn mark_superseded(&self) {
         if !self.is_view_texture {
-            if !self.superseded.load(Ordering::Relaxed) {
-                self.superseded.store(true, Ordering::Release);
+            if self.superseded.load(Ordering::Relaxed) & SUPERSEDED_ALL == 0 {
+                self.superseded.fetch_or(SUPERSEDED_ALL, Ordering::Release);
             }
             return;
         }
         if let Some(storage) = self.parent_storage.read().as_deref() {
-            if !storage.superseded.load(Ordering::Relaxed) {
-                storage.superseded.store(true, Ordering::Release);
-            }
+            storage.mark_superseded();
         }
     }
 
-    /// Clear the superseded flag on this texture's root storage once it is
-    /// reused, modified, or promoted back to full-res VRAM.
+    /// Clear the superseded flag on this texture's root storage once it is modified, and
+    /// what [`Self::note_overwritten`] noted.
     #[inline]
     pub(crate) fn clear_superseded(&self) {
         if !self.is_view_texture {
-            if self.superseded.load(Ordering::Relaxed) {
-                self.superseded.store(false, Ordering::Release);
+            if self.superseded.load(Ordering::Relaxed) != 0 {
+                self.superseded.store(0, Ordering::Release);
             }
             return;
         }
         if let Some(storage) = self.parent_storage.read().as_deref() {
-            if storage.superseded.load(Ordering::Relaxed) {
-                storage.superseded.store(false, Ordering::Release);
-            }
+            storage.clear_superseded();
         }
+    }
+
+    /// Clear the superseded flag on this storage texture once it is reused or promoted
+    /// back to full-res VRAM. That does not make its content newer than that of others.
+    fn unmark_superseded(&self) {
+        if self.superseded.load(Ordering::Relaxed) & SUPERSEDED_ALL != 0 {
+            self.superseded
+                .fetch_and(!SUPERSEDED_ALL, Ordering::Release);
+        }
+    }
+
+    /// Take note that a newer texture at `other` owns the guest memory it shares with the
+    /// storage of this one. Flushing no longer writes to that until the GPU modifies the
+    /// storage again.
+    ///
+    /// Returns whether all of its memory has newer data by now, so that there is nothing to
+    /// flush.
+    pub(crate) fn note_overwritten(&self, other: &MultiRange) -> bool {
+        if self.is_view_texture {
+            let storage = self.parent_storage.read().clone();
+            return storage.is_some_and(|storage| storage.note_overwritten(other));
+        }
+        let mut overwritten = self.overwritten.lock();
+        if self.superseded.load(Ordering::Acquire) & SUPERSEDED_PARTS == 0 {
+            overwritten.clear();
+        }
+        let range = self.range.read();
+        overwritten.add_overlap(&range, other);
+        if overwritten.is_empty() {
+            return false;
+        }
+        self.superseded
+            .fetch_or(SUPERSEDED_PARTS, Ordering::Release);
+        overwritten.cover(&range)
+    }
+
+    /// The guest memory of the storage that [`Self::note_overwritten`] noted since the GPU
+    /// last modified it.
+    pub(super) fn overwritten_ranges(&self) -> AddressRanges {
+        if self.is_view_texture {
+            let storage = self.parent_storage.read();
+            return storage
+                .as_ref()
+                .map(|storage| storage.overwritten_ranges())
+                .unwrap_or_default();
+        }
+        if self.superseded.load(Ordering::Acquire) & SUPERSEDED_PARTS == 0 {
+            return AddressRanges::default();
+        }
+        self.overwritten.lock().clone()
     }
 
     /// Byte size currently occupying `DEVICE_LOCAL` VRAM (`0` once the texture
@@ -3954,6 +4432,29 @@ impl<R: Renderer> Texture<R> {
     #[must_use]
     pub fn last_used_frame(&self) -> u64 {
         self.last_used_frame.load(Ordering::Relaxed)
+    }
+
+    /// Stamp the presented frame number at which a direct bindless array with this
+    /// texture was last bound, including its root storage like [`Self::touch_used_frame`].
+    #[inline]
+    pub(crate) fn touch_direct_bind_frame(&self, frame: u64) {
+        if self.last_direct_bind_frame.load(Ordering::Relaxed) != frame {
+            self.last_direct_bind_frame.store(frame, Ordering::Relaxed);
+            if self.is_view_texture {
+                if let Some(storage) = self.parent_storage.read().as_ref() {
+                    storage.touch_direct_bind_frame(frame);
+                }
+            }
+        }
+    }
+
+    /// Last presented frame number at which this texture was used, or could have been
+    /// through a direct bindless array.
+    #[inline]
+    #[must_use]
+    pub(crate) fn last_reachable_frame(&self) -> u64 {
+        self.last_used_frame()
+            .max(self.last_direct_bind_frame.load(Ordering::Relaxed))
     }
 
     /// Returns `true` if this texture uses a guest ASTC compressed format.
@@ -4129,11 +4630,11 @@ impl<R: Renderer> Texture<R> {
                 return 0;
             }
             if discard_contents {
-                self.set_current_data(&mut state, None);
                 self.set_last_written_format(&mut state, None);
             } else {
                 old_host.copy_to(&new_host, 0, 0);
             }
+            self.set_current_data(&mut state, None);
             self.sysram_contents_discarded
                 .store(discard_contents, Ordering::Release);
             if downscale {
@@ -4259,7 +4760,7 @@ impl<R: Renderer> Texture<R> {
                 if !self.is_restorable() {
                     return 0;
                 }
-                if !self.check_modified(false) {
+                if !self.check_modified(false) || !self.clean_slices().is_empty() {
                     if !allow_sync_gpu_flush {
                         return 0;
                     }
@@ -4293,13 +4794,13 @@ impl<R: Renderer> Texture<R> {
                 self.is_sampler_owned(),
                 caps,
             );
+            self.set_current_data(&mut state, None);
             if discard_contents {
-                self.set_current_data(&mut state, None);
                 self.set_last_written_format(&mut state, None);
             }
             self.placeholder_contents_discarded
                 .store(discard_contents, Ordering::Release);
-            self.evicted_placeholder.store(true, Ordering::Release);
+            self.set_evicted_placeholder(true);
             let mut old_textures = self.replace_host_texture(&mut state, new_host);
             // Release any 1x staging textures even when scaled so no secondary
             // full-res image remains pinned in VRAM.
@@ -4335,6 +4836,48 @@ impl<R: Renderer> Texture<R> {
         self.promote_to_vram_slow(discard)
     }
 
+    /// Load this texture again if only a placeholder is left of it, for the direct
+    /// bindless arrays that use it. Returns whether it was.
+    ///
+    /// Arrays that were bound before still hold the placeholder, so this counts for
+    /// [`host_promotion_count`].
+    pub(crate) fn restore_placeholder(&self) -> bool {
+        if !self.is_evicted_placeholder() {
+            return false;
+        }
+        self.synchronize_memory();
+        if self.is_evicted_placeholder() {
+            self.ensure_vram_resident(false);
+        }
+        if self.is_evicted_placeholder() {
+            return false;
+        }
+        HOST_PROMOTIONS.set(HOST_PROMOTIONS.get().wrapping_add(1));
+        true
+    }
+
+    /// Whether it is worth allocating VRAM for this texture, which is in system memory.
+    /// Without headroom for it, that would only fail or evict others.
+    fn can_attempt_promotion(&self) -> bool {
+        let frame = self.context.frame_number();
+        if frame < self.promote_retry_frame.load(Ordering::Relaxed) {
+            return false;
+        }
+        let renderer = self.context.renderer();
+        let (used_mib, budget_mib) = renderer.vram_usage_mib();
+        if budget_mib == 0 {
+            return true;
+        }
+        let headroom = (budget_mib.saturating_sub(used_mib) * 1024 * 1024)
+            .saturating_add(renderer.vram_suballocator_free_bytes());
+        if headroom >= self.cache_accounting_size() {
+            return true;
+        }
+        // Asking is cheap, but there are many binds per frame.
+        self.promote_retry_frame.store(frame + 1, Ordering::Relaxed);
+        false
+    }
+
     #[cold]
     fn promote_to_vram_slow(&self, discard: bool) -> bool {
         if self.is_view_texture {
@@ -4353,6 +4896,10 @@ impl<R: Renderer> Texture<R> {
             || self.is_sparse_virtual()
             || (!self.is_in_system_memory() && !self.is_evicted_placeholder())
         {
+            return false;
+        }
+        // Placeholders have to be replaced in any case.
+        if !self.is_evicted_placeholder() && !self.can_attempt_promotion() {
             return false;
         }
 
@@ -4375,10 +4922,14 @@ impl<R: Renderer> Texture<R> {
             if !was_placeholder && new_host.is_system_memory() {
                 drop(state);
                 ryujinx_graphics_gal::Texture::release(&new_host);
+                self.promote_retry_frame.store(
+                    self.context.frame_number() + PROMOTE_RETRY_FRAMES,
+                    Ordering::Relaxed,
+                );
                 return false;
             }
             let needs_guest_restore = if was_placeholder {
-                self.evicted_placeholder.store(false, Ordering::Release);
+                self.set_evicted_placeholder(false);
                 let was_discarded = self
                     .placeholder_contents_discarded
                     .swap(false, Ordering::AcqRel);
@@ -4404,7 +4955,7 @@ impl<R: Renderer> Texture<R> {
             ryujinx_graphics_gal::Texture::release(&old);
         }
         self.update_views(scale_mode, scale, true);
-        self.clear_superseded();
+        self.unmark_superseded();
         self.touch_used_frame(self.context.frame_number());
         self.touch_used_seq(self.context.sequence_number());
         if was_placeholder {
@@ -4580,8 +5131,7 @@ impl<R: Renderer> Texture<R> {
                 view.store_scale_factor(&mut state, scale);
                 view.store_scale_mode(&mut state, scale_mode);
                 if is_host_replaced {
-                    view.evicted_placeholder
-                        .store(is_placeholder, Ordering::Release);
+                    view.set_evicted_placeholder(is_placeholder);
                 }
                 new_host.map_or_else(Vec::new, |host| view.replace_host_texture(&mut state, host))
             };
@@ -4716,13 +5266,15 @@ impl<R: Renderer> Texture<R> {
         ) {
             return false;
         }
-        // A pending copy clears the modified flag of every slice, including those
-        // it does not overwrite.
+        // What a pending copy is going to write is not in guest memory.
         if self.has_deferred_copies() && info.get_slices() * info.levels > 1 {
             return false;
         }
-        // GPU data is not flushed over newer CPU writes, not even next to them.
-        !(self.is_gpu_modified() && self.check_modified(false))
+        // GPU data is not flushed over newer CPU writes, nor next to them if both are
+        // tracked together.
+        !(self.is_gpu_modified()
+            && self.check_modified(false)
+            && !self.with_group(Self::tracks_single_slices).unwrap_or(false))
     }
 
     /// Returns `true` if this is a `Target::TextureBuffer` texture (lock-free).
@@ -4745,6 +5297,22 @@ impl<R: Renderer> Texture<R> {
     #[inline]
     pub(crate) fn set_in_tbo_reuse_cache(&self, in_cache: bool) {
         self.in_tbo_reuse_cache.store(in_cache, Ordering::Release);
+    }
+
+    /// Whether this native sparse virtual texture is currently parked in
+    /// `TextureCache::sparse_reuse`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_in_sparse_reuse_cache(&self) -> bool {
+        self.in_sparse_reuse_cache.load(Ordering::Acquire)
+    }
+
+    /// Marks or clears whether this native sparse virtual texture is parked in
+    /// `TextureCache::sparse_reuse`.
+    #[inline]
+    pub(crate) fn set_in_sparse_reuse_cache(&self, in_cache: bool) {
+        self.in_sparse_reuse_cache
+            .store(in_cache, Ordering::Release);
     }
 
     /// Returns the last validated host `VkBufferView` backing state for this
@@ -4823,6 +5391,42 @@ impl<R: Renderer> Texture<R> {
         } else {
             self.has_copy_links.load(Ordering::Acquire)
         }
+    }
+
+    /// Whether this texture (or its parent storage, for a view) has ever had a
+    /// deferred GPU copy queued onto it.
+    #[inline]
+    #[must_use]
+    pub(crate) fn ever_gpu_deferred_fast(&self) -> bool {
+        if self.is_view_texture {
+            self.parent_storage
+                .read()
+                .as_ref()
+                .is_some_and(|s| s.ever_gpu_deferred.load(Ordering::Acquire))
+        } else {
+            self.ever_gpu_deferred.load(Ordering::Acquire)
+        }
+    }
+
+    /// Whether this texture belongs to the static sampler-only partition in
+    /// `DirtyTextureFilter` (isolated from GPU deferred-copy / RT / storage-write
+    /// dirty-bucket bumps).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_sampler_only_dirty_candidate(&self) -> bool {
+        let root_sampler_owned = if self.is_view_texture {
+            self.parent_storage
+                .read()
+                .as_ref()
+                .is_some_and(|s| s.is_sampler_owned())
+        } else {
+            self.is_sampler_owned()
+        };
+        root_sampler_owned
+            && !self.ever_gpu_deferred_fast()
+            && !self.has_copy_links_fast()
+            && !self.is_gpu_modified()
+            && !self.has_deferred_copies()
     }
 
     /// Increments the live direct-from-pool bindless array reference count on
@@ -4910,8 +5514,16 @@ impl<R: Renderer> Texture<R> {
             return;
         };
         let enable_recompression = self.recompresses_astc();
-        let uploads = {
+        let failed = self
+            .state
+            .read()
+            .host_texture
+            .as_ref()
+            .map(ryujinx_graphics_gal::Texture::take_failed_sparse_regions)
+            .unwrap_or_default();
+        let SparseChanges { unmapped, uploads } = {
             let mut sparse = sparse_mtx.lock();
+            sparse.retry_failed_uploads(&failed);
             sparse.sync(
                 memory_manager,
                 self.context.capabilities(),
@@ -4920,6 +5532,12 @@ impl<R: Renderer> Texture<R> {
                 flush_pa_range,
             )
         };
+        if !unmapped.is_empty() {
+            let state = self.state.read();
+            if let Some(ref host) = state.host_texture {
+                host.unbind_sparse_regions(unmapped);
+            }
+        }
         if !uploads.is_empty() {
             let regions: Vec<(i32, i32, Rectangle<i32>, Vec<u8>)> = uploads
                 .into_iter()
@@ -5451,7 +6069,7 @@ impl<R: Renderer> Texture<R> {
             self.in_system_memory.store(false, Ordering::Release);
             self.sysram_contents_discarded
                 .store(false, Ordering::Release);
-            self.evicted_placeholder.store(false, Ordering::Release);
+            self.set_evicted_placeholder(false);
             self.placeholder_contents_discarded
                 .store(false, Ordering::Release);
             self.advance_invalidated_sequence(&mut state);
@@ -5563,6 +6181,13 @@ impl<R: Renderer> Texture<R> {
     /// `slot_version` and `modified_sequence_number`), so disposing an evicted
     /// dormant TBO does not need to bust `GLOBAL_TEXTURE_INVALIDATE_GEN`.
     pub(crate) fn decrement_reference_count_for_tbo_evict(&self) -> bool {
+        self.decrement_reference_count_inner(true, false)
+    }
+
+    /// Decrements the reference count held by `TextureCache::sparse_reuse` when
+    /// promoting, TTL-evicting, or pressure-evicting a native sparse virtual
+    /// texture.
+    pub(crate) fn decrement_reference_count_for_sparse_evict(&self) -> bool {
         self.decrement_reference_count_inner(true, false)
     }
 
@@ -5894,6 +6519,7 @@ impl<R: Renderer> Texture<R> {
                 })
             });
             if copied {
+                dest.note_host_copy_target();
                 let dst_written = override_format.filter(|&f| f != dst_ci.format);
                 let mut ds = dest.state.write();
                 if ds.last_written_format != dst_written {
@@ -5930,12 +6556,36 @@ impl<R: Renderer> Texture<R> {
             })
         });
         if copied {
+            dest.note_host_copy_target();
             let mut ds = dest.state.write();
             if ds.last_written_format != dst_written {
                 dest.set_last_written_format(&mut ds, dst_written);
             }
         }
         copied
+    }
+
+    /// Forgets what is known of the content of this texture and its storage after a copy
+    /// to its host texture: the guest data it was loaded from, that it holds nothing of
+    /// value while in system memory, and which modifications were read back.
+    fn note_host_copy_target(&self) {
+        self.clear_sysram_contents_discarded();
+        self.forget_current_data();
+        self.invalidate_linear_readback_seq();
+        if self.is_view_texture {
+            if let Some(storage) = self.parent_storage.read().as_deref() {
+                storage.forget_current_data();
+                storage.invalidate_linear_readback_seq();
+            }
+        }
+    }
+
+    /// Drops the guest data that loading this texture is compared to.
+    fn forget_current_data(&self) {
+        if self.has_current_data.load(Ordering::Acquire) {
+            let mut state = self.state.write();
+            self.set_current_data(&mut state, None);
+        }
     }
 
     /// Copies a 1:1 rectangular subregion from `(src_layer, src_level)` of
@@ -6091,23 +6741,11 @@ impl<R: Renderer> Texture<R> {
             })
         });
         if copied {
-            dest.clear_sysram_contents_discarded();
+            dest.note_host_copy_target();
             dest.forget_whole_upload();
-            {
-                let mut ds = dest.state.write();
-                ds.has_data = true;
-                dest.set_current_data(&mut ds, None);
-                dest.set_last_written_format(&mut ds, None);
-            }
-            dest.invalidate_linear_readback_seq();
-            if dest.is_view_texture {
-                if let Some(storage) = dest.parent_storage.read().as_deref() {
-                    let mut ss = storage.state.write();
-                    storage.set_current_data(&mut ss, None);
-                    drop(ss);
-                    storage.invalidate_linear_readback_seq();
-                }
-            }
+            let mut ds = dest.state.write();
+            ds.has_data = true;
+            dest.set_last_written_format(&mut ds, None);
         }
         copied
     }
@@ -6224,13 +6862,21 @@ impl<R: Renderer> Texture<R> {
         Some(mask)
     }
 
-    /// Clears GPU-modified state for the slice(s) overwritten by a deferred copy.
+    /// Clears GPU-modified state for the slice(s) overwritten by a deferred copy, and what
+    /// the guest CPU wrote to them so far. Other slices keep both. The `slices` are
+    /// `(dst_layer, dst_level, src_layer, src_level)`.
     ///
-    /// When `affected_mask` is a proper subset of a `< 64`-subresource storage
+    /// When they are a proper subset of a `< 64`-subresource storage
     /// and other subresources remain GPU-modified, clears only the affected
     /// bit(s) in `subresource_modified_mask` without bumping `modified_clear_gen`
     /// or wiping unrelated mip/layer modified flags in [`TextureGroup`].
-    fn clear_modified_for_deferred_slices(&self, affected_mask: Option<u64>) {
+    fn clear_modified_for_deferred_slices(&self, slices: &[(i32, i32, i32, i32)]) {
+        let affected_mask = slices
+            .iter()
+            .try_fold(0u64, |mask, &(dst_layer, dst_level, _, _)| {
+                Self::subresource_range_mask(self.view_levels, dst_layer, dst_level, 1, 1)
+                    .map(|bit| mask | bit)
+            });
         let full_mask = Self::subresource_range_mask(
             self.view_levels,
             0,
@@ -6263,20 +6909,69 @@ impl<R: Renderer> Texture<R> {
                 if was_mod || had_aff {
                     self.modified_clear_gen.fetch_add(1, Ordering::Release);
                 }
-                self.with_group(|g| {
-                    g.clear_modified_all();
-                    g.reprotect_all();
-                });
-            } else if is_dirty {
-                self.with_group(TextureGroup::reprotect_all);
+                self.with_group(TextureGroup::clear_modified_all);
             }
+            self.discard_dirty_slices(slices);
             return;
         }
-        self.clear_gpu_modified_fast();
+        if slices.len() >= self.size_info.all_offsets.len() {
+            self.clear_gpu_modified_fast();
+            self.with_group(TextureGroup::clear_modified_all);
+        } else {
+            // There is no telling which slices are modified. Those that are not copied to
+            // may hold data that guest memory does not have.
+            self.copy_dependents_notified
+                .store(false, Ordering::Release);
+            self.copy_notify_clear_gen.fetch_add(1, Ordering::Release);
+        }
+        self.discard_dirty_slices(slices);
+    }
+
+    /// Whether a tracking handle of `group` never covers more than a single slice.
+    fn tracks_single_slices(group: &TextureGroup<R>) -> bool {
+        let (_, _, levels, layers, _) = group.get_handle_information(0);
+        levels == 1 && layers == 1
+    }
+
+    /// Discards what the guest CPU wrote to `slices` so far, as a deferred copy replaces
+    /// it.
+    ///
+    /// Leaves it pending if they are tracked together with other slices, which then have
+    /// to be loaded before the copy.
+    fn discard_dirty_slices(&self, slices: &[(i32, i32, i32, i32)]) {
+        if !self.has_tracking_dirty_fast() {
+            return;
+        }
         self.with_group(|g| {
-            g.clear_modified_all();
-            g.reprotect_all();
+            if slices.len() >= self.size_info.all_offsets.len() {
+                g.reprotect_all();
+                return;
+            }
+            if !Self::tracks_single_slices(g) {
+                return;
+            }
+            // Writes from here on set it again.
+            self.sync_flags
+                .fetch_and(!SYNC_FLAG_DIRTY, Ordering::Release);
+            for &(dst_layer, dst_level, _, _) in slices {
+                g.check_dirty_range(dst_layer, dst_level, 1, 1, true);
+            }
+            if g.check_dirty_range(0, 0, self.view_slices, self.view_levels, false) {
+                self.sync_flags.fetch_or(SYNC_FLAG_DIRTY, Ordering::Release);
+            }
         });
+    }
+
+    /// Differs from an earlier value if this storage texture may have been written since.
+    ///
+    /// Binding, unbinding and storing to it advance [`Self::modified_sequence`], but draws
+    /// to a render target that stays bound do not. The guest has to follow these up with
+    /// a barrier before it can sample what they wrote.
+    fn copy_write_seq(&self) -> CopyWriteSeq {
+        (
+            self.modified_sequence(),
+            self.context.guest_barrier_generation(),
+        )
     }
 
     /// Clears the lock-free `deferred_hint_*` seqlock mirror (caller holds `self.copy_deps`).
@@ -6427,18 +7122,16 @@ impl<R: Renderer> Texture<R> {
                 src_uid,
                 src_layer,
                 src_level,
+                write_seq: None,
             });
             self.publish_deferred_hint_locked(&deps);
             self.sync_flags
                 .fetch_or(SYNC_FLAG_DEFERRED_COPIES, Ordering::Release);
+            if !self.ever_gpu_deferred.swap(true, Ordering::AcqRel) {
+                GLOBAL_GPU_DIRTY_PROMOTE_GEN.fetch_add(1, Ordering::Release);
+            }
         }
-        self.clear_modified_for_deferred_slices(Self::subresource_range_mask(
-            self.view_levels,
-            dst_layer,
-            dst_level,
-            1,
-            1,
-        ));
+        self.clear_modified_for_deferred_slices(&[(dst_layer, dst_level, src_layer, src_level)]);
         bump_texture_gpu_dirty_gens(self.dirty_bucket(), self.is_direct_bindless());
         self.signal_group_dirty();
     }
@@ -6481,25 +7174,17 @@ impl<R: Renderer> Texture<R> {
                     src_uid,
                     src_layer,
                     src_level,
+                    write_seq: None,
                 });
             }
             self.publish_deferred_hint_locked(&deps);
             self.sync_flags
                 .fetch_or(SYNC_FLAG_DEFERRED_COPIES, Ordering::Release);
-        }
-        let mut affected_mask = Some(0u64);
-        for &(dst_layer, dst_level, _, _) in slices {
-            if let (Some(acc), Some(bit)) = (
-                affected_mask,
-                Self::subresource_range_mask(self.view_levels, dst_layer, dst_level, 1, 1),
-            ) {
-                affected_mask = Some(acc | bit);
-            } else {
-                affected_mask = None;
-                break;
+            if !self.ever_gpu_deferred.swap(true, Ordering::AcqRel) {
+                GLOBAL_GPU_DIRTY_PROMOTE_GEN.fetch_add(1, Ordering::Release);
             }
         }
-        self.clear_modified_for_deferred_slices(affected_mask);
+        self.clear_modified_for_deferred_slices(slices);
         bump_texture_gpu_dirty_gens(self.dirty_bucket(), self.is_direct_bindless());
         self.signal_group_dirty();
     }
@@ -6832,6 +7517,7 @@ impl<R: Renderer> Texture<R> {
         src.synchronize_memory();
         let src_modified = src.is_gpu_modified();
         let should_copy = !src.check_modified(false) && (src_modified || !dst.is_gpu_modified());
+        let write_seq = src.copy_write_seq();
         if should_copy && src.copy_slice_to(dst, sl, dl, slvl, dlvl) {
             if src_modified {
                 dst.with_group(|g| g.signal_modified_range(dl, dlvl, 1, 1));
@@ -6852,10 +7538,14 @@ impl<R: Renderer> Texture<R> {
                     src_uid: src.uid,
                     src_layer: sl,
                     src_level: slvl,
+                    write_seq: Some(write_seq),
                 });
                 dst.publish_deferred_hint_locked(&deps);
                 dst.sync_flags
                     .fetch_or(SYNC_FLAG_DEFERRED_COPIES, Ordering::Release);
+                if !dst.ever_gpu_deferred.swap(true, Ordering::AcqRel) {
+                    GLOBAL_GPU_DIRTY_PROMOTE_GEN.fetch_add(1, Ordering::Release);
+                }
                 drop(deps);
                 bump_texture_gpu_dirty_gens(dst.dirty_bucket(), dst.is_direct_bindless());
             }
@@ -7069,18 +7759,21 @@ impl<R: Renderer> Texture<R> {
     /// GPU modifications, optionally firing write-tracking notifications
     /// (`tracked = true` mirrors C# `Texture.FlushModified(true)`).
     ///
-    /// If guest memory was already overwritten by the CPU after the GPU
-    /// modification (`check_modified(false)`), flushing stale GPU pixels would
-    /// clobber the newer CPU data; in that case clear the GPU-modified flag
-    /// without writing back so subsequent uses reload from guest memory.
+    /// Where guest memory was already overwritten by the CPU after the GPU
+    /// modification, flushing stale GPU pixels would clobber the newer CPU data;
+    /// slices sharing a dirty tracking handle are not written back, so that
+    /// subsequent uses reload them from guest memory. All others still are, except for
+    /// what newer textures overwrote.
     pub fn flush_if_modified_tracked(&self, tracked: bool) {
         let is_modified = self.with_group(TextureGroup::any_modified).unwrap_or(false);
         if is_modified {
+            let overwritten = self.overwritten_ranges();
             if self.has_deferred_copies() {
                 self.synchronize_memory();
             }
             self.clear_gpu_modified_fast();
             if self.check_modified(false) {
+                self.flush_clean_slices(tracked, &overwritten);
                 self.with_group(TextureGroup::clear_modified_all);
                 return;
             }
@@ -7124,6 +7817,7 @@ impl<R: Renderer> Texture<R> {
             // synchronous `get_texture_data_from_gpu` stall.
             if !tracked
                 && can_dedup_mod_seq
+                && overwritten.is_empty()
                 && self.is_linear_hint
                 && self.size_info.all_regions().len() == 1
                 && cur_mod_seq > 0
@@ -7188,7 +7882,7 @@ impl<R: Renderer> Texture<R> {
                     FLUSH_SOURCE.get(),
                     FlushSource::AutoDelete | FlushSource::VramEvict
                 )
-                && self.try_async_eviction_flush()
+                && self.try_async_eviction_flush(&overwritten)
             {
                 if can_dedup_mod_seq && cur_mod_seq > 0 {
                     self.last_flushed_mod_seq
@@ -7200,7 +7894,11 @@ impl<R: Renderer> Texture<R> {
                 });
                 return;
             }
-            self.flush_tracked(tracked);
+            if overwritten.is_empty() {
+                self.flush_tracked(tracked);
+            } else {
+                self.flush_clean_slices(tracked, &overwritten);
+            }
             if can_dedup_mod_seq && cur_mod_seq > 0 {
                 self.last_flushed_mod_seq
                     .store(cur_mod_seq, Ordering::Release);
@@ -7209,6 +7907,80 @@ impl<R: Renderer> Texture<R> {
                 g.clear_modified_all();
                 g.reprotect_all();
             });
+        }
+    }
+
+    /// The slices that the guest CPU did not write to, as far as they are tracked apart
+    /// from others that it did.
+    fn clean_slices(&self) -> Vec<GuestSlice> {
+        let info = self.info();
+        let total_size = self.range().total_size();
+        self.with_group(|g| {
+            let mut slices = Vec::new();
+            for level in 0..info.levels {
+                let level_slices = if info.target == Target::Texture3D {
+                    (info.get_slices() >> level).max(1)
+                } else {
+                    info.get_slices()
+                };
+                for layer in 0..level_slices {
+                    let is_dirty = g.check_dirty_range(
+                        self.first_layer + layer,
+                        self.first_level + level,
+                        1,
+                        1,
+                        false,
+                    );
+                    if !is_dirty {
+                        slices.extend(self.guest_slice(&info, total_size, layer, level));
+                    }
+                }
+            }
+            slices
+        })
+        .unwrap_or_default()
+    }
+
+    /// Writes only [`Self::clean_slices`] back to guest memory, without what is in
+    /// `overwritten`.
+    fn flush_clean_slices(&self, tracked: bool, overwritten: &AddressRanges) {
+        if !self.host_texture_present()
+            || self.dropped_mips() > 0
+            || self.is_evicted_placeholder()
+            || !texture_compatibility::can_texture_flush(
+                &self.info(),
+                self.context.capabilities(),
+                self.recompresses_astc(),
+            )
+        {
+            return;
+        }
+        let range = self.range();
+        let mut parts = Vec::new();
+        for slice in self.clean_slices() {
+            let mut offset = slice.offset;
+            for sub in range.slice(slice.offset, slice.size).ranges() {
+                if sub.address() != PTE_UNMAPPED {
+                    overwritten.for_each_outside(sub.address(), sub.end_address(), |start, end| {
+                        parts.push((offset + (start - sub.address()), start, end - start));
+                    });
+                }
+                offset += sub.size();
+            }
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let output = self.get_texture_data_from_gpu();
+        for (offset, address, size) in parts {
+            let Some(bytes) = output.get(offset as usize..(offset + size) as usize) else {
+                continue;
+            };
+            if tracked {
+                self.physical_memory.write(address, bytes);
+            } else {
+                self.physical_memory.write_untracked(address, bytes);
+            }
         }
     }
 
@@ -7273,124 +8045,55 @@ impl<R: Renderer> Texture<R> {
             placeholder_was_discarded = self.placeholder_contents_discarded.load(Ordering::Acquire);
             self.ensure_vram_resident(true);
         }
-        self.clear_superseded();
+        self.unmark_superseded();
         self.forget_whole_upload();
         let info = self.info();
         let slices = info.get_slices();
         let levels = info.levels;
 
         // Only inspect deferred copy queue when a copy is actually pending.
-        if (self.sync_flags.load(Ordering::Acquire) & SYNC_FLAG_DEFERRED_COPIES) != 0 {
-            let cpu_dirty = self
-                .with_group(|g| {
-                    !g.any_modified()
-                        && g.check_dirty_range(
-                            self.first_layer,
-                            self.first_level,
-                            slices,
-                            levels,
-                            false,
-                        )
-                })
-                .unwrap_or(false);
-
-            if cpu_dirty {
-                // A fresh CPU write supersedes any earlier deferred GPU copy.
-                let mut deps = self.copy_deps.lock();
-                for item in deps.deferred.drain(..) {
-                    if let Some(src) = item.src.upgrade() {
-                        src.copy_dependents_notified.store(false, Ordering::Release);
-                        src.copy_notify_clear_gen.fetch_add(1, Ordering::Release);
-                    }
-                }
-                self.clear_deferred_hint_locked();
-                self.sync_flags
-                    .fetch_and(!SYNC_FLAG_DEFERRED_COPIES, Ordering::Release);
-            } else {
-                let pending: Vec<(i32, i32, Arc<Self>, i32, i32)> = {
-                    let mut deps = self.copy_deps.lock();
-                    if deps.deferred.is_empty() {
-                        self.sync_flags
-                            .fetch_and(!SYNC_FLAG_DEFERRED_COPIES, Ordering::Release);
-                        Vec::new()
-                    } else {
-                        let mut to_run = Vec::with_capacity(deps.deferred.len());
-                        let mut keep = Vec::new();
-                        for item in deps.deferred.drain(..) {
-                            if let Some(src) = item.src.upgrade() {
-                                if src.is_actively_bound() {
-                                    keep.push(DeferredSliceCopy {
-                                        dst_layer: item.dst_layer,
-                                        dst_level: item.dst_level,
-                                        src: Arc::downgrade(&src),
-                                        src_uid: src.uid,
-                                        src_layer: item.src_layer,
-                                        src_level: item.src_level,
-                                    });
-                                } else {
-                                    src.copy_dependents_notified.store(false, Ordering::Release);
-                                    src.copy_notify_clear_gen.fetch_add(1, Ordering::Release);
-                                }
-                                to_run.push((
-                                    item.dst_layer,
-                                    item.dst_level,
-                                    src,
-                                    item.src_layer,
-                                    item.src_level,
-                                ));
-                            }
-                        }
-                        let still_pending = !keep.is_empty();
-                        deps.deferred = keep;
-                        self.publish_deferred_hint_locked(&deps);
-                        if still_pending {
-                            self.sync_flags
-                                .fetch_or(SYNC_FLAG_DEFERRED_COPIES, Ordering::Release);
-                        } else {
-                            self.sync_flags
-                                .fetch_and(!SYNC_FLAG_DEFERRED_COPIES, Ordering::Release);
-                        }
-                        to_run
-                    }
-                };
-
-                if !pending.is_empty() {
-                    let mut any_copied = false;
-                    for (dst_layer, dst_level, src, src_layer, src_level) in pending {
-                        if src.copy_slice_to(self, src_layer, dst_layer, src_level, dst_level) {
-                            any_copied = true;
-                            if src.is_gpu_modified() {
-                                self.with_group(|g| {
-                                    g.signal_modified_range(dst_layer, dst_level, 1, 1);
-                                });
-                                if let Some(bit) = Self::subresource_range_mask(
-                                    self.view_levels,
-                                    dst_layer,
-                                    dst_level,
-                                    1,
-                                    1,
-                                ) {
-                                    self.subresource_modified_mask
-                                        .fetch_or(bit, Ordering::Release);
-                                }
-                            }
-                        }
-                    }
-                    if any_copied {
-                        self.clear_sysram_contents_discarded();
-                        self.state.write().has_data = true;
-                        self.with_group(TextureGroup::reprotect_all);
-                        return;
-                    }
-                }
+        let deferred = if self.has_deferred_copies() {
+            self.take_deferred_copies(was_placeholder)
+        } else {
+            DeferredCopyPlan {
+                copies: Vec::new(),
+                superseded: Vec::new(),
             }
-        }
+        };
+        // Links may have depth slices that smaller levels do not.
+        let copies_all = was_placeholder
+            && deferred
+                .copies
+                .iter()
+                .filter(|copy| {
+                    info.target != Target::Texture3D
+                        || copy.dst_layer < (slices >> copy.dst_level).max(1)
+                })
+                .count()
+                >= self.size_info.all_offsets.len();
 
-        let plan = self.with_group(|g| {
-            g.synchronize_memory_range_plan(self.first_layer, self.first_level, slices, levels)
-        });
-        if was_placeholder {
-            if !placeholder_was_discarded || !matches!(plan, None | Some(TextureSyncPlan::None)) {
+        let plan = self
+            .with_group(|g| {
+                if !deferred.superseded.is_empty() && g.any_modified() {
+                    // GPU data takes precedence over guest memory, but the copy was going
+                    // to replace that of these slices.
+                    let range = self.range();
+                    for &(layer, level) in &deferred.superseded {
+                        if let Some(slice) =
+                            self.guest_slice(&info, range.total_size(), layer, level)
+                        {
+                            g.clear_modified_range(&range.slice(slice.offset, slice.size));
+                        }
+                    }
+                }
+                g.synchronize_memory_range_plan(self.first_layer, self.first_level, slices, levels)
+            })
+            .unwrap_or(TextureSyncPlan::None);
+        let loads_any = if was_placeholder {
+            // The other slices have to be restored unless the copies fill all of it.
+            let loads_all = !copies_all
+                && (!placeholder_was_discarded || !matches!(plan, TextureSyncPlan::None));
+            if loads_all {
                 let range = self.range();
                 flush_pending_async_evictions_overlapping(
                     &self.physical_memory,
@@ -7399,20 +8102,193 @@ impl<R: Renderer> Texture<R> {
                 );
                 self.synchronize_full();
             }
-            return;
-        }
-        match plan.unwrap_or(TextureSyncPlan::None) {
-            TextureSyncPlan::None => {}
-            TextureSyncPlan::Full => self.synchronize_full(),
-            TextureSyncPlan::Partial {
-                handles,
-                any_gpu_modified,
-            } => {
-                if !self.synchronize_partial(&handles, any_gpu_modified) {
+            loads_all
+        } else {
+            match plan {
+                TextureSyncPlan::None => false,
+                TextureSyncPlan::Full => {
                     self.synchronize_full();
+                    true
+                }
+                TextureSyncPlan::Partial {
+                    handles,
+                    any_gpu_modified,
+                } => {
+                    if self.synchronize_partial(&handles, any_gpu_modified) {
+                        self.note_loaded();
+                    } else {
+                        self.synchronize_full();
+                    }
+                    true
+                }
+            }
+        };
+        self.execute_deferred_copies(deferred.copies, loads_any);
+    }
+
+    /// Resolves the deferred copies of this storage texture, each against its own slice
+    /// only. Those from sources that are still bound stay deferred, as these may be
+    /// written again.
+    ///
+    /// `is_host_lost` is whether the host texture lacks the data of earlier executions.
+    fn take_deferred_copies(&self, is_host_lost: bool) -> DeferredCopyPlan<R> {
+        let mut copies = Vec::new();
+        let mut superseded = Vec::new();
+        let mut deps = self.copy_deps.lock();
+        let deferred = std::mem::take(&mut deps.deferred);
+        for item in deferred {
+            let Some(src) = item.src.upgrade() else {
+                continue;
+            };
+            // Writes before the copy was deferred are not pending anymore.
+            let is_superseded = self.is_deferred_slice_written(&item, &src);
+            let is_bound = !is_superseded && src.is_actively_bound();
+            if !is_bound {
+                src.copy_dependents_notified.store(false, Ordering::Release);
+                src.copy_notify_clear_gen.fetch_add(1, Ordering::Release);
+            }
+            if is_superseded {
+                // A fresh CPU write supersedes any earlier deferred GPU copy.
+                superseded.push((item.dst_layer, item.dst_level));
+                continue;
+            }
+            copies.push(PendingSliceCopy {
+                dst_layer: item.dst_layer,
+                dst_level: item.dst_level,
+                src_layer: item.src_layer,
+                src_level: item.src_level,
+                is_current: !is_host_lost
+                    && is_bound
+                    && item.write_seq == Some(src.copy_write_seq()),
+                src,
+            });
+            if is_bound {
+                deps.deferred.push(item);
+            }
+        }
+        self.publish_deferred_hint_locked(&deps);
+        if deps.deferred.is_empty() {
+            self.sync_flags
+                .fetch_and(!SYNC_FLAG_DEFERRED_COPIES, Ordering::Release);
+        }
+        drop(deps);
+        DeferredCopyPlan { copies, superseded }
+    }
+
+    /// Whether the guest CPU wrote to the slice that `item` copies to since it was
+    /// deferred or last executed.
+    ///
+    /// Where that is tracked together with other slices, the memory of `src`, which is the
+    /// same, has to be written too.
+    fn is_deferred_slice_written(&self, item: &DeferredSliceCopy<R>, src: &Self) -> bool {
+        if !self.has_tracking_dirty_fast() {
+            return false;
+        }
+        let is_marked_modified =
+            Self::subresource_range_mask(self.view_levels, item.dst_layer, item.dst_level, 1, 1)
+                .is_none_or(|bit| {
+                    self.subresource_modified_mask.load(Ordering::Acquire) & bit != 0
+                });
+        let (is_written, is_exact) = self
+            .with_group(|g| {
+                let is_exact = Self::tracks_single_slices(g);
+                // GPU data takes precedence over guest memory. If the slice itself has any,
+                // it is from an earlier execution, as deferring a copy clears it.
+                let is_gpu_modified = if is_exact {
+                    item.write_seq.is_some() && is_marked_modified && g.any_modified()
+                } else {
+                    g.any_modified()
+                };
+                let is_written = !is_gpu_modified
+                    && g.check_dirty_range(item.dst_layer, item.dst_level, 1, 1, false);
+                (is_written, is_exact)
+            })
+            .unwrap_or((false, true));
+        is_written
+            && (is_exact
+                || (src.has_tracking_dirty_fast()
+                    && src
+                        .with_group(|g| {
+                            g.check_dirty_range(item.src_layer, item.src_level, 1, 1, false)
+                        })
+                        .unwrap_or(false)))
+    }
+
+    /// Executes `copies`, except for those that are current, unless guest memory was
+    /// loaded over what they copied (`is_overwritten`).
+    fn execute_deferred_copies(&self, copies: Vec<PendingSliceCopy<R>>, is_overwritten: bool) {
+        let mut any_copied = false;
+        for copy in copies {
+            if copy.is_current && !is_overwritten {
+                continue;
+            }
+            let PendingSliceCopy {
+                dst_layer,
+                dst_level,
+                src,
+                src_layer,
+                src_level,
+                ..
+            } = copy;
+            // Sampled first: what is written from here on may not be copied.
+            let write_seq = src.copy_write_seq();
+            if !src.copy_slice_to(self, src_layer, dst_layer, src_level, dst_level) {
+                continue;
+            }
+            any_copied = true;
+            if src.is_gpu_modified() {
+                self.with_group(|g| {
+                    g.signal_modified_range(dst_layer, dst_level, 1, 1);
+                });
+                if let Some(bit) =
+                    Self::subresource_range_mask(self.view_levels, dst_layer, dst_level, 1, 1)
+                {
+                    self.subresource_modified_mask
+                        .fetch_or(bit, Ordering::Release);
+                }
+            }
+            if self.has_deferred_copies() {
+                let mut deps = self.copy_deps.lock();
+                if let Some(item) = deps.deferred.iter_mut().find(|d| {
+                    d.dst_layer == dst_layer
+                        && d.dst_level == dst_level
+                        && d.src_layer == src_layer
+                        && d.src_level == src_level
+                        && std::ptr::eq(d.src.as_ptr(), Arc::as_ptr(&src))
+                }) {
+                    item.write_seq = Some(write_seq);
                 }
             }
         }
+        if any_copied {
+            self.clear_sysram_contents_discarded();
+            self.state.write().has_data = true;
+        }
+    }
+
+    /// Finds a single slice in the `total_size` bytes of guest memory. `None` if it is not
+    /// known exactly where it is.
+    fn guest_slice(
+        &self,
+        info: &TextureInfo,
+        total_size: u64,
+        layer: i32,
+        level: i32,
+    ) -> Option<GuestSlice> {
+        let offset = self.guest_slice_offset(info, layer, level)?;
+        let size = *self
+            .size_info
+            .slice_sizes
+            .get(usize::try_from(level).ok()?)?;
+        let size = u64::try_from(size)
+            .ok()?
+            .min(total_size.checked_sub(offset)?);
+        (size > 0).then_some(GuestSlice {
+            layer,
+            level,
+            offset,
+            size,
+        })
     }
 
     /// Loads only the slices of `dirty_handles` from guest memory, each converted and
@@ -8026,18 +8902,18 @@ impl<R: Renderer> Texture<R> {
     ///   only the modified `[min_y..max_y)` row band via `set_data_region`
     ///   (cutting multi-megabyte per-frame UI/atlas uploads by 10-50x).
     pub fn synchronize_full(&self) {
-        const MAX_BYTE_CMP_BYTES_BL: usize = 64 * 1024 * 1024;
+        let (max_byte_cmp_bl, max_byte_cmp_linear, current_data_cap) = host_current_data_limits();
         if self.is_evicted_placeholder() {
             self.ensure_vram_resident(true);
         }
-        self.clear_superseded();
-        const MAX_BYTE_CMP_BYTES_LINEAR: usize = 128 * 1024 * 1024;
+        self.unmark_superseded();
         const GPU_CLEAR_ZERO_MIN_BYTES: usize = 256 * 1024;
         let diag_t0 =
             ryujinx_common::performance_counter::perf_prof::enabled().then(std::time::Instant::now);
         let range = self.range();
         let total_bytes = range.total_size() as usize;
         self.forget_whole_upload();
+        self.note_loaded();
 
         if let Some(uploaded_bytes) = self.synchronize_modified_pieces(&range) {
             if let Some(t0) = diag_t0.filter(|_| uploaded_bytes > 0) {
@@ -8068,12 +8944,16 @@ impl<R: Renderer> Texture<R> {
                 let state = self.state.read();
                 let next_count = state.update_count.saturating_add(1);
                 let max_cmp_bytes = if state.info.is_linear {
-                    MAX_BYTE_CMP_BYTES_LINEAR
+                    max_byte_cmp_linear
                 } else {
-                    MAX_BYTE_CMP_BYTES_BL
+                    max_byte_cmp_bl
                 };
-                let needs_cmp_history =
-                    next_count >= BYTE_COMPARISON_SWITCH_THRESHOLD && total_bytes <= max_cmp_bytes;
+                let within_cap = state.current_data.is_some()
+                    || current_data_total_bytes().saturating_add(total_bytes as u64)
+                        <= current_data_cap;
+                let needs_cmp_history = next_count >= BYTE_COMPARISON_SWITCH_THRESHOLD
+                    && total_bytes <= max_cmp_bytes
+                    && within_cap;
                 !needs_cmp_history
                     && !state.info.format_info.is_compressed()
                     && !needs_host_format_conversion(
@@ -8135,20 +9015,25 @@ impl<R: Renderer> Texture<R> {
             let mut state = self.state.write();
             state.update_count = state.update_count.saturating_add(1);
             let max_cmp_bytes = if state.info.is_linear {
-                MAX_BYTE_CMP_BYTES_LINEAR
+                max_byte_cmp_linear
             } else {
-                MAX_BYTE_CMP_BYTES_BL
+                max_byte_cmp_bl
             };
-            let use_cmp = state.update_count >= BYTE_COMPARISON_SWITCH_THRESHOLD
+            let within_size = state.update_count >= BYTE_COMPARISON_SWITCH_THRESHOLD
                 && data.len() <= max_cmp_bytes
                 && !data.is_empty();
-            let prev = if use_cmp {
+            let had_current = state.current_data.is_some();
+            let can_store_cmp = within_size
+                && (had_current
+                    || current_data_total_bytes().saturating_add(data.len() as u64)
+                        <= current_data_cap);
+            let prev = if within_size {
                 self.take_current_data(&mut state)
             } else {
                 self.set_current_data(&mut state, None);
                 None
             };
-            (state.info, state.scale_factor, prev, use_cmp)
+            (state.info, state.scale_factor, prev, can_store_cmp)
         };
 
         let mut uploaded_bytes = data.len() as u64;
@@ -8349,6 +9234,44 @@ impl<R: Renderer> Texture<R> {
                 ns,
             );
         }
+    }
+
+    /// Clears initial write-tracking dirtiness and arms page write protection
+    /// ahead of parallel guest-memory reading + ASTC conversion so any
+    /// concurrent guest CPU write during Pass 2 re-dirties `SYNC_FLAG_DIRTY`.
+    pub(crate) fn reprotect_before_initial_preconvert(&self) {
+        let info = self.info();
+        let _ = self.with_group(|g| {
+            g.synchronize_memory_range_plan(
+                self.first_layer,
+                self.first_level,
+                info.get_slices(),
+                info.levels,
+            )
+        });
+    }
+
+    /// Reads guest bytes and converts them to host-compatible format without
+    /// touching host Vulkan objects or mutating texture state (`Send + Sync`,
+    /// safe to execute across `parallel_for_sparse_pool` workers).
+    pub(crate) fn preconvert_guest_data(&self) -> Vec<u8> {
+        let range = self.range();
+        let data = self.read_guest_data(&range);
+        let host_data = self.convert_to_host_compatible_format(&data, 0, false);
+        read_buffer::recycle(data);
+        host_data
+    }
+
+    /// Uploads pre-converted initial host texel bytes for a brand-new texture
+    /// created through the two-phase parallel direct-scan ASTC batch path.
+    pub(crate) fn upload_preconverted_initial_data(&self, host_data: Vec<u8>) {
+        let _ = self.upload_1x_host_data(host_data);
+        {
+            let mut state = self.state.write();
+            state.update_count = state.update_count.saturating_add(1);
+            state.has_data = true;
+        }
+        self.invalidate_linear_readback_seq();
     }
 
     /// Copies the guest memory at `range`. Memory that is not mapped reads as zero.
@@ -8678,14 +9601,7 @@ impl<R: Renderer> Texture<R> {
             }
             return self.physical_memory.get_span_multi(&range, false);
         }
-        let preserve_gob_padding = !info.is_linear
-            && info.target != Target::TextureBuffer
-            && (info
-                .width
-                .saturating_mul(i32::from(info.format_info.bytes_per_pixel)))
-                % 64
-                != 0;
-        let mut output = if preserve_gob_padding {
+        let mut output = if has_guest_padding(&info, &self.size_info) {
             self.physical_memory.get_span_multi(&range, false)
         } else {
             vec![0u8; range.total_size() as usize]
@@ -8771,10 +9687,12 @@ impl<R: Renderer> Texture<R> {
     /// onto Vulkan's asynchronous readback snapshot ring, keeping guest pages
     /// protected until the snapshot retires so `GPU.MainThread` never stalls.
     ///
+    /// Guest memory in `overwritten` is not written to.
+    ///
     /// Returns `true` if the async snapshot was queued; returns `false` (with no
     /// side effects) if the texture or renderer is ineligible so the caller falls
     /// back to synchronous `flush_tracked(false)`.
-    fn try_async_eviction_flush(&self) -> bool {
+    fn try_async_eviction_flush(&self, overwritten: &AddressRanges) -> bool {
         let diag = tex_flush_diag_enabled();
         let reject = |counter: &AtomicU64| -> bool {
             if diag {
@@ -8989,6 +9907,7 @@ impl<R: Renderer> Texture<R> {
             info,
             size_info: self.size_info.clone(),
             physical_memory: Arc::clone(&self.physical_memory),
+            overwritten: overwritten.clone(),
             sync,
             staging_buf,
             staging_size: total_host_bytes,
@@ -9088,9 +10007,13 @@ impl<R: Renderer> Texture<R> {
         eviction.snapshot_queued.store(true, Ordering::Release);
         self.context
             .create_host_sync_if_needed(HostSyncFlags::FORCE);
-        eviction
+        let has_failed = eviction
             .sync_state
-            .store(EVICT_SYNC_SUBMITTED, Ordering::Release);
+            .swap(EVICT_SYNC_SUBMITTED, Ordering::AcqRel)
+            == EVICT_SYNC_PENDING_FAILED;
+        if has_failed {
+            eviction.retire_from_snapshot(&[]);
+        }
         if !eviction.written.load(Ordering::Acquire) {
             let mut list = pending_async_evictions().lock();
             if !eviction.written.load(Ordering::Acquire) {
@@ -9286,6 +10209,7 @@ impl<R: Renderer> Texture<R> {
     where
         R: 'static,
     {
+        self.clear_superseded();
         self.clear_sysram_contents_discarded();
         if !self.is_view_texture {
             // Buffer textures have no `TextureGroup` (`with_group == None`), so
@@ -9656,7 +10580,7 @@ impl<R: Renderer> Texture<R> {
     /// Forget that this texture was marked GPU-modified, so that the next
     /// [`Self::signal_modified_bindless`] marks it again. Has to accompany every
     /// change that clears the modified flags of the group.
-    fn clear_gpu_modified_fast(&self) {
+    pub(crate) fn clear_gpu_modified_fast(&self) {
         if self.is_view_texture {
             // The group belongs to the storage, and so does its flag.
             if let Some(storage) = self.parent_storage.read().as_ref() {
@@ -12961,6 +13885,8 @@ mod tests {
         /// Runs during the next `wait_sync`.
         on_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         snapshots: Mutex<VecDeque<(u64, OnRetire)>>,
+        /// Whether snapshots fail while they are queued.
+        fails_snapshots: AtomicBool,
         unified_memory: bool,
     }
 
@@ -13089,7 +14015,11 @@ mod tests {
                 // not a ring-buffered data snapshot.
                 return false;
             }
-            self.snapshots.lock().push_back((sync_id, on_retire));
+            if self.fails_snapshots.load(Ordering::Relaxed) {
+                on_retire(&[]);
+            } else {
+                self.snapshots.lock().push_back((sync_id, on_retire));
+            }
             true
         }
     }
@@ -13234,6 +14164,42 @@ mod tests {
         (0..LINEAR_SIZE)
             .map(|i| seed.wrapping_add((i / 0x1000 * 50 + i % 7) as u8))
             .collect()
+    }
+
+    #[test]
+    fn failed_readback_of_an_evicted_texture_is_repeated_synchronously() {
+        for fails_at_once in [false, true] {
+            let f = LinearFixture::new();
+            let renderer = f.ctx.renderer();
+            ensure_async_eviction_sync_reader(&f.ctx);
+            f.tex.synchronize_memory();
+            let pixels = make_pixels(3);
+            *renderer.buffer_data.lock() = pixels.clone();
+            renderer
+                .fails_snapshots
+                .store(fails_at_once, Ordering::Relaxed);
+
+            // Textures of tests running at the same time may be in the way.
+            let is_queued = (0..1000).any(|_| {
+                let is_queued = f.tex.try_async_eviction_flush(&AddressRanges::default());
+                if !is_queued {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                is_queued
+            });
+            assert!(is_queued);
+            if !fails_at_once {
+                assert_ne!(f.guest_data(), pixels);
+                f.retire(&[]);
+            }
+            assert!(f.guest_data() == pixels);
+
+            // Nothing is left to be done, so what the guest writes next is kept.
+            let newer = make_pixels(9);
+            f.pm.write_untracked_multi(&LinearFixture::split_range(), &newer);
+            flush_pending_async_evictions_overlapping(&f.pm, &f.ctx, &LinearFixture::split_range());
+            assert!(f.guest_data() == newer);
+        }
     }
 
     #[test]
@@ -13816,7 +14782,7 @@ mod tests {
 
     // -- Loading single slices --
 
-    /// Host textures that record how they are written to.
+    /// Host textures that record how they are written to, and keep what is.
     mod recording {
         use crate::gpu_context::tests::{MockCounterEvent, MockProgram, MockSampler};
         use parking_lot::Mutex;
@@ -13824,8 +14790,9 @@ mod tests {
         use ryujinx_graphics_gal::traits::*;
         use ryujinx_graphics_gal::types::*;
         use std::fmt;
+        use std::ops::Range;
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         /// A single layer or depth slice at a level of a host texture.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13846,6 +14813,10 @@ mod tests {
                 slice: HostSlice,
                 data: Vec<u8>,
             },
+            CopySlice {
+                src: HostSlice,
+                dst: HostSlice,
+            },
             /// Sizes are those of the regions.
             Blit {
                 src: HostSlice,
@@ -13865,6 +14836,7 @@ mod tests {
                     Self::SetSlice { slice, data } => {
                         write!(f, "SetSlice({slice:?}, {} bytes)", data.len())
                     }
+                    Self::CopySlice { src, dst } => write!(f, "CopySlice({src:?} to {dst:?})"),
                     Self::Blit {
                         src,
                         src_size,
@@ -13880,10 +14852,74 @@ mod tests {
             info: TextureCreateInfo,
             first_layer: i32,
             first_level: i32,
+            is_system_memory: bool,
             calls: Arc<Mutex<Vec<HostCall>>>,
+            content: Arc<HostContent>,
+        }
+
+        /// What a texture that is not a view has in it, ordered by level first. Empty until
+        /// all of it was written to.
+        struct HostContent {
+            info: TextureCreateInfo,
+            bytes: Mutex<Vec<u8>>,
+        }
+
+        impl HostContent {
+            fn slice_range(&self, layer: i32, level: i32) -> Range<usize> {
+                let info = &self.info;
+                let mut start = 0;
+                for at in 0..=level {
+                    let blocks = |size: i32, block_size: i32| {
+                        ((size >> at).max(1) as usize).div_ceil(block_size as usize)
+                    };
+                    let row_size =
+                        blocks(info.width, info.block_width) * info.bytes_per_pixel as usize;
+                    let size =
+                        row_size.next_multiple_of(4) * blocks(info.height, info.block_height);
+                    if at == level {
+                        start += layer as usize * size;
+                        return start..start + size;
+                    }
+                    let slices = if info.target == Target::Texture3D {
+                        (info.depth >> at).max(1)
+                    } else {
+                        info.depth
+                    };
+                    start += slices as usize * size;
+                }
+                unreachable!()
+            }
+
+            fn slice(&self, layer: i32, level: i32) -> Vec<u8> {
+                let bytes = self.bytes.lock();
+                let range = self.slice_range(layer, level);
+                bytes.get(range).map(<[u8]>::to_vec).unwrap_or_default()
+            }
+
+            fn set_slice(&self, layer: i32, level: i32, data: &[u8]) {
+                let range = self.slice_range(layer, level);
+                if let Some(slice) = self.bytes.lock().get_mut(range) {
+                    if slice.len() == data.len() {
+                        slice.copy_from_slice(data);
+                    }
+                }
+            }
         }
 
         impl RecordingTexture {
+            /// What the GPU would read from a slice.
+            pub fn content(&self, layer: i32, level: i32) -> Vec<u8> {
+                self.content
+                    .slice(self.first_layer + layer, self.first_level + level)
+            }
+
+            /// Has the GPU write to a slice, which is not recorded.
+            pub fn render(&self, layer: i32, level: i32, data: &[u8]) {
+                let (layer, level) = (self.first_layer + layer, self.first_level + level);
+                self.content.set_slice(layer, level, data);
+                assert_eq!(self.content.slice(layer, level), data);
+            }
+
             const fn slice(&self, layer: i32, level: i32) -> HostSlice {
                 HostSlice {
                     texture: self.id,
@@ -13900,15 +14936,26 @@ mod tests {
             fn height(&self) -> i32 {
                 self.info.height
             }
-            fn copy_to(&self, _dest: &Self, _first_layer: i32, _first_level: i32) {}
+            fn is_system_memory(&self) -> bool {
+                self.is_system_memory
+            }
+            fn copy_to(&self, dest: &Self, _first_layer: i32, _first_level: i32) {
+                let bytes = self.content.bytes.lock().clone();
+                *dest.content.bytes.lock() = bytes;
+            }
             fn copy_to_layer(
                 &self,
-                _dest: &Self,
-                _src_layer: i32,
-                _dst_layer: i32,
-                _src_level: i32,
-                _dst_level: i32,
+                dest: &Self,
+                src_layer: i32,
+                dst_layer: i32,
+                src_level: i32,
+                dst_level: i32,
             ) {
+                let src = self.slice(src_layer, src_level);
+                let dst = dest.slice(dst_layer, dst_level);
+                let data = self.content.slice(src.layer, src.level);
+                dest.content.set_slice(dst.layer, dst.level, &data);
+                self.calls.lock().push(HostCall::CopySlice { src, dst });
             }
             fn copy_to_region(
                 &self,
@@ -13937,21 +14984,25 @@ mod tests {
                     info,
                     first_layer: self.first_layer + first_layer,
                     first_level: self.first_level + first_level,
+                    is_system_memory: self.is_system_memory,
                     calls: Arc::clone(&self.calls),
+                    content: Arc::clone(&self.content),
                 }
             }
             fn get_data(&self) -> Vec<u8> {
-                Vec::new()
+                self.content.bytes.lock().clone()
             }
-            fn get_data_layer_level(&self, _layer: i32, _level: i32) -> Vec<u8> {
-                Vec::new()
+            fn get_data_layer_level(&self, layer: i32, level: i32) -> Vec<u8> {
+                self.content(layer, level)
             }
             fn set_data(&self, data: Vec<u8>) {
                 let texture = self.id;
+                self.content.bytes.lock().clone_from(&data);
                 self.calls.lock().push(HostCall::SetData { texture, data });
             }
             fn set_data_layer_level(&self, data: Vec<u8>, layer: i32, level: i32) {
                 let slice = self.slice(layer, level);
+                self.content.set_slice(slice.layer, slice.level, &data);
                 self.calls.lock().push(HostCall::SetSlice { slice, data });
             }
             fn set_data_region(
@@ -13970,7 +15021,11 @@ mod tests {
         pub struct RecordingRenderer {
             pub calls: Arc<Mutex<Vec<HostCall>>>,
             capabilities: Capabilities,
-            textures_created: AtomicUsize,
+            pub textures_created: AtomicUsize,
+            /// Used VRAM and the budget for it.
+            pub vram_mib: Mutex<(u64, u64)>,
+            /// Whether new textures end up in system memory.
+            pub is_vram_exhausted: AtomicBool,
         }
 
         impl RecordingRenderer {
@@ -13979,6 +15034,8 @@ mod tests {
                     calls: Arc::default(),
                     capabilities,
                     textures_created: AtomicUsize::new(0),
+                    vram_mib: Mutex::default(),
+                    is_vram_exhausted: AtomicBool::new(false),
                 }
             }
         }
@@ -14270,13 +15327,30 @@ mod tests {
                 MockSampler
             }
             fn create_texture(&self, info: TextureCreateInfo) -> Self::Texture {
+                self.create_texture_with_caps(info, false, TextureHostCaps::default())
+            }
+            fn create_texture_with_caps(
+                &self,
+                info: TextureCreateInfo,
+                _is_sampled: bool,
+                caps: TextureHostCaps,
+            ) -> Self::Texture {
+                let is_exhausted = self.is_vram_exhausted.load(Ordering::Relaxed);
                 RecordingTexture {
                     id: self.textures_created.fetch_add(1, Ordering::Relaxed),
                     info,
                     first_layer: 0,
                     first_level: 0,
+                    is_system_memory: caps.prefer_system_memory || is_exhausted,
                     calls: Arc::clone(&self.calls),
+                    content: Arc::new(HostContent {
+                        info,
+                        bytes: Mutex::default(),
+                    }),
                 }
+            }
+            fn vram_usage_mib(&self) -> (u64, u64) {
+                *self.vram_mib.lock()
             }
             fn create_texture_array(&self, _size: i32, _is_buffer: bool) -> Self::TextureArray {
                 RecordingTextureArray
@@ -14429,6 +15503,55 @@ mod tests {
             self.texture.with_host_texture(|host| host.unwrap().id)
         }
 
+        /// Another texture with the same guest memory, whose GPU data is copied to `layers`
+        /// of this one.
+        fn linked_alias(&self, layers: std::ops::Range<i32>) -> Arc<Texture<RecordingRenderer>> {
+            let alias = Texture::new(
+                Arc::clone(&self.texture.context),
+                Arc::clone(&self.pm),
+                self.texture.info(),
+                self.texture.size_info.clone(),
+                self.texture.range(),
+                TextureScaleMode::Undesired,
+            );
+            alias.create_default_host_texture();
+            alias.initialize_group(false, false);
+            alias.synchronize_memory();
+            for layer in layers {
+                Texture::link_slice_copy_dependency_opt(
+                    &alias,
+                    layer,
+                    0,
+                    &self.texture,
+                    layer,
+                    0,
+                    true,
+                    false,
+                );
+            }
+            self.calls.lock().clear();
+            alias
+        }
+
+        fn host_content(&self, layer: i32, level: i32) -> Vec<u8> {
+            self.texture
+                .with_host_texture(|host| host.unwrap().content(layer, level))
+        }
+
+        /// What guest memory has for a slice, as the host would.
+        fn guest_content(&self, layer: i32, level: i32) -> Vec<u8> {
+            self.convert_all()[self.converted_slice(layer, level)].to_vec()
+        }
+
+        fn guest_bytes(&self) -> Vec<u8> {
+            self.pm.get_span_multi(&self.texture.range(), false)
+        }
+
+        fn textures_created(&self) -> usize {
+            let renderer = self.texture.context.renderer();
+            renderer.textures_created.load(Ordering::Relaxed)
+        }
+
         /// Guest memory of a slice. Depth slices that share GOB blocks are counted as one.
         fn guest_slice(&self, layer: i32, level: i32) -> std::ops::Range<u64> {
             let size_info = self.texture.info().calculate_size_info(0);
@@ -14546,6 +15669,431 @@ mod tests {
             gob_blocks_in_y: 4,
             ..make_info(250, 250, target)
         }
+    }
+
+    /// Layers of this are tracked separately.
+    fn make_layers_info() -> TextureInfo {
+        TextureInfo {
+            depth_or_layers: 4,
+            ..make_info(64, 64, Target::Texture2DArray)
+        }
+    }
+
+    /// Has the GPU write something to a layer. Returns what.
+    fn render_layer(texture: &Texture<RecordingRenderer>, layer: i32, seed: u8) -> Vec<u8> {
+        let texels = make_texels(64 * 64 * 4, seed);
+        texture.with_host_texture(|host| host.unwrap().render(layer, 0, &texels));
+        texels
+    }
+
+    /// The layers loaded from guest memory and those copied to, in this order.
+    fn loads_and_copies(calls: &[HostCall]) -> (Vec<i32>, Vec<i32>) {
+        let mut layers = (Vec::new(), Vec::new());
+        for call in calls {
+            match call {
+                HostCall::SetSlice { slice, .. } => {
+                    assert!(layers.1.is_empty(), "copies have to be last");
+                    layers.0.push(slice.layer);
+                }
+                HostCall::CopySlice { dst, .. } => layers.1.push(dst.layer),
+                _ => panic!("unexpected {call:?}"),
+            }
+        }
+        layers
+    }
+
+    #[test]
+    fn deferred_copies_and_guest_writes_to_other_slices_both_land() {
+        for writes_first in [false, true] {
+            let fx = SliceFixture::new(make_layers_info()).loaded();
+            let alias = fx.linked_alias(0..1);
+            if writes_first {
+                fx.write_slice(2, 0, 2);
+            }
+            let rendered = render_layer(&alias, 0, 3);
+            alias.signal_modified();
+            assert!(fx.texture.has_deferred_copies());
+            if !writes_first {
+                fx.write_slice(2, 0, 2);
+            }
+
+            let calls = fx.synchronize();
+            assert_eq!(loads_and_copies(&calls), (vec![2], vec![0]));
+            assert_eq!(fx.host_content(0, 0), rendered);
+            assert_eq!(fx.host_content(2, 0), fx.guest_content(2, 0));
+            assert_eq!(fx.synchronize(), []);
+
+            // Later writes are noticed too, as all of it is still tracked.
+            for layer in 0..4 {
+                fx.texture.with_group(TextureGroup::clear_modified_all);
+                fx.write_slice(layer, 0, 4 + layer as u8);
+                assert_eq!(fx.synchronize_slices(), [(layer, 0)]);
+            }
+        }
+    }
+
+    #[test]
+    fn guest_writes_supersede_only_the_deferred_copy_to_the_same_slice() {
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        let alias = fx.linked_alias(0..2);
+        // The copy replaces what was written before it.
+        fx.write_slice(0, 0, 2);
+        let rendered = render_layer(&alias, 0, 3);
+        render_layer(&alias, 1, 4);
+        alias.signal_modified();
+        fx.write_slice(1, 0, 5);
+
+        let calls = fx.synchronize();
+        assert_eq!(loads_and_copies(&calls), (vec![1], vec![0]));
+        assert_eq!(fx.host_content(0, 0), rendered);
+        assert_eq!(fx.host_content(1, 0), fx.guest_content(1, 0));
+        assert!(!fx.texture.has_deferred_copies());
+    }
+
+    #[test]
+    fn deferring_a_copy_keeps_other_slices_modified() {
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        let alias = fx.linked_alias(0..1);
+        let rendered = render_layer(&fx.texture, 3, 2);
+        fx.texture.signal_modified();
+        alias.signal_modified();
+        assert!(fx.texture.is_gpu_modified());
+
+        fx.synchronize();
+        fx.texture.flush_if_modified();
+        assert_eq!(fx.guest_content(3, 0), rendered);
+    }
+
+    #[test]
+    fn placeholders_are_restored_before_copies_to_some_slices() {
+        for (layers, is_restored) in [(0..1, true), (0..4, false)] {
+            let fx = SliceFixture::new(make_layers_info()).loaded();
+            let alias = fx.linked_alias(layers.clone());
+            assert!(fx.texture.evict_to_placeholder(false) > 0);
+            let rendered = render_layer(&alias, 0, 2);
+            alias.signal_modified();
+
+            let calls = fx.synchronize();
+            let has_restored = matches!(calls[0], HostCall::SetData { .. });
+            assert_eq!(has_restored, is_restored, "{calls:?}");
+            let copies = &calls[usize::from(is_restored)..];
+            assert_eq!(
+                loads_and_copies(copies),
+                (vec![], layers.collect::<Vec<_>>())
+            );
+            assert!(!fx.texture.is_evicted_placeholder());
+            if is_restored {
+                assert_eq!(fx.host_content(0, 0), rendered);
+                for layer in 1..4 {
+                    assert_eq!(fx.host_content(layer, 0), fx.guest_content(layer, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copies_from_a_bound_texture_repeat_only_after_it_may_have_been_written() {
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        let alias = fx.linked_alias(0..1);
+        render_layer(&alias, 0, 2);
+        alias.signal_modifying(true);
+        for expected in [1, 0, 0, 0] {
+            assert_eq!(fx.synchronize().len(), expected);
+            assert!(fx.texture.has_deferred_copies());
+        }
+
+        // The guest has to wait for its draws before it samples what they wrote.
+        let rendered = render_layer(&alias, 0, 3);
+        alias
+            .context
+            .note_guest_barrier(crate::gpu_context::GuestBarrier::WaitForIdle);
+        for expected in [1, 0, 0] {
+            assert_eq!(fx.synchronize().len(), expected);
+            assert_eq!(fx.host_content(0, 0), rendered);
+        }
+
+        let rendered = render_layer(&alias, 0, 4);
+        alias.signal_modified();
+        for expected in [1, 0, 0] {
+            assert_eq!(fx.synchronize().len(), expected);
+            assert_eq!(fx.host_content(0, 0), rendered);
+        }
+
+        // Loading the other layers does not undo it.
+        fx.write_slice(3, 0, 5);
+        fx.synchronize();
+        assert_eq!(fx.host_content(0, 0), rendered);
+        assert_eq!(fx.host_content(3, 0), fx.guest_content(3, 0));
+
+        let rendered = render_layer(&alias, 0, 6);
+        alias.signal_modifying(false);
+        assert_eq!(fx.synchronize().len(), 1);
+        assert_eq!(fx.host_content(0, 0), rendered);
+        assert!(!fx.texture.has_deferred_copies());
+        assert_eq!(fx.synchronize(), []);
+    }
+
+    #[test]
+    fn flushing_skips_only_slices_that_the_guest_wrote_to() {
+        for evicts in [false, true] {
+            let fx = SliceFixture::new(make_layers_info()).loaded();
+            let rendered = render_layer(&fx.texture, 0, 2);
+            render_layer(&fx.texture, 1, 3);
+            fx.texture.signal_modified();
+            fx.write_slice(1, 0, 4);
+            let written = fx.guest_content(1, 0);
+
+            if evicts {
+                assert!(fx.texture.evict_to_placeholder(false) > 0);
+            } else {
+                fx.texture.flush_if_modified();
+            }
+            assert!(!fx.texture.is_gpu_modified());
+            assert_eq!(fx.guest_content(0, 0), rendered);
+            assert_eq!(fx.guest_content(1, 0), written);
+
+            // Either way, what the guest wrote is loaded afterwards.
+            fx.synchronize();
+            assert_eq!(fx.host_content(0, 0), rendered);
+            assert_eq!(fx.host_content(1, 0), written);
+        }
+    }
+
+    #[test]
+    fn cache_removal_keeps_layers_next_to_the_ones_that_the_guest_wrote_to() {
+        type Cache = crate::image::auto_delete_cache::AutoDeleteCache<RecordingRenderer>;
+        let removals: [fn(&mut Cache, &Arc<Texture<RecordingRenderer>>); 3] = [
+            |cache, texture| {
+                cache.remove(texture, true);
+            },
+            |cache, texture| {
+                cache.evict_family(texture);
+            },
+            |cache, _| {
+                cache.remove_least_used_texture();
+            },
+        ];
+        for remove in removals {
+            let fx = SliceFixture::new(make_layers_info()).loaded();
+            let mut cache = Cache::new();
+            cache.add(&fx.texture);
+            let rendered = render_layer(&fx.texture, 0, 2);
+            render_layer(&fx.texture, 1, 3);
+            fx.texture.signal_modified();
+            fx.write_slice(1, 0, 4);
+            let written = fx.guest_content(1, 0);
+
+            remove(&mut cache, &fx.texture);
+            assert!(cache.is_empty());
+            assert_eq!(fx.guest_content(0, 0), rendered);
+            assert_eq!(fx.guest_content(1, 0), written);
+        }
+    }
+
+    #[test]
+    fn flushing_skips_memory_that_newer_textures_own() {
+        for evicts in [false, true] {
+            let fx = SliceFixture::new(make_layers_info()).loaded();
+            let range = fx.texture.range();
+            let size = range.total_size();
+            let rendered: Vec<_> = (0..4)
+                .map(|layer| render_layer(&fx.texture, layer, 2 + layer as u8))
+                .collect();
+            fx.texture.signal_modified();
+
+            // The second half of it, and then half a layer before that.
+            let before = fx.guest_bytes();
+            let half = MultiRange::single(range.base_address() + size / 2, size / 2);
+            assert!(!fx.texture.note_overwritten(&half));
+            let eighth = MultiRange::single(range.base_address() + size / 8 * 3, size / 8);
+            assert!(!fx.texture.note_overwritten(&eighth));
+            assert!(fx.texture.is_gpu_modified());
+
+            if evicts {
+                assert!(fx.texture.evict_to_placeholder(false) > 0);
+            } else {
+                fx.texture.flush_if_modified();
+            }
+            let after = fx.guest_bytes();
+            let kept = (size / 8 * 3) as usize;
+            assert!(after[..kept] != before[..kept]);
+            assert!(after[kept..] == before[kept..]);
+            assert_eq!(fx.guest_content(0, 0), rendered[0]);
+        }
+    }
+
+    #[test]
+    fn rendering_again_takes_back_memory_from_other_textures() {
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        let range = fx.texture.range();
+        fx.texture.signal_modified();
+        assert!(fx.texture.note_overwritten(&range));
+        assert!(!fx.texture.overwritten_ranges().is_empty());
+
+        let rendered = render_layer(&fx.texture, 0, 2);
+        fx.texture.signal_modified();
+        assert!(fx.texture.overwritten_ranges().is_empty());
+        fx.texture.flush_if_modified();
+        assert_eq!(fx.guest_content(0, 0), rendered);
+    }
+
+    #[test]
+    fn address_ranges_merge_and_cover() {
+        let mut ranges = AddressRanges::default();
+        for (start, end) in [(10, 20), (40, 50), (20, 25), (60, 70), (22, 23)] {
+            ranges.add(start, end);
+        }
+        assert_eq!(ranges.0, [(10, 25), (40, 50), (60, 70)]);
+        assert_eq!(ranges.total_size(), 35);
+        let mut gaps = Vec::new();
+        ranges.for_each_outside(5, 65, |start, end| gaps.push((start, end)));
+        assert_eq!(gaps, [(5, 10), (25, 40), (50, 60)]);
+
+        assert!(ranges.cover(&MultiRange::single(12, 13)));
+        assert!(!ranges.cover(&MultiRange::single(12, 14)));
+        assert!(!ranges.cover(&MultiRange::single(25, 5)));
+        assert!(!ranges.cover(&MultiRange::single(70, 1)));
+
+        ranges.add_overlap(&MultiRange::single(20, 30), &MultiRange::single(0, 100));
+        assert_eq!(ranges.0, [(10, 50), (60, 70)]);
+        ranges.add(0, 100);
+        assert_eq!(ranges.0, [(0, 100)]);
+    }
+
+    #[test]
+    fn flushing_keeps_guest_memory_that_is_not_part_of_the_texture() {
+        // Aligned to GOBs, except for the last level.
+        let with_small_level = TextureInfo {
+            levels: 6,
+            gob_blocks_in_y: 4,
+            ..make_info(256, 256, Target::Texture2D)
+        };
+        for info in [
+            make_info(64, 60, Target::Texture2D),
+            make_info(60, 64, Target::Texture2D),
+            with_small_level,
+            make_mip_info(Target::Texture2DArray, 2, 4),
+        ] {
+            let fx = SliceFixture::new(info).loaded();
+            assert!(has_guest_padding(&info, &fx.texture.size_info));
+            let before = fx.guest_bytes();
+            fx.texture.signal_modified();
+            fx.texture.flush_if_modified();
+            assert!(fx.guest_bytes() == before, "{info:?}");
+        }
+
+        let info = make_info(64, 64, Target::Texture2D);
+        assert!(!has_guest_padding(&info, &info.calculate_size_info(0)));
+        let info = make_layers_info();
+        assert!(!has_guest_padding(&info, &info.calculate_size_info(0)));
+    }
+
+    #[test]
+    fn direct_binds_of_views_keep_their_storage_reachable() {
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        let info = fx.texture.info();
+        let view = fx
+            .texture
+            .create_view(info, info.calculate_size_info(0), fx.texture.range(), 0, 0)
+            .expect("create view");
+        fx.texture.touch_used_frame(3);
+        view.touch_used_frame(3);
+
+        view.touch_direct_bind_frame(7);
+        for tex in [&fx.texture, &view] {
+            assert_eq!(tex.last_reachable_frame(), 7);
+            // Whether it was used otherwise matters as well.
+            assert_eq!(tex.last_used_frame(), 3);
+        }
+        fx.texture.touch_used_frame(9);
+        assert_eq!(fx.texture.last_reachable_frame(), 9);
+    }
+
+    #[test]
+    fn copies_invalidate_what_is_known_of_the_destination() {
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        let alias = fx.linked_alias(0..1);
+        let info = fx.texture.info();
+        let view = fx
+            .texture
+            .create_view(info, info.calculate_size_info(0), fx.texture.range(), 0, 0)
+            .expect("create view");
+
+        for dst in [&fx.texture, &view] {
+            let guest_data = fx.guest_bytes();
+            fx.texture
+                .set_current_data(&mut fx.texture.state.write(), Some(guest_data));
+            fx.texture
+                .sysram_contents_discarded
+                .store(true, Ordering::Release);
+            assert!(alias.copy_slice_to(dst, 0, 0, 0, 0));
+            assert!(!fx.texture.has_current_data.load(Ordering::Acquire));
+            assert!(fx.texture.state.read().current_data.is_none());
+            assert!(!fx.texture.sysram_contents_discarded.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn storing_to_an_image_clears_superseded_each_time() {
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        for _ in 0..3 {
+            fx.texture.mark_superseded();
+            fx.texture.signal_modified_storage_image();
+            assert!(!fx.texture.is_marked_superseded());
+        }
+    }
+
+    #[test]
+    fn moving_back_to_vram_is_not_attempted_without_headroom_or_right_after_failing() {
+        let capabilities = Capabilities {
+            supports_system_memory_textures: true,
+            ..SliceFixture::capabilities(true)
+        };
+        let info = make_info(1024, 1024, Target::Texture2D);
+        let fx = SliceFixture::with_host_format(info, &capabilities, false, (1, 1, 4)).loaded();
+        let ctx = &fx.texture.context;
+        let renderer = ctx.renderer();
+        assert!(fx.texture.demote_to_system_memory(false, false) > 0);
+        assert!(fx.texture.is_in_system_memory());
+        let bind_often = || (0..5).any(|_| fx.texture.ensure_vram_resident(false));
+
+        // It is 4 MiB.
+        *renderer.vram_mib.lock() = (997, 1000);
+        let created = fx.textures_created();
+        for _ in 0..3 {
+            assert!(!bind_often());
+            ctx.advance_frame();
+        }
+        assert_eq!(fx.textures_created(), created, "no allocation");
+
+        // There seems to be room, but too fragmented.
+        *renderer.vram_mib.lock() = (900, 1000);
+        renderer.is_vram_exhausted.store(true, Ordering::Relaxed);
+        for _ in 0..PROMOTE_RETRY_FRAMES {
+            assert!(!bind_often());
+            ctx.advance_frame();
+        }
+        assert_eq!(fx.textures_created(), created + 1);
+        assert!(!bind_often());
+        assert_eq!(fx.textures_created(), created + 2, "tried again");
+
+        renderer.is_vram_exhausted.store(false, Ordering::Relaxed);
+        for _ in 0..PROMOTE_RETRY_FRAMES {
+            assert!(!bind_often());
+            ctx.advance_frame();
+        }
+        assert!(bind_often());
+        assert!(!fx.texture.is_in_system_memory());
+        assert_eq!(fx.host_content(0, 0), fx.guest_content(0, 0));
+    }
+
+    #[test]
+    fn placeholders_are_replaced_without_headroom() {
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        *fx.texture.context.renderer().vram_mib.lock() = (1000, 1000);
+        assert!(fx.texture.evict_to_placeholder(false) > 0);
+        assert!(fx.texture.ensure_vram_resident(false));
+        assert_eq!(fx.host_content(2, 0), fx.guest_content(2, 0));
     }
 
     /// Loads the texture, then changes single slices of it.
@@ -14863,32 +16411,38 @@ mod tests {
     }
 
     #[test]
-    fn dirty_bucket_isolates_across_512_buckets() {
+    fn dirty_bucket_isolates_across_2048_buckets() {
         use super::{DIRTY_BUCKETS, bucket_dirty_gen, bump_texture_dirty_gens, dirty_bucket};
 
-        assert_eq!(DIRTY_BUCKETS, 512);
+        assert_eq!(DIRTY_BUCKETS, 2048);
         let flags = Arc::new(AtomicU8::new(0));
         assert!(usize::from(dirty_bucket(&flags)) < DIRTY_BUCKETS);
 
         let b19_before = bucket_dirty_gen(19);
-        let b275_before = bucket_dirty_gen(19 + 256);
-        let b511_before = bucket_dirty_gen(DIRTY_BUCKETS - 1);
+        let b531_before = bucket_dirty_gen(19 + 512);
+        let b1043_before = bucket_dirty_gen(19 + 1024);
+        let b_last_before = bucket_dirty_gen(DIRTY_BUCKETS - 1);
 
         bump_texture_dirty_gens(19, false);
         assert!(bucket_dirty_gen(19) > b19_before);
         assert_eq!(
-            bucket_dirty_gen(19 + 256),
-            b275_before,
-            "bucket 275 must stay isolated from bucket 19 in 512-bucket table"
+            bucket_dirty_gen(19 + 512),
+            b531_before,
+            "bucket 531 must stay isolated from bucket 19 in 2048-bucket table"
+        );
+        assert_eq!(
+            bucket_dirty_gen(19 + 1024),
+            b1043_before,
+            "bucket 1043 must stay isolated from bucket 19 in 2048-bucket table"
         );
         assert_eq!(
             bucket_dirty_gen(DIRTY_BUCKETS - 1),
-            b511_before,
-            "high bucket 511 must stay isolated from bucket 19"
+            b_last_before,
+            "high bucket 2047 must stay isolated from bucket 19"
         );
 
         bump_texture_dirty_gens((DIRTY_BUCKETS - 1) as u16, false);
-        assert!(bucket_dirty_gen(DIRTY_BUCKETS - 1) > b511_before);
+        assert!(bucket_dirty_gen(DIRTY_BUCKETS - 1) > b_last_before);
     }
 
     #[test]
@@ -15234,6 +16788,26 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_are_counted_until_they_are_restored_or_dropped() {
+        let count = || super::EVICTED_PLACEHOLDERS.load(Ordering::Acquire);
+        let before = count();
+        let fx = SliceFixture::new(make_layers_info()).loaded();
+        assert_eq!(count(), before);
+
+        assert!(fx.texture.evict_to_placeholder(false) > 0);
+        assert_eq!(count(), before + 1);
+        assert_eq!(fx.texture.evict_to_placeholder(false), 0);
+        assert_eq!(count(), before + 1);
+        assert!(fx.texture.restore_placeholder());
+        assert_eq!(count(), before);
+
+        assert!(fx.texture.evict_to_placeholder(false) > 0);
+        assert!(super::has_evicted_placeholders());
+        drop(fx);
+        assert_eq!(count(), before);
+    }
+
+    #[test]
     fn evict_to_placeholder_frees_vram_with_zero_ram_and_restores_cleanly() {
         let ctx = Arc::new(gpu_tests::make_test_gpu_context());
         ctx.set_gpu_thread();
@@ -15471,5 +17045,99 @@ mod tests {
         dst.synchronize_memory();
         assert!(!dst.has_deferred_copies());
         assert!(!dst.has_deferred_copy_from_fast(src.uid(), 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn current_data_limits_accounting_demote_evict_and_idle_prune() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        // <= 18 GiB hosts use compact 16/32 MiB per-texture and 128 MiB global caps.
+        assert_eq!(
+            super::current_data_limits_for_host_ram(12 * GIB),
+            (16 * MIB, 32 * MIB, 128 * MIB as u64)
+        );
+        assert_eq!(
+            super::current_data_limits_for_host_ram(16 * GIB),
+            (16 * MIB, 32 * MIB, 128 * MIB as u64)
+        );
+        assert_eq!(
+            super::current_data_limits_for_host_ram(18 * GIB),
+            (16 * MIB, 32 * MIB, 128 * MIB as u64)
+        );
+        assert_eq!(
+            super::current_data_limits_for_host_ram(24 * GIB),
+            (64 * MIB, 128 * MIB, 512 * MIB as u64)
+        );
+        assert_eq!(
+            super::current_data_limits_for_host_ram(0),
+            (64 * MIB, 128 * MIB, 512 * MIB as u64)
+        );
+
+        let ctx = Arc::new(gpu_tests::make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x20_0000));
+        let mut tinfo = make_info(64, 64, Target::Texture2D);
+        tinfo.gpu_address = 0x1000;
+        tinfo.is_linear = true;
+        tinfo.stride = 64 * 4;
+        tinfo.format_info = FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4);
+        let bytes: usize = 64 * 64 * 4;
+
+        let make_tex = |pa: u64| {
+            let tex = Texture::new(
+                Arc::clone(&ctx),
+                Arc::clone(&pm),
+                tinfo,
+                SizeInfo::new_linear(bytes as i32),
+                MultiRange::single(pa, bytes as u64),
+                TextureScaleMode::Undesired,
+            );
+            tex.create_default_host_texture();
+            tex.initialize_group(false, false);
+            tex
+        };
+
+        // 1) Idle prune fast-exits when clean, skips active textures, and frees idle ones.
+        let tex_idle = make_tex(0x1000);
+        assert_eq!(tex_idle.release_current_data_if_idle(500, 180), 0);
+        tex_idle.touch_used_frame(10);
+        {
+            let mut st = tex_idle.state.write();
+            tex_idle.set_current_data(&mut st, Some(vec![0xAA; bytes]));
+        }
+        assert!(tex_idle.has_current_data.load(Ordering::Acquire));
+        assert!(super::current_data_total_bytes() >= bytes as u64);
+        assert_eq!(tex_idle.release_current_data_if_idle(100, 180), 0);
+        assert!(tex_idle.has_current_data.load(Ordering::Acquire));
+        assert_eq!(tex_idle.release_current_data_if_idle(190, 180), bytes);
+        assert!(!tex_idle.has_current_data.load(Ordering::Acquire));
+
+        // 2) `evict_to_placeholder_with_policy(false, true)` drops `current_data`
+        //    even when `discard_contents == false`.
+        let tex_evict = make_tex(0x6000);
+        {
+            let mut st = tex_evict.state.write();
+            tex_evict.set_current_data(&mut st, Some(vec![0xBB; bytes]));
+        }
+        assert!(tex_evict.evict_to_placeholder_with_policy(false, true) > 0);
+        assert!(
+            !tex_evict.has_current_data.load(Ordering::Acquire),
+            "evict_to_placeholder must clear current_data even when discard_contents == false"
+        );
+        assert!(tex_evict.compared_data().is_none());
+
+        // 3) Dropping a texture with live `current_data` decrements the global byte counter.
+        //    Tests that run at the same time change it as well, but by far less.
+        let tex_drop = make_tex(0xC000);
+        let big = 64 * MIB;
+        let before_set = super::current_data_total_bytes();
+        {
+            let mut st = tex_drop.state.write();
+            tex_drop.set_current_data(&mut st, Some(vec![0xCC; big]));
+        }
+        assert!(super::current_data_total_bytes() >= before_set + big as u64 / 2);
+        drop(tex_drop);
+        assert!(super::current_data_total_bytes() <= before_set + big as u64 / 2);
     }
 }

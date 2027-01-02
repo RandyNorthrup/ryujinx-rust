@@ -19,6 +19,7 @@ bitflags = { workspace = true }
 byteorder = { workspace = true }
 num-traits = { workspace = true }
 parking_lot = { workspace = true }
+lz4_flex = { workspace = true }
 raw-window-handle = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

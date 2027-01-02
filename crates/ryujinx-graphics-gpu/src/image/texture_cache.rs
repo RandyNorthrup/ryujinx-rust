@@ -38,7 +38,7 @@ use crate::image::auto_delete_cache::{
 };
 use crate::image::eviction_history::EvictionHistory;
 use crate::image::host_data_cache;
-use crate::image::texture::Texture;
+use crate::image::texture::{AddressRanges, Texture};
 use crate::image::texture_compatibility::{can_recompress_astc_to_bc7, can_texture_flush};
 use crate::image::texture_group::TextureGroup;
 use crate::image::{
@@ -214,6 +214,73 @@ struct ProactiveDemoteInFlight {
     used_mib: u64,
 }
 
+/// What [`TextureCache::proactive_frame_boundary_demote`] found when it last reclaimed all
+/// that it could, and that was not enough.
+#[derive(Clone, Copy)]
+struct ExhaustedDemote {
+    frame: u64,
+    used_mib: u64,
+    /// [`TextureCache::rt_cache_gen`] at that time.
+    index_gen: u64,
+    /// Whether it used the shorter idle times for when VRAM spills.
+    tight: bool,
+    /// Whether it left everything alone that cannot move to system memory.
+    demote_only: bool,
+}
+
+impl ExhaustedDemote {
+    /// Whether `now` would not find anything that this one did not.
+    const fn covers(&self, now: &Self) -> bool {
+        now.frame.saturating_sub(self.frame) < TRIM_RETRY_FRAMES
+            && now.used_mib.abs_diff(self.used_mib) < DEMOTE_RETRY_USAGE_MIB
+            && now.index_gen == self.index_gen
+            && (self.tight || !now.tight)
+            && (!self.demote_only || now.demote_only)
+    }
+}
+
+/// How much of what was evicted from direct bindless arrays may come back per frame.
+const DIRECT_RESTORE_MAX_BYTES_PER_FRAME: u64 = 32 * 1024 * 1024;
+
+/// What [`TextureCache::take_direct_restore_budget`] granted in `frame`.
+#[derive(Default)]
+struct DirectRestores {
+    frame: u64,
+    bytes: u64,
+}
+
+/// Tells textures that spilled recently from those that did a while ago.
+///
+/// They stay in system RAM for as long as they live, even if VRAM has enough headroom
+/// again. From then on, they are no reason to evict others earlier.
+#[derive(Default)]
+struct SpillHistory {
+    last_bytes: u64,
+    /// When it last grew, or there was too little headroom.
+    pressure_frame: u64,
+    settled_bytes: u64,
+}
+
+impl SpillHistory {
+    /// Returns how many of the `spilled` bytes were added since there was headroom for at
+    /// least [`SPILL_SETTLE_FRAMES`] without any growth.
+    fn recent_bytes(&mut self, spilled: u64, cur_frame: u64, has_headroom: bool) -> u64 {
+        if spilled > self.last_bytes || !has_headroom {
+            self.pressure_frame = cur_frame;
+        }
+        self.last_bytes = spilled;
+        if cur_frame.saturating_sub(self.pressure_frame) >= SPILL_SETTLE_FRAMES {
+            self.settled_bytes = spilled;
+        }
+        self.settled_bytes = self.settled_bytes.min(spilled);
+        spilled - self.settled_bytes
+    }
+}
+
+/// Frames of headroom after which what spilled before no longer counts as pressure.
+const SPILL_SETTLE_FRAMES: u64 = 60;
+/// Change of the VRAM usage that is worth another look for cold textures right away.
+const DEMOTE_RETRY_USAGE_MIB: u64 = 16;
 /// Frames to wait after finding too few cold textures before looking again.
 const TRIM_RETRY_FRAMES: u64 = 15;
 /// Frames to wait before retrying eviction after exhaustion under severe pressure
@@ -312,6 +379,37 @@ const DEMOTE_SAMPLED_IDLE_SPILL: u64 = 30;
 const DEMOTE_ASTC_IDLE_PROACTIVE: u64 = 240;
 const DEMOTE_ASTC_IDLE_SEVERE: u64 = 120;
 const DEMOTE_ASTC_IDLE_SPILL: u64 = 60;
+/// Most VRAM of cards on which it may run out with only the textures of the bound direct
+/// bindless arrays left.
+const SMALL_CARD_MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// For how many frames `texture` was unused.
+///
+/// Direct bindless arrays count as a use of all their textures, unless `is_emergency`:
+/// then only those that were used in other ways as well are kept.
+fn idle_frames<R: Renderer>(texture: &Texture<R>, cur_frame: u64, is_emergency: bool) -> u64 {
+    cur_frame.saturating_sub(if is_emergency {
+        texture.last_used_frame()
+    } else {
+        texture.last_reachable_frame()
+    })
+}
+
+/// Whether all of `range` is mapped.
+fn is_mapped(range: &MultiRange) -> bool {
+    range.count() != 0
+        && range
+            .ranges()
+            .iter()
+            .all(|sub| sub.address() != crate::memory::PTE_UNMAPPED && sub.size() != 0)
+}
+
+/// Whether shaders could have sampled `texture` lately, if only through a direct bindless
+/// array.
+fn is_reachable<R: Renderer>(texture: &Texture<R>, cur_frame: u64) -> bool {
+    idle_frames(texture, cur_frame, false) < PLACEHOLDER_SUPERSEDED_IDLE_FRAMES
+}
+
 /// Minimum idle frames before an unowned superseded scaled texture is downscaled
 /// to 1.0x upon system-RAM demotion.
 const DEMOTE_DOWNSCALE_MIN_IDLE_FRAMES: u64 = 120;
@@ -353,15 +451,18 @@ const MEDIUM_HOST_RAM_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 /// Whether proactive VRAM -> system-memory demotion is safe for this host.
 ///
-/// Disabled when total host RAM is tight (`<= 14 GiB`, e.g. an 11.6 GiB RAM +
+/// Disabled when total host RAM is `<= 14 GiB` (e.g. an 11.6 GiB RAM +
 /// 11 GiB VRAM 1080 Ti host) or when GPU VRAM is already `>= 60%` of total
 /// host RAM: pinning unswappable DMA system RAM on such hosts risks Linux
-/// `zram`/swap livelock while ample VRAM already exists.
+/// `zram`/swap livelock while ample VRAM already exists. Keeps 16 GiB RAM +
+/// 4 GiB VRAM hosts eligible for Layer-2 `SysRAM` demotion (bounded by
+/// `SYSRAM_DEMOTE_CAP_TIGHT_BYTES`).
 const fn allow_proactive_sysram_demotion_for(host_ram_bytes: u64, vram_budget_mib: u64) -> bool {
+    const PROACTIVE_DEMOTE_MIN_HOST_RAM_BYTES: u64 = 14 * 1024 * 1024 * 1024;
     if host_ram_bytes == 0 {
         return true;
     }
-    if host_ram_bytes <= TIGHT_HOST_RAM_BYTES {
+    if host_ram_bytes <= PROACTIVE_DEMOTE_MIN_HOST_RAM_BYTES {
         return false;
     }
     let vram_bytes = vram_budget_mib.saturating_mul(1024 * 1024);
@@ -708,15 +809,17 @@ fn estimated_astc_bc7_bytes(info: &TextureInfo) -> u64 {
     }
 }
 
-/// Physical host RAM threshold (`<= 14 GiB`) below which Switch 2 (`Ampere`) titles
-/// trigger proactive ASTC BC7 recompression and mip-0 drop earlier (at
-/// [`TIGHT_HOST_RAM_PRESSURE_PCT`]) so guest DRAM + GPU driver backing allocations
+/// Physical host RAM threshold (`<= 18 GiB`, covering 12–16 GiB hosts) below
+/// which Switch 2 (`Ampere`) titles trigger proactive ASTC BC7 recompression and
+/// mip-0 drop earlier (at `TIGHT_HOST_RAM_PRESSURE_PCT`) and live `SysRAM`
+/// demotion caps at `1_536 MiB` so guest DRAM + GPU driver backing allocations
 /// never push the host into swap/zram, without burning CPU cycles on titles whose
 /// working set fits comfortably in RAM and VRAM.
-const TIGHT_HOST_RAM_BYTES: u64 = 14 * 1024 * 1024 * 1024;
-/// Resident memory threshold (`58%`) for Switch 2 titles on `<= 14 GiB` hosts
-/// (e.g. `~6.7 GiB` on a `11.6 GiB` host — keeps `2–5 GiB` titles at full speed
-/// while catching `8–12 GiB` working sets before swap/zram thrashing).
+const TIGHT_HOST_RAM_BYTES: u64 = 18 * 1024 * 1024 * 1024;
+/// Resident memory threshold (`58%`) for Switch 2 titles on `<= 18 GiB` hosts
+/// (e.g. `~6.7 GiB` on an `11.6 GiB` host or `~9.3 GiB` on a `16 GiB` host —
+/// keeps small titles at full speed while catching `8–12 GiB` working sets before
+/// swap/zram thrashing).
 const TIGHT_HOST_RAM_PRESSURE_PCT: u64 = 58;
 /// Process resident memory percentage of physical host RAM above which ASTC BC7
 /// recompression and mip-0 drop activate proactively on larger hosts.
@@ -1162,6 +1265,149 @@ impl<R: Renderer> TboReuseCache<R> {
     }
 }
 
+/// Maximum number of dormant lifted native sparse virtual textures retained in
+/// `TextureCache::sparse_reuse` so rotating TIC ring wraps do not dispose and
+/// recreate multi-GiB sparse `VkImage`s + re-decode all mapped tiles.
+const SPARSE_REUSE_CACHE_CAP: usize = 16;
+
+/// Idle frame TTL after which a dormant sparse virtual texture parked in
+/// `TextureCache::sparse_reuse` is evicted during frame-boundary maintenance.
+const SPARSE_REUSE_IDLE_TTL_FRAMES: u64 = 180;
+
+struct SparseReuseEntry<R: Renderer> {
+    texture: Arc<Texture<R>>,
+    last_used_frame: u64,
+}
+
+/// Bounded LRU + idle-TTL reuse cache for dormant native sparse virtual
+/// textures lifted from overwritten TIC pool slots (capped at
+/// [`SPARSE_REUSE_CACHE_CAP`], evicted on idle TTL at `present()` and under
+/// VRAM pressure trim to preserve 4 GiB GTX 1650 VRAM/RAM caps).
+struct SparseReuseCache<R: Renderer> {
+    cap: usize,
+    entries: Vec<SparseReuseEntry<R>>,
+}
+
+impl<R: Renderer> SparseReuseCache<R> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Inserts or refreshes `tex` in the sparse reuse cache, holding +1
+    /// reference count on fresh insertion. Returns any LRU-evicted textures
+    /// whose reuse-cache reference must be released by the caller.
+    fn insert_or_touch(&mut self, tex: &Arc<Texture<R>>, cur_frame: u64) -> Vec<Arc<Texture<R>>> {
+        let mut evicted = Vec::new();
+        let uid = tex.uid();
+        if let Some(pos) = self.entries.iter().position(|e| e.texture.uid() == uid) {
+            let mut entry = self.entries.remove(pos);
+            entry.last_used_frame = cur_frame;
+            self.entries.push(entry);
+            return evicted;
+        }
+
+        tex.increment_reference_count();
+        tex.set_in_sparse_reuse_cache(true);
+        self.entries.push(SparseReuseEntry {
+            texture: Arc::clone(tex),
+            last_used_frame: cur_frame,
+        });
+
+        while self.entries.len() > self.cap {
+            let oldest_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, e)| e.last_used_frame)
+                .map_or(0, |(i, _)| i);
+            let removed = self.entries.remove(oldest_idx);
+            removed.texture.set_in_sparse_reuse_cache(false);
+            evicted.push(removed.texture);
+        }
+        evicted
+    }
+
+    /// Refreshes `last_used_frame` (and MRU position) for a dormant sparse VT
+    /// observed by `find_existing_sparse_texture`.
+    fn touch_by_uid(&mut self, uid: u64, cur_frame: u64) {
+        if let Some(pos) = self.entries.iter().position(|e| e.texture.uid() == uid) {
+            let mut entry = self.entries.remove(pos);
+            entry.last_used_frame = cur_frame;
+            self.entries.push(entry);
+        }
+    }
+
+    /// Removes `uid` from the reuse cache without touching its reference count
+    /// (caller releases the reuse-cache hold after pool ownership is taken).
+    fn remove_by_uid(&mut self, uid: u64) -> Option<Arc<Texture<R>>> {
+        let pos = self.entries.iter().position(|e| e.texture.uid() == uid)?;
+        let entry = self.entries.remove(pos);
+        entry.texture.set_in_sparse_reuse_cache(false);
+        Some(entry.texture)
+    }
+
+    /// Evicts and returns all entries that are disposed or idle for at least
+    /// `ttl_frames`.
+    fn evict_idle(&mut self, cur_frame: u64, ttl_frames: u64) -> Vec<Arc<Texture<R>>> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            let expired = self.entries[i].texture.is_disposed()
+                || cur_frame.saturating_sub(self.entries[i].last_used_frame) >= ttl_frames;
+            if expired {
+                let entry = self.entries.remove(i);
+                entry.texture.set_in_sparse_reuse_cache(false);
+                evicted.push(entry.texture);
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Evicts up to `max_count` oldest dormant entries under VRAM pressure.
+    fn evict_oldest(&mut self, max_count: usize) -> Vec<Arc<Texture<R>>> {
+        let to_evict = max_count.min(self.entries.len());
+        let mut evicted = Vec::with_capacity(to_evict);
+        for _ in 0..to_evict {
+            let oldest_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, e)| e.last_used_frame)
+                .map_or(0, |(i, _)| i);
+            let entry = self.entries.remove(oldest_idx);
+            entry.texture.set_in_sparse_reuse_cache(false);
+            evicted.push(entry.texture);
+        }
+        evicted
+    }
+
+    /// Drains all entries for shutdown disposal.
+    fn drain_all(&mut self) -> Vec<Arc<Texture<R>>> {
+        self.entries
+            .drain(..)
+            .map(|e| {
+                e.texture.set_in_sparse_reuse_cache(false);
+                e.texture
+            })
+            .collect()
+    }
+}
+
 /// Tracked live sparse virtual texture entry with per-texture DMA dirty
 /// generation so [`TextureCache::sync_sparse_textures`] skips locking untouched
 /// sparse textures when a DMA write only dirtied specific VA spans.
@@ -1198,11 +1444,15 @@ impl LargeBlRangeCache {
     }
 }
 
-/// Reusable scratch buffers for [`TextureCache::is_superseded_by_newer_texture`].
-#[derive(Default)]
-struct SupersededScratch {
-    seen_uids: Vec<u64>,
-    rt_intervals: Vec<(u64, u64)>,
+/// How much of a texture's guest memory belongs to textures that the GPU modified later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Superseded {
+    No,
+    /// At least half of it does, and it is a render target. It is unlikely to be used
+    /// again, but the rest of it still has the only copy of its data.
+    Mostly,
+    /// All of it does, so its content can be dropped.
+    Fully,
 }
 
 /// The central texture cache: indexes textures by guest memory range (for
@@ -1216,6 +1466,10 @@ pub struct TextureCache<R: Renderer> {
     /// Bounded LRU reuse cache for clean dormant `Target::TextureBuffer` views
     /// lifted from rotating TIC slots (0 MiB VRAM).
     tbo_reuse: TboReuseCache<R>,
+    /// Bounded LRU + idle-TTL reuse cache for dormant native sparse virtual
+    /// textures lifted from overwritten TIC slots (prevents dispose-and-recreate
+    /// storms while evicting on 180-frame idle TTL and VRAM pressure).
+    sparse_reuse: SparseReuseCache<R>,
     /// Textures whose GPU VA mappings have been unmapped/partially mapped at
     /// least once, so subsequent remaps refresh their pool references (mirrors
     /// C# `TextureCache._partiallyMappedTextures`).
@@ -1229,8 +1483,8 @@ pub struct TextureCache<R: Renderer> {
     /// Cached output of [`Self::collect_large_block_linear_pa_ranges`] keyed by
     /// `large_bl_gen`.
     large_bl_pa_cache: Mutex<LargeBlRangeCache>,
-    /// Reusable scratch `Vec`s for [`Self::is_superseded_by_newer_texture`].
-    superseded_scratch: Mutex<SupersededScratch>,
+    /// Reusable list of the textures that [`Self::for_each_newer_overlap`] has visited.
+    superseded_scratch: Mutex<Vec<u64>>,
     /// Monotonic counter bumped whenever a texture enters the range index.
     index_gen: u64,
     /// Per-64 MiB physical-address bucket generation counters, bumped whenever
@@ -1274,10 +1528,15 @@ pub struct TextureCache<R: Renderer> {
     /// When the spill last grew, and how much of what did not fit into VRAM since then
     /// has not been made room for yet.
     spill_debt: Option<(Instant, u64)>,
+    spill_history: SpillHistory,
+    direct_restores: DirectRestores,
     /// What was evicted during the current [`TRIM_SETTLE_TIME`].
     trim_in_flight: Option<TrimInFlight>,
     /// Last presented frame at which [`Self::proactive_frame_boundary_demote`] ran.
     last_proactive_demote_frame: u64,
+    proactive_demote_exhausted: Option<ExhaustedDemote>,
+    /// Last presented frame at which periodic host-RAM cache trimming ran.
+    last_host_ram_trim_frame: u64,
     /// Lightweight 1-frame settle state for proactive system-RAM demotion.
     proactive_demote_in_flight: Option<ProactiveDemoteInFlight>,
     /// Presented frame tracked by [`Self::midframe_ph_passes_count`].
@@ -1295,6 +1554,21 @@ pub struct TextureCache<R: Renderer> {
     auto_recompress: bool,
     /// Total physical host RAM reported at [`Self::initialize`] (0 if unknown).
     host_ram_bytes: u64,
+    /// Presented frame when [`Self::prepare_direct_scan_eviction`] /
+    /// [`Self::make_room_at`] last ran a VRAM pressure trim pass.
+    direct_scan_last_evict_frame: u64,
+    /// Cumulative host VRAM bytes newly allocated since the last
+    /// [`Self::make_room_at`] trim pass; triggers an immediate check once
+    /// `>= 16 MiB` even within the same frame.
+    direct_scan_vram_alloc_bytes_unseen: u64,
+    /// Whether the most recent [`Self::make_room_at`] observed critical
+    /// (`Severe` / `Spilling`) VRAM pressure so direct-scan eviction throttling
+    /// tightens its unseen-alloc threshold to `4 MiB` (4 GiB GTX 1650 safety).
+    direct_scan_last_pressure_critical: bool,
+    /// Deferred flag set when `batch_direct_scan == true` evicts a superseded
+    /// placeholder so [`Self::purge_untracked_entries`] runs ONCE at the end of
+    /// the direct scan batch via [`Self::finish_direct_scan_batch`].
+    direct_scan_needs_purge_untracked: bool,
 }
 
 impl<R: Renderer> TextureCache<R> {
@@ -1308,11 +1582,12 @@ impl<R: Renderer> TextureCache<R> {
             physical_memory,
             textures: MultiRangeList::new(),
             tbo_reuse: TboReuseCache::new(TBO_REUSE_CACHE_CAP),
+            sparse_reuse: SparseReuseCache::new(SPARSE_REUSE_CACHE_CAP),
             partially_mapped_textures: Vec::new(),
             cache: AutoDeleteCache::new(),
             large_bl_gen: 0,
             large_bl_pa_cache: Mutex::new(LargeBlRangeCache::new()),
-            superseded_scratch: Mutex::new(SupersededScratch::default()),
+            superseded_scratch: Mutex::new(Vec::new()),
             index_gen: 0,
             gen_by_64m: [0; 64],
             rt_cache_gen: 1,
@@ -1328,8 +1603,12 @@ impl<R: Renderer> TextureCache<R> {
             last_sampler_purge_frame: u64::MAX,
             last_observed_spill_bytes: 0,
             spill_debt: None,
+            spill_history: SpillHistory::default(),
+            direct_restores: DirectRestores::default(),
             trim_in_flight: None,
             last_proactive_demote_frame: u64::MAX,
+            proactive_demote_exhausted: None,
+            last_host_ram_trim_frame: 0,
             proactive_demote_in_flight: None,
             midframe_ph_passes_frame: u64::MAX,
             midframe_ph_passes_count: 0,
@@ -1337,6 +1616,10 @@ impl<R: Renderer> TextureCache<R> {
             evictions: EvictionHistory::default(),
             auto_recompress: false,
             host_ram_bytes: 0,
+            direct_scan_last_evict_frame: u64::MAX,
+            direct_scan_vram_alloc_bytes_unseen: 0,
+            direct_scan_last_pressure_critical: false,
+            direct_scan_needs_purge_untracked: false,
         }
     }
 
@@ -1481,6 +1764,25 @@ impl<R: Renderer> TextureCache<R> {
         self.spill_debt.map_or(0, |(_, debt)| debt)
     }
 
+    /// The part of the spill that says something about the current VRAM pressure.
+    fn recent_spill_bytes(&mut self) -> u64 {
+        let renderer = self.context.renderer();
+        let spilled = renderer.vram_spill_bytes();
+        let (used_mib, budget_mib) = renderer.vram_usage_mib();
+        let has_headroom = budget_mib > 0
+            && self.effective_used_mib(used_mib, budget_mib, 0)
+                <= budget_mib * LARGE_PROACTIVE_DEMOTE_TRIGGER_PCT / 100;
+        let cur_frame = self.context.frame_number();
+        let recent = self
+            .spill_history
+            .recent_bytes(spilled, cur_frame, has_headroom);
+        if recent == 0 && spilled == self.last_observed_spill_bytes {
+            // There has been room for it all this time.
+            self.spill_debt = None;
+        }
+        recent
+    }
+
     /// Bytes to free for the headroom of [`vram_deficit_bytes`].
     ///
     /// The backend holds blocks of VRAM that it divides among small textures and buffers.
@@ -1512,6 +1814,77 @@ impl<R: Renderer> TextureCache<R> {
     fn headroom_deficit_bytes(&self, used_mib: u64, budget_mib: u64, upcoming_bytes: u64) -> u64 {
         let effective_used_mib = self.effective_used_mib(used_mib, budget_mib, upcoming_bytes);
         vram_deficit_bytes(effective_used_mib, budget_mib)
+    }
+
+    /// Whether an evicted texture with `bytes` of data may be loaded again in this frame
+    /// for the direct bindless arrays that use it.
+    ///
+    /// One of them always may, whatever its size, unless VRAM would have less headroom
+    /// than evictions aim for. Otherwise the two would take turns forever.
+    pub(crate) fn take_direct_restore_budget(&mut self, bytes: u64) -> bool {
+        let cur_frame = self.context.frame_number();
+        if self.direct_restores.frame != cur_frame {
+            self.direct_restores = DirectRestores {
+                frame: cur_frame,
+                bytes: 0,
+            };
+        }
+        let total = self.direct_restores.bytes.saturating_add(bytes);
+        if (self.direct_restores.bytes > 0 && total > DIRECT_RESTORE_MAX_BYTES_PER_FRAME)
+            || self.recent_spill_bytes() > 0
+        {
+            return false;
+        }
+        let (used_mib, budget_mib) = self.context.renderer().vram_usage_mib();
+        // The reported usage may or may not include what was restored in this frame.
+        let used_mib = used_mib.saturating_add(total.div_ceil(1024 * 1024));
+        if self.headroom_deficit_bytes(used_mib, budget_mib, bytes) > 0 {
+            return false;
+        }
+        self.direct_restores.bytes = total;
+        true
+    }
+
+    /// Load `texture`, which a direct bindless array uses, again if only a placeholder is
+    /// left of it and [`Self::take_direct_restore_budget`] allows it.
+    pub(crate) fn restore_direct_placeholder(&mut self, texture: &Arc<Texture<R>>) -> bool {
+        if !texture.is_evicted_placeholder() || texture.is_disposed() {
+            return false;
+        }
+        let storage = texture.storage_texture();
+        self.take_direct_restore_budget(storage.cache_accounting_size())
+            && storage.restore_placeholder()
+    }
+
+    /// Keep the `textures` of a direct bindless array from being evicted as unused, and
+    /// restore those that are only placeholders as far as the budget of this frame allows.
+    ///
+    /// Looks at all of them, so this should be called only once per frame and array.
+    pub(crate) fn use_direct_array(&mut self, textures: &[(i32, Arc<Texture<R>>, i32)]) {
+        let cur_frame = self.context.frame_number();
+        for (_, texture, _) in textures {
+            texture.touch_direct_bind_frame(cur_frame);
+        }
+        if !super::texture::has_evicted_placeholders()
+            || !textures
+                .iter()
+                .any(|(_, texture, _)| texture.is_evicted_placeholder())
+        {
+            return;
+        }
+        // The memory of superseded textures belongs to newer ones, so that shaders are
+        // less likely to sample them.
+        for is_superseded in [false, true] {
+            for (_, texture, _) in textures {
+                if texture.is_evicted_placeholder()
+                    && texture.is_marked_superseded() == is_superseded
+                    // Otherwise it would only take up VRAM until it is evicted again.
+                    && !self.is_dead_in_arrays(&texture.storage_texture())
+                {
+                    self.restore_direct_placeholder(texture);
+                }
+            }
+        }
     }
 
     /// Settle or expire the lightweight 1-frame proactive demotion window.
@@ -1556,6 +1929,58 @@ impl<R: Renderer> TextureCache<R> {
             && allow_proactive_sysram_demotion_for(self.host_ram_bytes, budget_mib)
     }
 
+    /// Drops idle `TextureState::current_data` byte-comparison snapshots across
+    /// cached textures (`>= 180` idle frames normally, or `>= 60` idle frames when
+    /// global `current_data` bytes exceed the host cap).
+    #[must_use]
+    pub fn prune_idle_current_data(&self, cur_frame: u64) -> usize {
+        const NORMAL_IDLE_FRAMES: u64 = 180;
+        const OVER_CAP_IDLE_FRAMES: u64 = 60;
+        let total_before = super::texture::current_data_total_bytes();
+        if total_before == 0 {
+            return 0;
+        }
+        let min_idle = if total_before > super::texture::current_data_global_cap_bytes() {
+            OVER_CAP_IDLE_FRAMES
+        } else {
+            NORMAL_IDLE_FRAMES
+        };
+        let mut freed = 0usize;
+        self.textures.for_each_overlap_range(0, u64::MAX, |cached| {
+            if !cached.texture.is_disposed() {
+                freed = freed.saturating_add(
+                    cached
+                        .texture
+                        .release_current_data_if_idle(cur_frame, min_idle),
+                );
+            }
+        });
+        freed
+    }
+
+    /// How many bytes to move to system memory because the cache keeps more in VRAM than it
+    /// should, which bound direct bindless arrays make it do. That is not worth it if less
+    /// than `target_mib` of VRAM is used.
+    fn cache_excess_bytes(&self, used_mib: u64, budget_mib: u64, target_mib: u64) -> u64 {
+        let limit = self.cache.max_cache_memory_usage();
+        if budget_mib < LARGE_DISCRETE_VRAM_MIN_BUDGET_MIB
+            || used_mib <= target_mib
+            || self.cache.total_size() <= limit
+            || !self.can_use_sysram_demotion(budget_mib)
+        {
+            return 0;
+        }
+        // The size of the cache includes textures that are in system memory already.
+        let resident: u64 = self
+            .cache
+            .iter()
+            .map(|tex| tex.vram_accounting_size())
+            .sum();
+        resident
+            .saturating_sub(limit)
+            .min((used_mib - target_mib).saturating_mul(1024 * 1024))
+    }
+
     /// Proactively reclaim cold `direct_bindless_pinned` textures at the frame
     /// boundary (called from `GpuContext::present()` while `TextureCache` is
     /// already locked and outside any active render pass).
@@ -1569,15 +1994,23 @@ impl<R: Renderer> TextureCache<R> {
     /// `1x1x1` placeholder eviction; Tier-1 cold RTs (`age >= 30`) ALSO run via
     /// 0-RAM placeholder eviction whenever system-RAM demotion is disallowed or
     /// out of headroom (e.g. 15.5 GiB RAM + 11 GiB VRAM).
+    ///
+    /// Below the trigger, cold textures only ever move to system memory, and only as far as
+    /// `Self::cache_excess_bytes` asks for.
     pub fn proactive_frame_boundary_demote(&mut self) {
         super::texture::drain_retired_eviction_buffers(&self.context);
-        let renderer = self.context.renderer();
-        let (resident_mib, budget_mib) = renderer.vram_usage_mib();
+        let cur_frame = self.context.frame_number();
+        self.evict_idle_sparse_reuse(cur_frame);
+        if cur_frame != 0 && cur_frame % 60 == 0 && self.last_host_ram_trim_frame != cur_frame {
+            self.last_host_ram_trim_frame = cur_frame;
+            super::host_data_cache::trim_for_memory_pressure();
+            let _ = self.prune_idle_current_data(cur_frame);
+        }
+        let (resident_mib, budget_mib) = self.context.renderer().vram_usage_mib();
         if budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB {
             return;
         }
-        let spilled = renderer.vram_spill_bytes();
-        let cur_frame = self.context.frame_number();
+        let spilled = self.recent_spill_bytes();
         self.settle_proactive_demote(cur_frame, resident_mib);
         if self.last_proactive_demote_frame == cur_frame {
             return;
@@ -1587,13 +2020,29 @@ impl<R: Renderer> TextureCache<R> {
         let (trigger_pct, target_pct) =
             proactive_demote_thresholds_pct(budget_mib, spilled, spill_debt);
         let trigger_mib = budget_mib * trigger_pct / 100;
-        if effective_used_mib <= trigger_mib {
+        let target_mib = budget_mib * target_pct / 100;
+        let demote_only = effective_used_mib <= trigger_mib;
+        let scan = ExhaustedDemote {
+            frame: cur_frame,
+            used_mib: resident_mib,
+            index_gen: self.rt_cache_gen,
+            tight: is_significant_spill(spilled, spill_debt),
+            demote_only,
+        };
+        if self
+            .proactive_demote_exhausted
+            .is_some_and(|exhausted| exhausted.covers(&scan))
+        {
             return;
         }
-        let target_mib = budget_mib * target_pct / 100;
-        let raw_wanted = effective_used_mib
-            .saturating_sub(target_mib)
-            .saturating_mul(1024 * 1024);
+        let raw_wanted = if demote_only {
+            let midpoint_mib = u64::midpoint(trigger_mib, target_mib);
+            self.cache_excess_bytes(effective_used_mib, budget_mib, midpoint_mib)
+        } else {
+            effective_used_mib
+                .saturating_sub(target_mib)
+                .saturating_mul(1024 * 1024)
+        };
         let in_flight = self
             .proactive_demote_in_flight
             .map_or(0, |pf| pf.bytes)
@@ -1603,18 +2052,23 @@ impl<R: Renderer> TextureCache<R> {
             return;
         }
         self.last_proactive_demote_frame = cur_frame;
-        let (reclaimed, _) = self.reclaim_cold_direct_bindless_with_caps(
-            wanted,
-            cur_frame,
-            EvictionCause::Headroom,
-            budget_mib,
-            spilled,
-            PROACTIVE_DEMOTE_MAX_BYTES_PER_FRAME,
-            PROACTIVE_DEMOTE_MAX_COUNT_PER_FRAME,
-            false,
-            true,
-            None,
-        );
+        let (reclaimed, hit_batch_cap) = if demote_only {
+            self.demote_cold_direct_bindless(wanted, cur_frame, EvictionCause::Headroom)
+        } else {
+            self.reclaim_cold_direct_bindless_with_caps(
+                wanted,
+                cur_frame,
+                EvictionCause::Headroom,
+                budget_mib,
+                spilled,
+                PROACTIVE_DEMOTE_MAX_BYTES_PER_FRAME,
+                PROACTIVE_DEMOTE_MAX_COUNT_PER_FRAME,
+                false,
+                true,
+                None,
+            )
+        };
+        self.proactive_demote_exhausted = (reclaimed < wanted && !hit_batch_cap).then_some(scan);
         self.note_proactive_demote(cur_frame, reclaimed, resident_mib);
     }
 
@@ -1627,6 +2081,7 @@ impl<R: Renderer> TextureCache<R> {
         let (resident_mib, budget_mib) = renderer.vram_usage_mib();
         let used_mib = resident_mib + upcoming_bytes / (1024 * 1024);
         let spill_debt = self.update_spill_debt(now, spilled, budget_mib > 0);
+        let recent_spill = self.recent_spill_bytes();
         self.settle_trims(resident_mib);
         let cur_frame = self.context.frame_number();
         self.settle_proactive_demote(cur_frame, resident_mib);
@@ -1650,6 +2105,9 @@ impl<R: Renderer> TextureCache<R> {
             PressureLevel::Normal
         };
         let severe = level >= PressureLevel::Severe;
+        self.direct_scan_last_evict_frame = cur_frame;
+        self.direct_scan_vram_alloc_bytes_unseen = 0;
+        self.direct_scan_last_pressure_critical = severe;
         // Small incremental spills wait for the full settle window so evicted
         // pooled textures can actually drop and report lower VRAM before firing
         // another trim, while severe pressure or large spill bursts react fast.
@@ -1698,14 +2156,14 @@ impl<R: Renderer> TextureCache<R> {
             TRIM_RETRY_FRAMES
         };
         let (midframe_trigger_pct, midframe_target_pct) =
-            midframe_demote_thresholds_pct(budget_mib, spilled, spill_debt);
+            midframe_demote_thresholds_pct(budget_mib, recent_spill, spill_debt);
         if wanted == 0 {
             // Mid-frame emergency reclaim fallback when a single-frame spike
             // pushes a discrete GPU above its mid-frame demote threshold before
             // the next `present()`. Never let a tiny stale spill (`< 64 MiB`
             // with `spill_debt == 0`) bypass `MIDFRAME_PH_MAX_PASSES_PER_FRAME`.
             let uncounted_mib = effective_used_mib.saturating_sub(in_flight / (1024 * 1024));
-            let emergency = is_significant_spill(spilled, spill_debt)
+            let emergency = is_significant_spill(recent_spill, spill_debt)
                 || (budget_mib > 0 && used_mib >= budget_mib);
             if self.midframe_ph_passes_frame != cur_frame {
                 self.midframe_ph_passes_frame = cur_frame;
@@ -1730,7 +2188,7 @@ impl<R: Renderer> TextureCache<R> {
                         cur_frame,
                         EvictionCause::Headroom,
                         budget_mib,
-                        spilled,
+                        recent_spill,
                         DEMOTE_MAX_BYTES_PER_TRIM,
                         DEMOTE_MAX_COUNT_PER_TRIM,
                         false,
@@ -1746,6 +2204,9 @@ impl<R: Renderer> TextureCache<R> {
                 }
             }
             return;
+        }
+        if !self.sparse_reuse.is_empty() {
+            self.evict_sparse_reuse_for_pressure(if severe { usize::MAX } else { 4 });
         }
         if self.trim_exhausted.is_some_and(|(frame, exhausted)| {
             cur_frame.saturating_sub(frame) < retry_frames && level <= exhausted
@@ -1766,7 +2227,7 @@ impl<R: Renderer> TextureCache<R> {
         let (freed, hit_batch_cap) = self.trim_cold_textures_inner(
             wanted,
             cur_frame,
-            level.limits_for(budget_mib, spilled, spill_debt),
+            level.limits_for(budget_mib, recent_spill, spill_debt),
             cause,
             clean_first,
             allow_midframe_demote,
@@ -1873,7 +2334,7 @@ impl<R: Renderer> TextureCache<R> {
             limits,
             clean_first,
             policy,
-            |tex| self.is_superseded_by_newer_texture(tex),
+            |tex| self.superseded_state(tex) == Superseded::Fully,
         );
         EvictionStep::Scan.finish(start);
         self.evict_selected(&cold, cur_frame, cause);
@@ -1886,9 +2347,8 @@ impl<R: Renderer> TextureCache<R> {
                 EvictionCause::Headroom | EvictionCause::Severe | EvictionCause::Spill
             )
         {
-            let renderer = self.context.renderer();
-            let (_, budget_mib) = renderer.vram_usage_mib();
-            let spilled = renderer.vram_spill_bytes();
+            let (_, budget_mib) = self.context.renderer().vram_usage_mib();
+            let spilled = self.recent_spill_bytes();
             let (reclaimed, cap_hit) = self.reclaim_cold_direct_bindless_with_caps(
                 wanted - freed,
                 cur_frame,
@@ -2059,20 +2519,37 @@ impl<R: Renderer> TextureCache<R> {
         let spill_debt = self.spill_debt.map_or(0, |(_, debt)| debt);
         let rt_min_age = demote_rt_idle_frames(cause, budget_mib, spilled_bytes, spill_debt);
         let reclaim_target = wanted.min(max_bytes);
+        // Arrays sample nothing but black from a placeholder, so protect bound direct
+        // arrays during routine `Headroom` trims, except for what is dead for certain
+        // (`is_dead_in_arrays`) — but under `Severe` or `Spill`
+        // pressure ANY GPU (including 8–12 GiB cards running 4K Switch 2 titles)
+        // must be able to reclaim cold/superseded entries before VRAM exhausts and
+        // spills active render targets to system RAM.
+        let is_emergency = matches!(cause, EvictionCause::Severe | EvictionCause::Spill);
 
-        // Priority tier: Tier 0 superseded first (discard_contents = true),
-        // then Tier 1 cold RTs (flush if needed, discard_contents = false).
+        // What newer textures own only in part has to be read back. Mid-frame, that is
+        // only worth it if the alternative is to run out of VRAM.
+        let allow_partial_flush = allow_sync_gpu_flush
+            || (cause == EvictionCause::Spill && budget_mib <= SMALL_HEADROOM_MAX_BUDGET_MIB);
+
+        // Priority tier: Tier 0 superseded first (discard_contents = true unless
+        // it is only `Superseded::Mostly`), then Tier 1 cold RTs (flush if needed,
+        // discard_contents = false).
         //
         // Phase 1 collects zero-stall Tier-0 (`is_marked_superseded()`) and
         // clean non-GPU-modified Tier-1 candidates without running expensive
-        // `is_superseded_by_newer_texture` range overlap queries. Phase 2 only
-        // invokes `is_superseded_by_newer_texture` if Phase 1 did not already
+        // `superseded_state` range overlap queries. Phase 2 only invokes
+        // `superseded_state` if Phase 1 did not already
         // satisfy `reclaim_target`, and during mid-frame trims
         // (`!allow_sync_gpu_flush`) skips non-superseded GPU-modified Tier-1
         // RTs so GPU readback flushes defer cleanly to `present()`.
-        let mut candidates: Vec<((u8, std::cmp::Reverse<u64>), bool, u64, Arc<Texture<R>>)> =
-            Vec::new();
-        let mut deferred: Vec<(u64, u64, bool, &Arc<Texture<R>>)> = Vec::new();
+        let mut candidates: Vec<(
+            (u8, std::cmp::Reverse<u64>),
+            Superseded,
+            u64,
+            Arc<Texture<R>>,
+        )> = Vec::new();
+        let mut deferred: Vec<(u64, u64, bool, bool, &Arc<Texture<R>>)> = Vec::new();
         let mut fast_reclaim_bytes = 0u64;
         for tex in self.cache.iter().chain(pooled) {
             if tex.is_view()
@@ -2089,9 +2566,13 @@ impl<R: Renderer> TextureCache<R> {
             if vram_bytes < DEMOTE_MIN_BYTES {
                 continue;
             }
-            let age = cur_frame.saturating_sub(tex.last_used_frame());
-            if age < PLACEHOLDER_SUPERSEDED_IDLE_FRAMES {
-                continue;
+            let mut age = idle_frames(tex, cur_frame, is_emergency);
+            let needs_proof = age < PLACEHOLDER_SUPERSEDED_IDLE_FRAMES;
+            if needs_proof {
+                age = idle_frames(tex, cur_frame, true);
+                if age < PLACEHOLDER_SUPERSEDED_IDLE_FRAMES {
+                    continue;
+                }
             }
             let is_db = tex.is_direct_bindless_pinned();
             let can_be_tier0 = is_db || tex.cache_node().is_none();
@@ -2099,10 +2580,13 @@ impl<R: Renderer> TextureCache<R> {
                 continue;
             }
             if tex.is_marked_superseded() {
+                if needs_proof && !self.is_dead_in_arrays(tex) {
+                    continue;
+                }
                 let score = vram_bytes.saturating_mul(age);
                 candidates.push((
                     (0u8, std::cmp::Reverse(score)),
-                    true,
+                    Superseded::Fully,
                     vram_bytes,
                     Arc::clone(tex),
                 ));
@@ -2110,6 +2594,7 @@ impl<R: Renderer> TextureCache<R> {
                 continue;
             }
             let is_tier1_rt = include_tier1_cold_rts
+                && !needs_proof
                 && is_db
                 && age >= rt_min_age
                 && (!tex.is_sampler_owned()
@@ -2118,29 +2603,34 @@ impl<R: Renderer> TextureCache<R> {
                 let score = vram_bytes.saturating_mul(age);
                 candidates.push((
                     (1u8, std::cmp::Reverse(score)),
-                    false,
+                    Superseded::No,
                     vram_bytes,
                     Arc::clone(tex),
                 ));
                 fast_reclaim_bytes = fast_reclaim_bytes.saturating_add(vram_bytes);
                 continue;
             }
-            deferred.push((vram_bytes, age, is_tier1_rt, tex));
+            deferred.push((vram_bytes, age, is_tier1_rt, needs_proof, tex));
         }
         if fast_reclaim_bytes < reclaim_target {
-            for (vram_bytes, age, is_tier1_rt, tex) in deferred {
-                let is_superseded = self.is_superseded_by_newer_texture(tex);
-                let tier = if is_superseded {
-                    0u8
-                } else if is_tier1_rt && allow_sync_gpu_flush {
-                    1u8
+            for (vram_bytes, age, is_tier1_rt, needs_proof, tex) in deferred {
+                let superseded = if !needs_proof {
+                    self.superseded_state(tex)
+                } else if self.is_dead_in_arrays(tex) {
+                    Superseded::Fully
                 } else {
                     continue;
+                };
+                let tier = match superseded {
+                    Superseded::Fully => 0u8,
+                    Superseded::Mostly if allow_partial_flush || !tex.is_gpu_modified() => 0u8,
+                    _ if is_tier1_rt && allow_sync_gpu_flush => 1u8,
+                    _ => continue,
                 };
                 let score = vram_bytes.saturating_mul(age);
                 candidates.push((
                     (tier, std::cmp::Reverse(score)),
-                    is_superseded,
+                    superseded,
                     vram_bytes,
                     Arc::clone(tex),
                 ));
@@ -2155,7 +2645,7 @@ impl<R: Renderer> TextureCache<R> {
         let mut evicted_bytes = 0u64;
         let mut evicted_count = 0usize;
         let mut hit_batch_cap = false;
-        for (_, is_superseded, vram_bytes, tex) in candidates {
+        for (_, superseded, vram_bytes, tex) in candidates {
             if evicted_bytes >= wanted {
                 break;
             }
@@ -2167,7 +2657,19 @@ impl<R: Renderer> TextureCache<R> {
                 hit_batch_cap = true;
                 continue;
             }
-            let freed = tex.evict_to_placeholder_with_policy(is_superseded, allow_sync_gpu_flush);
+            // What bound arrays may still need can be loaded from guest memory again, unless
+            // it would have to be written there first.
+            let discard = superseded == Superseded::Fully
+                && (tex.is_gpu_modified()
+                    || tex.has_deferred_copies()
+                    || self.may_discard(&tex, cur_frame));
+            if !discard {
+                self.note_newer_textures(&tex);
+            }
+            let freed = tex.evict_to_placeholder_with_policy(
+                discard,
+                allow_sync_gpu_flush || superseded == Superseded::Mostly,
+            );
             if freed > 0 {
                 evicted_bytes = evicted_bytes.saturating_add(freed);
                 evicted_count += 1;
@@ -2193,9 +2695,8 @@ impl<R: Renderer> TextureCache<R> {
         cur_frame: u64,
         cause: EvictionCause,
     ) -> (u64, bool) {
-        let renderer = self.context.renderer();
-        let (_, budget_mib) = renderer.vram_usage_mib();
-        let spilled = renderer.vram_spill_bytes();
+        let (_, budget_mib) = self.context.renderer().vram_usage_mib();
+        let spilled = self.recent_spill_bytes();
         self.adopt_orphans();
         self.purge_untracked_entries();
         let pooled: Vec<_> = self
@@ -2244,12 +2745,17 @@ impl<R: Renderer> TextureCache<R> {
             EvictionCause::Spill => (DEMOTE_SAMPLED_IDLE_SPILL, DEMOTE_ASTC_IDLE_SPILL),
             EvictionCause::Reclaim => return (0, false),
         };
+        // Arrays sample the exact same real pixels from system memory (never black
+        // placeholders), only slower — so proactive `Headroom` demotion above the
+        // 72% VRAM trigger must be allowed to migrate cold bindless textures by
+        // `last_used_frame` before active 4K render targets ever hit VRAM spill.
+        let is_emergency = true;
 
         // Priority tier: superseded first (0), then RTs (1), non-ASTC sampled (2), ASTC (3).
         let mut live_sysram_bytes = 0u64;
         let mut candidates: Vec<(
             (u8, std::cmp::Reverse<u64>),
-            bool,
+            Superseded,
             u64,
             u64,
             Arc<Texture<R>>,
@@ -2274,17 +2780,17 @@ impl<R: Renderer> TextureCache<R> {
             if vram_bytes < DEMOTE_MIN_BYTES {
                 continue;
             }
-            let age = cur_frame.saturating_sub(tex.last_used_frame());
+            let age = idle_frames(tex, cur_frame, is_emergency);
             // Gate by minimum superseded idle age BEFORE scanning physical range
             // overlaps so active current-frame textures skip range queries.
             if age < DEMOTE_SUPERSEDED_IDLE_FRAMES {
                 continue;
             }
-            let is_superseded = self.is_superseded_by_newer_texture(tex);
+            let superseded = self.superseded_state(tex);
             let is_rt = !tex.is_sampler_owned()
                 || is_depth_or_float_rt_format(tex.info().format_info.format);
             let is_astc = tex.is_astc();
-            let min_age = if is_superseded {
+            let min_age = if superseded != Superseded::No {
                 DEMOTE_SUPERSEDED_IDLE_FRAMES
             } else if is_rt {
                 rt_min_age
@@ -2296,7 +2802,7 @@ impl<R: Renderer> TextureCache<R> {
             if age < min_age {
                 continue;
             }
-            let tier = if is_superseded {
+            let tier = if superseded != Superseded::No {
                 0
             } else if is_rt {
                 1
@@ -2308,7 +2814,7 @@ impl<R: Renderer> TextureCache<R> {
             let score = vram_bytes.saturating_mul(age);
             candidates.push((
                 (tier, std::cmp::Reverse(score)),
-                is_superseded,
+                superseded,
                 age,
                 vram_bytes,
                 Arc::clone(tex),
@@ -2329,7 +2835,7 @@ impl<R: Renderer> TextureCache<R> {
         let mut demoted_bytes = 0u64;
         let mut demoted_count = 0usize;
         let mut hit_batch_cap = false;
-        for (_, is_superseded, age, vram_bytes, tex) in candidates {
+        for (_, superseded, age, vram_bytes, tex) in candidates {
             if demoted_bytes >= wanted {
                 break;
             }
@@ -2343,10 +2849,11 @@ impl<R: Renderer> TextureCache<R> {
             }
             // Never downscale live pooled textures: re-binding them would trigger
             // `ensure_vram_resident` followed by a `scale_mismatch` reallocation.
-            let downscale_to_1x = is_superseded
+            let discard = superseded == Superseded::Fully && self.may_discard(&tex, cur_frame);
+            let downscale_to_1x = discard
                 && age >= DEMOTE_DOWNSCALE_MIN_IDLE_FRAMES
                 && !tex.has_live_pool_owner_in_family();
-            let freed = tex.demote_to_system_memory(is_superseded, downscale_to_1x);
+            let freed = tex.demote_to_system_memory(discard, downscale_to_1x);
             if freed > 0 {
                 demoted_bytes = demoted_bytes.saturating_add(freed);
                 demoted_count += 1;
@@ -2358,100 +2865,23 @@ impl<R: Renderer> TextureCache<R> {
         (demoted_bytes, hit_batch_cap)
     }
 
-    /// Returns `true` iff every mapped physical sub-range of `range` is covered
-    /// by `other`.
-    fn range_covered_by(range: &MultiRange, other: &MultiRange) -> bool {
-        if other.contains(range) {
-            return true;
-        }
-        range.ranges().iter().all(|sub| {
-            let pa = sub.address();
-            let end = pa.saturating_add(sub.size());
-            other.ranges().iter().any(|osub| {
-                osub.address() != crate::memory::PTE_UNMAPPED
-                    && osub.size() > 0
-                    && osub.address() <= pa
-                    && osub.address().saturating_add(osub.size()) >= end
-            })
-        })
-    }
-
-    /// Collects physical overlap intervals between `range` and `other` into
-    /// `intervals` and returns the total overlapping bytes for this pair.
-    fn collect_range_overlap(
+    /// Calls `f` with each live storage texture that shares guest memory with `texture` and
+    /// was modified by the GPU after the sequence number `newer_than`, until `f` returns
+    /// `true`.
+    fn for_each_newer_overlap(
+        &self,
+        texture: &Texture<R>,
         range: &MultiRange,
-        other: &MultiRange,
-        intervals: &mut Vec<(u64, u64)>,
-    ) -> u64 {
-        let mut pair_bytes = 0u64;
-        for sub in range.ranges() {
-            let a_start = sub.address();
-            let a_size = sub.size();
-            if a_start == crate::memory::PTE_UNMAPPED || a_size == 0 {
-                continue;
-            }
-            let a_end = a_start.saturating_add(a_size);
-            for osub in other.ranges() {
-                let b_start = osub.address();
-                let b_size = osub.size();
-                if b_start == crate::memory::PTE_UNMAPPED || b_size == 0 {
-                    continue;
-                }
-                let b_end = b_start.saturating_add(b_size);
-                let ov_start = a_start.max(b_start);
-                let ov_end = a_end.min(b_end);
-                if ov_end > ov_start {
-                    pair_bytes = pair_bytes.saturating_add(ov_end - ov_start);
-                    intervals.push((ov_start, ov_end));
-                }
-            }
-        }
-        pair_bytes
-    }
-
-    /// Returns `true` iff `texture`'s old VRAM contents are provably superseded:
-    /// - Explicitly marked superseded by an incompatible non-active overlap, OR
-    /// - A strictly newer GPU-modified live non-view texture covers 100% of its
-    ///   physical range (`range_covered_by`), OR
-    /// - For a depth/float or non-sampler-owned RT (`!is_sampler_owned() ||
-    ///   is_depth_or_float_rt_format`), a strictly newer GPU-modified non-view
-    ///   RT overlaps `>= 50%` of its physical range, or multiple strictly newer
-    ///   GPU-modified non-view RTs collectively cover `>= 50%` of its physical range.
-    fn is_superseded_by_newer_texture(&self, texture: &Texture<R>) -> bool {
-        if texture.is_view() {
-            return false;
-        }
-        if texture.is_marked_superseded() && !texture.is_actively_bound() {
-            return true;
-        }
-        let range = texture.range();
-        if range.count() == 0
-            || range
-                .ranges()
-                .iter()
-                .any(|sub| sub.address() == crate::memory::PTE_UNMAPPED || sub.size() == 0)
-        {
-            return false;
-        }
-        let total_range_bytes = range.total_size();
-        if total_range_bytes == 0 {
-            return false;
-        }
-        let is_rt_candidate = !texture.is_sampler_owned()
-            || is_depth_or_float_rt_format(texture.info().format_info.format);
+        newer_than: i64,
+        mut f: impl FnMut(&Texture<R>) -> bool,
+    ) {
         let tex_uid = texture.uid();
         let tex_last_used = texture.last_used_frame();
-        let tex_mod_seq = texture.modified_sequence();
-        let mut superseded = false;
-        let mut scratch = self.superseded_scratch.lock();
-        let SupersededScratch {
-            seen_uids,
-            rt_intervals,
-        } = &mut *scratch;
+        let mut done = false;
+        let mut seen_uids = self.superseded_scratch.lock();
         seen_uids.clear();
-        rt_intervals.clear();
-        self.textures.for_each_overlap_multi(&range, |cached| {
-            if superseded {
+        self.textures.for_each_overlap_multi(range, |cached| {
+            if done {
                 return;
             }
             let other = &cached.texture;
@@ -2468,7 +2898,7 @@ impl<R: Renderer> TextureCache<R> {
             let other_frame = other.last_used_frame();
             if other_frame < tex_last_used
                 || !other.is_gpu_modified()
-                || other.modified_sequence() <= tex_mod_seq
+                || other.modified_sequence() <= newer_than
             {
                 return;
             }
@@ -2476,38 +2906,98 @@ impl<R: Renderer> TextureCache<R> {
                 return;
             }
             seen_uids.push(other_uid);
-            let other_range = other.range();
-            if Self::range_covered_by(&range, &other_range) {
-                superseded = true;
-                return;
-            }
-            if is_rt_candidate {
-                let ov_bytes = Self::collect_range_overlap(&range, &other_range, rt_intervals);
-                if ov_bytes.saturating_mul(2) >= total_range_bytes {
-                    superseded = true;
-                }
-            }
+            done = f(other);
         });
-        if !superseded && is_rt_candidate && rt_intervals.len() >= 2 {
-            rt_intervals.sort_unstable_by_key(|&(start, _)| start);
-            let mut merged_bytes = 0u64;
-            let mut cur_start = rt_intervals[0].0;
-            let mut cur_end = rt_intervals[0].1;
-            for &(start, end) in &rt_intervals[1..] {
-                if start <= cur_end {
-                    cur_end = cur_end.max(end);
-                } else {
-                    merged_bytes = merged_bytes.saturating_add(cur_end - cur_start);
-                    cur_start = start;
-                    cur_end = end;
-                }
-            }
-            merged_bytes = merged_bytes.saturating_add(cur_end - cur_start);
-            if merged_bytes.saturating_mul(2) >= total_range_bytes {
-                superseded = true;
-            }
+    }
+
+    /// Make sure that reading `texture` back does not replace the data of newer textures
+    /// in guest memory, in case they are written back first.
+    fn note_newer_textures(&self, texture: &Texture<R>) {
+        if texture.is_gpu_modified() {
+            let newer_than = texture.modified_sequence();
+            self.for_each_newer_overlap(texture, &texture.range(), newer_than, |other| {
+                texture.note_overwritten(&other.range())
+            });
         }
-        superseded
+    }
+
+    /// Whether the data of `texture` is of no use anymore if newer textures own all of its
+    /// guest memory.
+    fn may_discard(&self, texture: &Texture<R>, cur_frame: u64) -> bool {
+        !is_reachable(texture, cur_frame) || self.is_dead_in_arrays(texture)
+    }
+
+    /// Whether nothing that samples `texture` through a bound direct bindless array can
+    /// expect its data, because all of its guest memory was written for other textures.
+    ///
+    /// This is stricter than [`Self::superseded_state`]. The guest may have loaded
+    /// something else there since, or still share the data with others, and textures that
+    /// were only created to read the same memory prove nothing.
+    fn is_dead_in_arrays(&self, texture: &Texture<R>) -> bool {
+        if texture.is_view()
+            || texture.is_actively_bound()
+            || texture.has_deferred_copies()
+            || texture.has_copy_links_fast()
+        {
+            return false;
+        }
+        if texture.is_marked_superseded() && !texture.has_tracking_dirty_fast() {
+            return true;
+        }
+        let range = texture.range();
+        if !is_mapped(&range) {
+            return false;
+        }
+        let newer_than = texture.modified_sequence().max(texture.loaded_sequence());
+        let mut newer = AddressRanges::default();
+        let mut covered = false;
+        self.for_each_newer_overlap(texture, &range, newer_than, |other| {
+            // It is dirty too if the guest wrote there, unlike if `texture` only has to load
+            // its data again.
+            if !other.has_tracking_dirty_fast() {
+                newer.add_overlap(&range, &other.range());
+                covered = newer.cover(&range);
+            }
+            covered
+        });
+        covered
+    }
+
+    /// Returns how much of `texture`'s old VRAM contents are provably superseded:
+    /// - `Fully` if it was explicitly marked superseded by an incompatible non-active
+    ///   overlap, or strictly newer GPU-modified live non-view textures cover 100% of
+    ///   its physical range together.
+    /// - `Mostly` if they cover `>= 50%` of it and it is a depth/float or
+    ///   non-sampler-owned RT (`!is_sampler_owned() || is_depth_or_float_rt_format`).
+    fn superseded_state(&self, texture: &Texture<R>) -> Superseded {
+        if texture.is_view() {
+            return Superseded::No;
+        }
+        if texture.is_marked_superseded() && !texture.is_actively_bound() {
+            return Superseded::Fully;
+        }
+        let range = texture.range();
+        if !is_mapped(&range) {
+            return Superseded::No;
+        }
+        let mut newer: AddressRanges = texture.overwritten_ranges();
+        let mut covered = newer.cover(&range);
+        if !covered {
+            self.for_each_newer_overlap(texture, &range, texture.modified_sequence(), |other| {
+                newer.add_overlap(&range, &other.range());
+                covered = newer.cover(&range);
+                covered
+            });
+        }
+        let is_rt_candidate = !texture.is_sampler_owned()
+            || is_depth_or_float_rt_format(texture.info().format_info.format);
+        if covered {
+            Superseded::Fully
+        } else if is_rt_candidate && newer.total_size().saturating_mul(2) >= range.total_size() {
+            Superseded::Mostly
+        } else {
+            Superseded::No
+        }
     }
 
     /// Evict textures chosen by [`select_coldest_with_policy`].
@@ -2527,7 +3017,14 @@ impl<R: Renderer> TextureCache<R> {
         let superseded_flags: Vec<bool> = selected
             .iter()
             .map(|texture| {
-                texture.is_gpu_modified() && self.is_superseded_by_newer_texture(texture)
+                if !texture.is_gpu_modified() {
+                    return false;
+                }
+                let superseded = self.superseded_state(texture) == Superseded::Fully;
+                if !superseded {
+                    self.note_newer_textures(texture);
+                }
+                superseded
             })
             .collect();
         for (texture, superseded) in selected.iter().zip(superseded_flags) {
@@ -2666,9 +3163,8 @@ impl<R: Renderer> TextureCache<R> {
             return;
         }
         let excess = self.sampler_lru_bytes - budget / 8 * 7;
-        let renderer = self.context.renderer();
-        let (used_mib, budget_mib) = renderer.vram_usage_mib();
-        let spilled = renderer.vram_spill_bytes();
+        let (used_mib, budget_mib) = self.context.renderer().vram_usage_mib();
+        let spilled = self.recent_spill_bytes();
         let wanted = self
             .vram_beyond_sampler_trigger()
             .map_or(excess, |bytes| excess.min(bytes));
@@ -2900,9 +3396,12 @@ impl<R: Renderer> TextureCache<R> {
     }
 
     /// Fast lookup for an already-live native sparse virtual texture matching
-    /// `info` without scanning multi-GiB page tables via `translate_first_mapped`
-    /// or re-running `sync_sparse` when neither GPU remaps nor sparse dirty
-    /// generations have advanced.
+    /// `info` without scanning multi-GiB page tables via `translate_first_mapped`.
+    ///
+    /// Does NOT run un-stamped `sync_sparse` inline: `TextureBindingsManager`'s
+    /// bind-gated `sync_sparse_textures` drains `gpu_mod_pas` and advances
+    /// `last_sparse_remap_gen` / `last_sparse_dirty_gen` before any draw or
+    /// dispatch samples the texture.
     pub fn find_existing_sparse_texture(
         &mut self,
         info: &TextureInfo,
@@ -2926,46 +3425,10 @@ impl<R: Renderer> TextureCache<R> {
             self.rebuild_sparse_l0_slots(Some(memory_manager));
         }
         let tex = found?;
-        let remap_gen = memory_manager.remap_generation();
-        let dirty_gen = super::sparse_virtual_texture::global_sparse_dirty_gen();
-        if remap_gen != self.last_sparse_remap_gen || dirty_gen != self.last_sparse_dirty_gen {
-            let _flush_src =
-                super::texture::FlushSourceScope::enter(super::texture::FlushSource::Sparse);
-            let mut flushed_tex: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
-            let mut pending_spans: Vec<(u64, u64)> = Vec::new();
-            let mut pending_storages: Vec<Arc<Texture<R>>> = Vec::new();
-            let textures = &self.textures;
-            let flush_pm = &self.physical_memory;
-            let flush_ctx = &self.context;
-            let flush_diag = super::sparse_virtual_texture::sparse_diag_stats_enabled();
-            let mut flush_pa = |pa: u64, size: u64| {
-                if size > 0 {
-                    pending_spans.push((pa, size));
-                } else {
-                    Self::flush_sparse_pa_spans(
-                        textures,
-                        flush_pm,
-                        flush_ctx,
-                        None,
-                        &mut pending_spans,
-                        &mut flushed_tex,
-                        &mut pending_storages,
-                        flush_diag,
-                    );
-                }
-            };
-            tex.sync_sparse(memory_manager, &[], &mut flush_pa);
-            Self::flush_sparse_pa_spans(
-                textures,
-                flush_pm,
-                flush_ctx,
-                None,
-                &mut pending_spans,
-                &mut flushed_tex,
-                &mut pending_storages,
-                flush_diag,
-            );
+        let cur_frame = self.context.frame_number();
+        tex.touch_used_frame(cur_frame);
+        if tex.is_in_sparse_reuse_cache() {
+            self.sparse_reuse.touch_by_uid(tex.uid(), cur_frame);
         }
         Some(tex)
     }
@@ -2992,6 +3455,7 @@ impl<R: Renderer> TextureCache<R> {
         );
         self.choose_recompression(&tex, &[]);
         tex.create_sparse_host_texture();
+        let dirty_gen = super::sparse_virtual_texture::global_sparse_dirty_gen();
         {
             let _flush_src =
                 super::texture::FlushSourceScope::enter(super::texture::FlushSource::Sparse);
@@ -3044,7 +3508,8 @@ impl<R: Renderer> TextureCache<R> {
         self.rebuild_sparse_l0_slots(Some(memory_manager));
         if was_empty {
             self.last_sparse_remap_gen = memory_manager.remap_generation();
-            self.last_sparse_dirty_gen = super::sparse_virtual_texture::global_sparse_dirty_gen();
+            // The sync above may have left tiles to be retried.
+            self.last_sparse_dirty_gen = dirty_gen;
             self.last_sparse_dma_dirty_bumps =
                 self.sparse_dma_dirty_bumps.load(AtomicOrdering::Acquire);
         }
@@ -3092,11 +3557,15 @@ impl<R: Renderer> TextureCache<R> {
             textures.for_each_overlap_range(pa, size, |cand| {
                 if !cand.texture.is_disposed()
                     && !cand.texture.is_sparse_virtual()
+                    && !cand.texture.is_marked_superseded()
+                    && !cand.texture.is_evicted_placeholder()
                     && cand.texture.is_gpu_modified()
                 {
                     let storage = cand.texture.storage_texture();
                     if !storage.is_disposed()
                         && !storage.is_sparse_virtual()
+                        && !storage.is_marked_superseded()
+                        && !storage.is_evicted_placeholder()
                         && storage.is_gpu_modified()
                         && flushed_tex.insert(Arc::as_ptr(&storage) as usize)
                     {
@@ -3301,6 +3770,9 @@ impl<R: Renderer> TextureCache<R> {
             };
             if tex.is_disposed() {
                 return false;
+            }
+            if tex.is_in_sparse_reuse_cache() {
+                return true;
             }
             entry.last_dma_dirty_gen = entry_dma_gen;
             tex.sync_sparse(memory_manager, &gpu_mod_pas, &mut flush_pa);
@@ -3690,6 +4162,7 @@ impl<R: Renderer> TextureCache<R> {
         super::texture::cancel_pending_async_evictions(&self.physical_memory, &self.context);
         let mut to_dispose = self.cache.drain_all();
         to_dispose.extend(self.tbo_reuse.drain_all());
+        to_dispose.extend(self.sparse_reuse.drain_all());
         self.textures.for_each_overlap_range(0, u64::MAX, |c| {
             to_dispose.push(Arc::clone(&c.texture));
         });
@@ -3939,6 +4412,97 @@ impl<R: Renderer> TextureCache<R> {
         self.tbo_reuse.len()
     }
 
+    /// Park a sole-referenced native sparse virtual texture evicted from an
+    /// overwritten TIC slot into the bounded `SparseReuseCache` (cap = 16,
+    /// idle TTL = 180 frames, evicted under VRAM pressure) so rotating ring
+    /// wraps reuse its live sparse `VkImage` and mapped tiles instead of
+    /// disposing and recreating it from scratch.
+    pub(crate) fn lift_sparse(&mut self, texture: &Arc<Texture<R>>) {
+        if texture.is_disposed() || !texture.is_sparse_virtual() {
+            return;
+        }
+        let cur_frame = self.context.frame_number();
+        let evicted = self.sparse_reuse.insert_or_touch(texture, cur_frame);
+        let mut any_disposed = false;
+        for ev in evicted {
+            if ev.decrement_reference_count_for_sparse_evict() {
+                any_disposed = true;
+            }
+        }
+        if any_disposed {
+            self.prune_dead_sparse_entries();
+        }
+    }
+
+    /// Promotes a native sparse virtual texture out of `SparseReuseCache`
+    /// after a pool slot has taken a reference on it, releasing the reuse
+    /// cache's hold without letting refcount hit zero.
+    pub(crate) fn promote_sparse_from_reuse(&mut self, texture: &Arc<Texture<R>>) {
+        if !texture.is_in_sparse_reuse_cache() {
+            return;
+        }
+        if let Some(promoted) = self.sparse_reuse.remove_by_uid(texture.uid()) {
+            // Re-arm `sync_sparse_textures` so any remaps, DMA writes, or GPU
+            // alias writes that landed while parked are caught up before use.
+            self.last_sparse_remap_gen = u64::MAX;
+            self.last_sparse_dirty_gen = u64::MAX;
+            if promoted.decrement_reference_count_for_sparse_evict() {
+                self.prune_dead_sparse_entries();
+            }
+        }
+    }
+
+    /// Evicts any dormant sparse virtual textures in `SparseReuseCache` that
+    /// have been idle for at least [`SPARSE_REUSE_IDLE_TTL_FRAMES`] frames.
+    pub(crate) fn evict_idle_sparse_reuse(&mut self, cur_frame: u64) {
+        if self.sparse_reuse.is_empty() {
+            return;
+        }
+        let evicted = self
+            .sparse_reuse
+            .evict_idle(cur_frame, SPARSE_REUSE_IDLE_TTL_FRAMES);
+        let mut any_disposed = false;
+        for ev in evicted {
+            if ev.decrement_reference_count_for_sparse_evict() {
+                any_disposed = true;
+            }
+        }
+        if any_disposed {
+            self.prune_dead_sparse_entries();
+        }
+    }
+
+    /// Evicts oldest dormant sparse virtual textures under VRAM pressure.
+    fn evict_sparse_reuse_for_pressure(&mut self, max_count: usize) {
+        let evicted = self.sparse_reuse.evict_oldest(max_count);
+        let mut any_disposed = false;
+        for ev in evicted {
+            if ev.decrement_reference_count_for_sparse_evict() {
+                any_disposed = true;
+            }
+        }
+        if any_disposed {
+            self.prune_dead_sparse_entries();
+        }
+    }
+
+    fn prune_dead_sparse_entries(&mut self) {
+        let before = self.sparse_textures.len();
+        self.sparse_textures
+            .retain(|entry| entry.texture.upgrade().is_some_and(|t| !t.is_disposed()));
+        if self.sparse_textures.len() != before {
+            self.rebuild_sparse_l0_slots(None);
+        }
+    }
+
+    /// Number of dormant native sparse virtual textures currently parked in the
+    /// bounded sparse reuse cache.
+    #[inline]
+    #[must_use]
+    pub(crate) fn sparse_reuse_len(&self) -> usize {
+        self.sparse_reuse.len()
+    }
+
     /// Mark a texture as used in this frame that no pool slot refers to, so that the
     /// deletion cache, which keeps it alive, takes others for the least recently used ones.
     ///
@@ -3989,6 +4553,8 @@ impl<R: Renderer> TextureCache<R> {
     ) -> Option<Arc<Texture<R>>> {
         let mut best: Option<Arc<Texture<R>>> = None;
         let mut best_sequence = 0;
+        let mut best_view: Option<Arc<Texture<R>>> = None;
+        let mut best_view_sequence = 0;
 
         self.textures
             .for_each_overlap_range(address, 1, |candidate| {
@@ -3998,7 +4564,11 @@ impl<R: Renderer> TextureCache<R> {
                     return;
                 }
 
-                if overlap.is_exact_match(info, flags) == TextureMatchQuality::NoMatch {
+                let exact = overlap.is_exact_match(info, flags) != TextureMatchQuality::NoMatch;
+                let view_norm = !exact
+                    && overlap.is_view()
+                    && self.view_matches_normalized_info(overlap, address, info, flags);
+                if !exact && !view_norm {
                     return;
                 }
 
@@ -4013,11 +4583,18 @@ impl<R: Renderer> TextureCache<R> {
                 }
 
                 let sequence = overlap.modified_sequence();
-                if best.is_none() || sequence > best_sequence {
-                    best_sequence = sequence;
-                    best = Some(Arc::clone(overlap));
+                if exact {
+                    if best.is_none() || sequence > best_sequence {
+                        best_sequence = sequence;
+                        best = Some(Arc::clone(overlap));
+                    }
+                } else if best_view.is_none() || sequence > best_view_sequence {
+                    best_view_sequence = sequence;
+                    best_view = Some(Arc::clone(overlap));
                 }
             });
+
+        let mut best = best.or(best_view);
 
         if best.is_none() && info.target == Target::TextureBuffer {
             best = self.tbo_reuse.find_with_range(address, info, flags, range);
@@ -4127,9 +4704,15 @@ impl<R: Renderer> TextureCache<R> {
         flags: TextureSearchFlags,
         memory_manager: &crate::memory::MemoryManager,
     ) -> Option<Arc<Texture<R>>> {
+        const MAX_UNVERIFIED_CANDIDATES: usize = 4;
         let mut best: Option<Arc<Texture<R>>> = None;
         let mut best_sequence = 0;
-        let mut unverified_candidate: Option<(Arc<Texture<R>>, i64)> = None;
+        // Stack-allocated top-4 unverified candidates prioritized by
+        // `(same_va, exact, modified_sequence)` so exact/view matches with
+        // matching `gpu_address` are verified before unrelated aliases.
+        let mut unverified_candidates: [Option<(bool, bool, i64, Arc<Texture<R>>)>;
+            MAX_UNVERIFIED_CANDIDATES] = [const { None }; MAX_UNVERIFIED_CANDIDATES];
+        let mut unverified_len = 0usize;
 
         self.textures
             .for_each_overlap_range(address, 1, |candidate| {
@@ -4171,38 +4754,74 @@ impl<R: Renderer> TextureCache<R> {
 
                 // Candidate matched by descriptor/view info at the same physical
                 // base `address` but had no valid VA stamp yet (e.g. a live
-                // sub-layer/sub-level view or secondary VA alias). Remember the
-                // most recently modified one to verify once and stamp for O(1)
-                // hits on all subsequent lookups.
+                // sub-layer/sub-level view or secondary VA alias). Keep up to 4
+                // best candidates (preferring matching `gpu_address`, exact match,
+                // then newest `modified_sequence`) to verify and stamp for O(1)
+                // hits on subsequent lookups.
                 if !overlap.changed_mapping()
                     && info.gpu_address != 0
                     && overlap.range().base_address() == address
                 {
-                    let sequence = overlap.modified_sequence();
-                    if unverified_candidate
-                        .as_ref()
-                        .is_none_or(|(_, s)| sequence > *s)
+                    let key = (same_va, exact, overlap.modified_sequence());
+                    if unverified_len < MAX_UNVERIFIED_CANDIDATES {
+                        unverified_candidates[unverified_len] =
+                            Some((key.0, key.1, key.2, Arc::clone(overlap)));
+                        unverified_len += 1;
+                    } else if let Some((min_idx, min_key)) = unverified_candidates
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| {
+                            c.as_ref().map(|(sv, ex, seq, _)| (i, (*sv, *ex, *seq)))
+                        })
+                        .min_by_key(|&(_, k)| k)
+                        && key > min_key
                     {
-                        unverified_candidate = Some((Arc::clone(overlap), sequence));
+                        unverified_candidates[min_idx] =
+                            Some((key.0, key.1, key.2, Arc::clone(overlap)));
                     }
                 }
             });
 
-        if best.is_none() {
-            if let Some((cand, _)) = unverified_candidate {
+        if best.is_none() && unverified_len > 0 {
+            let slice = &mut unverified_candidates[..unverified_len];
+            slice.sort_unstable_by(|a, b| {
+                let ka = a.as_ref().map(|(sv, ex, seq, _)| (*sv, *ex, *seq));
+                let kb = b.as_ref().map(|(sv, ex, seq, _)| (*sv, *ex, *seq));
+                kb.cmp(&ka)
+            });
+            let mut cached_region: Option<(u64, (u64, u64, u64), MultiRange)> = None;
+            for entry in slice.iter_mut() {
+                let Some((cand_same_va, _, _, cand)) = entry.take() else {
+                    continue;
+                };
                 let sz = cand.size();
-                if sz > 0 && sz <= 64 * 1024 * 1024 {
-                    let map_stamp = memory_manager.snapshot_va_mapping_stamp(info.gpu_address, sz);
-                    let range = memory_manager.get_physical_regions(info.gpu_address, sz);
-                    if cand.range_equals(&range) {
-                        if cand.info().gpu_address == info.gpu_address {
-                            cand.note_mapping_verified();
-                            cand.set_va_mapping_stamp(map_stamp);
-                        } else {
-                            cand.set_alias_va_mapping_stamp(info.gpu_address, map_stamp);
-                        }
-                        best = Some(cand);
+                let max_unverified = if cand_same_va {
+                    256 * 1024 * 1024
+                } else {
+                    64 * 1024 * 1024
+                };
+                if sz == 0 || sz > max_unverified {
+                    continue;
+                }
+                let (map_stamp, range) = match &cached_region {
+                    Some((cached_sz, stamp, range)) if *cached_sz == sz => (*stamp, range),
+                    _ => {
+                        let stamp = memory_manager.snapshot_va_mapping_stamp(info.gpu_address, sz);
+                        let range = memory_manager.get_physical_regions(info.gpu_address, sz);
+                        cached_region = Some((sz, stamp, range));
+                        let (_, stamp, range) = cached_region.as_ref().unwrap();
+                        (*stamp, range)
                     }
+                };
+                if cand.range_equals(range) {
+                    if cand_same_va {
+                        cand.note_mapping_verified();
+                        cand.set_va_mapping_stamp(map_stamp);
+                    } else {
+                        cand.set_alias_va_mapping_stamp(info.gpu_address, map_stamp);
+                    }
+                    best = Some(cand);
+                    break;
                 }
             }
         }
@@ -4273,6 +4892,7 @@ impl<R: Renderer> TextureCache<R> {
             });
 
         if let Some(existing) = best {
+            existing.ensure_vram_resident(false);
             existing.synchronize_memory();
             self.lift(&existing);
             return Some(existing);
@@ -4281,12 +4901,93 @@ impl<R: Renderer> TextureCache<R> {
     }
 
     /// Hoisted once-per-direct-scan eviction maintenance: drains completed
-    /// asynchronous eviction readbacks and runs one VRAM-pressure trim pass
+    /// asynchronous eviction readbacks and runs a VRAM-pressure trim pass
     /// ahead of a batch of [`Self::find_or_create_texture_for_direct_scan`]
-    /// calls instead of repeating both per slot.
+    /// calls, throttled to at most once per frame OR when
+    /// `direct_scan_vram_alloc_bytes_unseen >= threshold` (`4 MiB` under
+    /// critical VRAM pressure, `16 MiB` normally) OR on new spill growth.
     pub(crate) fn prepare_direct_scan_eviction(&mut self) {
-        super::texture::drain_retired_eviction_buffers(&self.context);
+        const DIRECT_SCAN_EVICT_ALLOC_THRESHOLD: u64 = 16 * 1024 * 1024;
+        const DIRECT_SCAN_EVICT_ALLOC_THRESHOLD_CRITICAL: u64 = 4 * 1024 * 1024;
+        let cur_frame = self.context.frame_number();
+        let new_spill = self.context.renderer().vram_spill_bytes() > self.last_observed_spill_bytes;
+        let threshold = if self.direct_scan_last_pressure_critical {
+            DIRECT_SCAN_EVICT_ALLOC_THRESHOLD_CRITICAL
+        } else {
+            DIRECT_SCAN_EVICT_ALLOC_THRESHOLD
+        };
+        if !new_spill
+            && self.direct_scan_last_evict_frame == cur_frame
+            && self.direct_scan_vram_alloc_bytes_unseen < threshold
+        {
+            return;
+        }
         self.evict_for_vram_pressure(0);
+    }
+
+    /// Flushes deferred per-batch direct-scan maintenance (reconciling
+    /// `sampler_lru` once if any superseded placeholder was evicted during the
+    /// batch) at the end of `TexturePool::scan_populated_direct_ref_inner`.
+    pub(crate) fn finish_direct_scan_batch(&mut self) {
+        if self.direct_scan_needs_purge_untracked {
+            self.direct_scan_needs_purge_untracked = false;
+            self.purge_untracked_entries();
+        }
+    }
+
+    /// Phase 1 helper for two-phase parallel batch ASTC pre-decode in direct
+    /// bindless scans: creates a cold non-overlapping sampler-owned ASTC
+    /// `Texture<R>`, selects recompression and ASTC mip drop sequentially, and
+    /// initializes + reprotects its write-tracking group ahead of Pass 2
+    /// parallel guest-read + software ASTC decode.
+    pub(crate) fn prepare_cold_astc_texture_for_direct_scan(
+        &mut self,
+        info: TextureInfo,
+        size_info: ryujinx_graphics_texture::size_info::SizeInfo,
+        texture_range: MultiRange,
+    ) -> Arc<Texture<R>> {
+        super::texture::flush_pending_async_evictions_overlapping(
+            &self.physical_memory,
+            &self.context,
+            &texture_range,
+        );
+        let scale_mode =
+            is_upscale_compatible_for_scale(&info, false, self.context.effective_res_scale());
+        let texture = Texture::new(
+            Arc::clone(&self.context),
+            Arc::clone(&self.physical_memory),
+            info,
+            size_info,
+            texture_range,
+            scale_mode,
+        );
+        self.choose_recompression(&texture, &[]);
+        texture.mark_sampler_owned();
+        self.choose_astc_mip_drop(&texture, &[]);
+        texture.initialize_group(false, false);
+        texture.reprotect_before_initial_preconvert();
+        texture
+    }
+
+    /// Phase 3 helper for two-phase parallel batch ASTC pre-decode in direct
+    /// bindless scans: creates the host image, uploads pre-converted host
+    /// bytes, and registers the texture in the index and sampler LRU.
+    pub(crate) fn finish_cold_astc_texture_for_direct_scan(
+        &mut self,
+        texture: Arc<Texture<R>>,
+        host_data: Vec<u8>,
+    ) -> Arc<Texture<R>> {
+        texture.create_default_host_texture();
+        texture.mark_direct_bindless();
+        texture.upload_preconverted_initial_data(host_data);
+        count_sampler_resolve(true, &SAMPLER_RESOLVE_NEW);
+        self.direct_scan_vram_alloc_bytes_unseen = self
+            .direct_scan_vram_alloc_bytes_unseen
+            .saturating_add(texture.cache_accounting_size());
+        self.track_sampled_texture(&texture);
+        self.add_to_index(&texture);
+        self.note_handed_out(&texture);
+        texture
     }
 
     /// Find a matching cached texture for `info` at `address`, or create one
@@ -4596,6 +5297,9 @@ impl<R: Renderer> TextureCache<R> {
                 }
 
                 count_sampler_resolve(is_sampler, &SAMPLER_RESOLVE_COPY);
+                self.direct_scan_vram_alloc_bytes_unseen = self
+                    .direct_scan_vram_alloc_bytes_unseen
+                    .saturating_add(texture.cache_accounting_size());
                 if is_sampler {
                     self.track_sampled_texture(&texture);
                 } else {
@@ -4670,13 +5374,13 @@ impl<R: Renderer> TextureCache<R> {
             let mut to_clear_modified: Vec<usize> = Vec::new();
             let mut to_mark_superseded: Vec<usize> = Vec::new();
             let mut to_remove_from_pools: Vec<usize> = Vec::new();
-            let renderer = self.context.renderer();
-            let (used_mib, budget_mib) = renderer.vram_usage_mib();
-            let spilled = renderer.vram_spill_bytes();
-            let is_small_gpu_6g =
-                caps.maximum_gpu_memory > 0 && caps.maximum_gpu_memory <= 6 * 1024 * 1024 * 1024;
+            let (used_mib, budget_mib) = self.context.renderer().vram_usage_mib();
+            let gpu_memory = caps.maximum_gpu_memory;
+            let spilled = self.recent_spill_bytes();
+            let is_small_gpu_6g = gpu_memory > 0 && gpu_memory <= SMALL_CARD_MAX_BYTES;
+            let is_emergency = spilled > 0 || is_severe_pressure(used_mib, budget_mib);
             let is_large_gpu_8g = !is_small_gpu_6g
-                && (caps.maximum_gpu_memory >= 8 * 1024 * 1024 * 1024
+                && (gpu_memory >= 8 * 1024 * 1024 * 1024
                     || budget_mib >= LARGE_DISCRETE_VRAM_MIN_BUDGET_MIB);
             let pressure_pct = if is_large_gpu_8g { 88 } else { 75 };
             let high_vram_pressure = spilled > 0
@@ -4703,6 +5407,17 @@ impl<R: Renderer> TextureCache<R> {
             let min_overlap_evict_age = if spilled == 0 { 24 } else { 4 };
             let retain_transient_aliases = overlaps.len() <= max_transient_aliases;
             let cur_frame = self.context.frame_number();
+            // Creating a texture that only reads guest memory proves nothing about others
+            // there that shaders may still sample through a bound direct array, unless the
+            // guest wrote to it.
+            let is_written =
+                discard || !(is_sampler || flags.contains(TextureSearchFlags::FOR_COPY));
+            let replaces = |overlap: &Arc<Texture<R>>| {
+                let storage = overlap.storage_texture();
+                is_written
+                    || storage.has_tracking_dirty_fast()
+                    || !is_reachable(&storage, cur_frame)
+            };
             let mut any_overlap_cpu_modified = false;
             let mut any_overlap_gpu_modified = false;
             let mut any_overlap_flush = false;
@@ -4727,14 +5442,16 @@ impl<R: Renderer> TextureCache<R> {
                 let overlap_in_cache = overlap.cache_node().is_some();
                 let cpu_modified = overlap.check_modified(false);
                 any_overlap_cpu_modified |= cpu_modified;
-                let overlap_age = cur_frame.saturating_sub(overlap.last_used_frame());
+                // Its memory is being reused, so that bound direct arrays are no reason to
+                // keep it.
+                let unused_frames = cur_frame.saturating_sub(overlap.last_used_frame());
                 let is_non_active_rt = !overlap.is_actively_bound()
                     && !overlap.is_buffer_texture()
                     && !overlap.is_sparse_virtual()
                     && (!overlap.is_sampler_owned()
                         || is_depth_or_float_rt_format(overlap.info().format_info.format));
                 let is_cold_superseded_rt =
-                    is_non_active_rt && overlap_age >= COLD_SUPERSEDED_RT_IDLE_FRAMES;
+                    is_non_active_rt && unused_frames >= COLD_SUPERSEDED_RT_IDLE_FRAMES;
                 if overlap_in_cache || !set_data {
                     let flush =
                         overlap_in_cache && !cpu_modified && overlap.always_flush_on_overlap();
@@ -4752,7 +5469,7 @@ impl<R: Renderer> TextureCache<R> {
                         if cpu_modified
                             || flush
                             || is_cold_superseded_rt
-                            || (!retain_transient_aliases && overlap_age >= min_overlap_evict_age)
+                            || (!retain_transient_aliases && unused_frames >= min_overlap_evict_age)
                         {
                             to_evict.push(idx);
                         } else {
@@ -4769,7 +5486,7 @@ impl<R: Renderer> TextureCache<R> {
                     && (is_cold_superseded_rt
                         || ((!is_sampler || is_direct_bindless_rt)
                             && !overlap_in_cache
-                            && overlap_age >= PLACEHOLDER_SUPERSEDED_IDLE_FRAMES))
+                            && unused_frames >= PLACEHOLDER_SUPERSEDED_IDLE_FRAMES))
                 {
                     to_mark_superseded.push(idx);
                 }
@@ -4847,27 +5564,38 @@ impl<R: Renderer> TextureCache<R> {
             // Evict dead incompatible/unlinked overlaps from the auto-delete
             // cache so transient VRAM pools (e.g. reused render targets) do not
             // accumulate unboundedly in the overlap index (mirrors C#
-            // `TextureCache.FindOrCreateTexture` lines 1030-1044).
-            let _overlap_flush_src =
-                super::texture::FlushSourceScope::enter(super::texture::FlushSource::Overlap);
+            // `TextureCache.FindOrCreateTexture` lines 1030-1044). Only what the new
+            // texture covers is dead, the rest still has to reach guest memory.
+            let new_range = texture.range();
             for idx in to_evict {
                 if linked_indices.contains(&idx) {
                     continue;
                 }
                 let overlap = &overlaps[idx];
-                let flush = !overlap.check_modified(false) && overlap.always_flush_on_overlap();
+                let flush_all = !overlap.check_modified(false) && overlap.always_flush_on_overlap();
+                let (flush, flush_src) = if flush_all {
+                    (true, super::texture::FlushSource::Overlap)
+                } else {
+                    // The storage of a view stays alive and is flushed on its own.
+                    let is_dead = replaces(overlap) && overlap.note_overwritten(&new_range);
+                    (
+                        !is_dead && !overlap.is_view(),
+                        super::texture::FlushSource::AutoDelete,
+                    )
+                };
+                let _flush_src = super::texture::FlushSourceScope::enter(flush_src);
                 if self.cache.remove(overlap, flush) {
                     self.remove_texture_from_cache(overlap);
                 }
             }
-            drop(_overlap_flush_src);
             for idx in to_clear_modified {
-                if linked_indices.contains(&idx) {
+                if linked_indices.contains(&idx) || !overlaps[idx].note_overwritten(&new_range) {
                     continue;
                 }
                 overlaps[idx].discard_gpu_modified();
                 if cur_frame.saturating_sub(overlaps[idx].last_used_frame())
                     >= PLACEHOLDER_SUPERSEDED_IDLE_FRAMES
+                    && replaces(&overlaps[idx])
                 {
                     overlaps[idx].mark_superseded();
                 }
@@ -4885,18 +5613,25 @@ impl<R: Renderer> TextureCache<R> {
                 {
                     continue;
                 }
-                storage.discard_superseded_gpu_modified();
-                storage.mark_superseded();
                 if storage.cache_node().is_none() {
                     self.track_pooled(&storage);
                 }
-                let age = cur_frame.saturating_sub(storage.last_used_frame());
+                if !replaces(&storage) {
+                    continue;
+                }
+                let superseded = storage.note_overwritten(&new_range);
+                if superseded {
+                    storage.discard_superseded_gpu_modified();
+                    storage.mark_superseded();
+                }
+                // Shaders may still want the rest of one that is only replaced in part.
+                let age = idle_frames(&storage, cur_frame, is_emergency || superseded);
                 let cold_superseded = age >= COLD_SUPERSEDED_RT_IDLE_FRAMES;
                 if (cold_superseded || (!retain_transient_aliases && allow_immediate_ph_evict))
                     && storage.is_direct_bindless_pinned()
                     && age >= PLACEHOLDER_SUPERSEDED_IDLE_FRAMES
                 {
-                    let freed = storage.evict_to_placeholder(true);
+                    let freed = storage.evict_to_placeholder_with_policy(superseded, false);
                     if freed > 0 {
                         ANY_TEXTURE_EVICTION.store(true, AtomicOrdering::Release);
                         EVICTED_PLACEHOLDER.0.fetch_add(1, AtomicOrdering::Relaxed);
@@ -4908,7 +5643,11 @@ impl<R: Renderer> TextureCache<R> {
                 }
             }
             if any_evicted_ph {
-                self.purge_untracked_entries();
+                if batch_direct_scan {
+                    self.direct_scan_needs_purge_untracked = true;
+                } else {
+                    self.purge_untracked_entries();
+                }
             }
             for idx in to_remove_from_pools {
                 if !linked_indices.contains(&idx) {
@@ -4926,6 +5665,9 @@ impl<R: Renderer> TextureCache<R> {
             }
 
             count_sampler_resolve(is_sampler, &SAMPLER_RESOLVE_NEW);
+            self.direct_scan_vram_alloc_bytes_unseen = self
+                .direct_scan_vram_alloc_bytes_unseen
+                .saturating_add(texture.cache_accounting_size());
             if is_sampler {
                 self.track_sampled_texture(&texture);
             } else {
@@ -4969,6 +5711,9 @@ impl<R: Renderer> TextureCache<R> {
         // pressure tracking for non-bindless stale textures); all others by the
         // automatic-deletion cache.
         count_sampler_resolve(is_sampler, &SAMPLER_RESOLVE_NEW);
+        self.direct_scan_vram_alloc_bytes_unseen = self
+            .direct_scan_vram_alloc_bytes_unseen
+            .saturating_add(texture.cache_accounting_size());
         if is_sampler {
             self.track_sampled_texture(&texture);
         } else {
@@ -4978,6 +5723,18 @@ impl<R: Renderer> TextureCache<R> {
         self.add_to_index(&texture);
 
         Some(texture)
+    }
+
+    /// Returns `true` if any live cached texture overlaps `range`.
+    #[must_use]
+    pub fn has_overlap_range_multi(&self, range: &MultiRange) -> bool {
+        let mut found = false;
+        self.textures.for_each_overlap_multi(range, |cached| {
+            if !cached.texture.is_disposed() {
+                found = true;
+            }
+        });
+        found
     }
 
     /// Returns `true` if any live cached texture overlaps `[address, address + size)`.
@@ -5812,10 +6569,11 @@ pub(crate) fn get_minimum_width_in_gob(
 mod tests {
     use super::{
         CachedTexture, DmaMatch, DmaSubrect, EvictionCause, PRESSURE_LIMITS, PressureLevel,
-        SEVERE_PRESSURE_LIMITS, TRIM_RETRY_FRAMES, TRIM_RETRY_FRAMES_SEVERE, TRIM_SETTLE_TIME,
-        TRIM_SETTLE_TIME_SEVERE, TextureCache, get_minimum_width_in_gob, is_severe_pressure,
-        is_upscale_compatible, is_upscale_compatible_for_scale, needs_auto_recompression,
-        sampler_budget_limits, upscale_safe_mode, upscale_safe_mode_for_scale, vram_deficit_bytes,
+        SEVERE_PRESSURE_LIMITS, Superseded, TRIM_RETRY_FRAMES, TRIM_RETRY_FRAMES_SEVERE,
+        TRIM_SETTLE_TIME, TRIM_SETTLE_TIME_SEVERE, TextureCache, get_minimum_width_in_gob,
+        is_severe_pressure, is_upscale_compatible, is_upscale_compatible_for_scale,
+        needs_auto_recompression, sampler_budget_limits, upscale_safe_mode,
+        upscale_safe_mode_for_scale, vram_deficit_bytes,
     };
     use crate::gpu_context::tests::{MockRenderer, make_test_gpu_context};
     use crate::image::auto_delete_cache::{
@@ -7054,7 +7812,7 @@ mod tests {
         );
         assert!(!needs_auto_recompression(0, 0, 0), "usage unknown");
 
-        // Tight physical host RAM (<= 14 GiB) triggers ASTC savings for Switch 2
+        // Tight physical host RAM (<= 18 GiB) triggers ASTC savings for Switch 2
         // (Ampere) titles once RSS reaches 58% (avoiding CPU BC7 overhead on titles
         // with small working sets), and >= 72% RSS triggers on any host.
         let gib = 1024 * 1024 * 1024;
@@ -7068,6 +7826,14 @@ mod tests {
         ));
         assert!(super::host_ram_triggers_astc_savings(12 * gib, 9000, false));
         assert!(!super::host_ram_triggers_astc_savings(16 * gib, 8000, true));
+        assert!(
+            super::host_ram_triggers_astc_savings(16 * gib, 9600, true),
+            "16 GiB <= 18 GiB triggers Ampere ASTC savings at >= 58% RSS"
+        );
+        assert!(
+            !super::host_ram_triggers_astc_savings(16 * gib, 9600, false),
+            "non-Ampere titles on 16 GiB keep the 72% RSS threshold"
+        );
         assert!(super::host_ram_triggers_astc_savings(16 * gib, 11800, true));
         assert!(!super::host_ram_triggers_astc_savings(
             32 * gib,
@@ -7343,7 +8109,12 @@ mod tests {
             self.inner.get_buffer_data(buffer, offset, size)
         }
         fn get_capabilities(&self) -> ryujinx_graphics_gal::Capabilities {
-            self.inner.get_capabilities()
+            let budget_mib = self.budget_mib.load(std::sync::atomic::Ordering::Relaxed);
+            let mut capabilities = self.inner.get_capabilities();
+            capabilities.maximum_gpu_memory = capabilities
+                .maximum_gpu_memory
+                .max(budget_mib * 1024 * 1024);
+            capabilities
         }
         fn get_current_sync(&self) -> u64 {
             self.inner.get_current_sync()
@@ -7481,6 +8252,15 @@ mod tests {
             address: u64,
             size_mib: i32,
         ) -> Arc<Texture<PressureMockRenderer>> {
+            self.make_rgba8_with_memory(address, 0x1000, size_mib)
+        }
+
+        fn make_rgba8_with_memory(
+            &mut self,
+            address: u64,
+            memory_size: u64,
+            size_mib: i32,
+        ) -> Arc<Texture<PressureMockRenderer>> {
             let width = 1024;
             let height = 256 * size_mib;
             let size_bytes = u64::try_from(size_mib).expect("positive MiB") * 1024 * 1024;
@@ -7493,7 +8273,7 @@ mod tests {
                 Arc::clone(&self.pm),
                 tex_info,
                 SizeInfo::new_linear(size_bytes as i32),
-                MultiRange::single(address, 0x1000),
+                MultiRange::single(address, memory_size),
                 TextureScaleMode::Undesired,
             );
             tex.create_default_host_texture();
@@ -8912,11 +9692,11 @@ mod tests {
         let newer = h.make_rgba8(0x1000, 4);
         newer.touch_used_frame(h.ctx.frame_number());
         assert!(
-            !h.cache.is_superseded_by_newer_texture(&old_rt),
+            h.cache.superseded_state(&old_rt) == Superseded::No,
             "read-only overlapping texture must not supersede a GPU-modified RT"
         );
         newer.signal_modified();
-        assert!(h.cache.is_superseded_by_newer_texture(&old_rt));
+        assert_eq!(h.cache.superseded_state(&old_rt), Superseded::Fully);
 
         for _ in 0..SEVERE_PRESSURE_LIMITS.render_target {
             h.ctx.advance_frame();
@@ -9044,15 +9824,15 @@ mod tests {
         assert!(
             old_cached
                 .iter()
-                .all(|t| h.cache.is_superseded_by_newer_texture(t)),
+                .all(|t| h.cache.superseded_state(t) == Superseded::Fully),
             "all cached D32Float/R16G16B16A16Float/R11G11B10Float RTs must be recognized as superseded"
         );
         assert!(
-            h.cache.is_superseded_by_newer_texture(&overwritten_younger),
+            h.cache.superseded_state(&overwritten_younger) == Superseded::Fully,
             "reused older-UID RT written more recently must supersede younger-UID RT"
         );
         assert!(
-            !h.cache.is_superseded_by_newer_texture(&reused_older),
+            h.cache.superseded_state(&reused_older) == Superseded::No,
             "most recently GPU-modified RT must never be treated as superseded"
         );
 
@@ -9841,8 +10621,15 @@ mod tests {
             12 * GIB,
             11_264
         ));
+        // .118 (16 GiB RAM + 4 GiB GTX 1650): still allows Layer-2 SysRAM demotion.
+        assert!(super::allow_proactive_sysram_demotion_for(16 * GIB, 4096));
+        // .248 (15.5–16 GiB RAM + 11 GiB GTX 1080 Ti): VRAM >= 60% of host RAM -> disabled.
         assert!(!super::allow_proactive_sysram_demotion_for(
             16 * GIB,
+            11_264
+        ));
+        assert!(!super::allow_proactive_sysram_demotion_for(
+            15_500 * MIB,
             11_264
         ));
         assert!(super::allow_proactive_sysram_demotion_for(32 * GIB, 11_264));
@@ -9871,9 +10658,14 @@ mod tests {
             0
         );
 
-        // 16 GiB host caps live demoted sysram at 2.5 GiB; 32 GiB host caps at 8 GiB.
+        // <= 18 GiB (including 16 GiB hosts) caps live demoted sysram at 1.5 GiB;
+        // 20 GiB caps at 2.5 GiB; 32 GiB caps at 8 GiB.
         assert_eq!(
             super::sysram_demotion_headroom_bytes(16 * GIB, 12 * GIB, 6_000, 0),
+            1_536 * MIB
+        );
+        assert_eq!(
+            super::sysram_demotion_headroom_bytes(20 * GIB, 15 * GIB, 6_000, 0),
             2_560 * MIB
         );
         assert_eq!(
@@ -10000,7 +10792,7 @@ mod tests {
         assert_eq!(cold_rt_a.vram_accounting_size(), 0);
 
         // Verify 8-12 GiB Balanced soft budgets scale proportionally (`44%` capped at 4608 MiB
-        // for sampler budget, `25%` capped at 2560 MiB for AutoDeleteCache in W21.79-A).
+        // for sampler budget, `35%` capped at 3840 MiB for AutoDeleteCache).
         use crate::graphics_config::VramUsageMode::Balanced;
         let s_8g = TextureCache::<MockRenderer>::sampler_budget_for_mode(Balanced, 8 * GIB);
         let s_11g = TextureCache::<MockRenderer>::sampler_budget_for_mode(Balanced, 11 * GIB);
@@ -10010,7 +10802,251 @@ mod tests {
         assert_eq!(s_12g, 4608 * MIB);
         let mut adc = crate::image::auto_delete_cache::AutoDeleteCache::<MockRenderer>::new();
         adc.initialize_with_mode(11 * GIB, 16 * GIB, Balanced);
-        assert_eq!(adc.max_cache_memory_usage(), 2560 * MIB);
+        assert_eq!(adc.max_cache_memory_usage(), 3840 * MIB);
+    }
+
+    /// Textures at `0x10_0000` that share guest memory.
+    struct AliasFixture {
+        cache: TextureCache<SysramMockRenderer>,
+        ctx: Arc<crate::gpu_context::GpuContext<SysramMockRenderer>>,
+        pm: Arc<crate::memory::PhysicalMemory>,
+    }
+
+    impl AliasFixture {
+        const ADDRESS: u64 = 0x10_0000;
+        const SIZE: u64 = 0x8_0000;
+
+        fn new() -> Self {
+            let ctx = Arc::new(crate::gpu_context::GpuContext::new(
+                SysramMockRenderer::new(8_000, 11_264, 0),
+                crate::graphics_config::GraphicsConfig::default(),
+                ryujinx_common::configuration::DirtyHacks::default(),
+            ));
+            ctx.set_gpu_thread();
+            let pm = Arc::new(make_test_physical_memory(0x80_0000));
+            let cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+            Self { cache, ctx, pm }
+        }
+
+        fn linear_info(address: u64, height: i32, format: FormatInfo) -> TextureInfo {
+            TextureInfo {
+                gpu_address: address,
+                is_linear: true,
+                stride: 512 * i32::from(format.bytes_per_pixel),
+                ..info(512, height, 1, Target::Texture2D, format)
+            }
+        }
+
+        /// A render target that the GPU filled with `value`, while guest memory is zeroed.
+        fn render_target(&self, value: u8) -> Arc<Texture<SysramMockRenderer>> {
+            let format = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
+            let tex_info = Self::linear_info(Self::ADDRESS, 128, format);
+            let tex = Texture::new(
+                Arc::clone(&self.ctx),
+                Arc::clone(&self.pm),
+                tex_info,
+                tex_info.calculate_size_info(0),
+                MultiRange::single(Self::ADDRESS, Self::SIZE),
+                TextureScaleMode::Undesired,
+            );
+            tex.create_default_host_texture();
+            tex.initialize_group(false, false);
+            tex.synchronize_memory();
+            tex.with_host_texture(|host| {
+                let data = vec![value; Self::SIZE as usize];
+                ryujinx_graphics_gal::Texture::set_data(host.unwrap(), data);
+            });
+            tex.signal_modified();
+            tex.touch_used_frame(self.ctx.frame_number());
+            tex
+        }
+
+        /// Create a texture that no copies can be made to, at the second half of the others.
+        fn overwrite_second_half(&mut self) -> Arc<Texture<SysramMockRenderer>> {
+            self.create_over(
+                MultiRange::single(Self::ADDRESS + Self::SIZE / 2, Self::SIZE / 2),
+                crate::image::TextureSearchFlags::DISCARD_DATA,
+            )
+        }
+
+        /// Create a texture that no copies can be made to, and that covers the others.
+        fn create_over_all(
+            &mut self,
+            flags: crate::image::TextureSearchFlags,
+        ) -> Arc<Texture<SysramMockRenderer>> {
+            self.create_over(MultiRange::single(Self::ADDRESS, Self::SIZE), flags)
+        }
+
+        fn create_over(
+            &mut self,
+            range: MultiRange,
+            flags: crate::image::TextureSearchFlags,
+        ) -> Arc<Texture<SysramMockRenderer>> {
+            let format = FormatInfo::new(Format::R8Unorm, 1, 1, 1, 1);
+            let address = range.base_address();
+            let height = i32::try_from(range.total_size() / 512).unwrap();
+            let tex_info = Self::linear_info(address, height, format);
+            self.cache
+                .find_or_create_texture(address, tex_info, flags, Some(range), 0)
+                .expect("a new texture")
+        }
+
+        /// A render target like [`Self::render_target`] that only a texture pool keeps.
+        fn pooled_render_target(&mut self, value: u8) -> Arc<Texture<SysramMockRenderer>> {
+            let tex = self.render_target(value);
+            self.cache.add_to_index(&tex);
+            tex.increment_pool_reference(0x9000, 0, Self::ADDRESS, std::sync::Weak::new());
+            tex.inc_direct_bindless_ref();
+            tex
+        }
+
+        /// As if shaders sampled from a direct bindless array with `textures` in it.
+        fn bind_array(&mut self, textures: &[Arc<Texture<SysramMockRenderer>>]) {
+            let slots: Vec<_> = (0..)
+                .zip(textures)
+                .map(|(slot, tex)| (slot, Arc::clone(tex), 0))
+                .collect();
+            self.cache.use_direct_array(&slots);
+        }
+
+        /// What a trim ahead of an emergency makes a placeholder of.
+        fn trim_to_placeholder(&self, texture: &Arc<Texture<SysramMockRenderer>>) -> u64 {
+            self.cache
+                .evict_cold_direct_bindless_to_placeholder_with_caps(
+                    u64::MAX,
+                    self.ctx.frame_number(),
+                    EvictionCause::Headroom,
+                    11_264,
+                    0,
+                    u64::MAX,
+                    usize::MAX,
+                    true,
+                    true,
+                    std::slice::from_ref(texture),
+                )
+                .0
+        }
+
+        fn advance_frames(&self, count: u64) {
+            for _ in 0..count {
+                self.ctx.advance_frame();
+            }
+        }
+
+        fn evict(&mut self, texture: &Arc<Texture<SysramMockRenderer>>) {
+            let frame = self.ctx.frame_number();
+            self.cache
+                .evict_selected(&[Arc::clone(texture)], frame, EvictionCause::Headroom);
+            crate::image::texture::drain_retired_eviction_buffers(&self.ctx);
+        }
+
+        /// Bytes that each half of guest memory consists of.
+        fn guest_halves(&self) -> [u8; 2] {
+            [0, 1].map(|half| {
+                let address = Self::ADDRESS + half * Self::SIZE / 2;
+                let bytes = self.pm.get_span(address, (Self::SIZE / 2) as usize, false);
+                assert!(bytes.iter().all(|&byte| byte == bytes[0]), "half {half}");
+                bytes[0]
+            })
+        }
+
+        fn write_second_half(&self, value: u8) {
+            let address = Self::ADDRESS + Self::SIZE / 2;
+            self.pm
+                .write_untracked(address, &vec![value; (Self::SIZE / 2) as usize]);
+        }
+    }
+
+    #[test]
+    fn half_superseded_rts_write_back_the_other_half_when_evicted() {
+        for uses_placeholder in [false, true] {
+            let mut fx = AliasFixture::new();
+            let old = fx.render_target(0xAB);
+            fx.cache.add_to_index(&old);
+            old.inc_direct_bindless_ref();
+            fx.advance_frames(10);
+            let newer = fx.overwrite_second_half();
+            newer.signal_modified();
+            assert!(old.is_gpu_modified());
+            assert!(!old.is_marked_superseded());
+            assert_eq!(fx.cache.superseded_state(&old), Superseded::Mostly);
+
+            // As if the newer one was written back first.
+            fx.write_second_half(0xCD);
+            if uses_placeholder {
+                let evict = |allow_flush| {
+                    fx.cache
+                        .evict_cold_direct_bindless_to_placeholder_with_caps(
+                            u64::MAX,
+                            fx.ctx.frame_number(),
+                            EvictionCause::Headroom,
+                            11_264,
+                            0,
+                            u64::MAX,
+                            usize::MAX,
+                            false,
+                            allow_flush,
+                            std::slice::from_ref(&old),
+                        )
+                };
+                // Reading it back has to wait for the end of the frame.
+                assert_eq!(evict(false), (0, false));
+                assert!(!old.is_evicted_placeholder());
+                assert_eq!(evict(true), (AliasFixture::SIZE, false));
+                assert!(old.is_evicted_placeholder());
+            } else {
+                fx.evict(&old);
+            }
+            assert!(!old.is_gpu_modified());
+            assert_eq!(fx.guest_halves(), [0xAB, 0xCD]);
+        }
+    }
+
+    #[test]
+    fn creating_a_texture_over_half_of_an_rt_keeps_the_other_half() {
+        // Recently used ones stay in the cache, older ones leave it.
+        for (age, stays) in [(10, true), (40, false)] {
+            let mut fx = AliasFixture::new();
+            let old = fx.render_target(0xAB);
+            fx.cache.add_to_index(&old);
+            fx.cache.lift(&old);
+            old.increment_reference_count();
+            fx.advance_frames(age);
+            fx.write_second_half(0xCD);
+            let _newer = fx.overwrite_second_half();
+
+            assert!(!old.is_marked_superseded());
+            assert_eq!(old.cache_node().is_some(), stays);
+            assert_eq!(old.is_gpu_modified(), stays);
+            if stays {
+                assert_eq!(fx.guest_halves(), [0, 0xCD]);
+                fx.evict(&old);
+            }
+            crate::image::texture::drain_retired_eviction_buffers(&fx.ctx);
+            assert_eq!(fx.guest_halves(), [0xAB, 0xCD]);
+        }
+    }
+
+    #[test]
+    fn find_present_texture_restores_placeholders() {
+        let mut fx = AliasFixture::new();
+        let output = fx.render_target(0xAB);
+        fx.cache.add_to_index(&output);
+        assert!(output.evict_to_placeholder(false) > 0);
+
+        let found = fx
+            .cache
+            .find_present_texture(AliasFixture::ADDRESS, &output.info())
+            .expect("the render target");
+        assert!(Arc::ptr_eq(&found, &output));
+        assert!(!found.is_evicted_placeholder());
+        found.with_host_texture(|host| {
+            let host = host.unwrap();
+            assert_eq!(ryujinx_graphics_gal::Texture::width(host), 512);
+            let data = ryujinx_graphics_gal::Texture::get_data(host);
+            assert_eq!(data.len(), AliasFixture::SIZE as usize);
+            assert!(data.iter().all(|&byte| byte == 0xAB));
+        });
     }
 
     #[test]
@@ -10056,20 +11092,28 @@ mod tests {
         let small_ov = make_range_tex(&mut h, 0x00_0000, 512 * KIB, d32, false);
         small_ov.signal_modified();
         small_ov.touch_used_frame(1);
-        assert!(!h.cache.is_superseded_by_newer_texture(&rt_8m));
+        assert_eq!(h.cache.superseded_state(&rt_8m), Superseded::No);
 
         let one_mib_ov = make_range_tex(&mut h, 0x10_0000, MIB, d32, false);
         one_mib_ov.signal_modified();
         one_mib_ov.touch_used_frame(2);
         assert!(
-            !h.cache.is_superseded_by_newer_texture(&rt_8m),
+            h.cache.superseded_state(&rt_8m) == Superseded::No,
             "flat 1 MiB overlap (12.5%) must not supersede an 8 MiB RT"
         );
 
         let four_mib_ov = make_range_tex(&mut h, 0x20_0000, 4 * MIB, d32, false);
         four_mib_ov.signal_modified();
         four_mib_ov.touch_used_frame(3);
-        assert!(h.cache.is_superseded_by_newer_texture(&rt_8m));
+        assert_eq!(h.cache.superseded_state(&rt_8m), Superseded::Mostly);
+
+        //    - Together with those for the rest of it, it can be dropped.
+        for (addr, size) in [(0x08_0000, 512 * KIB), (0x60_0000, 2 * MIB)] {
+            let rest_ov = make_range_tex(&mut h, addr, size, d32, false);
+            rest_ov.signal_modified();
+            rest_ov.touch_used_frame(4);
+        }
+        assert_eq!(h.cache.superseded_state(&rt_8m), Superseded::Fully);
 
         // 2. 2 MiB non-sampler RGBA8 RT at [0x100_0000 .. 0x120_0000):
         //    - Two 400 KiB newer RTs overlapping the SAME [0x100_0000 .. 0x106_4000)
@@ -10087,7 +11131,7 @@ mod tests {
         dup_b.signal_modified();
         dup_b.touch_used_frame(2);
         assert!(
-            !h.cache.is_superseded_by_newer_texture(&rt_2m),
+            h.cache.superseded_state(&rt_2m) == Superseded::No,
             "overlapping duplicate intervals must be merged rather than double-counted"
         );
 
@@ -10098,8 +11142,8 @@ mod tests {
         seg_3.signal_modified();
         seg_3.touch_used_frame(4);
         assert!(
-            h.cache.is_superseded_by_newer_texture(&rt_2m),
-            "multiple newer RTs covering >= 50% merged range must supersede"
+            h.cache.superseded_state(&rt_2m) == Superseded::Mostly,
+            "multiple newer RTs covering >= 50% merged range must mostly supersede"
         );
 
         // 3. A sampled non-float RGBA8 texture (`is_sampler_owned() == true`) still
@@ -10110,7 +11154,7 @@ mod tests {
         let half_ov = make_range_tex(&mut h, 0x200_0000, MIB, rgba8, false);
         half_ov.signal_modified();
         half_ov.touch_used_frame(1);
-        assert!(!h.cache.is_superseded_by_newer_texture(&sampled_2m));
+        assert_eq!(h.cache.superseded_state(&sampled_2m), Superseded::No);
     }
 
     #[test]
@@ -10132,10 +11176,10 @@ mod tests {
         let rgba16f = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
         let d32f = FormatInfo::new(Format::D32Float, 1, 1, 4, 1);
 
-        // Create 17 pooled/orphan (`cache_node().is_none()`) `db=1` RTs at 0x1000
+        // Create 18 pooled/orphan (`cache_node().is_none()`) `db=1` RTs at 0x1000
         // with distinct incompatible formats/dimensions (exceeding cap = 16 at > 75% VRAM).
         let mut orphan_rts = Vec::new();
-        for i in 0..17i32 {
+        for i in 0..18i32 {
             let fmt = if i % 2 == 0 { rgba16f } else { d32f };
             let w = 256 + i * 32;
             let h = 256;
@@ -10165,14 +11209,17 @@ mod tests {
         for _ in 0..10 {
             ctx.advance_frame();
         }
-        let mut new_info = info(512, 512, 1, Target::Texture2D, d32f);
+        // One of them is in a direct array that is still bound.
+        let in_bound_array = orphan_rts.pop().unwrap();
+        cache.use_direct_array(&[(17, Arc::clone(&in_bound_array), 0)]);
+        let mut new_info = info(1024, 512, 1, Target::Texture2D, d32f);
         new_info.gpu_address = 0x1000;
         let _new_rt = cache
             .find_or_create_texture(
                 0x1000,
                 new_info,
                 TextureSearchFlags::DISCARD_DATA,
-                Some(MultiRange::single(0x1000, MIB)),
+                Some(MultiRange::single(0x1000, 2 * MIB)),
                 0,
             )
             .expect("create new overlapping RT");
@@ -10192,6 +11239,12 @@ mod tests {
             );
             assert!(!rt.is_disposed());
         }
+        assert!(in_bound_array.is_marked_superseded());
+        assert!(!in_bound_array.is_gpu_modified());
+        assert!(
+            in_bound_array.is_evicted_placeholder(),
+            "there is nothing left that shaders could sample through the array"
+        );
 
         // Reusing one of the stubbed RTs clears `superseded` and restores full-res VRAM.
         let reused = cache
@@ -10206,6 +11259,550 @@ mod tests {
         assert!(Arc::ptr_eq(&reused, &orphan_rts[0]));
         assert!(!reused.is_marked_superseded());
         assert!(!reused.is_evicted_placeholder());
+    }
+
+    #[test]
+    fn textures_of_bound_direct_arrays_only_become_placeholders_under_severe_or_spill_pressure() {
+        for (budget, cause, is_emergency) in [
+            (11_264, EvictionCause::Headroom, false),
+            (11_264, EvictionCause::Severe, true),
+            (11_264, EvictionCause::Spill, true),
+            (4_096, EvictionCause::Headroom, false),
+            (4_096, EvictionCause::Severe, true),
+            (4_096, EvictionCause::Spill, true),
+        ] {
+            let mut h = PressureHarness::new(budget, budget, 0);
+            // One that newer textures replaced, and a render target.
+            let textures = [(0x1000, 8), (0x3000, 4)].map(|(address, size_mib)| {
+                let tex = h.make_rgba8(address, size_mib);
+                tex.reprotect_without_upload();
+                tex.inc_direct_bindless_ref();
+                tex.touch_used_frame(0);
+                tex
+            });
+            textures[0].mark_superseded();
+            let slots = [0, 1].map(|slot| (slot, Arc::clone(&textures[slot as usize]), 0));
+            let evict = |h: &PressureHarness| {
+                let (freed, _) = h.cache.evict_cold_direct_bindless_to_placeholder_with_caps(
+                    u64::MAX,
+                    h.ctx.frame_number(),
+                    cause,
+                    budget,
+                    0,
+                    u64::MAX,
+                    usize::MAX,
+                    true,
+                    true,
+                    &textures,
+                );
+                freed / (1024 * 1024)
+            };
+
+            for _ in 0..200 {
+                h.ctx.advance_frame();
+            }
+            h.cache.use_direct_array(&slots);
+            for _ in 1..super::PLACEHOLDER_SUPERSEDED_IDLE_FRAMES {
+                h.ctx.advance_frame();
+            }
+            // Shaders can expect nothing from the superseded one.
+            let expected = if is_emergency { 12 } else { 8 };
+            assert_eq!(evict(&h), expected, "{cause:?} with {budget} MiB");
+            if is_emergency {
+                continue;
+            }
+
+            // The other is as cold as any once the array is no longer bound.
+            h.ctx.advance_frame();
+            assert_eq!(evict(&h), 0, "{cause:?} with {budget} MiB");
+            for _ in 0..super::DEMOTE_RT_IDLE_PROACTIVE {
+                h.ctx.advance_frame();
+            }
+            assert_eq!(evict(&h), 4, "{cause:?} with {budget} MiB");
+        }
+    }
+
+    #[test]
+    fn textures_of_bound_direct_arrays_move_to_system_memory_under_headroom_pressure() {
+        let mut fx = AliasFixture::new();
+        let tex = fx.render_target(0xAB);
+        fx.cache.add_to_index(&tex);
+        tex.inc_direct_bindless_ref();
+        fx.advance_frames(super::DEMOTE_RT_IDLE_PROACTIVE);
+        fx.cache.use_direct_array(&[(0, Arc::clone(&tex), 0)]);
+
+        let demote = |cause| {
+            fx.cache.demote_cold_direct_bindless_with_caps(
+                u64::MAX,
+                fx.ctx.frame_number(),
+                cause,
+                11_264,
+                0,
+                u64::MAX,
+                usize::MAX,
+                std::slice::from_ref(&tex),
+            )
+        };
+        // Shaders still sample the exact real pixels from system memory, so proactive
+        // `Headroom` demotion migrates cold bindless RTs before VRAM spills.
+        assert_eq!(demote(EvictionCause::Headroom), (AliasFixture::SIZE, false));
+        assert!(tex.is_in_system_memory());
+        assert!(!tex.is_evicted_placeholder());
+    }
+
+    #[test]
+    fn routine_trims_keep_all_textures_of_bound_direct_arrays() {
+        use std::time::{Duration, Instant};
+
+        // 80%, where trims make room although it is no emergency.
+        let mut h = PressureHarness::new(9_000, 11_264, 0);
+        let pooled_rt = h.make_rgba8(0x1000, 8);
+        pooled_rt.reprotect_without_upload();
+        pooled_rt.signal_modified();
+        pooled_rt.touch_used_frame(0);
+        h.cache.track_pooled(&pooled_rt);
+        let textures = [
+            pooled_rt,
+            h.insert_pooled(0x3000, 8),
+            h.insert_cold_rt(0x5000, 8, 0),
+        ];
+        for (slot, tex) in (0..).zip(&textures) {
+            let address = tex.range().base_address();
+            tex.increment_pool_reference(0x9000, slot, address, std::sync::Weak::new());
+            tex.inc_direct_bindless_ref();
+        }
+        let slots: Vec<_> = (0..)
+            .zip(&textures)
+            .map(|(slot, tex)| (slot, Arc::clone(tex), 0))
+            .collect();
+        let t0 = Instant::now();
+        let mut trim_frames = |range: std::ops::Range<u32>, is_bound: bool| {
+            for frame in range {
+                h.ctx.advance_frame();
+                if is_bound {
+                    h.cache.use_direct_array(&slots);
+                }
+                h.cache
+                    .evict_for_vram_pressure_at(t0 + frame * Duration::from_millis(16));
+                h.cache.proactive_frame_boundary_demote();
+            }
+        };
+
+        trim_frames(0..400, true);
+        for (i, tex) in textures.iter().enumerate() {
+            assert!(!tex.is_evicted_placeholder(), "texture {i}");
+            assert!(!tex.is_disposed(), "texture {i}");
+            assert!(tex.vram_accounting_size() > 0, "texture {i}");
+        }
+        // Only the array keeps the render target from being one.
+        trim_frames(400..600, false);
+        assert!(textures[0].is_evicted_placeholder());
+    }
+
+    #[test]
+    fn replaced_textures_of_bound_direct_arrays_go_by_their_last_use() {
+        use crate::image::TextureSearchFlags;
+
+        // Those that were used lately may be rendered to again, so they stay at first.
+        for (unused_frames, is_cached, leaves_at_once) in [
+            (4, true, false),
+            (4, false, false),
+            (10, true, false),
+            (10, false, false),
+            (40, true, true),
+            (40, false, true),
+        ] {
+            let case = format!("{unused_frames} frames, cached: {is_cached}");
+            let mut fx = AliasFixture::new();
+            let old = fx.pooled_render_target(0xAB);
+            if is_cached {
+                fx.cache.lift(&old);
+            }
+            for _ in 0..unused_frames {
+                fx.ctx.advance_frame();
+                fx.bind_array(std::slice::from_ref(&old));
+            }
+            let newer = fx.create_over_all(TextureSearchFlags::DISCARD_DATA);
+            newer.signal_modified();
+            let is_idle = unused_frames >= super::PLACEHOLDER_SUPERSEDED_IDLE_FRAMES;
+            assert_eq!(old.is_marked_superseded(), is_idle, "{case}");
+            assert_eq!(old.is_evicted_placeholder(), leaves_at_once, "{case}");
+            if leaves_at_once {
+                assert!(old.cache_node().is_none(), "{case}");
+                continue;
+            }
+
+            for _ in unused_frames..super::PLACEHOLDER_SUPERSEDED_IDLE_FRAMES {
+                assert_eq!(fx.trim_to_placeholder(&old), 0, "{case}");
+                fx.ctx.advance_frame();
+                fx.bind_array(std::slice::from_ref(&old));
+            }
+            assert_eq!(fx.trim_to_placeholder(&old), AliasFixture::SIZE, "{case}");
+            assert!(old.is_evicted_placeholder(), "{case}");
+            assert!(!old.is_gpu_modified(), "{case}");
+            assert_eq!(fx.guest_halves(), [0, 0], "{case}");
+        }
+    }
+
+    #[test]
+    fn reading_memory_as_another_texture_replaces_none_that_shaders_can_sample() {
+        use crate::image::TextureSearchFlags;
+
+        for flags in [
+            TextureSearchFlags::FOR_SAMPLER,
+            TextureSearchFlags::FOR_COPY,
+        ] {
+            for (is_bound, is_written, is_replaced) in [
+                (true, false, false),
+                (true, true, true),
+                (false, false, true),
+            ] {
+                let case = format!("{flags:?}, bound: {is_bound}, written: {is_written}");
+                let mut fx = AliasFixture::new();
+                let old = fx.pooled_render_target(0xAB);
+                fx.advance_frames(40);
+                if is_bound {
+                    fx.bind_array(std::slice::from_ref(&old));
+                }
+                if is_written {
+                    fx.pm
+                        .write_tracked_resource(AliasFixture::ADDRESS, &[1; 0x1000]);
+                }
+                let _newer = fx.create_over_all(flags);
+                assert_eq!(old.is_marked_superseded(), is_replaced, "{case}");
+                assert_eq!(old.is_evicted_placeholder(), is_replaced, "{case}");
+                if !is_replaced {
+                    assert_eq!(fx.trim_to_placeholder(&old), 0, "{case}");
+                    old.with_host_texture(|host| {
+                        let data = ryujinx_graphics_gal::Texture::get_data(host.unwrap());
+                        assert!(data.iter().all(|&byte| byte == 0xAB), "{case}");
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn textures_are_only_dead_in_arrays_if_others_own_what_they_hold() {
+        let mut fx = AliasFixture::new();
+        let old = fx.render_target(0xAB);
+        old.discard_gpu_modified();
+        fx.cache.add_to_index(&old);
+        assert!(!fx.cache.is_dead_in_arrays(&old));
+        let newer = fx.render_target(0xCD);
+        fx.cache.add_to_index(&newer);
+        assert!(fx.cache.is_dead_in_arrays(&old));
+        assert!(!fx.cache.is_dead_in_arrays(&newer));
+
+        // The guest loads something else there.
+        fx.pm
+            .write_tracked_resource(AliasFixture::ADDRESS, &[1; 0x1000]);
+        assert!(!fx.cache.is_dead_in_arrays(&old));
+        old.synchronize_memory();
+        assert!(!old.has_tracking_dirty_fast());
+        assert!(newer.is_gpu_modified());
+        assert!(newer.modified_sequence() > old.modified_sequence());
+        assert!(!fx.cache.is_dead_in_arrays(&old));
+        newer.signal_modified();
+        assert!(fx.cache.is_dead_in_arrays(&old));
+
+        // They share their data from now on.
+        Texture::link_view_copy_dependency_opt(&newer, &old, 0, 0, false, false);
+        assert!(!fx.cache.is_dead_in_arrays(&old));
+    }
+
+    #[test]
+    fn full_caches_move_cold_textures_of_bound_arrays_to_system_memory() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const MIB: u64 = 1024 * 1024;
+        const HOT_BYTES: u64 = 128 * MIB;
+
+        // None of it is enough for the trims that make room in any case.
+        for (used_mib, host_ram_mib, hot_count, moves) in [
+            (8_000, 0, 5, true),
+            // The cache keeps to its budget.
+            (8_000, 0, 3, false),
+            // There is enough VRAM.
+            (7_700, 0, 5, false),
+            // There is too little system memory.
+            (8_000, 15_500, 5, false),
+        ] {
+            let case = format!("{used_mib} MiB used, {host_ram_mib} MiB RAM, {hot_count} others");
+            let mut fx = AliasFixture::new();
+            fx.ctx.renderer().used_mib.store(used_mib, Relaxed);
+            fx.cache.cache.initialize(512 * MIB, 64 * 1024 * MIB);
+            assert_eq!(fx.cache.cache.max_cache_memory_usage(), 512 * MIB);
+            fx.cache.host_ram_bytes = host_ram_mib * MIB;
+
+            let cold = fx.pooled_render_target(0xAB);
+            fx.cache.lift(&cold);
+            fx.advance_frames(super::DEMOTE_RT_IDLE_PROACTIVE);
+            let mut textures = vec![Arc::clone(&cold)];
+            for i in 0..hot_count {
+                let address = 0x20_0000 + 0x1000 * i;
+                let tex = Texture::new(
+                    Arc::clone(&fx.ctx),
+                    Arc::clone(&fx.pm),
+                    TextureInfo {
+                        gpu_address: address,
+                        ..info(4096, 8192, 1, Target::Texture2D, rgba8())
+                    },
+                    SizeInfo::new_linear(HOT_BYTES as i32),
+                    MultiRange::single(address, 0x1000),
+                    TextureScaleMode::Undesired,
+                );
+                tex.create_default_host_texture();
+                tex.initialize_group(false, false);
+                tex.inc_direct_bindless_ref();
+                fx.cache.add_to_index(&tex);
+                fx.cache.lift(&tex);
+                textures.push(tex);
+            }
+            fx.bind_array(&textures);
+            let cached_bytes = fx.cache.cache.total_size();
+            assert_eq!(cached_bytes, hot_count * HOT_BYTES + AliasFixture::SIZE);
+
+            fx.cache.proactive_frame_boundary_demote();
+            assert_eq!(cold.is_in_system_memory(), moves, "{case}");
+            for tex in &textures[1..] {
+                assert!(!tex.is_in_system_memory(), "{case}");
+            }
+            for tex in &textures {
+                assert!(!tex.is_evicted_placeholder(), "{case}");
+                assert!(tex.cache_node().is_some(), "{case}");
+            }
+            assert!(cold.is_gpu_modified(), "{case}");
+            cold.with_host_texture(|host| {
+                let data = ryujinx_graphics_gal::Texture::get_data(host.unwrap());
+                assert_eq!(data.len(), AliasFixture::SIZE as usize, "{case}");
+                assert!(data.iter().all(|&byte| byte == 0xAB), "{case}");
+            });
+        }
+    }
+
+    #[test]
+    fn placeholders_stay_while_newer_textures_own_their_memory() {
+        use crate::image::TextureSearchFlags;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        for is_written in [false, true] {
+            let mut fx = AliasFixture::new();
+            fx.ctx.renderer().used_mib.store(2_000, Relaxed);
+            let old = fx.pooled_render_target(0xAB);
+            fx.advance_frames(40);
+            let newer = fx.create_over_all(TextureSearchFlags::DISCARD_DATA);
+            newer.signal_modified();
+            assert!(old.is_evicted_placeholder());
+            assert!(crate::image::texture::has_evicted_placeholders());
+            for _ in 0..20 {
+                fx.bind_array(std::slice::from_ref(&old));
+                assert!(old.is_evicted_placeholder());
+                fx.ctx.advance_frame();
+            }
+
+            // Either of these means that shaders may sample it again.
+            if is_written {
+                let data = vec![0xEF; AliasFixture::SIZE as usize];
+                fx.pm.write_tracked_resource(AliasFixture::ADDRESS, &data);
+            } else {
+                newer.discard_gpu_modified();
+            }
+            fx.bind_array(std::slice::from_ref(&old));
+            assert!(!old.is_evicted_placeholder());
+            assert!(!old.is_marked_superseded());
+            old.synchronize_memory();
+            let expected = if is_written { 0xEF } else { 0 };
+            old.with_host_texture(|host| {
+                let data = ryujinx_graphics_gal::Texture::get_data(host.unwrap());
+                assert_eq!(data.len(), AliasFixture::SIZE as usize);
+                assert!(data.iter().all(|&byte| byte == expected));
+            });
+        }
+    }
+
+    #[test]
+    fn binding_a_direct_array_restores_its_placeholders_over_several_frames() {
+        const SIZE_MIB: i32 = 20;
+        let size = SIZE_MIB as usize * 1024 * 1024;
+        let mut h = PressureHarness::new(2_000, 11_264, 0);
+        h.pm = Arc::new(make_test_physical_memory(size));
+        let textures: [_; 4] = std::array::from_fn(|_| {
+            let tex = h.make_rgba8_with_memory(0, size as u64, SIZE_MIB);
+            tex.inc_direct_bindless_ref();
+            tex
+        });
+        textures[0].mark_superseded();
+        for tex in &textures[..3] {
+            assert!(tex.evict_to_placeholder(true) > 0);
+        }
+        let slots: Vec<_> = (0..)
+            .zip(&textures)
+            .map(|(i, t)| (i, Arc::clone(t), 0))
+            .collect();
+        let evicted = || {
+            let is_evicted = |tex: &Arc<Texture<_>>| tex.is_evicted_placeholder();
+            textures.iter().map(is_evicted).collect::<Vec<_>>()
+        };
+
+        // Two of them exceed what may be restored in one frame. The superseded one is last.
+        for expected in [
+            [true, false, true, false],
+            [true, false, false, false],
+            [false; 4],
+        ] {
+            h.ctx.advance_frame();
+            for _ in 0..3 {
+                let promotions = crate::image::texture::host_promotion_count();
+                let before = evicted();
+                h.cache.use_direct_array(&slots);
+                assert_eq!(evicted(), expected);
+                // Others that put them into arrays have to notice.
+                let is_restored = before != expected;
+                let promoted = crate::image::texture::host_promotion_count() != promotions;
+                assert_eq!(promoted, is_restored);
+            }
+        }
+        assert!(textures.iter().all(|tex| tex.vram_accounting_size() > 0));
+
+        // None come back while VRAM spills.
+        assert!(textures[1].evict_to_placeholder(true) > 0);
+        h.ctx.advance_frame();
+        h.used_mib
+            .store(11_264, std::sync::atomic::Ordering::Relaxed);
+        h.spill_bytes
+            .store(64 * 1024 * 1024, std::sync::atomic::Ordering::Relaxed);
+        h.cache.use_direct_array(&slots);
+        assert!(textures[1].is_evicted_placeholder());
+    }
+
+    #[test]
+    fn direct_restores_are_limited_per_frame_and_keep_the_headroom() {
+        use super::DIRECT_RESTORE_MAX_BYTES_PER_FRAME as LIMIT;
+        use std::sync::atomic::Ordering::Relaxed;
+        const MIB: u64 = 1024 * 1024;
+
+        for budget in [3_300, 11_264] {
+            let mut h = PressureHarness::new(budget / 2, budget, 0);
+            h.ctx.advance_frame();
+            assert!(h.cache.take_direct_restore_budget(LIMIT / 2));
+            assert!(h.cache.take_direct_restore_budget(LIMIT / 2));
+            assert!(!h.cache.take_direct_restore_budget(MIB));
+            h.ctx.advance_frame();
+            assert!(
+                h.cache.take_direct_restore_budget(LIMIT * 2),
+                "large textures must not wait forever"
+            );
+            assert!(!h.cache.take_direct_restore_budget(MIB));
+
+            // Nothing may come back if it would have to be evicted again.
+            h.ctx.advance_frame();
+            let full = (0..budget)
+                .rfind(|&used| super::vram_deficit_bytes(used, budget) == 0)
+                .unwrap();
+            h.used_mib.store(full - 7, Relaxed);
+            assert!(!h.cache.take_direct_restore_budget(8 * MIB));
+            assert!(h.cache.take_direct_restore_budget(4 * MIB));
+            assert!(!h.cache.take_direct_restore_budget(4 * MIB));
+
+            h.ctx.advance_frame();
+            h.used_mib.store(budget / 2, Relaxed);
+            assert!(h.cache.take_direct_restore_budget(MIB));
+            h.used_mib.store(budget, Relaxed);
+            h.spill_bytes.store(64 * MIB, Relaxed);
+            assert!(!h.cache.take_direct_restore_budget(MIB));
+        }
+    }
+
+    #[test]
+    fn proactive_demote_does_not_repeat_fruitless_scans() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut h = PressureHarness::new(9_000, 11_264, 0);
+        h.ctx.advance_frame();
+        let demote = |h: &mut PressureHarness| {
+            h.cache.proactive_frame_boundary_demote();
+            let scanned = h.cache.last_proactive_demote_frame == h.ctx.frame_number();
+            h.ctx.advance_frame();
+            scanned
+        };
+
+        assert!(demote(&mut h));
+        for _ in 1..super::TRIM_RETRY_FRAMES {
+            assert!(!demote(&mut h), "nothing changed");
+        }
+        assert!(demote(&mut h), "others may be cold by now");
+
+        h.used_mib
+            .fetch_add(super::DEMOTE_RETRY_USAGE_MIB - 1, Relaxed);
+        assert!(!demote(&mut h));
+        h.used_mib.fetch_add(1, Relaxed);
+        assert!(demote(&mut h), "VRAM usage changed");
+
+        assert!(!demote(&mut h));
+        h.cache.rt_cache_gen += 1;
+        assert!(demote(&mut h), "textures changed");
+
+        assert!(!demote(&mut h));
+        h.spill_bytes
+            .store(super::LARGE_CARD_RECOMPRESS_SPILL_BYTES, Relaxed);
+        assert!(demote(&mut h), "more textures are eligible");
+    }
+
+    #[test]
+    fn spilled_textures_stop_counting_once_there_is_headroom() {
+        const MIB: u64 = 1024 * 1024;
+        const FRAMES: u64 = super::SPILL_SETTLE_FRAMES;
+        let mut spill = super::SpillHistory::default();
+
+        assert_eq!(spill.recent_bytes(100 * MIB, 1, true), 100 * MIB);
+        assert_eq!(spill.recent_bytes(100 * MIB, FRAMES, true), 100 * MIB);
+        assert_eq!(spill.recent_bytes(100 * MIB, FRAMES + 1, true), 0);
+        // Only what is added counts, whether or not there still is headroom.
+        assert_eq!(spill.recent_bytes(100 * MIB, FRAMES + 2, false), 0);
+        assert_eq!(spill.recent_bytes(130 * MIB, FRAMES + 3, false), 30 * MIB);
+        // That does not settle without headroom.
+        assert_eq!(spill.recent_bytes(130 * MIB, 3 * FRAMES, false), 30 * MIB);
+        assert_eq!(spill.recent_bytes(130 * MIB, 4 * FRAMES, true), 0);
+        // Freed textures do not make up for new ones.
+        assert_eq!(spill.recent_bytes(10 * MIB, 4 * FRAMES, true), 0);
+        assert_eq!(spill.recent_bytes(30 * MIB, 4 * FRAMES, true), 20 * MIB);
+    }
+
+    #[test]
+    fn tight_mode_ends_when_spilling_does() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Instant;
+
+        const SPILL: u64 = 2 * super::LARGE_CARD_RECOMPRESS_SPILL_BYTES;
+        // 71%, which is only too much if VRAM spills.
+        let mut h = PressureHarness::new(8_000, 11_264, SPILL);
+        let now = Instant::now();
+        h.ctx.advance_frame();
+        h.cache.make_room_at(now, 0);
+        assert!(h.cache.spill_debt.is_some());
+        h.cache.proactive_frame_boundary_demote();
+        assert_eq!(h.cache.last_proactive_demote_frame, 1);
+
+        for _ in 0..super::SPILL_SETTLE_FRAMES {
+            h.ctx.advance_frame();
+            h.cache.proactive_frame_boundary_demote();
+        }
+        let last_scan = h.cache.last_proactive_demote_frame;
+        assert_eq!(h.cache.recent_spill_bytes(), 0);
+        assert!(h.cache.spill_debt.is_none());
+        for _ in 0..2 * super::TRIM_RETRY_FRAMES {
+            h.ctx.advance_frame();
+            h.cache.proactive_frame_boundary_demote();
+        }
+        assert_eq!(h.cache.last_proactive_demote_frame, last_scan);
+
+        h.spill_bytes.fetch_add(SPILL, Relaxed);
+        h.cache.proactive_frame_boundary_demote();
+        assert_eq!(
+            h.cache.last_proactive_demote_frame,
+            h.ctx.frame_number(),
+            "it spills again"
+        );
     }
 
     #[test]
@@ -10399,14 +11996,14 @@ mod tests {
         for _ in 0..10 {
             ctx.advance_frame();
         }
-        let mut new_info = info(512, 512, 1, Target::Texture2D, d32f);
+        let mut new_info = info(1024, 512, 1, Target::Texture2D, d32f);
         new_info.gpu_address = 0x1000;
         let _new_rt = cache
             .find_or_create_texture(
                 0x1000,
                 new_info,
                 TextureSearchFlags::DISCARD_DATA,
-                Some(MultiRange::single(0x1000, MIB)),
+                Some(MultiRange::single(0x1000, 2 * MIB)),
                 0,
             )
             .expect("create new overlapping RT");
@@ -10492,7 +12089,7 @@ mod tests {
     }
 
     #[test]
-    fn is_superseded_by_newer_texture_requires_half_overlap_for_multi_mib_rt() {
+    fn superseded_state_requires_half_overlap_for_multi_mib_rt() {
         const MIB: u64 = 1024 * 1024;
         let mut h = PressureHarness::new(8_000, 11_264, 0);
         let rgba16f = FormatInfo::new(Format::R16G16B16A16Float, 1, 1, 8, 4);
@@ -10523,19 +12120,19 @@ mod tests {
         let ov_1m = make_rt(&mut h, 0x0, MIB);
         ov_1m.signal_modified();
         ov_1m.touch_used_frame(1);
-        assert!(!h.cache.is_superseded_by_newer_texture(&rt_16m));
+        assert_eq!(h.cache.superseded_state(&rt_16m), Superseded::No);
 
         let ov_4m = make_rt(&mut h, 0x10_0000, 4 * MIB);
         ov_4m.signal_modified();
         ov_4m.touch_used_frame(2);
         // Merged union is 5 MiB (< 8 MiB = 50%): still NOT superseded.
-        assert!(!h.cache.is_superseded_by_newer_texture(&rt_16m));
+        assert_eq!(h.cache.superseded_state(&rt_16m), Superseded::No);
 
-        // Adding an 8 MiB (>= 50%) newer RT supersedes the 16 MiB RT.
+        // Adding an 8 MiB (>= 50%) newer RT supersedes most of the 16 MiB RT.
         let ov_8m = make_rt(&mut h, 0x50_0000, 8 * MIB);
         ov_8m.signal_modified();
         ov_8m.touch_used_frame(3);
-        assert!(h.cache.is_superseded_by_newer_texture(&rt_16m));
+        assert_eq!(h.cache.superseded_state(&rt_16m), Superseded::Mostly);
     }
 
     #[test]
@@ -11002,5 +12599,219 @@ mod tests {
                 "direct-bindless depth RT overlapping GPU-modified CPU-clean RTs must call discard_data() instead of CPU upload"
             );
         });
+    }
+
+    #[test]
+    fn prune_idle_current_data_releases_stale_snapshots_and_preserves_recent() {
+        let mut cache = make_cache();
+        let ctx = Arc::clone(cache.context());
+        ctx.set_gpu_thread();
+        let pm = Arc::clone(cache.physical_memory());
+        let rgba8 = FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4);
+        let bytes: usize = 64 * 64 * 4;
+
+        let make_lin = |pa: u64, frame: u64| {
+            let mut ti = info(64, 64, 1, Target::Texture2D, rgba8);
+            ti.gpu_address = pa;
+            ti.is_linear = true;
+            ti.stride = 64 * 4;
+            let tex = Texture::new(
+                Arc::clone(&ctx),
+                Arc::clone(&pm),
+                ti,
+                SizeInfo::new_linear(bytes as i32),
+                MultiRange::single(pa, bytes as u64),
+                TextureScaleMode::Undesired,
+            );
+            tex.create_default_host_texture();
+            tex.initialize_group(false, false);
+            tex.touch_used_frame(frame);
+            tex
+        };
+
+        // Drive two textures past BYTE_COMPARISON_SWITCH_THRESHOLD via `synchronize_full`.
+        let idle_tex = make_lin(0x1000, 10);
+        let recent_tex = make_lin(0x6000, 150);
+        for _ in 0..4 {
+            idle_tex.synchronize_full();
+            recent_tex.synchronize_full();
+        }
+        idle_tex.touch_used_frame(10);
+        recent_tex.touch_used_frame(150);
+        assert!(idle_tex.compared_data().is_some());
+        assert!(recent_tex.compared_data().is_some());
+
+        cache.add_to_index(&idle_tex);
+        cache.add_to_index(&recent_tex);
+
+        // At frame 200: `idle_tex` (idle 190 >= 180) is pruned; `recent_tex` (idle 50) survives.
+        let freed = cache.prune_idle_current_data(200);
+        assert!(
+            freed >= bytes,
+            "expected at least {bytes} freed, got {freed}"
+        );
+        assert!(idle_tex.compared_data().is_none());
+        assert!(recent_tex.compared_data().is_some());
+    }
+
+    #[test]
+    fn sparse_reuse_cache_lifts_reuses_and_evicts_on_ttl_cap_and_vram_pressure() {
+        use super::{SPARSE_REUSE_IDLE_TTL_FRAMES, SparseReuseCache};
+        use crate::memory::{MemoryManager, PteKind};
+
+        let ctx = Arc::new(make_test_gpu_context());
+        ctx.set_gpu_thread();
+        let pm = Arc::new(make_test_physical_memory(0x10_0000));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&pm)));
+        let mut cache = TextureCache::new(Arc::clone(&ctx), Arc::clone(&pm));
+        cache.sparse_reuse = SparseReuseCache::new(2);
+
+        let rgba8 = FormatInfo::new(Format::R8G8B8A8Unorm, 1, 1, 4, 4);
+        let make_sparse = |cache: &mut TextureCache<_>, slot: u64| {
+            let va = (slot + 1) << 26;
+            mm.map(0x1_0000 + slot * 0x1_0000, va, 0x1_0000, PteKind::Pitch);
+            let mut ti = info(4096, 4096, 5, Target::Texture2DArray, rgba8);
+            ti.gpu_address = va;
+            let sz = ti.calculate_size_info(0);
+            let tex = cache.find_or_create_sparse_texture(ti, sz, &mm);
+            tex.increment_reference_count();
+            (tex, ti)
+        };
+
+        // 1) Lifting a sole-referenced sparse VT keeps it alive after pool ref drop.
+        let (sp_a, info_a) = make_sparse(&mut cache, 0);
+        assert!(sp_a.has_one_reference());
+        cache.lift_sparse(&sp_a);
+        assert!(!sp_a.decrement_pool_reference_from_pool_sync(0x1000, 0));
+        assert!(!sp_a.is_disposed());
+        assert!(sp_a.is_in_sparse_reuse_cache());
+        assert_eq!(cache.sparse_reuse_len(), 1);
+
+        // 2) `find_existing_sparse_texture` hits the parked sparse VT, updates
+        //    `last_used_frame`, and `promote_sparse_from_reuse` transfers it
+        //    back to pool ownership cleanly.
+        for _ in 0..50 {
+            ctx.advance_frame();
+        }
+        let hit = cache
+            .find_existing_sparse_texture(&info_a, &mm)
+            .expect("sparse reuse cache hit");
+        assert!(Arc::ptr_eq(&hit, &sp_a));
+        assert_eq!(hit.last_used_frame(), 50);
+        hit.increment_reference_count();
+        cache.promote_sparse_from_reuse(&hit);
+        assert_eq!(cache.sparse_reuse_len(), 0);
+        assert!(!hit.is_in_sparse_reuse_cache());
+        assert!(!hit.is_disposed());
+
+        // 3) Idle-TTL eviction at `present()` (`proactive_frame_boundary_demote`)
+        //    keeps the sparse VT alive until `SPARSE_REUSE_IDLE_TTL_FRAMES` (180),
+        //    then evicts and disposes it once idle >= 180 frames.
+        cache.lift_sparse(&sp_a);
+        assert!(!sp_a.decrement_pool_reference_from_pool_sync(0x1000, 0));
+        assert_eq!(cache.sparse_reuse_len(), 1);
+        for _ in 0..(SPARSE_REUSE_IDLE_TTL_FRAMES - 1) {
+            ctx.advance_frame();
+        }
+        cache.proactive_frame_boundary_demote();
+        assert_eq!(cache.sparse_reuse_len(), 1);
+        assert!(!sp_a.is_disposed());
+        ctx.advance_frame();
+        cache.proactive_frame_boundary_demote();
+        assert_eq!(cache.sparse_reuse_len(), 0);
+        assert!(
+            sp_a.is_disposed(),
+            "sparse VT idle for SPARSE_REUSE_IDLE_TTL_FRAMES must be evicted & disposed"
+        );
+
+        // 4) Bounded cap (cap = 2) evicts and disposes the oldest entry, and
+        //    VRAM pressure trim evicts oldest dormant entries on demand.
+        let (sp_b, _) = make_sparse(&mut cache, 1);
+        cache.lift_sparse(&sp_b);
+        assert!(!sp_b.decrement_pool_reference_from_pool_sync(0x1000, 1));
+        ctx.advance_frame();
+        let (sp_c, _) = make_sparse(&mut cache, 2);
+        cache.lift_sparse(&sp_c);
+        assert!(!sp_c.decrement_pool_reference_from_pool_sync(0x1000, 2));
+        ctx.advance_frame();
+        let (sp_d, _) = make_sparse(&mut cache, 3);
+        cache.lift_sparse(&sp_d);
+        assert!(!sp_d.decrement_pool_reference_from_pool_sync(0x1000, 3));
+
+        assert_eq!(cache.sparse_reuse_len(), 2);
+        assert!(sp_b.is_disposed(), "oldest sparse VT must evict at cap");
+        assert!(!sp_c.is_disposed());
+        assert!(!sp_d.is_disposed());
+
+        cache.evict_sparse_reuse_for_pressure(1);
+        assert_eq!(cache.sparse_reuse_len(), 1);
+        assert!(
+            sp_c.is_disposed(),
+            "pressure trim must evict oldest dormant sparse VT"
+        );
+        assert!(!sp_d.is_disposed());
+    }
+
+    #[test]
+    fn prepare_direct_scan_eviction_throttles_0b_under_critical_pressure_and_fires_at_4mib() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const MIB: u64 = 1024 * 1024;
+
+        // 1) Critical/severe VRAM pressure (GTX 1650 3163/3294 MiB):
+        //    first call runs `evict_for_vram_pressure(0)` and arms
+        //    `direct_scan_last_pressure_critical = true` + `direct_scan_last_evict_frame`.
+        let mut h = PressureHarness::new(3163, 3294, 0);
+        h.ctx.advance_frame();
+        h.cache.prepare_direct_scan_eviction();
+        assert!(h.cache.direct_scan_last_pressure_critical);
+        assert_eq!(h.cache.direct_scan_last_evict_frame, h.ctx.frame_number());
+        assert_eq!(h.cache.direct_scan_vram_alloc_bytes_unseen, 0);
+
+        // Same-frame calls with < 4 MiB newly allocated (including 0B) MUST
+        // throttle and skip `evict_for_vram_pressure(0)`.
+        h.cache.direct_scan_vram_alloc_bytes_unseen = 3 * MIB;
+        h.cache.prepare_direct_scan_eviction();
+        assert_eq!(
+            h.cache.direct_scan_vram_alloc_bytes_unseen,
+            3 * MIB,
+            "critical direct-scan eviction must throttle below 4 MiB unseen allocs"
+        );
+
+        // Crossing 4 MiB under critical pressure fires immediately and resets
+        // `direct_scan_vram_alloc_bytes_unseen` to 0.
+        h.cache.direct_scan_vram_alloc_bytes_unseen = 4 * MIB;
+        h.cache.prepare_direct_scan_eviction();
+        assert_eq!(
+            h.cache.direct_scan_vram_alloc_bytes_unseen, 0,
+            "critical direct-scan eviction must fire at >= 4 MiB unseen allocs"
+        );
+
+        // New VRAM spill growth bypasses throttling immediately even at 0B.
+        h.cache.direct_scan_vram_alloc_bytes_unseen = MIB;
+        h.spill_bytes.store(MIB, Relaxed);
+        h.cache.prepare_direct_scan_eviction();
+        assert_eq!(
+            h.cache.direct_scan_vram_alloc_bytes_unseen, 0,
+            "new VRAM spill growth must trigger eviction immediately"
+        );
+
+        // 2) Non-critical pressure (2800/3294 MiB) uses the 16 MiB threshold.
+        let mut h_norm = PressureHarness::new(2800, 3294, 0);
+        h_norm.ctx.advance_frame();
+        h_norm.cache.prepare_direct_scan_eviction();
+        assert!(!h_norm.cache.direct_scan_last_pressure_critical);
+        h_norm.cache.direct_scan_vram_alloc_bytes_unseen = 4 * MIB;
+        h_norm.cache.prepare_direct_scan_eviction();
+        assert_eq!(
+            h_norm.cache.direct_scan_vram_alloc_bytes_unseen,
+            4 * MIB,
+            "non-critical pressure must stay throttled at 4 MiB (< 16 MiB)"
+        );
+        h_norm.cache.direct_scan_vram_alloc_bytes_unseen = 16 * MIB;
+        h_norm.cache.prepare_direct_scan_eviction();
+        assert_eq!(
+            h_norm.cache.direct_scan_vram_alloc_bytes_unseen, 0,
+            "non-critical pressure must fire at >= 16 MiB unseen allocs"
+        );
     }
 }

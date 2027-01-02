@@ -53,10 +53,7 @@ pub fn emit_load_exclusive(
 ) -> OperandId {
     if exclusive {
         let value = if size == 4 {
-            // Only 128-bit CAS is guaranteed to have an atomic load.
-            let phys_addr = emit_pt_pointer_load(ctx, address, 4);
-            let zero = ctx.ctx.vector_zero();
-            ctx.ctx.compare_and_swap(phys_addr, zero, zero)
+            emit_read_int128_atomic(ctx, address)
         } else {
             emit_read_int_aligned(ctx, address, size)
         };
@@ -242,6 +239,76 @@ pub fn emit_compiler_barrier(ctx: &mut ArmEmitterContext) {
 // Private helpers
 // =========================================================================
 
+/// Whether a plain 128-bit load from an aligned address is a single access.
+///
+/// AMD documents this for all such loads of CPUs with AVX. Intel names only those
+/// that fault if misaligned, like `VMOVDQA`, and not the `VMOVDQU` that Cranelift
+/// emits, but an aligned one is the same access. Guest code does not depend on it
+/// either: the architecture makes `LDXP` a single access only if the `STXP` after it
+/// succeeds, and ours does so only if all 128 bits are still in memory.
+#[cfg_attr(not(target_arch = "x86_64"), allow(clippy::missing_const_for_fn))]
+fn has_atomic_vector_load() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Load 128 bits in a single access.
+///
+/// A compare-and-swap can always do that, but even if it changes nothing it is a
+/// write: it takes the cache line away from other readers, and faults if the page is
+/// read-only. So it is only the fallback.
+fn emit_read_int128_atomic(ctx: &mut ArmEmitterContext, address: OperandId) -> OperandId {
+    let phys_addr = emit_pt_pointer_load(ctx, address, 4);
+
+    if !has_atomic_vector_load() {
+        let zero = ctx.ctx.vector_zero();
+        return ctx.ctx.compare_and_swap(phys_addr, zero, zero);
+    }
+
+    let value = ctx.ctx.allocate_local(OperandType::V128);
+    let lbl_unaligned = ctx.ctx.label();
+    let lbl_end = ctx.ctx.label();
+
+    let align_mask = ctx.ctx.const_i64(15);
+    let misalignment = ctx.ctx.bitwise_and(phys_addr, align_mask);
+    ctx.ctx
+        .branch_if_true(lbl_unaligned, misalignment, BasicBlockFrequency::Default);
+
+    let loaded = ctx.ctx.load(OperandType::V128, phys_addr);
+    ctx.ctx.copy_to(value, loaded);
+    ctx.ctx.branch(lbl_end);
+
+    ctx.ctx.mark_label(lbl_unaligned, BasicBlockFrequency::Cold);
+    let zero = ctx.ctx.vector_zero();
+    let loaded = ctx.ctx.compare_and_swap(phys_addr, zero, zero);
+    ctx.ctx.copy_to(value, loaded);
+
+    ctx.ctx.mark_label(lbl_end, BasicBlockFrequency::Default);
+    value
+}
+
 const fn get_exclusive_address_mask() -> i64 {
     !((4i64 << ERG_SIZE_LOG2) - 1)
+}
+
+/// How many full fences the host code `bytes` contains: `MFENCE`, or a `LOCK OR`
+/// into a stack slot.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn full_fence_count(bytes: &[u8]) -> usize {
+    const RM_IS_SIB: u8 = 0b100;
+    const SIB_IS_RSP: u8 = 0x24;
+    let is_fence = |at: usize| match &bytes[at..] {
+        [0x0F, 0xAE, 0xF0, ..] => true,
+        [0xF0, 0x40..=0x4F, 0x09, modrm, SIB_IS_RSP, ..] | [0xF0, 0x09, modrm, SIB_IS_RSP, ..] => {
+            modrm & 0b111 == RM_IS_SIB
+        }
+        _ => false,
+    };
+    (0..bytes.len()).filter(|&at| is_fence(at)).count()
 }

@@ -599,13 +599,28 @@ impl VbPass1 {
 const MULTI_PASS1_MAX_DEFERRED: usize = 16;
 
 /// Stack-only Pass-1 summary for multi-stage SSBO/UBO binding so Pass-2 dirty
-/// synchronization coalesces across IB + VB + SSBO + UBO into one `ReprotectBatch`.
+/// synchronization coalesces across IB + VB + SSBO + UBO into one `ReprotectBatch`
+/// and inline UBO bloom metadata updates without a second `0..self.count` scan.
 struct MultiPass1 {
     deferred: [(u8, u8, u8); MULTI_PASS1_MAX_DEFERRED],
     deferred_count: usize,
     deferred_overflow: Vec<(usize, usize)>,
     visited_ubo_stages: u8,
-    partial_bloom_dirty: [u32; constants::SHADER_STAGES],
+    /// Stages whose Pass 1 ran partial bitmask iteration (`dirty_bit_iter = Some(...)`)
+    /// so unvisited active slots retained valid `slot_uid_bits` / `slot_cpu_only_mask`.
+    partial_ubo_stages: u8,
+    /// Stages whose Pass 1 iterated all `0..buffers.count` active slots (full pass).
+    full_ubo_stages: u8,
+    /// Stages disqualified from bloom stamping during Pass 1.
+    disqualified_ubo_stages: u8,
+    /// Partial stages where at least one visited slot's `slot_uid_bits` changed.
+    uid_changed_ubo_stages: u8,
+    /// Per-stage accumulated UID bloom mask during full Pass 1.
+    stage_uid_mask: [u64; constants::SHADER_STAGES],
+    /// Per-stage accumulated `all_cpu_only` during full Pass 1.
+    stage_all_cpu_only: [bool; constants::SHADER_STAGES],
+    /// Per-stage accumulated `all_non_volatile` during full Pass 1.
+    stage_all_non_volatile: [bool; constants::SHADER_STAGES],
     cur_cpu_gen: u32,
     cur_vmod: i32,
     cur_gpu_inv_gen: u64,
@@ -833,27 +848,61 @@ struct CachedMultiSlot {
     /// Maximum prefix byte length already synchronized for `(sync_seq, kind_fdg)`
     /// (supports clamped read-only UBO syncs via `synchronize_multi_range_for_seq_clamped`).
     synced_limit: u64,
+    /// Cached pure-CPU eligibility across all mapped sub-buffers of `range`
+    /// computed on populate/resync (eliminating per-draw `buffer_cache.find_buffer_arc`
+    /// scans during stage bloom stamping).
+    sub_cpu_only_ok: bool,
+    /// Compact `cur_cpu_gen` paired with `sub_cpu_only_ok`.
+    sub_cpu_only_cpu_gen: u32,
+    /// `global_cpu_only_ubo_inv_gen()` paired with `sub_cpu_only_ok`.
+    sub_cpu_only_gpu_inv_gen: u64,
 }
 
 #[inline]
-fn compute_multi_sub_uid_mask(buffer_cache: &BufferCache, range: &MultiRange) -> u64 {
+fn compute_multi_sub_uid_and_cpu_only(
+    buffer_cache: &BufferCache,
+    range: &MultiRange,
+    eff_sync_limit: u64,
+    cur_cpu_gen: u32,
+) -> (u64, bool) {
     let mut mask = 0u64;
+    let mut cpu_only_ok = cur_cpu_gen != 0;
+    let mut remaining = eff_sync_limit;
     for i in 0..range.count() {
         let sub = range.get_sub_range(i);
         let addr = sub.address();
-        let sz = sub.size();
-        if addr == PTE_UNMAPPED || sz == 0 {
+        let full_sz = sub.size();
+        let check_sz = full_sz.min(remaining);
+        remaining = remaining.saturating_sub(full_sz);
+        if addr == PTE_UNMAPPED || full_sz == 0 {
             continue;
         }
-        let Some(sub_buf) = buffer_cache.find_buffer_arc(addr, sz) else {
-            return u64::MAX;
+        let Some(sub_buf) = buffer_cache.find_buffer_arc(addr, full_sz) else {
+            return (u64::MAX, false);
         };
-        if !sub_buf.fully_contains(addr, sz) {
-            return u64::MAX;
+        if !sub_buf.fully_contains(addr, full_sz) {
+            return (u64::MAX, false);
         }
         mask |= 1u64 << (sub_buf.uid() & 63);
+        if cpu_only_ok && check_sz != 0 {
+            if sub_buf.has_pending_virtual_writes_fast() || sub_buf.has_non_ubo_gpu_write() {
+                cpu_only_ok = false;
+            } else {
+                let sub_clean = sub_buf.whole_and_bitmap_clean_fast().0
+                    || (!sub_buf.has_volatile_pages() && !sub_buf.has_dirty())
+                    || (!sub_buf.has_inline_dirty_overlapping(addr, check_sz)
+                        && sub_buf.is_range_volatile_verified_for_cpu_gen(
+                            addr,
+                            check_sz,
+                            cur_cpu_gen,
+                        ));
+                if !sub_clean {
+                    cpu_only_ok = false;
+                }
+            }
+        }
     }
-    mask
+    (mask, cpu_only_ok)
 }
 
 impl CachedMultiSlot {
@@ -1067,6 +1116,13 @@ struct CachedSlotImpl<const WAYS: usize> {
     /// `1..WAYS`, kept behind a single pointer so [`CachedSlot`] stays `<= 320`
     /// bytes.
     cold: Option<Box<CachedSlotCold<WAYS>>>,
+    /// Compact `cur_cpu_gen` paired with `slot_cpu_only_ok` (`0` = invalid).
+    slot_cpu_only_cpu_gen: u32,
+    /// Cached pure-CPU eligibility for `bufs[0]` at the current resolved range
+    /// (`!has_pending_virtual_writes && !has_non_ubo_gpu_write &&
+    /// (verified_cpu_gen == cur_cpu_gen || whole_clean)`), avoiding per-draw
+    /// `Arc<Buffer>` derefs during stage bloom stamping and `skip_unchanged_cpu_only`.
+    slot_cpu_only_ok: bool,
 }
 
 /// Cold storage for [`CachedSlotImpl`]: optional genuine multi-range binding
@@ -1125,6 +1181,8 @@ impl<const WAYS: usize> Default for CachedSlotImpl<WAYS> {
             last_touched_frame: TOUCHED_FRAME_NONE,
             bufs: [const { None }; WAYS],
             cold: None,
+            slot_cpu_only_cpu_gen: 0,
+            slot_cpu_only_ok: false,
         }
     }
 }
@@ -1253,6 +1311,8 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
         self.range_size = 0;
         self.synced_ubo_fdg = 0;
         self.last_touched_frame = TOUCHED_FRAME_NONE;
+        self.slot_cpu_only_cpu_gen = 0;
+        self.slot_cpu_only_ok = false;
     }
 
     /// Clear cached sub-range while keeping the underlying [`Arc<Buffer>`]s
@@ -1266,6 +1326,8 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
         self.last_sync_size = 0;
         self.sync_seq = i32::MIN;
         self.synced_ubo_fdg = 0;
+        self.slot_cpu_only_cpu_gen = 0;
+        self.slot_cpu_only_ok = false;
     }
 
     /// When a clean IB/VB rebinds to a new `[pa, pa + size)` offset inside the
@@ -1303,25 +1365,32 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
 
     /// Promotes an already-resident live `bufs[0]` to `cache_gen` in O(1)
     /// (zero `Arc::clone`/`Arc::drop`, zero `BufferCache` lookup) after the
-    /// caller verified `!buf.is_disposed()`, dropping all other ways and
-    /// clearing cached handle/range stamps so any in-place
+    /// caller verified `!buf.is_disposed()`, pruning only disposed inactive
+    /// ways `1..WAYS` and clearing `way_meta` / cached handle/range stamps so
+    /// surviving alternating arenas remain warm while any in-place
     /// [`Buffer::change_backing`] handle update is observed cleanly.
     #[inline]
     fn refresh_live_way0(&mut self, cache_gen: u64) {
         for i in 1..WAYS {
-            self.bufs[i] = None;
-            self.buf_ranges[i] = NO_BUF_RANGE;
+            if self.bufs[i].as_deref().is_some_and(Buffer::is_disposed) {
+                self.bufs[i] = None;
+                self.buf_ranges[i] = NO_BUF_RANGE;
+            }
         }
         if let Some(meta) = self.way_meta_opt_mut() {
             meta.fill(CachedWayMeta::EMPTY);
         }
-        self.cached_handle = self.bufs[0]
+        let new_handle = self.bufs[0]
             .as_ref()
             .map_or(BufferHandle::NULL, |b| b.handle());
+        let same_handle = new_handle != BufferHandle::NULL && new_handle == self.cached_handle;
+        self.cached_handle = new_handle;
         self.cache_gen = cache_gen;
         self.clear_last_multi();
         self.buf_clean_seq = i32::MIN;
-        self.clear_verified_pages();
+        if !same_handle {
+            self.clear_verified_pages();
+        }
         self.whole_clean_tried_seq = i32::MIN;
         self.last_touched_frame = TOUCHED_FRAME_NONE;
         self.invalidate_range();
@@ -1385,6 +1454,7 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
         self.cached_buf_uid = self.bufs[0].as_ref().map_or(0, |b| b.uid());
         self.force_dirty_gen = 0;
         self.granular_fdg = 0;
+        self.clear_verified_pages();
         if let Some(ref buf) = self.bufs[0] {
             buf.touch_used_frame(cur_frame);
         }
@@ -1454,6 +1524,8 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
         self.whole_clean_tried_seq = i32::MIN;
         self.synced_ubo_fdg = 0;
         self.last_touched_frame = TOUCHED_FRAME_NONE;
+        self.slot_cpu_only_cpu_gen = 0;
+        self.slot_cpu_only_ok = false;
     }
 
     /// Whether `[addr, addr + sync_sz)` lies within either entry of the 2-entry
@@ -1643,9 +1715,14 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 if let Some(meta) = self.way_meta_opt_mut() {
                     meta.fill(CachedWayMeta::EMPTY);
                 }
-                self.cached_handle = buf.handle();
+                let new_handle = buf.handle();
+                let same_handle =
+                    new_handle != BufferHandle::NULL && new_handle == self.cached_handle;
+                self.cached_handle = new_handle;
                 self.buf_clean_seq = i32::MIN;
-                self.clear_verified_pages();
+                if !same_handle {
+                    self.clear_verified_pages();
+                }
                 self.whole_clean_tried_seq = i32::MIN;
                 self.last_touched_frame = TOUCHED_FRAME_NONE;
                 self.cache_gen = cache_gen;
@@ -2030,10 +2107,65 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
         Some(host_range)
     }
 
+    /// Flag bit returned by [`Self::try_resolve_clean_with_vol_cache`] when
+    /// `bound_kind == BOUND_KIND_UBO` and `bufs[0]` satisfies pure-CPU
+    /// invariants (`!has_non_ubo_gpu_write && (verified_cpu_gen == cur_cpu_gen || whole_clean)`).
+    const FLAGS_CPU_ONLY_OK: u8 = 1 << 3;
+
+    #[inline]
+    fn ubo_cpu_only_flag_way0(
+        &self,
+        bound_kind: u8,
+        cur_cpu_gen: u32,
+        known_whole_clean: bool,
+    ) -> u8 {
+        if bound_kind != BOUND_KIND_UBO || cur_cpu_gen == 0 {
+            return 0;
+        }
+        let Some(ref buf) = self.bufs[0] else {
+            return 0;
+        };
+        if !buf.has_non_ubo_gpu_write()
+            && (known_whole_clean
+                || self.verified_cpu_gen == cur_cpu_gen
+                || buf.whole_and_bitmap_clean_fast().0)
+        {
+            Self::FLAGS_CPU_ONLY_OK
+        } else {
+            0
+        }
+    }
+
+    /// Evaluates pure-CPU UBO eligibility on `self.bufs[0]` and updates
+    /// `(slot_cpu_only_ok, slot_cpu_only_cpu_gen)`, returning `None` if `bufs[0]`
+    /// is missing or has pending virtual writes (disqualifying stage bloom stamping).
+    #[inline]
+    fn stamp_ubo_cpu_only_from_way0(
+        &mut self,
+        cur_cpu_gen: u32,
+        known_no_vdeps: bool,
+    ) -> Option<bool> {
+        let buf = self.bufs[0].as_ref()?;
+        if !known_no_vdeps && buf.has_pending_virtual_writes_fast() {
+            self.slot_cpu_only_ok = false;
+            self.slot_cpu_only_cpu_gen = 0;
+            return None;
+        }
+        let ok = cur_cpu_gen != 0
+            && !buf.has_non_ubo_gpu_write()
+            && buf.force_dirty_gen() == self.force_dirty_gen
+            && buf.granular_fdg() == self.granular_fdg
+            && (self.verified_cpu_gen == cur_cpu_gen || buf.whole_and_bitmap_clean_fast().0);
+        self.slot_cpu_only_ok = ok;
+        self.slot_cpu_only_cpu_gen = if ok { cur_cpu_gen } else { 0 };
+        Some(ok)
+    }
+
     /// Fast Pass-1 resolution for a clean read-only multi-range binding
     /// (`range.count() > 1`), probing `self.last_multi` and `multi_buf_cache`
     /// when `(sync_seq, bound_kind, kind_fdg, mod_seq, virtual_mod_seq)` are
     /// all unchanged so clean read-only multi-range SSBOs/UBOs bypass Pass 2.
+    /// Returns `(host_range, sub_uid_mask, sub_cpu_only_ok)` on hit.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn try_resolve_clean_multi(
@@ -2045,13 +2177,15 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
         bound_kind: u8,
         cache_gen: u64,
         cur_seq: i32,
+        cur_cpu_gen: u32,
+        cur_gpu_inv_gen: u64,
         kind_fdg: u64,
         vmod: i32,
         cur_frame: u64,
         sync_limit: u64,
         ubo_dirty_bloom: Option<u64>,
         prev_fdg_ubo: u64,
-    ) -> Option<BufferRange> {
+    ) -> Option<(BufferRange, u64, bool)> {
         if range.count() <= 1 {
             return None;
         }
@@ -2101,12 +2235,17 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         buffer_cache.touch_multi_range_buffer(&cached.multi_buf);
                     }
                     let host_range = cached.host_range;
+                    let sub_uid_mask = cached.sub_uid_mask;
+                    let sub_cpu_only = cached.sub_cpu_only_ok
+                        && cur_cpu_gen != 0
+                        && cached.sub_cpu_only_cpu_gen == cur_cpu_gen
+                        && cached.sub_cpu_only_gpu_inv_gen == cur_gpu_inv_gen;
                     if self.cache_gen != NO_CACHE_GEN && self.cache_gen != cache_gen {
                         self.invalidate();
                     } else {
                         self.invalidate_range();
                     }
-                    return Some(host_range);
+                    return Some((host_range, sub_uid_mask, sub_cpu_only));
                 }
             }
         }
@@ -2129,12 +2268,17 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         buffer_cache.touch_multi_range_buffer(&cached.multi_buf);
                     }
                     let host_range = cached.host_range;
+                    let sub_uid_mask = cached.sub_uid_mask;
+                    let sub_cpu_only = cached.sub_cpu_only_ok
+                        && cur_cpu_gen != 0
+                        && cached.sub_cpu_only_cpu_gen == cur_cpu_gen
+                        && cached.sub_cpu_only_gpu_inv_gen == cur_gpu_inv_gen;
                     if self.cache_gen != NO_CACHE_GEN && self.cache_gen != cache_gen {
                         self.invalidate();
                     } else {
                         self.invalidate_range();
                     }
-                    return Some(host_range);
+                    return Some((host_range, sub_uid_mask, sub_cpu_only));
                 }
             }
         }
@@ -2184,554 +2328,210 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
         )
     }
 
-    /// Implementation of [`Self::try_resolve_clean_with_flags`] accepting an
-    /// optional persistent 32-entry direct-mapped [`DrawVolPageCache`] so
-    /// consecutive draws and sibling graphics stages binding different offsets
-    /// on the same 4 KiB volatile UBO pages skip redundant
-    /// `volatile_verified_ignoring_inline_span` atomic walks.
+    /// Computes the `(first_4k_page_pa, page_count)` key for [`DrawVolPageCache`]
+    /// when `bound_kind == BOUND_KIND_UBO`, `cur_cpu_gen != 0`, and `0 < sync_sz <= 65536`.
+    #[inline]
+    fn vol_page_span_for(
+        addr: u64,
+        sync_sz: u64,
+        bound_kind: u8,
+        cur_cpu_gen: u32,
+    ) -> Option<(u64, u8)> {
+        if bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 && sync_sz != 0 && sync_sz <= 65536 {
+            let first_page = addr & !CONTIGUOUS_PAGE_MASK;
+            addr.checked_add(sync_sz).and_then(|end| {
+                let last_page = (end - 1) & !CONTIGUOUS_PAGE_MASK;
+                let pages = ((last_page - first_page) >> 12) + 1;
+                u8::try_from(pages).ok().map(|cnt| (first_page, cnt))
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Fast way-0 clean/volatile single-range resolution shared by
+    /// [`Self::try_resolve_clean_with_vol_cache`] and the fused pending-UBO
+    /// Pass-1 path (`Way0Ready`), assuming `self.bufs[0]` already covers
+    /// `[addr, addr + sz)` at the current `cache_gen`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn try_resolve_clean_with_vol_cache(
+    fn try_resolve_clean_way0_buf(
         &mut self,
-        range: &MultiRange,
-        phys_buf_cache: &mut PhysBufCache,
-        is_write: bool,
+        addr: u64,
+        sz: u64,
+        sync_sz: u64,
         aligned: bool,
         bound_kind: u8,
-        cache_gen: u64,
         cur_seq: i32,
         cur_cpu_gen: u32,
-        sync_limit: u64,
-        mut draw_vol_pages: Option<&mut DrawVolPageCache>,
-    ) -> Result<(BufferRange, u8), u8> {
-        if is_write {
-            return Err(Self::P2_WHY_WRITE);
-        }
-        if range.count() != 1 && !Self::can_collapse_sub0(range, false, aligned, sync_limit) {
-            return Err(Self::P2_WHY_MULTI);
-        }
-        let sub = range.get_sub_range(0);
-        let addr = sub.address();
-        if addr == PTE_UNMAPPED {
-            return Ok((BufferRange::EMPTY, 0));
-        }
-        let sz = sub.size();
-        let sync_sz = sz.min(sync_limit);
-        let vol_page_span: Option<(u64, u8)> =
-            if bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 && sync_sz != 0 && sync_sz <= 65536
-            {
-                let first_page = addr & !CONTIGUOUS_PAGE_MASK;
-                addr.checked_add(sync_sz).and_then(|end| {
-                    let last_page = (end - 1) & !CONTIGUOUS_PAGE_MASK;
-                    let pages = ((last_page - first_page) >> 12) + 1;
-                    u8::try_from(pages).ok().map(|cnt| (first_page, cnt))
-                })
-            } else {
-                None
-            };
-        let way0_hit = self.cache_gen == cache_gen && {
-            let (s0, e0) = self.buf_ranges[0];
-            addr >= s0 && addr + sz <= e0
-        };
-        if way0_hit || (self.cache_gen == cache_gen && self.promote_matching(addr, sz)) {
-            if let Some(ref buf) = self.bufs[0] {
-                let fdg = buf.force_dirty_gen();
-                let gfdg = buf.granular_fdg();
-                let no_vdeps = !buf.has_pending_virtual_writes_fast();
-                let gfdg_same = self.granular_fdg == gfdg;
-                let cpu_gen_ok = cur_cpu_gen == 0
-                    || self.verified_cpu_gen == 0
-                    || self.verified_cpu_gen == cur_cpu_gen;
-                let same_range = self.last_addr == addr
-                    && self.last_size == sz
-                    && self.sync_seq == cur_seq
-                    && no_vdeps
-                    && cpu_gen_ok;
-                let sync_covered = same_range && self.last_sync_size >= sync_sz;
-                let exact_fdg = self.force_dirty_gen == fdg && gfdg_same;
-                let sfdg_matches = !exact_fdg && buf.synced_fdg() == fdg;
-                let synced_fdg_same_gfdg = sfdg_matches && gfdg_same;
-                let sync_fdg_ok = exact_fdg
-                    || synced_fdg_same_gfdg
-                    || (sfdg_matches
-                        && sync_covered
-                        && (sync_sz == 0
-                            || buf.is_range_granular_clean_fast(addr, sync_sz)
-                            || !buf.has_tracked_writes_for_seq(addr, sync_sz, cur_seq)));
-                if sync_covered && sync_fdg_ok {
-                    if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
-                        CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
+        vol_page_span: Option<(u64, u8)>,
+        draw_vol_pages: Option<&mut DrawVolPageCache>,
+    ) -> Option<Result<(BufferRange, u8), u8>> {
+        let buf = self.bufs[0].as_ref()?;
+        let fdg = buf.force_dirty_gen();
+        let gfdg = buf.granular_fdg();
+        let no_vdeps = !buf.has_pending_virtual_writes_fast();
+        let gfdg_same = self.granular_fdg == gfdg;
+        let cpu_gen_ok =
+            cur_cpu_gen == 0 || self.verified_cpu_gen == 0 || self.verified_cpu_gen == cur_cpu_gen;
+        let same_range = self.last_addr == addr
+            && self.last_size == sz
+            && self.sync_seq == cur_seq
+            && no_vdeps
+            && cpu_gen_ok;
+        let sync_covered = same_range && self.last_sync_size >= sync_sz;
+        let exact_fdg = self.force_dirty_gen == fdg && gfdg_same;
+        let sfdg_matches = !exact_fdg && buf.synced_fdg() == fdg;
+        let synced_fdg_same_gfdg = sfdg_matches && gfdg_same;
+        let sync_fdg_ok = exact_fdg
+            || synced_fdg_same_gfdg
+            || (sfdg_matches
+                && sync_covered
+                && (sync_sz == 0
+                    || buf.is_range_granular_clean_fast(addr, sync_sz)
+                    || !buf.has_tracked_writes_for_seq(addr, sync_sz, cur_seq)));
+        if sync_covered && sync_fdg_ok {
+            if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+                CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
+            }
+            if !exact_fdg {
+                if !gfdg_same {
+                    if self.buf_clean_seq == cur_seq {
+                        self.buf_clean_seq = i32::MIN;
                     }
-                    if !exact_fdg {
-                        if !gfdg_same {
-                            if self.buf_clean_seq == cur_seq {
-                                self.buf_clean_seq = i32::MIN;
-                            }
-                            self.clear_verified_pages();
-                        }
-                        self.force_dirty_gen = fdg;
-                        self.granular_fdg = gfdg;
-                    }
-                    return Ok((
-                        BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
-                        u8::from(!exact_fdg),
-                    ));
+                    self.clear_verified_pages();
                 }
-                let whole_buf_clean =
-                    cur_seq != i32::MIN && self.buf_clean_seq == cur_seq && no_vdeps;
-                let whole_fdg_ok = exact_fdg || synced_fdg_same_gfdg;
-                let allow_volatile_span = bound_kind == BOUND_KIND_UBO
-                    && cur_cpu_gen != 0
-                    && self.verified_cpu_gen == cur_cpu_gen;
-                let page_verified = no_vdeps
-                    && cpu_gen_ok
-                    && whole_fdg_ok
-                    && self.verified_page_covers_for_seq(
-                        addr,
-                        sync_sz,
-                        cur_seq,
-                        allow_volatile_span,
-                    );
-                if (whole_buf_clean && whole_fdg_ok) || page_verified {
-                    if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
-                        CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if page_verified && allow_volatile_span {
-                        if let (Some((page_base, page_count)), Some(cache)) =
-                            (vol_page_span, draw_vol_pages.as_deref_mut())
-                        {
-                            let s0 = self.verified_page_span0;
-                            let s1 = self.verified_page_span1;
-                            let vol_hit = ((s0 & VERIFIED_SPAN_VOLATILE_BIT) != 0
-                                && verified_span_covers(self.buf_ranges[0], s0, addr, sync_sz))
-                                || ((s1 & VERIFIED_SPAN_VOLATILE_BIT) != 0
-                                    && verified_span_covers(self.buf_ranges[0], s1, addr, sync_sz));
-                            if vol_hit {
-                                cache.insert(
-                                    self.cached_buf_uid,
-                                    page_base,
-                                    page_count,
-                                    cur_cpu_gen,
-                                    gfdg,
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                    if self.last_addr != addr || self.last_size != sz {
-                        let r = Self::make_read_range(
-                            self.cached_handle,
-                            self.buf_ranges[0].0,
-                            buf,
-                            addr,
-                            sz,
-                            aligned,
-                        );
-                        self.cached_handle = r.handle;
-                        self.range_offset = r.offset;
-                        self.range_size = r.size;
-                        self.last_addr = addr;
-                        self.last_size = sz;
-                    }
-                    self.last_sync_size = if same_range {
-                        self.last_sync_size.max(sync_sz)
-                    } else {
-                        sync_sz
-                    };
-                    self.sync_seq = cur_seq;
-                    self.force_dirty_gen = fdg;
-                    self.granular_fdg = gfdg;
-                    return Ok((
-                        BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
-                        u8::from(synced_fdg_same_gfdg),
-                    ));
-                }
-                if !no_vdeps {
-                    return Err(Self::P2_WHY_VDEPS);
-                }
-                let is_granular = buf.is_granular();
-                let page_inline_clean = |b: &Buffer| -> bool {
-                    if !is_granular {
-                        return !b.has_dirty();
-                    }
-                    if sync_sz == 0 {
-                        return !b.has_inline_dirty_overlapping(addr, 0);
-                    }
+                self.force_dirty_gen = fdg;
+                self.granular_fdg = gfdg;
+            }
+            let cpu_flag = self.ubo_cpu_only_flag_way0(
+                bound_kind,
+                cur_cpu_gen,
+                cur_seq != i32::MIN && self.buf_clean_seq == cur_seq,
+            );
+            return Some(Ok((
+                BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
+                u8::from(!exact_fdg) | cpu_flag,
+            )));
+        }
+        let whole_buf_clean = cur_seq != i32::MIN && self.buf_clean_seq == cur_seq && no_vdeps;
+        let whole_fdg_ok = exact_fdg || synced_fdg_same_gfdg;
+        let allow_volatile_span = bound_kind == BOUND_KIND_UBO
+            && cur_cpu_gen != 0
+            && self.verified_cpu_gen == cur_cpu_gen;
+        let page_verified_span = no_vdeps
+            && cpu_gen_ok
+            && gfdg_same
+            && self.verified_page_covers_for_seq(addr, sync_sz, cur_seq, allow_volatile_span);
+        let page_verified = page_verified_span
+            && (whole_fdg_ok
+                || if buf.is_granular() && sync_sz != 0 {
                     let p_start = addr & !CONTIGUOUS_PAGE_MASK;
                     let p_end = addr
                         .saturating_add(sync_sz)
                         .saturating_add(CONTIGUOUS_PAGE_MASK)
                         & !CONTIGUOUS_PAGE_MASK;
-                    !b.has_inline_dirty_overlapping(p_start, p_end.saturating_sub(p_start))
-                };
-                let granular_clean = is_granular && buf.is_granular_bitmap_clean_fast();
-                let non_gran_clean = !is_granular && buf.is_non_granular_clean_fast();
-                let base_fast_clean = granular_clean
-                    || non_gran_clean
-                    || ((sync_covered || whole_buf_clean) && gfdg_same)
-                    || sync_sz == 0;
-                // 1) Hoist persistent `DrawVolPageCache` probe AHEAD of
-                //    `buf.classify_granular_range_fast` for non-whole-clean UBOs
-                //    so consecutive draws and sibling stages skip all per-page
-                //    atomic bitmap walks on `Buffer`.
-                if bound_kind == BOUND_KIND_UBO
-                    && cur_cpu_gen != 0
-                    && sync_sz != 0
-                    && !granular_clean
-                    && !non_gran_clean
-                    && !base_fast_clean
-                {
-                    let cached_vol = vol_page_span.and_then(|(page_base, page_count)| {
-                        draw_vol_pages.as_deref().and_then(|c| {
-                            c.lookup(
-                                self.cached_buf_uid,
-                                page_base,
-                                page_count,
-                                cur_cpu_gen,
-                                gfdg,
-                            )
-                        })
-                    });
-                    if let Some(vol_span_all_volatile) = cached_vol {
-                        let (did_inline_upload, inline_clean) =
-                            if buf.has_inline_dirty_overlapping(addr, sync_sz) {
-                                let (u, c) = buf.sync_inline_dirty_with_fdg(addr, sync_sz, fdg);
-                                (
-                                    u,
-                                    if is_granular {
-                                        c || page_inline_clean(buf)
-                                    } else {
-                                        c
-                                    },
-                                )
-                            } else {
-                                (false, page_inline_clean(buf))
-                            };
-                        if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
-                            if did_inline_upload {
-                                CBUF_PROF_UBO_SYNC_HIT.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        if self.last_addr != addr || self.last_size != sz {
-                            let r = Self::make_read_range(
-                                self.cached_handle,
-                                self.buf_ranges[0].0,
-                                buf,
-                                addr,
-                                sz,
-                                aligned,
-                            );
-                            self.cached_handle = r.handle;
-                            self.range_offset = r.offset;
-                            self.range_size = r.size;
-                            self.last_addr = addr;
-                            self.last_size = sz;
-                        }
-                        self.last_sync_size = if same_range {
-                            self.last_sync_size.max(sync_sz)
-                        } else {
-                            sync_sz
-                        };
-                        let fdg_same_prev = self.force_dirty_gen == fdg;
-                        self.sync_seq = cur_seq;
-                        self.force_dirty_gen = fdg;
-                        self.granular_fdg = gfdg;
-                        if self.buf_clean_seq == cur_seq {
-                            self.buf_clean_seq = i32::MIN;
-                        }
-                        if !did_inline_upload || inline_clean {
-                            self.record_verified_pages(
-                                addr,
-                                sync_sz,
-                                cur_seq,
-                                cur_cpu_gen,
-                                inline_clean,
-                                fdg_same_prev,
-                                gfdg_same,
-                                is_granular,
-                                vol_span_all_volatile,
-                            );
-                        } else {
-                            self.clear_verified_pages();
-                            self.verified_cpu_gen = cur_cpu_gen;
-                        }
-                        return Ok((
-                            BufferRange::new(
-                                self.cached_handle,
-                                self.range_offset,
-                                self.range_size,
-                            ),
-                            if did_inline_upload {
-                                2
-                            } else {
-                                u8::from(synced_fdg_same_gfdg)
-                            },
-                        ));
-                    }
-                }
-                let mut gran_class = None;
-                let fast_clean = if base_fast_clean {
-                    true
-                } else if is_granular {
-                    let cls = buf.classify_granular_range_fast(addr, sync_sz);
-                    gran_class = Some(cls);
-                    matches!(cls, RangeDirtyClass::Clean)
+                    !buf.has_inline_dirty_overlapping(p_start, p_end.saturating_sub(p_start))
                 } else {
-                    false
-                };
-                if fast_clean && (granular_clean || non_gran_clean) && !buf.has_dirty() {
-                    if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
-                        CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if self.last_addr != addr || self.last_size != sz {
-                        let r = Self::make_read_range(
-                            self.cached_handle,
-                            self.buf_ranges[0].0,
-                            buf,
-                            addr,
-                            sz,
-                            aligned,
-                        );
-                        self.cached_handle = r.handle;
-                        self.range_offset = r.offset;
-                        self.range_size = r.size;
-                        self.last_addr = addr;
-                        self.last_size = sz;
-                    }
-                    self.last_sync_size = if same_range {
-                        self.last_sync_size.max(sync_sz)
-                    } else {
-                        sync_sz
-                    };
-                    let fdg_same_prev = self.force_dirty_gen == fdg;
-                    self.sync_seq = cur_seq;
-                    self.force_dirty_gen = fdg;
-                    self.granular_fdg = gfdg;
-                    if cur_seq != i32::MIN {
-                        self.buf_clean_seq = cur_seq;
-                    }
-                    if bound_kind == BOUND_KIND_UBO || bound_kind == BOUND_KIND_VB {
-                        self.record_verified_pages(
-                            addr,
-                            sync_sz,
-                            cur_seq,
-                            0,
-                            true,
-                            fdg_same_prev,
-                            gfdg_same,
-                            is_granular,
-                            false,
-                        );
-                    } else if !fdg_same_prev || !gfdg_same {
-                        self.clear_verified_pages();
-                    }
-                    return Ok((
-                        BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
-                        u8::from(sfdg_matches),
-                    ));
-                }
-                if !fast_clean && bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 && sync_sz != 0 {
-                    // 2) Fused single-walk volatile UBO verification + sync on
-                    //    `DrawVolPageCache` miss: replaces separate
-                    //    `volatile_verified_ignoring_inline_span`,
-                    //    `has_tracked_writes_for_seq`, and
-                    //    `synchronize_volatile_ubo_exact_verified` walks with
-                    //    ONE walk of `pages[first..=last]`.
-                    let vol_only_known_all = if is_granular {
-                        if sync_sz <= 65536 {
-                            match gran_class {
-                                Some(RangeDirtyClass::VolatileOnly { all_volatile }) => {
-                                    Some(Some(all_volatile))
-                                }
-                                Some(
-                                    RangeDirtyClass::Clean | RangeDirtyClass::NonVolatileDirty,
-                                ) => None,
-                                None => buf
-                                    .is_range_volatile_only_fast(addr, sync_sz)
-                                    .then_some(None),
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        buf.is_non_granular_volatile_only().then_some(Some(true))
-                    };
-                    if let Some(known_all_vol) = vol_only_known_all {
-                        let res = buf.try_sync_volatile_ubo_fused(
-                            addr,
-                            sync_sz,
-                            cur_seq,
-                            cur_cpu_gen,
-                            known_all_vol,
-                        );
-                        if res.verified {
-                            if let (Some((page_base, page_count)), Some(cache)) =
-                                (vol_page_span, draw_vol_pages.as_deref_mut())
-                            {
-                                cache.insert(
-                                    self.cached_buf_uid,
-                                    page_base,
-                                    page_count,
-                                    cur_cpu_gen,
-                                    gfdg,
-                                    res.all_volatile,
-                                );
-                            }
-                        }
-                        if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
-                            if res.uploaded {
-                                CBUF_PROF_UBO_SYNC_HIT.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        if self.last_addr != addr || self.last_size != sz {
-                            let r = Self::make_read_range(
-                                self.cached_handle,
-                                self.buf_ranges[0].0,
-                                buf,
-                                addr,
-                                sz,
-                                aligned,
-                            );
-                            self.cached_handle = r.handle;
-                            self.range_offset = r.offset;
-                            self.range_size = r.size;
-                            self.last_addr = addr;
-                            self.last_size = sz;
-                        }
-                        self.last_sync_size = if same_range {
-                            self.last_sync_size.max(sync_sz)
-                        } else {
-                            sync_sz
-                        };
-                        let fdg_same_prev = self.force_dirty_gen == fdg;
-                        self.sync_seq = cur_seq;
-                        self.force_dirty_gen = fdg;
-                        self.granular_fdg = gfdg;
-                        if self.buf_clean_seq == cur_seq {
-                            self.buf_clean_seq = i32::MIN;
-                        }
-                        let whole_c = !buf.has_dirty();
-                        let inline_clean = if is_granular {
-                            whole_c || page_inline_clean(buf)
-                        } else {
-                            whole_c
-                        };
-                        if (res.verified || res.tracking_clean) && (!res.uploaded || inline_clean) {
-                            self.record_verified_pages(
-                                addr,
-                                sync_sz,
-                                cur_seq,
-                                cur_cpu_gen,
-                                inline_clean,
-                                fdg_same_prev,
-                                gfdg_same,
-                                is_granular,
-                                res.all_volatile,
-                            );
-                        } else {
-                            self.clear_verified_pages();
-                            self.verified_cpu_gen = cur_cpu_gen;
-                        }
-                        return Ok((
-                            BufferRange::new(
-                                self.cached_handle,
-                                self.range_offset,
-                                self.range_size,
-                            ),
-                            if res.uploaded {
-                                if res.inline_only { 2 } else { 4 }
-                            } else {
-                                u8::from(synced_fdg_same_gfdg)
-                            },
-                        ));
-                    }
-                }
-                let tracking_clean = fast_clean
-                    || if is_granular {
-                        !buf.has_tracked_writes_for_seq(addr, sync_sz, cur_seq)
-                    } else {
-                        buf.is_non_granular_synced_for_seq(cur_seq)
-                    };
-                let volatile_only_sync = !tracking_clean
-                    && sync_sz != 0
-                    && if is_granular {
-                        sync_sz <= 65536
-                            && match gran_class {
-                                Some(RangeDirtyClass::VolatileOnly { .. }) => true,
-                                Some(
-                                    RangeDirtyClass::Clean | RangeDirtyClass::NonVolatileDirty,
-                                ) => false,
-                                None => buf.is_range_volatile_only_fast(addr, sync_sz),
-                            }
-                    } else {
-                        buf.is_non_granular_volatile_only()
-                    };
-                if !tracking_clean && !volatile_only_sync {
-                    return Err(if is_granular {
-                        Self::P2_WHY_DIRTY_RANGE
-                    } else {
-                        Self::P2_WHY_NON_GRAN
-                    });
-                }
-                let (did_upload, inline_clean, whole_inline_clean, vol_stamped, span_all_volatile) =
-                    if tracking_clean {
-                        if sync_sz != 0 {
-                            let (u, c) = buf.sync_inline_dirty_with_fdg(addr, sync_sz, fdg);
-                            let ic = if is_granular {
+                    !buf.has_inline_dirty_overlapping(addr, sync_sz)
+                });
+        if (whole_buf_clean && whole_fdg_ok) || page_verified {
+            if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+                CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.last_addr != addr || self.last_size != sz {
+                let r = Self::make_read_range(
+                    self.cached_handle,
+                    self.buf_ranges[0].0,
+                    buf,
+                    addr,
+                    sz,
+                    aligned,
+                );
+                self.cached_handle = r.handle;
+                self.range_offset = r.offset;
+                self.range_size = r.size;
+                self.last_addr = addr;
+                self.last_size = sz;
+            }
+            self.last_sync_size = if same_range {
+                self.last_sync_size.max(sync_sz)
+            } else {
+                sync_sz
+            };
+            self.sync_seq = cur_seq;
+            if whole_fdg_ok {
+                self.force_dirty_gen = fdg;
+            }
+            self.granular_fdg = gfdg;
+            let cpu_flag = if whole_fdg_ok {
+                self.ubo_cpu_only_flag_way0(bound_kind, cur_cpu_gen, whole_buf_clean)
+            } else {
+                0
+            };
+            return Some(Ok((
+                BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
+                u8::from(synced_fdg_same_gfdg) | cpu_flag,
+            )));
+        }
+        if !no_vdeps {
+            return Some(Err(Self::P2_WHY_VDEPS));
+        }
+        let is_granular = buf.is_granular();
+        let page_inline_clean = |b: &Buffer| -> bool {
+            if !is_granular {
+                return !b.has_dirty();
+            }
+            if sync_sz == 0 {
+                return !b.has_inline_dirty_overlapping(addr, 0);
+            }
+            let p_start = addr & !CONTIGUOUS_PAGE_MASK;
+            let p_end = addr
+                .saturating_add(sync_sz)
+                .saturating_add(CONTIGUOUS_PAGE_MASK)
+                & !CONTIGUOUS_PAGE_MASK;
+            !b.has_inline_dirty_overlapping(p_start, p_end.saturating_sub(p_start))
+        };
+        // 1) Probe L1D-resident persistent `DrawVolPageCache` AHEAD of
+        //    `is_granular_bitmap_clean_fast()` and `classify_granular_range_fast()`
+        //    so consecutive draws and sibling stages skip the `Arc<MultiRegionHandle>`
+        //    deref and all per-page atomic bitmap walks on `Buffer`.
+        if bound_kind == BOUND_KIND_UBO
+            && cur_cpu_gen != 0
+            && sync_sz != 0
+            && !((sync_covered || whole_buf_clean) && gfdg_same)
+        {
+            let cached_vol = vol_page_span.and_then(|(page_base, page_count)| {
+                draw_vol_pages.as_deref().and_then(|c| {
+                    c.lookup(
+                        self.cached_buf_uid,
+                        page_base,
+                        page_count,
+                        cur_cpu_gen,
+                        gfdg,
+                    )
+                })
+            });
+            if let Some(vol_span_all_volatile) = cached_vol {
+                let (did_inline_upload, inline_clean) = if buf.has_dirty() {
+                    if buf.has_inline_dirty_overlapping(addr, sync_sz) {
+                        let (u, c) = buf.sync_inline_dirty_with_fdg(addr, sync_sz, fdg);
+                        (
+                            u,
+                            if is_granular {
                                 c || page_inline_clean(buf)
                             } else {
                                 c
-                            };
-                            (u, ic, c, false, false)
-                        } else {
-                            let whole_c = !buf.has_dirty();
-                            let ic = if is_granular {
-                                whole_c || page_inline_clean(buf)
-                            } else {
-                                whole_c
-                            };
-                            (false, ic, whole_c, false, false)
-                        }
-                    } else if bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 {
-                        let (u, all_vol) =
-                            buf.synchronize_volatile_ubo_exact_verified(addr, sync_sz, cur_cpu_gen);
-                        if all_vol {
-                            if let (Some((page_base, page_count)), Some(cache)) =
-                                (vol_page_span, draw_vol_pages.as_deref_mut())
-                            {
-                                cache.insert(
-                                    self.cached_buf_uid,
-                                    page_base,
-                                    page_count,
-                                    cur_cpu_gen,
-                                    gfdg,
-                                    true,
-                                );
-                            }
-                        }
-                        let whole_c = !buf.has_dirty();
-                        let ic = if is_granular {
-                            whole_c || page_inline_clean(buf)
-                        } else {
-                            whole_c
-                        };
-                        (u, ic, whole_c, true, all_vol)
+                            },
+                        )
                     } else {
-                        buf.synchronize_memory_exact(addr, sync_sz);
-                        let whole_c = !buf.has_dirty();
-                        let ic = if is_granular {
-                            whole_c || page_inline_clean(buf)
-                        } else {
-                            whole_c
-                        };
-                        (true, ic, whole_c, false, false)
-                    };
+                        (false, page_inline_clean(buf))
+                    }
+                } else {
+                    (false, true)
+                };
                 if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
-                    if did_upload {
+                    if did_inline_upload {
                         CBUF_PROF_UBO_SYNC_HIT.fetch_add(1, Ordering::Relaxed);
                     } else {
                         CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
@@ -2761,27 +2561,10 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 self.sync_seq = cur_seq;
                 self.force_dirty_gen = fdg;
                 self.granular_fdg = gfdg;
-                if cur_seq != i32::MIN {
-                    if tracking_clean
-                        && whole_inline_clean
-                        && (granular_clean || non_gran_clean || (whole_buf_clean && gfdg_same))
-                    {
-                        self.buf_clean_seq = cur_seq;
-                    } else if self.buf_clean_seq == cur_seq {
-                        self.buf_clean_seq = i32::MIN;
-                    }
+                if self.buf_clean_seq == cur_seq {
+                    self.buf_clean_seq = i32::MIN;
                 }
-                if bound_kind == BOUND_KIND_UBO {
-                    if !tracking_clean
-                        && !vol_stamped
-                        && cur_cpu_gen != 0
-                        && sync_sz != 0
-                        && buf.force_dirty_gen() == fdg
-                        && buf.granular_fdg() == gfdg
-                        && !buf.has_inline_dirty_overlapping(addr, sync_sz)
-                    {
-                        buf.mark_range_volatile_verified_for_cpu_gen(addr, sync_sz, cur_cpu_gen);
-                    }
+                if !did_inline_upload || inline_clean {
                     self.record_verified_pages(
                         addr,
                         sync_sz,
@@ -2791,29 +2574,449 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         fdg_same_prev,
                         gfdg_same,
                         is_granular,
-                        span_all_volatile,
+                        vol_span_all_volatile,
                     );
-                } else if bound_kind == BOUND_KIND_VB && tracking_clean {
-                    self.record_verified_pages(
+                } else {
+                    self.clear_verified_pages();
+                    self.verified_cpu_gen = cur_cpu_gen;
+                }
+                let cpu_flag = self.ubo_cpu_only_flag_way0(bound_kind, cur_cpu_gen, false);
+                return Some(Ok((
+                    BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
+                    (if did_inline_upload {
+                        2
+                    } else {
+                        u8::from(synced_fdg_same_gfdg)
+                    }) | cpu_flag,
+                )));
+            }
+        }
+        let granular_clean = is_granular && buf.is_granular_bitmap_clean_fast();
+        let non_gran_clean = !is_granular && buf.is_non_granular_clean_fast();
+        let base_fast_clean = granular_clean
+            || non_gran_clean
+            || ((sync_covered || whole_buf_clean) && gfdg_same)
+            || sync_sz == 0;
+        let mut gran_class = None;
+        let fast_clean = if base_fast_clean {
+            true
+        } else if is_granular {
+            let cls = buf.classify_granular_range_fast(addr, sync_sz);
+            gran_class = Some(cls);
+            matches!(cls, RangeDirtyClass::Clean)
+        } else {
+            false
+        };
+        if fast_clean && (granular_clean || non_gran_clean) && !buf.has_dirty() {
+            if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+                CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.last_addr != addr || self.last_size != sz {
+                let r = Self::make_read_range(
+                    self.cached_handle,
+                    self.buf_ranges[0].0,
+                    buf,
+                    addr,
+                    sz,
+                    aligned,
+                );
+                self.cached_handle = r.handle;
+                self.range_offset = r.offset;
+                self.range_size = r.size;
+                self.last_addr = addr;
+                self.last_size = sz;
+            }
+            self.last_sync_size = if same_range {
+                self.last_sync_size.max(sync_sz)
+            } else {
+                sync_sz
+            };
+            let fdg_same_prev = self.force_dirty_gen == fdg;
+            self.sync_seq = cur_seq;
+            self.force_dirty_gen = fdg;
+            self.granular_fdg = gfdg;
+            if cur_seq != i32::MIN {
+                self.buf_clean_seq = cur_seq;
+            }
+            if bound_kind == BOUND_KIND_UBO || bound_kind == BOUND_KIND_VB {
+                self.record_verified_pages(
+                    addr,
+                    sync_sz,
+                    cur_seq,
+                    0,
+                    true,
+                    fdg_same_prev,
+                    gfdg_same,
+                    is_granular,
+                    false,
+                );
+            } else if !fdg_same_prev || !gfdg_same {
+                self.clear_verified_pages();
+            }
+            let cpu_flag = self.ubo_cpu_only_flag_way0(bound_kind, cur_cpu_gen, true);
+            return Some(Ok((
+                BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
+                u8::from(sfdg_matches) | cpu_flag,
+            )));
+        }
+        if !fast_clean && bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 && sync_sz != 0 {
+            // 2) Fused single-walk volatile UBO verification + sync on
+            //    `DrawVolPageCache` miss: replaces separate
+            //    `volatile_verified_ignoring_inline_span`,
+            //    `has_tracked_writes_for_seq`, and
+            //    `synchronize_volatile_ubo_exact_verified` walks with
+            //    ONE walk of `pages[first..=last]`.
+            let vol_only_known_all = if is_granular {
+                if sync_sz <= 65536 {
+                    match gran_class {
+                        Some(RangeDirtyClass::VolatileOnly { all_volatile }) => {
+                            Some(Some(all_volatile))
+                        }
+                        Some(RangeDirtyClass::Clean | RangeDirtyClass::NonVolatileDirty) => None,
+                        None => buf
+                            .is_range_volatile_only_fast(addr, sync_sz)
+                            .then_some(None),
+                    }
+                } else {
+                    None
+                }
+            } else {
+                buf.is_non_granular_volatile_only().then_some(Some(true))
+            };
+            if let Some(known_all_vol) = vol_only_known_all {
+                let res = buf.try_sync_volatile_ubo_fused(
+                    addr,
+                    sync_sz,
+                    cur_seq,
+                    cur_cpu_gen,
+                    known_all_vol,
+                );
+                if res.verified {
+                    if let (Some((page_base, page_count)), Some(cache)) =
+                        (vol_page_span, draw_vol_pages)
+                    {
+                        let verified_pages = u8::try_from(res.verified_pages)
+                            .unwrap_or(u8::MAX)
+                            .max(page_count);
+                        cache.insert(
+                            self.cached_buf_uid,
+                            page_base,
+                            verified_pages,
+                            cur_cpu_gen,
+                            gfdg,
+                            res.all_volatile,
+                        );
+                    }
+                }
+                if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+                    if res.uploaded {
+                        CBUF_PROF_UBO_SYNC_HIT.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if self.last_addr != addr || self.last_size != sz {
+                    let r = Self::make_read_range(
+                        self.cached_handle,
+                        self.buf_ranges[0].0,
+                        buf,
                         addr,
-                        sync_sz,
+                        sz,
+                        aligned,
+                    );
+                    self.cached_handle = r.handle;
+                    self.range_offset = r.offset;
+                    self.range_size = r.size;
+                    self.last_addr = addr;
+                    self.last_size = sz;
+                }
+                self.last_sync_size = if same_range {
+                    self.last_sync_size.max(sync_sz)
+                } else {
+                    sync_sz
+                };
+                let fdg_same_prev = self.force_dirty_gen == fdg;
+                self.sync_seq = cur_seq;
+                self.force_dirty_gen = fdg;
+                self.granular_fdg = gfdg;
+                if self.buf_clean_seq == cur_seq {
+                    self.buf_clean_seq = i32::MIN;
+                }
+                let whole_c = !buf.has_dirty();
+                let (rec_addr, rec_sz, rec_inline_clean) = if res.verified && res.verified_pages > 1
+                {
+                    let p_base = addr & !CONTIGUOUS_PAGE_MASK;
+                    let p_start = p_base.max(self.buf_ranges[0].0);
+                    let p_end = p_base
+                        .saturating_add(u64::from(res.verified_pages) * CONTIGUOUS_PAGE_SIZE)
+                        .min(self.buf_ranges[0].1);
+                    if p_end > p_start
+                        && p_end >= addr.saturating_add(sync_sz)
+                        && (whole_c || !buf.has_inline_dirty_overlapping(p_start, p_end - p_start))
+                    {
+                        (p_start, p_end - p_start, true)
+                    } else {
+                        let ic = if is_granular {
+                            whole_c || page_inline_clean(buf)
+                        } else {
+                            whole_c
+                        };
+                        (addr, sync_sz, ic)
+                    }
+                } else {
+                    let ic = if is_granular {
+                        whole_c || page_inline_clean(buf)
+                    } else {
+                        whole_c
+                    };
+                    (addr, sync_sz, ic)
+                };
+                if (res.verified || res.tracking_clean) && (!res.uploaded || rec_inline_clean) {
+                    self.record_verified_pages(
+                        rec_addr,
+                        rec_sz,
                         cur_seq,
-                        0,
-                        inline_clean,
+                        cur_cpu_gen,
+                        rec_inline_clean,
                         fdg_same_prev,
                         gfdg_same,
                         is_granular,
-                        false,
+                        res.all_volatile,
                     );
+                } else {
+                    self.clear_verified_pages();
+                    self.verified_cpu_gen = cur_cpu_gen;
                 }
-                return Ok((
+                let cpu_flag = self.ubo_cpu_only_flag_way0(bound_kind, cur_cpu_gen, false);
+                return Some(Ok((
                     BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
-                    if did_upload {
-                        if tracking_clean { 2 } else { 4 }
+                    (if res.uploaded {
+                        if res.inline_only { 2 } else { 4 }
                     } else {
-                        u8::from(sfdg_matches)
-                    },
-                ));
+                        u8::from(synced_fdg_same_gfdg)
+                    }) | cpu_flag,
+                )));
+            }
+        }
+        let tracking_clean = fast_clean
+            || if is_granular {
+                !buf.has_tracked_writes_for_seq(addr, sync_sz, cur_seq)
+            } else {
+                buf.is_non_granular_synced_for_seq(cur_seq)
+            };
+        let volatile_only_sync = !tracking_clean
+            && sync_sz != 0
+            && if is_granular {
+                sync_sz <= 65536
+                    && match gran_class {
+                        Some(RangeDirtyClass::VolatileOnly { .. }) => true,
+                        Some(RangeDirtyClass::Clean | RangeDirtyClass::NonVolatileDirty) => false,
+                        None => buf.is_range_volatile_only_fast(addr, sync_sz),
+                    }
+            } else {
+                buf.is_non_granular_volatile_only()
+            };
+        if !tracking_clean && !volatile_only_sync {
+            return Some(Err(if is_granular {
+                Self::P2_WHY_DIRTY_RANGE
+            } else {
+                Self::P2_WHY_NON_GRAN
+            }));
+        }
+        let (did_upload, inline_clean, whole_inline_clean, vol_stamped, span_all_volatile) =
+            if tracking_clean {
+                if sync_sz != 0 {
+                    let (u, c) = buf.sync_inline_dirty_with_fdg(addr, sync_sz, fdg);
+                    let ic = if is_granular {
+                        c || page_inline_clean(buf)
+                    } else {
+                        c
+                    };
+                    (u, ic, c, false, false)
+                } else {
+                    let whole_c = !buf.has_dirty();
+                    let ic = if is_granular {
+                        whole_c || page_inline_clean(buf)
+                    } else {
+                        whole_c
+                    };
+                    (false, ic, whole_c, false, false)
+                }
+            } else if bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 {
+                let (u, all_vol) =
+                    buf.synchronize_volatile_ubo_exact_verified(addr, sync_sz, cur_cpu_gen);
+                if all_vol {
+                    if let (Some((page_base, page_count)), Some(cache)) =
+                        (vol_page_span, draw_vol_pages)
+                    {
+                        cache.insert(
+                            self.cached_buf_uid,
+                            page_base,
+                            page_count,
+                            cur_cpu_gen,
+                            gfdg,
+                            true,
+                        );
+                    }
+                }
+                let whole_c = !buf.has_dirty();
+                let ic = if is_granular {
+                    whole_c || page_inline_clean(buf)
+                } else {
+                    whole_c
+                };
+                (u, ic, whole_c, true, all_vol)
+            } else {
+                buf.synchronize_memory_exact(addr, sync_sz);
+                let whole_c = !buf.has_dirty();
+                let ic = if is_granular {
+                    whole_c || page_inline_clean(buf)
+                } else {
+                    whole_c
+                };
+                (true, ic, whole_c, false, false)
+            };
+        if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
+            if did_upload {
+                CBUF_PROF_UBO_SYNC_HIT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if self.last_addr != addr || self.last_size != sz {
+            let r = Self::make_read_range(
+                self.cached_handle,
+                self.buf_ranges[0].0,
+                buf,
+                addr,
+                sz,
+                aligned,
+            );
+            self.cached_handle = r.handle;
+            self.range_offset = r.offset;
+            self.range_size = r.size;
+            self.last_addr = addr;
+            self.last_size = sz;
+        }
+        self.last_sync_size = if same_range {
+            self.last_sync_size.max(sync_sz)
+        } else {
+            sync_sz
+        };
+        let fdg_same_prev = self.force_dirty_gen == fdg;
+        self.sync_seq = cur_seq;
+        self.force_dirty_gen = fdg;
+        self.granular_fdg = gfdg;
+        if cur_seq != i32::MIN {
+            if tracking_clean
+                && whole_inline_clean
+                && (granular_clean || non_gran_clean || (whole_buf_clean && gfdg_same))
+            {
+                self.buf_clean_seq = cur_seq;
+            } else if self.buf_clean_seq == cur_seq {
+                self.buf_clean_seq = i32::MIN;
+            }
+        }
+        if bound_kind == BOUND_KIND_UBO {
+            if !tracking_clean
+                && !vol_stamped
+                && cur_cpu_gen != 0
+                && sync_sz != 0
+                && buf.force_dirty_gen() == fdg
+                && buf.granular_fdg() == gfdg
+                && !buf.has_inline_dirty_overlapping(addr, sync_sz)
+            {
+                buf.mark_range_volatile_verified_for_cpu_gen(addr, sync_sz, cur_cpu_gen);
+            }
+            self.record_verified_pages(
+                addr,
+                sync_sz,
+                cur_seq,
+                cur_cpu_gen,
+                inline_clean,
+                fdg_same_prev,
+                gfdg_same,
+                is_granular,
+                span_all_volatile,
+            );
+        } else if bound_kind == BOUND_KIND_VB && tracking_clean {
+            self.record_verified_pages(
+                addr,
+                sync_sz,
+                cur_seq,
+                0,
+                inline_clean,
+                fdg_same_prev,
+                gfdg_same,
+                is_granular,
+                false,
+            );
+        }
+        let cpu_flag = self.ubo_cpu_only_flag_way0(
+            bound_kind,
+            cur_cpu_gen,
+            cur_seq != i32::MIN && self.buf_clean_seq == cur_seq,
+        );
+        Some(Ok((
+            BufferRange::new(self.cached_handle, self.range_offset, self.range_size),
+            (if did_upload {
+                if tracking_clean { 2 } else { 4 }
+            } else {
+                u8::from(sfdg_matches)
+            }) | cpu_flag,
+        )))
+    }
+
+    /// Implementation of [`Self::try_resolve_clean_with_flags`] accepting an
+    /// optional persistent L1D-resident [`DrawVolPageCache`] so consecutive
+    /// draws and sibling graphics stages binding different offsets on the same
+    /// 4 KiB volatile UBO pages skip redundant per-page atomic walks.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn try_resolve_clean_with_vol_cache(
+        &mut self,
+        range: &MultiRange,
+        phys_buf_cache: &mut PhysBufCache,
+        is_write: bool,
+        aligned: bool,
+        bound_kind: u8,
+        cache_gen: u64,
+        cur_seq: i32,
+        cur_cpu_gen: u32,
+        sync_limit: u64,
+        mut draw_vol_pages: Option<&mut DrawVolPageCache>,
+    ) -> Result<(BufferRange, u8), u8> {
+        if is_write {
+            return Err(Self::P2_WHY_WRITE);
+        }
+        if range.count() != 1 && !Self::can_collapse_sub0(range, false, aligned, sync_limit) {
+            return Err(Self::P2_WHY_MULTI);
+        }
+        let sub = range.get_sub_range(0);
+        let addr = sub.address();
+        if addr == PTE_UNMAPPED {
+            return Ok((BufferRange::EMPTY, Self::FLAGS_CPU_ONLY_OK));
+        }
+        let sz = sub.size();
+        let sync_sz = sz.min(sync_limit);
+        let vol_page_span = Self::vol_page_span_for(addr, sync_sz, bound_kind, cur_cpu_gen);
+        let way0_hit = self.cache_gen == cache_gen && {
+            let (s0, e0) = self.buf_ranges[0];
+            addr >= s0 && addr + sz <= e0
+        };
+        if way0_hit || (self.cache_gen == cache_gen && self.promote_matching(addr, sz)) {
+            if let Some(res) = self.try_resolve_clean_way0_buf(
+                addr,
+                sz,
+                sync_sz,
+                aligned,
+                bound_kind,
+                cur_seq,
+                cur_cpu_gen,
+                vol_page_span,
+                draw_vol_pages.as_deref_mut(),
+            ) {
+                return res;
             }
         }
         if let Some(buf) = phys_buf_cache.find(addr, sz) {
@@ -2823,11 +3026,7 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 return Err(Self::P2_WHY_VDEPS);
             }
             let is_granular = buf.is_granular();
-            let granular_clean = is_granular && buf.is_granular_bitmap_clean_fast();
-            let non_gran_clean = !is_granular && buf.is_non_granular_clean_fast();
-            let base_fast_clean = granular_clean || non_gran_clean || sync_sz == 0;
-            if !base_fast_clean && bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 && sync_sz != 0
-            {
+            if bound_kind == BOUND_KIND_UBO && cur_cpu_gen != 0 && sync_sz != 0 {
                 let buf_uid = buf.uid();
                 let cached_vol = vol_page_span.and_then(|(page_base, page_count)| {
                     draw_vol_pages
@@ -2836,12 +3035,15 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 });
                 if let Some(vol_span_all_volatile) = cached_vol {
                     buf.mark_bound_kind(bound_kind);
-                    let (did_inline_upload, inline_clean) =
+                    let (did_inline_upload, inline_clean) = if buf.has_dirty() {
                         if buf.has_inline_dirty_overlapping(addr, sync_sz) {
                             buf.sync_inline_dirty_with_fdg(addr, sync_sz, fdg)
                         } else {
-                            (false, !buf.has_dirty())
-                        };
+                            (false, false)
+                        }
+                    } else {
+                        (false, true)
+                    };
                     if !aligned && ryujinx_common::performance_counter::perf_prof::enabled() {
                         if did_inline_upload {
                             CBUF_PROF_UBO_SYNC_HIT.fetch_add(1, Ordering::Relaxed);
@@ -2879,9 +3081,13 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                     self.last_sync_size = sync_sz;
                     self.cache_gen = cache_gen;
                     self.sync_seq = cur_seq;
-                    return Ok((resolved, if did_inline_upload { 2 } else { 0 }));
+                    let cpu_flag = self.ubo_cpu_only_flag_way0(bound_kind, cur_cpu_gen, false);
+                    return Ok((resolved, (if did_inline_upload { 2 } else { 0 }) | cpu_flag));
                 }
             }
+            let granular_clean = is_granular && buf.is_granular_bitmap_clean_fast();
+            let non_gran_clean = !is_granular && buf.is_non_granular_clean_fast();
+            let base_fast_clean = granular_clean || non_gran_clean || sync_sz == 0;
             let mut gran_class = None;
             let fast_clean = if base_fast_clean {
                 true
@@ -2926,10 +3132,13 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         if let (Some((page_base, page_count)), Some(cache)) =
                             (vol_page_span, draw_vol_pages.as_deref_mut())
                         {
+                            let verified_pages = u8::try_from(res.verified_pages)
+                                .unwrap_or(u8::MAX)
+                                .max(page_count);
                             cache.insert(
                                 buf_uid,
                                 page_base,
-                                page_count,
+                                verified_pages,
                                 cur_cpu_gen,
                                 gfdg,
                                 res.all_volatile,
@@ -2949,16 +3158,36 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         buf.get_range_untouched(addr, sz, false)
                     };
                     let inline_clean = !buf.has_dirty();
+                    let (rec_addr, rec_sz, rec_inline_clean) = if res.verified
+                        && res.verified_pages > 1
+                    {
+                        let p_base = addr & !CONTIGUOUS_PAGE_MASK;
+                        let p_start = p_base.max(buf.address());
+                        let p_end = p_base
+                            .saturating_add(u64::from(res.verified_pages) * CONTIGUOUS_PAGE_SIZE)
+                            .min(buf.end_address());
+                        if p_end > p_start
+                            && p_end >= addr.saturating_add(sync_sz)
+                            && (inline_clean
+                                || !buf.has_inline_dirty_overlapping(p_start, p_end - p_start))
+                        {
+                            (p_start, p_end - p_start, true)
+                        } else {
+                            (addr, sync_sz, inline_clean)
+                        }
+                    } else {
+                        (addr, sync_sz, inline_clean)
+                    };
                     self.insert_buf(Arc::clone(buf), cache_gen);
                     self.force_dirty_gen = fdg;
                     self.granular_fdg = gfdg;
-                    if (res.verified || res.tracking_clean) && (!res.uploaded || inline_clean) {
+                    if (res.verified || res.tracking_clean) && (!res.uploaded || rec_inline_clean) {
                         self.record_verified_pages(
-                            addr,
-                            sync_sz,
+                            rec_addr,
+                            rec_sz,
                             cur_seq,
                             cur_cpu_gen,
-                            inline_clean,
+                            rec_inline_clean,
                             false,
                             false,
                             is_granular,
@@ -2975,13 +3204,14 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                     self.last_sync_size = sync_sz;
                     self.cache_gen = cache_gen;
                     self.sync_seq = cur_seq;
+                    let cpu_flag = self.ubo_cpu_only_flag_way0(bound_kind, cur_cpu_gen, false);
                     return Ok((
                         resolved,
-                        if res.uploaded {
+                        (if res.uploaded {
                             if res.inline_only { 2 } else { 4 }
                         } else {
                             0
-                        },
+                        }) | cpu_flag,
                     ));
                 }
             }
@@ -3114,13 +3344,14 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
             self.last_sync_size = sync_sz;
             self.cache_gen = cache_gen;
             self.sync_seq = cur_seq;
+            let cpu_flag = self.ubo_cpu_only_flag_way0(bound_kind, cur_cpu_gen, buf_clean);
             return Ok((
                 resolved,
-                if did_upload {
+                (if did_upload {
                     if tracking_clean { 2 } else { 4 }
                 } else {
                     0
-                },
+                }) | cpu_flag,
             ));
         }
         Err(Self::P2_WHY_SLOT_MISS)
@@ -4078,6 +4309,16 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                 let vmod = buffer_cache.virtual_modified_sequence();
                 let cur_frame = buffer_cache.frame_number();
                 let raw_cpu_gen = buffer_cache.guest_cpu_write_gen();
+                let cur_cpu_gen_multi = if bound_kind == BOUND_KIND_UBO {
+                    compact_cpu_gen(raw_cpu_gen)
+                } else {
+                    0
+                };
+                let cur_gpu_inv_gen_multi = if bound_kind == BOUND_KIND_UBO {
+                    super::buffer::global_cpu_only_ubo_inv_gen()
+                } else {
+                    0
+                };
                 let eff_sync_limit = if bound_kind == BOUND_KIND_UBO {
                     total_size.min(sync_limit)
                 } else {
@@ -4152,6 +4393,21 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         } else {
                             eff_sync_limit
                         };
+                        if bound_kind == BOUND_KIND_UBO {
+                            let (sub_uid_mask, sub_cpu_only_ok) =
+                                compute_multi_sub_uid_and_cpu_only(
+                                    buffer_cache,
+                                    range,
+                                    cached.synced_limit,
+                                    cur_cpu_gen_multi,
+                                );
+                            cached.sub_uid_mask = sub_uid_mask;
+                            cached.sub_cpu_only_ok = sub_cpu_only_ok;
+                            cached.sub_cpu_only_cpu_gen = cur_cpu_gen_multi;
+                            cached.sub_cpu_only_gpu_inv_gen = cur_gpu_inv_gen_multi;
+                        } else {
+                            cached.sub_cpu_only_ok = false;
+                        }
                         if cached.last_touched_frame != cur_frame {
                             cached.last_touched_frame = cur_frame;
                             buffer_cache.touch_multi_range_buffer(&cached.multi_buf);
@@ -4210,6 +4466,21 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                             } else {
                                 eff_sync_limit
                             };
+                            if bound_kind == BOUND_KIND_UBO {
+                                let (sub_uid_mask, sub_cpu_only_ok) =
+                                    compute_multi_sub_uid_and_cpu_only(
+                                        buffer_cache,
+                                        range,
+                                        cached.synced_limit,
+                                        cur_cpu_gen_multi,
+                                    );
+                                cached.sub_uid_mask = sub_uid_mask;
+                                cached.sub_cpu_only_ok = sub_cpu_only_ok;
+                                cached.sub_cpu_only_cpu_gen = cur_cpu_gen_multi;
+                                cached.sub_cpu_only_gpu_inv_gen = cur_gpu_inv_gen_multi;
+                            } else {
+                                cached.sub_cpu_only_ok = false;
+                            }
                             if cached.last_touched_frame != cur_frame {
                                 cached.last_touched_frame = cur_frame;
                                 buffer_cache.touch_multi_range_buffer(&cached.multi_buf);
@@ -4275,11 +4546,17 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                                     e.last_touched_frame = cur_frame;
                                     buffer_cache.touch_multi_range_buffer(&e.multi_buf);
                                 }
-                                let sub_uid_mask = if bound_kind == BOUND_KIND_UBO {
-                                    compute_multi_sub_uid_mask(buffer_cache, range)
-                                } else {
-                                    u64::MAX
-                                };
+                                let (sub_uid_mask, sub_cpu_only_ok) =
+                                    if bound_kind == BOUND_KIND_UBO {
+                                        compute_multi_sub_uid_and_cpu_only(
+                                            buffer_cache,
+                                            range,
+                                            entry_synced_limit,
+                                            cur_cpu_gen_multi,
+                                        )
+                                    } else {
+                                        (u64::MAX, false)
+                                    };
                                 let entry = CachedMultiSlot {
                                     sub0_pa,
                                     sub0_sz,
@@ -4297,6 +4574,9 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                                     last_touched_frame: cur_frame,
                                     sub_uid_mask,
                                     synced_limit: entry_synced_limit,
+                                    sub_cpu_only_ok,
+                                    sub_cpu_only_cpu_gen: cur_cpu_gen_multi,
+                                    sub_cpu_only_gpu_inv_gen: cur_gpu_inv_gen_multi,
                                 };
                                 mc[h] = Some(entry.clone());
                                 self.set_last_multi(entry);
@@ -4345,10 +4625,15 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                                 last_touched_frame: cur_frame,
                             });
                         }
-                        let sub_uid_mask = if bound_kind == BOUND_KIND_UBO {
-                            compute_multi_sub_uid_mask(buffer_cache, range)
+                        let (sub_uid_mask, sub_cpu_only_ok) = if bound_kind == BOUND_KIND_UBO {
+                            compute_multi_sub_uid_and_cpu_only(
+                                buffer_cache,
+                                range,
+                                total_size,
+                                cur_cpu_gen_multi,
+                            )
                         } else {
-                            u64::MAX
+                            (u64::MAX, false)
                         };
                         let entry = CachedMultiSlot {
                             sub0_pa,
@@ -4367,6 +4652,9 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                             last_touched_frame: cur_frame,
                             sub_uid_mask,
                             synced_limit: total_size,
+                            sub_cpu_only_ok,
+                            sub_cpu_only_cpu_gen: cur_cpu_gen_multi,
+                            sub_cpu_only_gpu_inv_gen: cur_gpu_inv_gen_multi,
                         };
                         mc[h] = Some(entry.clone());
                         self.set_last_multi(entry);
@@ -4382,10 +4670,15 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                     .get_buffer_range_multi_cached(range, stage, false, bound_kind, cur_seq)
                 {
                     let mod_seq = multi_buf.modification_sequence_number();
-                    let sub_uid_mask = if bound_kind == BOUND_KIND_UBO {
-                        compute_multi_sub_uid_mask(buffer_cache, range)
+                    let (sub_uid_mask, sub_cpu_only_ok) = if bound_kind == BOUND_KIND_UBO {
+                        compute_multi_sub_uid_and_cpu_only(
+                            buffer_cache,
+                            range,
+                            total_size,
+                            cur_cpu_gen_multi,
+                        )
                     } else {
-                        u64::MAX
+                        (u64::MAX, false)
                     };
                     self.set_last_multi(CachedMultiSlot {
                         sub0_pa,
@@ -4404,6 +4697,9 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         last_touched_frame: cur_frame,
                         sub_uid_mask,
                         synced_limit: total_size,
+                        sub_cpu_only_ok,
+                        sub_cpu_only_cpu_gen: cur_cpu_gen_multi,
+                        sub_cpu_only_gpu_inv_gen: cur_gpu_inv_gen_multi,
                     });
                     return host_range;
                 }
@@ -4749,6 +5045,21 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                     cached.kind_fdg = kind_fdg;
                     cached.mod_seq = cur_mod_seq;
                     cached.virtual_mod_seq = vmod;
+                    if bound_kind == BOUND_KIND_UBO {
+                        let (sub_uid_mask, sub_cpu_only_ok) = compute_multi_sub_uid_and_cpu_only(
+                            buffer_cache,
+                            range,
+                            cached.synced_limit,
+                            cur_cpu_gen,
+                        );
+                        cached.sub_uid_mask = sub_uid_mask;
+                        cached.sub_cpu_only_ok = sub_cpu_only_ok;
+                        cached.sub_cpu_only_cpu_gen = cur_cpu_gen;
+                        cached.sub_cpu_only_gpu_inv_gen =
+                            super::buffer::global_cpu_only_ubo_inv_gen();
+                    } else {
+                        cached.sub_cpu_only_ok = false;
+                    }
                     return;
                 }
             }
@@ -4772,6 +5083,22 @@ impl<const WAYS: usize> CachedSlotImpl<WAYS> {
                         cached.kind_fdg = kind_fdg;
                         cached.mod_seq = cur_mod_seq;
                         cached.virtual_mod_seq = vmod;
+                        if bound_kind == BOUND_KIND_UBO {
+                            let (sub_uid_mask, sub_cpu_only_ok) =
+                                compute_multi_sub_uid_and_cpu_only(
+                                    buffer_cache,
+                                    range,
+                                    cached.synced_limit,
+                                    cur_cpu_gen,
+                                );
+                            cached.sub_uid_mask = sub_uid_mask;
+                            cached.sub_cpu_only_ok = sub_cpu_only_ok;
+                            cached.sub_cpu_only_cpu_gen = cur_cpu_gen;
+                            cached.sub_cpu_only_gpu_inv_gen =
+                                super::buffer::global_cpu_only_ubo_inv_gen();
+                        } else {
+                            cached.sub_cpu_only_ok = false;
+                        }
                         return;
                     }
                 }
@@ -4899,8 +5226,8 @@ const IB_REGION_HASH_WAYS: usize = 4;
 /// Log2 granule size (`64 KiB`) for [`BufferManager::ib_region_hash`].
 const IB_REGION_HASH_SHIFT: u32 = 16;
 /// Maximum 64 KiB granules pre-populated into [`BufferManager::ib_region_hash`]
-/// on a `ContiguousRegionCache` hit, insert, or extend (`16 * 64 KiB = 1 MiB`).
-const IB_REGION_HASH_MAX_FILL: u64 = 16;
+/// on a `ContiguousRegionCache` hit, insert, or extend (`32 * 64 KiB = 2 MiB`).
+const IB_REGION_HASH_MAX_FILL: u64 = 32;
 
 #[inline]
 const fn ib_region_hash_set(gpu_va: u64) -> usize {
@@ -4917,8 +5244,10 @@ const COARSE_REGION_HASH_SETS: usize = 512;
 const COARSE_REGION_HASH_WAYS: usize = 4;
 /// Log2 granule size (`2 MiB`) for the coarse UBO/IB/VB hash tier.
 const COARSE_REGION_HASH_SHIFT: u32 = 21;
-/// Minimum contiguous pool span (`64 KiB`) eligible for the 2 MiB coarse IB/VB tier.
+/// Minimum contiguous pool span (`64 KiB`) eligible for the 2 MiB coarse VB tier.
 const COARSE_REGION_HASH_MIN_SPAN: u64 = 64 * 1024;
+/// Minimum contiguous pool span (`16 KiB`) eligible for the 2 MiB coarse IB tier.
+const IB_COARSE_REGION_HASH_MIN_SPAN: u64 = 16 * 1024;
 /// Minimum contiguous pool span (`16 KiB`) eligible for the 2 MiB coarse UBO tier.
 const UBO_COARSE_REGION_HASH_MIN_SPAN: u64 = 16 * 1024;
 /// Maximum 2 MiB granules populated into the coarse IB/VB hash tier (`16 * 2 MiB = 32 MiB`).
@@ -5043,25 +5372,72 @@ const fn va_span_crosses_l0(va_base: u64, va_end: u64) -> bool {
     va_end > va_base && gpu_va_to_l0(va_base) != gpu_va_to_l0(va_end - 1)
 }
 
+/// Inserts or promotes `(va_base, va_end, pa_base)` at MRU way 0 of a `W`-way
+/// compact region hash set while maintaining an exact count of live cross-L0
+/// entries in `cross_l0_count`.
+#[inline]
+fn insert_ubo_hash_entry_counted<const W: usize>(
+    set: &mut [UboHashEntry; W],
+    va_base: u64,
+    va_end: u64,
+    pa_base: u64,
+    frame_tag: u32,
+    cache_slot: u16,
+    cross_l0_count: &mut u32,
+) {
+    let () = UboHashEntry::CHECK_SIZE;
+    let new_cross = va_span_crosses_l0(va_base, va_end);
+    let entry = UboHashEntry {
+        va_base,
+        va_end,
+        pa_base,
+        last_touch_frame: frame_tag,
+        cache_slot,
+    };
+    for (way, cur) in set.iter().enumerate() {
+        if cur.same_linear(va_base, va_end, pa_base) {
+            let old_cross = va_span_crosses_l0(cur.va_base, cur.va_end);
+            if new_cross && !old_cross {
+                *cross_l0_count = cross_l0_count.saturating_add(1);
+            } else if !new_cross && old_cross {
+                *cross_l0_count = cross_l0_count.saturating_sub(1);
+            }
+            if way != 0 {
+                set[..=way].rotate_right(1);
+            }
+            set[0] = entry;
+            return;
+        }
+    }
+    let evicted = set[W - 1];
+    let old_cross = va_span_crosses_l0(evicted.va_base, evicted.va_end);
+    if new_cross && !old_cross {
+        *cross_l0_count = cross_l0_count.saturating_add(1);
+    } else if !new_cross && old_cross {
+        *cross_l0_count = cross_l0_count.saturating_sub(1);
+    }
+    set.rotate_right(1);
+    set[0] = entry;
+}
+
 /// Surgically clears entries overlapping any 64 MiB L0 slot in `changed` from
 /// a compact `S x W` hash table.
 ///
-/// When `!compacted && !has_cross_l0` and the granules covered by `changed`
-/// are fewer than `S`, visits ONLY the sets belonging to `changed` instead of
-/// scanning all `S` sets; when `compacted` is `true`, clears `cache_slot` on
-/// surviving entries so shifted `ContiguousRegionCache` indices are never
-/// mis-probed.
+/// When `!has_cross_l0` and the granules covered by `changed` are fewer than
+/// `S`, visits ONLY the sets belonging to `changed` instead of scanning all `S`
+/// sets (skipping full-table scans on compaction because every `cache_slot`
+/// consumer validates `(va_base, pa_base)` via `region_cache_slot_matches_va`).
 #[cold]
 #[inline(never)]
 fn clear_compact_hash_l0_slots<const S: usize, const W: usize, const SHIFT: u32>(
     table: &mut [[UboHashEntry; W]; S],
     set_fn: fn(u64) -> usize,
     changed: &[u16],
-    compacted: bool,
+    _compacted: bool,
     has_cross_l0: bool,
 ) {
     let granules_per_l0 = 1usize << (GPU_VA_L0_SHIFT - SHIFT);
-    if !compacted && !has_cross_l0 && changed.len().saturating_mul(granules_per_l0) < S {
+    if !has_cross_l0 && changed.len().saturating_mul(granules_per_l0) < S {
         for &l0 in changed {
             let base_g = u64::from(l0) << (GPU_VA_L0_SHIFT - SHIFT);
             for g in base_g..(base_g + granules_per_l0 as u64) {
@@ -5078,8 +5454,44 @@ fn clear_compact_hash_l0_slots<const S: usize, const W: usize, const SHIFT: u32>
             for entry in set {
                 if va_span_overlaps_l0s(entry.va_base, entry.va_end, changed) {
                     *entry = UboHashEntry::EMPTY;
-                } else if compacted && entry.va_end > entry.va_base {
-                    entry.cache_slot = UBO_HASH_NO_SLOT;
+                }
+            }
+        }
+    }
+}
+
+/// Counted variant of [`clear_compact_hash_l0_slots`] that decrements
+/// `cross_l0_count` whenever a cross-L0 entry is evicted so temporary cross-L0
+/// mappings do not permanently force full 256 KiB table scans.
+#[cold]
+#[inline(never)]
+fn clear_compact_hash_l0_slots_counted<const S: usize, const W: usize, const SHIFT: u32>(
+    table: &mut [[UboHashEntry; W]; S],
+    set_fn: fn(u64) -> usize,
+    changed: &[u16],
+    cross_l0_count: &mut u32,
+) {
+    let granules_per_l0 = 1usize << (GPU_VA_L0_SHIFT - SHIFT);
+    if *cross_l0_count == 0 && changed.len().saturating_mul(granules_per_l0) < S {
+        for &l0 in changed {
+            let base_g = u64::from(l0) << (GPU_VA_L0_SHIFT - SHIFT);
+            for g in base_g..(base_g + granules_per_l0 as u64) {
+                let hset = set_fn(g << SHIFT);
+                for entry in &mut table[hset] {
+                    if va_span_overlaps_l0s(entry.va_base, entry.va_end, changed) {
+                        *entry = UboHashEntry::EMPTY;
+                    }
+                }
+            }
+        }
+    } else {
+        for set in table {
+            for entry in set {
+                if va_span_overlaps_l0s(entry.va_base, entry.va_end, changed) {
+                    if va_span_crosses_l0(entry.va_base, entry.va_end) {
+                        *cross_l0_count = cross_l0_count.saturating_sub(1);
+                    }
+                    *entry = UboHashEntry::EMPTY;
                 }
             }
         }
@@ -5137,7 +5549,56 @@ fn fill_compact_hash_from_cache<
     }
 }
 
-/// Populates the 2 MiB coarse hash tier for large (`>= 1 MiB`) IB/VB arenas
+#[inline]
+fn fill_compact_hash_from_cache_counted<
+    const N: usize,
+    const S: usize,
+    const W: usize,
+    const SHIFT: u32,
+    const MAX_FILL: u64,
+>(
+    table: &mut [[UboHashEntry; W]; S],
+    set_fn: fn(u64) -> usize,
+    cache: &ContiguousRegionCache<N>,
+    slot_idx: usize,
+    focus_va: u64,
+    frame_tag: u32,
+    cross_l0_count: &mut u32,
+) {
+    let meta = cache.hot_meta[slot_idx];
+    let (va_base, va_end, pa_base) = (meta.va_base, meta.va_end, meta.pa_base);
+    if va_end <= va_base {
+        return;
+    }
+    let slot_u16 = u16::try_from(slot_idx).unwrap_or(UBO_HASH_NO_SLOT);
+    let first_granule = va_base >> SHIFT;
+    let last_granule = (va_end - 1) >> SHIFT;
+    let total = last_granule.saturating_sub(first_granule) + 1;
+    let (start_granule, count) = if total <= MAX_FILL {
+        (first_granule, total)
+    } else {
+        let focus_granule = (focus_va >> SHIFT).clamp(first_granule, last_granule);
+        let max_start = last_granule + 1 - MAX_FILL;
+        let start = focus_granule
+            .saturating_sub(MAX_FILL / 4)
+            .clamp(first_granule, max_start);
+        (start, MAX_FILL)
+    };
+    for g in 0..count {
+        let hset = set_fn((start_granule + g) << SHIFT);
+        insert_ubo_hash_entry_counted(
+            &mut table[hset],
+            va_base,
+            va_end,
+            pa_base,
+            frame_tag,
+            slot_u16,
+            cross_l0_count,
+        );
+    }
+}
+
+/// Populates the 2 MiB coarse hash tier for large IB/VB arenas
 /// (up to `16 * 2 MiB = 32 MiB`) so scattered draws across multi-MiB geometry
 /// and vertex heaps resolve in O(1) without entering the cold miss tail.
 #[inline]
@@ -5190,7 +5651,7 @@ fn fill_coarse_hash_from_cache<const N: usize>(
 }
 
 #[inline]
-fn fill_ubo_coarse_hash_from_cache<const N: usize>(
+fn fill_ib_coarse_hash_from_cache<const N: usize>(
     table: &mut [[UboHashEntry; COARSE_REGION_HASH_WAYS]; COARSE_REGION_HASH_SETS],
     cache: &ContiguousRegionCache<N>,
     slot_idx: usize,
@@ -5198,7 +5659,7 @@ fn fill_ubo_coarse_hash_from_cache<const N: usize>(
     frame_tag: u32,
     has_cross_l0: &mut bool,
 ) {
-    fill_coarse_hash_from_cache_with_min_span::<N, UBO_COARSE_REGION_HASH_MIN_SPAN>(
+    fill_coarse_hash_from_cache_with_min_span::<N, IB_COARSE_REGION_HASH_MIN_SPAN>(
         table,
         cache,
         slot_idx,
@@ -5208,7 +5669,37 @@ fn fill_ubo_coarse_hash_from_cache<const N: usize>(
     );
 }
 
-/// Inserts up to [`UBO_REGION_HASH_FILL_GRANULES`] contiguous 128 KiB granules
+#[inline]
+fn fill_ubo_coarse_hash_from_cache<const N: usize>(
+    table: &mut [[UboHashEntry; COARSE_REGION_HASH_WAYS]; COARSE_REGION_HASH_SETS],
+    cache: &ContiguousRegionCache<N>,
+    slot_idx: usize,
+    focus_va: u64,
+    frame_tag: u32,
+    cross_l0_count: &mut u32,
+) {
+    let meta = cache.hot_meta[slot_idx];
+    if meta.va_end.saturating_sub(meta.va_base) < UBO_COARSE_REGION_HASH_MIN_SPAN {
+        return;
+    }
+    fill_compact_hash_from_cache_counted::<
+        N,
+        COARSE_REGION_HASH_SETS,
+        COARSE_REGION_HASH_WAYS,
+        COARSE_REGION_HASH_SHIFT,
+        COARSE_REGION_HASH_MAX_FILL,
+    >(
+        table,
+        coarse_region_hash_set,
+        cache,
+        slot_idx,
+        focus_va,
+        frame_tag,
+        cross_l0_count,
+    );
+}
+
+/// Inserts up to [`UBO_REGION_HASH_FILL_GRANULES`] contiguous 64 KiB granules
 /// starting at `gpu_va` (clamped to `[va_base, va_end)`) into `table`, keeping
 /// streaming UBO rings hot without thrashing unrelated hash sets.
 #[inline]
@@ -5221,13 +5712,10 @@ fn fill_ubo_hash_window(
     gpu_va: u64,
     frame_tag: u32,
     slot_u16: u16,
-    has_cross_l0: &mut bool,
+    cross_l0_count: &mut u32,
 ) {
     if va_end <= va_base {
         return;
-    }
-    if va_span_crosses_l0(va_base, va_end) {
-        *has_cross_l0 = true;
     }
     let first_granule = va_base >> UBO_REGION_HASH_SHIFT;
     let last_granule = (va_end - 1) >> UBO_REGION_HASH_SHIFT;
@@ -5237,13 +5725,14 @@ fn fill_ubo_hash_window(
         .min(last_granule);
     for g in start_granule..=end_granule {
         let hset = ubo_region_hash_set(g << UBO_REGION_HASH_SHIFT);
-        insert_ubo_hash_entry(
+        insert_ubo_hash_entry_counted(
             &mut table[hset],
             va_base,
             va_end,
             pa_base,
             frame_tag,
             slot_u16,
+            cross_l0_count,
         );
     }
 }
@@ -5440,6 +5929,38 @@ impl IbMultiHashEntry {
             flags,
         }
     }
+}
+
+/// Hot commit-side flat mirror paired 1:1 with [`BufferManager::ib_multi_pools`]
+/// (`32` entries), allowing `commit_graphics_bindings` to emit a multi-range IB
+/// `BufferRange` directly with ZERO `Arc<MultiPoolEntry>` or `Arc<MultiRangeBuffer>`
+/// dereferences whenever `(cache_gen, fdg_ib, vmod, cur_seq/static_clean_cpu_gen,
+/// cur_frame)` are unchanged.
+#[derive(Clone, Copy)]
+struct IbMultiCommitFlat {
+    slot_gen: u32,
+    last_clean_seq: i32,
+    last_vmod: i32,
+    cache_gen: u64,
+    mb_handle: BufferHandle,
+    base_off: u64,
+    last_fdg_ib: u64,
+    static_clean_cpu_gen: u64,
+    last_touched_frame: u64,
+}
+
+impl IbMultiCommitFlat {
+    const EMPTY: Self = Self {
+        slot_gen: 0,
+        last_clean_seq: i32::MIN,
+        last_vmod: i32::MIN,
+        cache_gen: NO_CACHE_GEN,
+        mb_handle: BufferHandle::NULL,
+        base_off: 0,
+        last_fdg_ib: u64::MAX,
+        static_clean_cpu_gen: 0,
+        last_touched_frame: u64::MAX,
+    };
 }
 
 /// Deferred active multi-range IB binding handed to `apply_ib_multi_resolved`.
@@ -5721,8 +6242,8 @@ fn probe_unmap_stopped_ib_slab(
 /// UBOs and VBs on [`BufferManager`].
 const VIRTUAL_MULTI_POOL_WAYS: usize = 16;
 /// Number of direct-mapped 64 KiB-granule virtual slab entries behind
-/// `ubo_multi_pools` and `vb_multi_pools` (`16 MiB` VA coverage).
-const VIRTUAL_MULTI_HASH_LEN: usize = 256;
+/// `ubo_multi_pools` and `vb_multi_pools` (`64 MiB` VA coverage).
+const VIRTUAL_MULTI_HASH_LEN: usize = 1024;
 /// Alignment (`256 KiB`), default span (`512 KiB`), and max growth cap (`4 MiB`)
 /// for caching non-contiguous virtual UBO and VB slabs.
 const VIRTUAL_MULTI_SLAB_ALIGN: u64 = 256 * 1024;
@@ -5734,14 +6255,15 @@ const VIRTUAL_MULTI_HASH_FILL_GRANULES: u64 = 64;
 
 #[inline]
 const fn virtual_multi_hash_slot(gpu_va: u64) -> usize {
-    const { assert!(VIRTUAL_MULTI_HASH_LEN == 256) };
-    (((gpu_va >> 16).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize
+    const { assert!(VIRTUAL_MULTI_HASH_LEN == 1024) };
+    (((gpu_va >> 16).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize
 }
 
 /// Enclosing non-contiguous GPU-VA -> [`MultiRange`] virtual slab cached for
 /// UBO or VB multi-range translations, keyed on domain epoch (`ubo_epoch` or
-/// `vb_epoch`) with an atomic `cache_gen` so verified slabs survive unrelated
-/// `BufferCache::removal_generation` bumps in place.
+/// `vb_epoch`) with an atomic `cache_gen` and live sub-buffer snapshots so
+/// verified slabs survive unrelated `BufferCache::removal_generation` bumps
+/// unless a backing sub-buffer is actually disposed.
 struct VirtualMultiSlab {
     gpu_va: u64,
     req_end: u64,
@@ -5749,11 +6271,101 @@ struct VirtualMultiSlab {
     epoch: u64,
     cache_gen: AtomicU64,
     range: MultiRange,
+    /// Covering [`Arc<Buffer>`] per mapped sub-range (empty if any mapped
+    /// sub-range was not covered by a single live buffer at capture time).
+    sub_bufs: Box<[Arc<Buffer>]>,
+}
+
+impl VirtualMultiSlab {
+    /// Captures covering [`Arc<Buffer>`] handles for all mapped sub-ranges of
+    /// `range` (deduplicated) when every mapped sub-range is fully covered.
+    fn capture_sub_bufs(buffer_cache: &BufferCache, range: &MultiRange) -> Box<[Arc<Buffer>]> {
+        let mut out: Vec<Arc<Buffer>> = Vec::new();
+        for sub in range.ranges() {
+            if sub.is_unmapped() || sub.size() == 0 {
+                continue;
+            }
+            let Some(buf) = buffer_cache
+                .find_buffer_arc(sub.address(), sub.size())
+                .filter(|b| !b.is_disposed() && b.fully_contains(sub.address(), sub.size()))
+            else {
+                return Box::new([]);
+            };
+            if !out.iter().any(|existing| Arc::ptr_eq(existing, &buf)) {
+                out.push(buf);
+            }
+        }
+        out.into_boxed_slice()
+    }
+
+    /// Re-stamps `self.cache_gen = cache_gen` in place when every captured
+    /// sub-buffer is still live (`!is_disposed()`), avoiding `BufferCache`
+    /// lookups and buffer re-creation across unrelated removals.
+    #[inline]
+    fn try_reuse_live_sub_bufs(&self, cache_gen: u64, cur_frame: u64) -> bool {
+        if self.sub_bufs.is_empty() || self.sub_bufs.iter().any(|b| b.is_disposed()) {
+            return false;
+        }
+        for buf in &self.sub_bufs {
+            buf.touch_used_frame(cur_frame);
+        }
+        self.cache_gen.store(cache_gen, Ordering::Relaxed);
+        true
+    }
+
+    /// Returns `true` when any captured sub-buffer has been disposed.
+    #[inline]
+    fn has_disposed_sub_buf(&self) -> bool {
+        self.sub_bufs.iter().any(|b| b.is_disposed())
+    }
+}
+
+/// Drops cached virtual multi-slabs whose captured sub-buffers were disposed so
+/// evicted [`Arc<Buffer>`] handles are never retained across `check_cache_generation`.
+#[cold]
+#[inline(never)]
+fn prune_disposed_virtual_multi_slabs(
+    pools: &mut [Option<Arc<VirtualMultiSlab>>; VIRTUAL_MULTI_POOL_WAYS],
+    pool_count: &mut u8,
+    hash: &mut [Option<Arc<VirtualMultiSlab>>; VIRTUAL_MULTI_HASH_LEN],
+) {
+    let live = usize::from(*pool_count);
+    if live == 0 {
+        return;
+    }
+    let mut any_dropped = false;
+    let mut write = 0usize;
+    for read in 0..live {
+        let keep = pools[read]
+            .as_deref()
+            .is_some_and(|e| !e.has_disposed_sub_buf());
+        if keep {
+            if write != read {
+                pools[write] = pools[read].take();
+            }
+            write += 1;
+        } else {
+            pools[read] = None;
+            any_dropped = true;
+        }
+    }
+    *pool_count = write as u8;
+    if any_dropped {
+        for slot in hash {
+            if slot
+                .as_deref()
+                .is_some_and(VirtualMultiSlab::has_disposed_sub_buf)
+            {
+                *slot = None;
+            }
+        }
+    }
 }
 
 /// Inserts `slab` into a `VIRTUAL_MULTI_POOL_WAYS`-entry MRU array and
 /// `VIRTUAL_MULTI_HASH_LEN`-entry 64 KiB-granule hash table.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn record_virtual_multi_slab(
     pools: &mut [Option<Arc<VirtualMultiSlab>>; VIRTUAL_MULTI_POOL_WAYS],
     pool_count: &mut u8,
@@ -5764,7 +6376,9 @@ fn record_virtual_multi_slab(
     epoch: u64,
     cache_gen: u64,
     range: &MultiRange,
+    buffer_cache: &BufferCache,
 ) -> Arc<VirtualMultiSlab> {
+    let sub_bufs = VirtualMultiSlab::capture_sub_bufs(buffer_cache, range);
     let slab = Arc::new(VirtualMultiSlab {
         gpu_va,
         req_end,
@@ -5772,6 +6386,7 @@ fn record_virtual_multi_slab(
         epoch,
         cache_gen: AtomicU64::new(cache_gen),
         range: range.clone(),
+        sub_bufs,
     });
     if req_end > gpu_va {
         let first_granule = gpu_va >> 16;
@@ -5973,6 +6588,35 @@ struct MultiPoolEntry {
     last_touched_frame: AtomicU64,
     verified_cpu_gen: AtomicU64,
     all_static_clean: AtomicBool,
+    /// 64-bit UID bloom across all physical sub-buffers backing `range`
+    /// (`u64::MAX` when unpopulated or partially covered).
+    sub_uid_mask: AtomicU64,
+    /// Lazily captured `Weak<Buffer>` + last synced `(force_dirty_gen, granular_fdg)`
+    /// per physical sub-buffer of `range`, letting unrelated `GLOBAL_FDG_IB`
+    /// bumps skip `synchronize_multi_range_for_seq` and `check_entry_static_clean`
+    /// without retaining disposed buffers across `removal_generation` changes.
+    sub_buf_fdgs: OnceLock<Box<[(Weak<Buffer>, AtomicU64, AtomicU64)]>>,
+}
+
+/// Recomputes `(min_va, max_va)` bounding box over populated virtual multi-slabs
+/// (`(u64::MAX, 0)` when empty) so `ubo_multi_hash` probes gate in O(1).
+#[inline]
+fn recompute_virtual_multi_bbox(
+    pools: &[Option<Arc<VirtualMultiSlab>>; VIRTUAL_MULTI_POOL_WAYS],
+    pool_count: u8,
+) -> (u64, u64) {
+    let live = usize::from(pool_count);
+    let mut min_va = u64::MAX;
+    let mut max_va = 0u64;
+    for slot in &pools[..live] {
+        if let Some(e) = slot.as_deref() {
+            if e.req_end > e.gpu_va {
+                min_va = min_va.min(e.gpu_va);
+                max_va = max_va.max(e.req_end);
+            }
+        }
+    }
+    (min_va, max_va)
 }
 
 /// Classifies `[offset, offset + req_size)` inside a trailing-trimmed
@@ -6079,6 +6723,112 @@ fn slice_multi_range_trimmed(
     }
     sliced
 }
+
+/// In-place equivalent of [`slice_multi_range_trimmed`] that writes directly
+/// into `dst` using reusable `scratch` storage (with a stack fast path for up
+/// to 8 sub-ranges), returning `true` iff `dst` changed.
+///
+/// Allocates zero heap memory whenever the sliced result is single-range or
+/// already equals `dst`, and avoids intermediate `MultiRange::slice` + trailing
+/// trim `Vec` allocations when a multi-range binding actually changes.
+#[inline]
+fn slice_multi_range_into(
+    src: &MultiRange,
+    mapped_size: u64,
+    offset: u64,
+    req_size: u64,
+    scratch: &mut Vec<MemoryRange>,
+    dst: &mut MultiRange,
+) -> bool {
+    if offset >= mapped_size {
+        if is_single_range(dst, PTE_UNMAPPED, req_size) {
+            return false;
+        }
+        dst.set_single(PTE_UNMAPPED, req_size);
+        return true;
+    }
+    let take = req_size.min(mapped_size - offset);
+    if offset == 0 && take == mapped_size {
+        if dst.ranges() == src.ranges() {
+            return false;
+        }
+        *dst = src.clone();
+        return true;
+    }
+    let mut stack = [MemoryRange::new(0, 0); 8];
+    let mut stack_len = 0usize;
+    let mut use_scratch = false;
+    let mut rem_off = offset;
+    let mut rem_take = take;
+    for r in src.ranges() {
+        let r_size = r.size();
+        if rem_off >= r_size {
+            rem_off -= r_size;
+            continue;
+        }
+        let part_len = rem_take.min(r_size - rem_off);
+        let part = if r.is_unmapped() {
+            MemoryRange::unmapped(part_len)
+        } else {
+            MemoryRange::new(r.address() + rem_off, part_len)
+        };
+        if use_scratch {
+            scratch.push(part);
+        } else if stack_len < stack.len() {
+            stack[stack_len] = part;
+            stack_len += 1;
+        } else {
+            scratch.clear();
+            scratch.extend_from_slice(&stack);
+            scratch.push(part);
+            use_scratch = true;
+        }
+        rem_take -= part_len;
+        rem_off = 0;
+        if rem_take == 0 {
+            break;
+        }
+    }
+    let slice: &[MemoryRange] = if use_scratch {
+        while scratch.last().is_some_and(MemoryRange::is_unmapped) {
+            scratch.pop();
+        }
+        scratch.as_slice()
+    } else {
+        while stack_len > 0 && stack[stack_len - 1].is_unmapped() {
+            stack_len -= 1;
+        }
+        &stack[..stack_len]
+    };
+    match slice {
+        [] => {
+            if is_single_range(dst, PTE_UNMAPPED, req_size) {
+                false
+            } else {
+                dst.set_single(PTE_UNMAPPED, req_size);
+                true
+            }
+        }
+        [only] => {
+            if is_single_range(dst, only.address(), only.size()) {
+                false
+            } else {
+                dst.set_single(only.address(), only.size());
+                true
+            }
+        }
+        multi => {
+            if dst.ranges() == multi {
+                return false;
+            }
+            let mut owned = Vec::with_capacity(multi.len());
+            owned.extend_from_slice(multi);
+            *dst = MultiRange::new(owned);
+            true
+        }
+    }
+}
+
 /// Number of MRU enclosing compute storage-buffer pool entries kept inline on
 /// [`BufferManager`].
 const CP_SB_ENCLOSING_POOL_WAYS: usize = 32;
@@ -6123,15 +6873,15 @@ const IB_GRANULAR_CLEAN_EXPAND_MAX: u64 = 256 * 1024;
 const CLEAN_IB_WAYS: usize = 16;
 
 /// Number of per-`(stage, slot)` MRU ways in [`BufferManager::gp_ubo_pools`].
-const GP_UBO_POOL_WAYS: usize = 4;
+const GP_UBO_POOL_WAYS: usize = 8;
 
-/// Set count (`1024`) and associativity (`2`) for [`DrawVolPageCache`] (`2048` entries = 64 KiB, boxed).
-const DRAW_VOL_PAGE_CACHE_SETS: usize = 1024;
+/// Set count (`256`) and associativity (`2`) for [`DrawVolPageCache`] (`512` entries = 16 KiB, L1D-resident, boxed).
+const DRAW_VOL_PAGE_CACHE_SETS: usize = 256;
 const DRAW_VOL_PAGE_CACHE_WAYS: usize = 2;
 /// Total capacity of the persistent 2-way [`DrawVolPageCache`] on [`BufferManager`].
 const DRAW_VOL_PAGE_CACHE_LEN: usize = DRAW_VOL_PAGE_CACHE_SETS * DRAW_VOL_PAGE_CACHE_WAYS;
 
-const _: () = assert!(DRAW_VOL_PAGE_CACHE_LEN == 2048);
+const _: () = assert!(DRAW_VOL_PAGE_CACHE_LEN == 512);
 
 /// Single slot in [`DrawVolPageCache`], supporting single-page and contiguous
 /// multi-page (`1..=17` pages, `<= 64 KiB`) volatile or verified mixed UBO spans.
@@ -6263,7 +7013,7 @@ impl DrawVolPageCache {
     }
 
     #[inline]
-    fn insert(
+    fn insert_one(
         &mut self,
         buf_uid: u64,
         page_base: u64,
@@ -6272,15 +7022,17 @@ impl DrawVolPageCache {
         gfdg: u64,
         all_vol: bool,
     ) {
-        if buf_uid == 0 || cur_cpu_gen == 0 || page_count == 0 {
-            return;
-        }
-        if page_count > self.max_page_count {
-            self.max_page_count = page_count;
-        }
         let set = &mut self.entries[Self::set_index(buf_uid, page_base)];
         let e0 = set[0];
         let e0_same_key = e0.buf_uid == buf_uid && e0.page_base == page_base;
+        if e0_same_key
+            && e0.cpu_gen == cur_cpu_gen
+            && e0.gfdg == gfdg
+            && e0.page_count >= page_count
+            && (e0.all_volatile || !all_vol)
+        {
+            return;
+        }
         let e0_coalesce = e0_same_key
             && (e0.page_count == page_count
                 || (e0.cpu_gen == cur_cpu_gen
@@ -6306,6 +7058,16 @@ impl DrawVolPageCache {
         }
         let e1 = set[1];
         let e1_same_key = e1.buf_uid == buf_uid && e1.page_base == page_base;
+        if e1_same_key
+            && e1.cpu_gen == cur_cpu_gen
+            && e1.gfdg == gfdg
+            && e1.page_count >= page_count
+            && (e1.all_volatile || !all_vol)
+        {
+            set[1] = e0;
+            set[0] = e1;
+            return;
+        }
         let e1_coalesce = e1_same_key
             && (e1.page_count == page_count
                 || (e1.cpu_gen == cur_cpu_gen
@@ -6339,6 +7101,45 @@ impl DrawVolPageCache {
             page_count,
             all_volatile: all_vol,
         };
+    }
+
+    #[inline]
+    fn insert(
+        &mut self,
+        buf_uid: u64,
+        page_base: u64,
+        page_count: u8,
+        cur_cpu_gen: u32,
+        gfdg: u64,
+        all_vol: bool,
+    ) {
+        if buf_uid == 0 || cur_cpu_gen == 0 || page_count == 0 {
+            return;
+        }
+        if page_count > self.max_page_count {
+            self.max_page_count = page_count;
+        }
+        self.insert_one(buf_uid, page_base, page_count, cur_cpu_gen, gfdg, all_vol);
+        // For multi-page verified spans > 4 pages (e.g. 64 KiB / 16-page
+        // sequential read-ahead), insert suffix anchors every 4 pages so
+        // `lookup` stays <= 4 probes (`max_back <= 3`) while hitting every
+        // sub-span across the full read-ahead window.
+        let mut off = 4u8;
+        while off < page_count {
+            let Some(sub_base) = page_base.checked_add(u64::from(off) * CONTIGUOUS_PAGE_SIZE)
+            else {
+                break;
+            };
+            self.insert_one(
+                buf_uid,
+                sub_base,
+                page_count - off,
+                cur_cpu_gen,
+                gfdg,
+                all_vol,
+            );
+            off = off.saturating_add(4);
+        }
     }
 }
 
@@ -6386,6 +7187,7 @@ const DIRTY_IB_EXPAND_WAYS: usize = 4;
 ///   using 16-way MRU `clean_ib` (guarded by `granular_fdg()`,
 ///   `granular_dirty_gen()`, `granular_fault_disarm_gen()`, and `cur_cpu_gen`)
 ///   before falling back to `buf.is_range_granular_clean_fast`.
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn expand_clean_ib_bind_size(
@@ -6522,7 +7324,7 @@ const INSERT_BACKWARD_LOOKAHEAD_MAX: u64 = 2 * 1024 * 1024;
 /// [`BufferManager`].
 const IB_ENCLOSING_POOL_WAYS: usize = 16;
 /// Number of per-slot MRU ways in [`BufferManager::vertex_buffers_pool`].
-const VB_SLOT_POOL_WAYS: usize = 4;
+const VB_SLOT_POOL_WAYS: usize = 8;
 /// Number of shared MRU enclosing vertex-buffer pool entries kept inline on
 /// [`BufferManager`] behind the per-slot 4-way `vertex_buffers_pool`.
 const VB_SHARED_POOL_WAYS: usize = 16;
@@ -7241,6 +8043,25 @@ impl<const N: usize> ContiguousRegionCache<N> {
         }
     }
 
+    /// Drops only disposed [`Arc<Buffer>`] handles for every slot not already
+    /// verified for `keep_cache_gen`, preserving verified VA->PA region
+    /// mappings AND live (`!is_disposed()`) buffers across unrelated
+    /// `BufferCache::removal_generation` changes so [`Self::try_reuse_live_buf`]
+    /// can re-stamp them in O(1).
+    fn drop_disposed_buffers_except(&mut self, keep_cache_gen: u64) {
+        let len = usize::from(self.len);
+        for i in 0..len {
+            if self.hot_meta[i].buf_gen != keep_cache_gen {
+                let disposed = self.buffers[i].as_deref().is_none_or(Buffer::is_disposed);
+                if disposed {
+                    self.buffers[i] = None;
+                    self.last_touch_frame[i] = u64::MAX;
+                }
+                self.hot_meta[i].buf_gen = NO_CACHE_GEN;
+            }
+        }
+    }
+
     /// Returns the cached backing [`Arc<Buffer>`] for `idx` only when verified
     /// for `cache_gen`.
     #[inline]
@@ -7248,6 +8069,48 @@ impl<const N: usize> ContiguousRegionCache<N> {
         (idx < usize::from(self.len) && self.hot_meta[idx].buf_gen == cache_gen)
             .then(|| self.buffers[idx].as_ref())
             .flatten()
+    }
+
+    /// Re-validates a preserved live [`Arc<Buffer>`] in slot `idx` after an
+    /// unrelated `cache_gen` bump when `!buf.is_disposed() && buf.fully_contains(pa, size)`.
+    ///
+    /// Touches `cur_frame` and re-stamps `hot_meta[idx].buf_gen = cache_gen` in
+    /// place when the buffer covers the slot's full physical span; drops the
+    /// slot's buffer handle immediately if it was disposed.
+    #[inline]
+    fn try_reuse_live_buf(
+        &mut self,
+        idx: usize,
+        pa: u64,
+        size: u64,
+        cache_gen: u64,
+        cur_frame: u64,
+    ) -> Option<&Arc<Buffer>> {
+        if idx >= usize::from(self.len) {
+            return None;
+        }
+        let buf = self.buffers[idx].as_ref()?;
+        if buf.is_disposed() {
+            self.buffers[idx] = None;
+            self.hot_meta[idx].buf_gen = NO_CACHE_GEN;
+            self.last_touch_frame[idx] = u64::MAX;
+            return None;
+        }
+        if !buf.fully_contains(pa, size) {
+            return None;
+        }
+        if self.last_touch_frame[idx] != cur_frame {
+            buf.touch_used_frame(cur_frame);
+            self.last_touch_frame[idx] = cur_frame;
+        }
+        let meta = self.hot_meta[idx];
+        let span_len = meta.va_end.saturating_sub(meta.va_base);
+        if buf.fully_contains(meta.pa_base, span_len) {
+            self.buf_pa_starts[idx] = buf.address();
+            self.buf_pa_ends[idx] = buf.end_address();
+            self.hot_meta[idx].buf_gen = cache_gen;
+        }
+        self.buffers[idx].as_ref()
     }
 
     /// Refreshes slot `idx`'s backing [`Arc<Buffer>`] for `cache_gen` if `buf`
@@ -8044,6 +8907,11 @@ struct BuffersPerStage {
     /// Precomputed 64-bit hash of this stage's currently installed bindings
     /// (`0` = empty, [`STAGE_LAYOUT_HASH_UNKNOWN`] = unhashed / reset).
     stage_layout_hash: u64,
+    /// Precomputed 64-bit hash of this stage's `(binding, slot)` descriptors
+    /// ONLY (excluding UBO `sync_limits`), allowing `sync_limits`-only shader
+    /// switches to skip `bindings` checks, `last_bound_host` invalidation, and
+    /// `slot_to_binding` copies.
+    stage_slots_hash: u64,
     /// Sequence number at which every active mapped UBO slot in this stage was
     /// confirmed single-range, cached, and synced (enabling O(1) stage-level
     /// bloom skips in `bind_buffers_multi` and `update_buffers`).
@@ -8062,9 +8930,26 @@ struct BuffersPerStage {
     /// (`!has_non_ubo_gpu_write`, zero pending virtual writes, verified at
     /// `all_active_synced_cpu_gen` or whole-buffer clean).
     all_active_cpu_only_ok: bool,
+    /// `true` when every active mapped UBO slot at the last stamp had zero
+    /// volatile pages (`buf_clean_seq == cur_seq` / `!has_volatile_pages`),
+    /// allowing `cpu_gen_changed && !seq_changed` draws to keep stage-level
+    /// unchanged skips active.
+    all_active_non_volatile: bool,
     /// 64-bit bloom mask (`1u64 << (uid & 63)`) across all active mapped UBO
     /// slots' backing `Buffer::uid`s at `all_active_synced_seq`.
     bound_ubo_uid_mask: u64,
+    /// Flat per-slot UBO UID bloom bits (`1u64 << (uid & 63)`, `0` if unmapped,
+    /// `u64::MAX` if unknown) so partial bloom collisions compute
+    /// `bloom_hit_mask` in register ops without scanning all slots.
+    slot_uid_bits: [u64; constants::TOTAL_GP_UNIFORM_BUFFERS],
+    /// Per-slot bitmask of slots currently known to satisfy `cpu_only_ok`.
+    slot_cpu_only_mask: u32,
+    /// Per-slot bitmask of slots currently known to be non-volatile clean.
+    slot_non_volatile_mask: u32,
+    /// Per-slot `virtual_modified_sequence()` paired with `cached[s].slot_cpu_only_ok`.
+    slot_cpu_only_vmod: [i32; constants::TOTAL_GP_UNIFORM_BUFFERS],
+    /// Per-slot `global_cpu_only_ubo_inv_gen()` paired with `cached[s].slot_cpu_only_ok`.
+    slot_cpu_only_gpu_inv_gen: [u64; constants::TOTAL_GP_UNIFORM_BUFFERS],
     /// Reverse map `slot_idx -> binding_idx` (`u8::MAX` if unused) for O(1)
     /// bitmask iteration over `raw_dirty & active_slot_mask`.
     slot_to_binding: [u8; 32],
@@ -8097,6 +8982,7 @@ impl BuffersPerStage {
             volatile_slots: 0,
             active_slot_mask: 0,
             stage_layout_hash: 0,
+            stage_slots_hash: 0,
             all_active_synced_seq: i32::MIN,
             all_active_synced_cache_gen: NO_CACHE_GEN,
             all_active_synced_fdg_ubo: 0,
@@ -8104,7 +8990,13 @@ impl BuffersPerStage {
             all_active_synced_vmod: i32::MIN,
             all_active_synced_gpu_inv_gen: 0,
             all_active_cpu_only_ok: false,
+            all_active_non_volatile: false,
             bound_ubo_uid_mask: 0,
+            slot_uid_bits: [u64::MAX; constants::TOTAL_GP_UNIFORM_BUFFERS],
+            slot_cpu_only_mask: 0,
+            slot_non_volatile_mask: 0,
+            slot_cpu_only_vmod: [i32::MIN; constants::TOTAL_GP_UNIFORM_BUFFERS],
+            slot_cpu_only_gpu_inv_gen: [u64::MAX; constants::TOTAL_GP_UNIFORM_BUFFERS],
             slot_to_binding: [u8::MAX; 32],
             has_aliased_slots: false,
             unaligned: vec![false; count],
@@ -8190,6 +9082,7 @@ impl BuffersPerStage {
         }
         self.all_active_synced_seq = i32::MIN;
         self.all_active_cpu_only_ok = false;
+        self.all_active_non_volatile = false;
         self.cached[index].invalidate_range();
         true
     }
@@ -8214,6 +9107,7 @@ impl BuffersPerStage {
         if is_multi || (self.volatile_slots & self.active_slot_mask) != 0 {
             self.all_active_synced_seq = i32::MIN;
             self.all_active_cpu_only_ok = false;
+            self.all_active_non_volatile = false;
         }
         self.cached[index].invalidate_range();
         true
@@ -8238,6 +9132,7 @@ impl BuffersPerStage {
             self.dirty_slots = u32::MAX;
             self.all_active_synced_seq = i32::MIN;
             self.all_active_cpu_only_ok = false;
+            self.all_active_non_volatile = false;
         }
     }
 
@@ -8263,6 +9158,7 @@ impl BuffersPerStage {
         if self.volatile_slots != 0 {
             self.all_active_synced_seq = i32::MIN;
             self.all_active_cpu_only_ok = false;
+            self.all_active_non_volatile = false;
         }
         self.volatile_slots != 0
     }
@@ -8308,6 +9204,9 @@ impl BuffersPerStage {
         self.dirty_slots = u32::MAX;
         self.all_active_synced_seq = i32::MIN;
         self.all_active_cpu_only_ok = false;
+        self.all_active_non_volatile = false;
+        self.slot_cpu_only_mask = 0;
+        self.slot_non_volatile_mask = 0;
     }
 
     fn invalidate_cache_preserving_host(&mut self, keep_cache_gen: u64) {
@@ -8317,6 +9216,9 @@ impl BuffersPerStage {
         self.dirty_slots = u32::MAX;
         self.all_active_synced_seq = i32::MIN;
         self.all_active_cpu_only_ok = false;
+        self.all_active_non_volatile = false;
+        self.slot_cpu_only_mask = 0;
+        self.slot_non_volatile_mask = 0;
     }
 
     fn clear_last_bound_host(&mut self) {
@@ -8324,6 +9226,9 @@ impl BuffersPerStage {
         self.dirty_slots = u32::MAX;
         self.all_active_synced_seq = i32::MIN;
         self.all_active_cpu_only_ok = false;
+        self.all_active_non_volatile = false;
+        self.slot_cpu_only_mask = 0;
+        self.slot_non_volatile_mask = 0;
     }
 
     /// Call `f` with the bounds of every slot that the current bindings use.
@@ -8384,6 +9289,7 @@ impl BuffersPerStage {
         if any_dirty || new_count != old_count {
             self.all_active_synced_seq = i32::MIN;
             self.all_active_cpu_only_ok = false;
+            self.all_active_non_volatile = false;
         }
         self.active_slot_mask = active_mask;
         self.count = new_count;
@@ -8397,14 +9303,17 @@ impl BuffersPerStage {
 
     /// Installs precomputed `(BufferDescriptor, sync_limit)` uniform-buffer
     /// slices for one stage, skipping unchanged stages in a single `u64` hash
-    /// compare, avoiding per-switch `ubo_used_sizes` lookups, and reusing
-    /// precomputed `(slot_to_binding, has_aliased_slots)` without rebuilding.
+    /// compare, fast-pathing `sync_limits`-only switches via `stage_slots_hash`
+    /// (skipping `bindings` comparison, `last_bound_host` invalidation, and
+    /// `slot_to_binding` copies), and reusing precomputed `(slot_to_binding,
+    /// has_aliased_slots)` without rebuilding.
     #[inline]
     fn set_uniform_bindings_precomputed(
         &mut self,
         resolved: &[(BufferDescriptor, u64)],
         active_mask: u32,
         stage_hash: u64,
+        stage_slots_hash: u64,
         slot_to_binding: &[u8; 32],
         has_aliased_slots: bool,
     ) -> bool {
@@ -8412,6 +9321,30 @@ impl BuffersPerStage {
             return false;
         }
         let new_count = resolved.len();
+        if stage_slots_hash != STAGE_LAYOUT_HASH_UNKNOWN
+            && self.stage_slots_hash == stage_slots_hash
+            && self.count == new_count
+            && self.active_slot_mask == active_mask
+        {
+            let mut any_dirty = false;
+            for (i, &(desc, new_limit)) in resolved.iter().enumerate() {
+                let old_limit = self.sync_limits[i];
+                if new_limit != old_limit {
+                    self.sync_limits[i] = new_limit;
+                    if new_limit > old_limit {
+                        self.mark_slot_dirty(usize::from(desc.slot));
+                        any_dirty = true;
+                    }
+                }
+            }
+            if any_dirty {
+                self.all_active_synced_seq = i32::MIN;
+                self.all_active_cpu_only_ok = false;
+                self.all_active_non_volatile = false;
+            }
+            self.stage_layout_hash = stage_hash;
+            return any_dirty;
+        }
         let old_count = self.count;
         let common = old_count.min(new_count);
         let mut any_dirty = false;
@@ -8449,10 +9382,12 @@ impl BuffersPerStage {
         if any_dirty || new_count != old_count {
             self.all_active_synced_seq = i32::MIN;
             self.all_active_cpu_only_ok = false;
+            self.all_active_non_volatile = false;
         }
         self.active_slot_mask = active_mask;
         self.count = new_count;
         self.stage_layout_hash = stage_hash;
+        self.stage_slots_hash = stage_slots_hash;
         if slots_changed {
             self.slot_to_binding = *slot_to_binding;
             self.has_aliased_slots = has_aliased_slots;
@@ -8466,6 +9401,7 @@ impl BuffersPerStage {
         ubo_used_sizes: Option<&[u32]>,
     ) -> bool {
         self.stage_layout_hash = STAGE_LAYOUT_HASH_UNKNOWN;
+        self.stage_slots_hash = STAGE_LAYOUT_HASH_UNKNOWN;
         let new_count = descriptors.len();
         let old_count = self.count;
         if new_count == 0 && old_count == 0 {
@@ -8543,6 +9479,7 @@ impl BuffersPerStage {
         if any_dirty || new_count != old_count {
             self.all_active_synced_seq = i32::MIN;
             self.all_active_cpu_only_ok = false;
+            self.all_active_non_volatile = false;
         }
         self.active_slot_mask = active_mask;
         self.count = new_count;
@@ -8550,33 +9487,97 @@ impl BuffersPerStage {
         any_dirty
     }
 
-    /// Returns `Some((uid_mask, cpu_only_ok))` when active UBO binding `i`
-    /// (`slot_idx`) is cached and synchronized at `(cache_gen, cur_seq, cur_fdg_ubo)`
-    /// (covering single-range, `can_collapse_sub0`, and genuine multi-range UBO
-    /// slots; returning `Some((0, true))` when unmapped), or `None` when this
+    /// Records per-slot bloom/cpu-only/non-volatile metadata for a UBO slot
+    /// after Pass 1 or Pass 2 resolved/verified it, returning `true` if
+    /// `slot_uid_bits[slot_idx]` changed.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn record_slot_bloom_meta(
+        &mut self,
+        slot_idx: usize,
+        uid_bit: u64,
+        cpu_only: bool,
+        non_volatile: bool,
+        cur_cpu_gen: u32,
+        cur_vmod: i32,
+        cur_gpu_inv_gen: u64,
+    ) -> bool {
+        if slot_idx >= constants::TOTAL_GP_UNIFORM_BUFFERS {
+            return false;
+        }
+        let old = self.slot_uid_bits[slot_idx];
+        self.slot_uid_bits[slot_idx] = uid_bit;
+        let bit = 1u32 << slot_idx;
+        if cpu_only && cur_cpu_gen != 0 {
+            self.slot_cpu_only_mask |= bit;
+            self.slot_cpu_only_vmod[slot_idx] = cur_vmod;
+            self.slot_cpu_only_gpu_inv_gen[slot_idx] = cur_gpu_inv_gen;
+        } else {
+            self.slot_cpu_only_mask &= !bit;
+        }
+        if non_volatile {
+            self.slot_non_volatile_mask |= bit;
+        } else {
+            self.slot_non_volatile_mask &= !bit;
+        }
+        old != uid_bit
+    }
+
+    /// Recomputes `bound_ubo_uid_mask` purely from the flat L1-resident
+    /// `slot_uid_bits` array over `active_slot_mask` (zero `Arc<Buffer>` derefs).
+    #[inline]
+    fn recompute_bound_ubo_uid_mask_from_slots(&mut self) -> bool {
+        if self.active_slot_mask >= (1u32 << constants::TOTAL_GP_UNIFORM_BUFFERS) {
+            return false;
+        }
+        let mut am = self.active_slot_mask;
+        let mut mask = 0u64;
+        while am != 0 {
+            let s = am.trailing_zeros() as usize;
+            am &= am - 1;
+            let b = self.slot_uid_bits[s];
+            if b == u64::MAX {
+                return false;
+            }
+            mask |= b;
+        }
+        self.bound_ubo_uid_mask = mask;
+        true
+    }
+
+    /// Reads cached `(uid_bit, cpu_only_ok, non_volatile)` for active UBO
+    /// binding `i` (`slot_idx`) after Pass 2 resolved it, using
+    /// `CachedSlot::slot_cpu_only_ok` and `CachedMultiSlot::sub_cpu_only_ok`
+    /// with ZERO `buffer_cache.find_buffer_arc` calls. Returns `None` if this
     /// slot disqualifies stage-level bloom stamping.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn ubo_slot_bloom_bit(
-        &self,
+    fn ubo_slot_bloom_bit_cached(
+        &mut self,
         i: usize,
         slot_idx: usize,
-        buffer_cache: &BufferCache,
         cache_gen: u64,
         cur_seq: i32,
         cur_cpu_gen: u32,
         cur_vmod: i32,
+        cur_gpu_inv_gen: u64,
         cur_fdg_ubo: u64,
-    ) -> Option<(u64, bool)> {
+        refresh_way0_if_unstamped: bool,
+    ) -> Option<(u64, bool, bool)> {
         let bounds = self.buffers.get(slot_idx)?;
         if bounds.is_unmapped() {
-            return Some((0, true));
+            return Some((0, true, true));
         }
         let sync_limit = self.sync_limits[i];
-        let slot = &self.cached[slot_idx];
-        if bounds.range.count() == 1
-            || CachedSlot::can_collapse_sub0(&bounds.range, false, false, sync_limit)
-        {
+        let is_single = bounds.range.count() == 1
+            || CachedSlot::can_collapse_sub0(&bounds.range, false, false, sync_limit);
+        let eff_sync_limit = if is_single {
+            0
+        } else {
+            bounds.range.total_size().min(sync_limit)
+        };
+        let slot = &mut self.cached[slot_idx];
+        if is_single {
             if slot.cache_gen != cache_gen
                 || slot.last_addr == u64::MAX
                 || slot.sync_seq != cur_seq
@@ -8586,19 +9587,40 @@ impl BuffersPerStage {
             {
                 return None;
             }
+            let uid_bit = 1u64 << (slot.cached_buf_uid & 63);
+            let non_vol = cur_seq != i32::MIN
+                && (slot.buf_clean_seq == cur_seq
+                    || slot.bufs[0]
+                        .as_deref()
+                        .is_some_and(|b| !b.has_volatile_pages()));
+            let cached_cpu_ok = cur_cpu_gen != 0
+                && slot.slot_cpu_only_ok
+                && slot.slot_cpu_only_cpu_gen == cur_cpu_gen
+                && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS
+                && self.slot_cpu_only_vmod[slot_idx] == cur_vmod
+                && self.slot_cpu_only_gpu_inv_gen[slot_idx] == cur_gpu_inv_gen;
+            if cached_cpu_ok {
+                return Some((uid_bit, true, non_vol));
+            }
+            if refresh_way0_if_unstamped {
+                let cpu_ok = slot.stamp_ubo_cpu_only_from_way0(cur_cpu_gen, false)?;
+                if cpu_ok && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS {
+                    self.slot_cpu_only_vmod[slot_idx] = cur_vmod;
+                    self.slot_cpu_only_gpu_inv_gen[slot_idx] = cur_gpu_inv_gen;
+                }
+                return Some((uid_bit, cpu_ok, non_vol));
+            }
+            // When `refresh_way0_if_unstamped == false` and the slot was already
+            // resolved in this draw, `slot_cpu_only_ok` was already evaluated;
+            // still verify `!has_pending_virtual_writes_fast` only when not
+            // already verified.
             let buf = slot.bufs[0].as_ref()?;
             if buf.has_pending_virtual_writes_fast() {
                 return None;
             }
-            let cpu_only_ok = cur_cpu_gen != 0
-                && !buf.has_non_ubo_gpu_write()
-                && buf.force_dirty_gen() == slot.force_dirty_gen
-                && buf.granular_fdg() == slot.granular_fdg
-                && (slot.verified_cpu_gen == cur_cpu_gen || buf.whole_and_bitmap_clean_fast().0);
-            return Some((1u64 << (slot.cached_buf_uid & 63), cpu_only_ok));
+            return Some((uid_bit, false, non_vol));
         }
         let cached = slot.last_multi()?;
-        let eff_sync_limit = bounds.range.total_size().min(sync_limit);
         if cached.cache_gen != cache_gen
             || cached.sync_seq != cur_seq
             || cached.bound_kind != BOUND_KIND_UBO
@@ -8610,53 +9632,22 @@ impl BuffersPerStage {
         {
             return None;
         }
-        let mut cpu_only_ok = cur_cpu_gen != 0;
-        if cpu_only_ok {
-            let mut remaining = eff_sync_limit;
-            for sub_idx in 0..bounds.range.count() {
-                if remaining == 0 {
-                    break;
-                }
-                let sub = bounds.range.get_sub_range(sub_idx);
-                let addr = sub.address();
-                let sz = sub.size().min(remaining);
-                remaining = remaining.saturating_sub(sub.size());
-                if addr == PTE_UNMAPPED || sz == 0 {
-                    continue;
-                }
-                let Some(sub_buf) = buffer_cache.find_buffer_arc(addr, sz) else {
-                    cpu_only_ok = false;
-                    break;
-                };
-                if !sub_buf.fully_contains(addr, sz)
-                    || sub_buf.has_pending_virtual_writes_fast()
-                    || sub_buf.has_non_ubo_gpu_write()
-                {
-                    cpu_only_ok = false;
-                    break;
-                }
-                let sub_clean = sub_buf.whole_and_bitmap_clean_fast().0
-                    || (!sub_buf.has_volatile_pages() && !sub_buf.has_dirty())
-                    || (!sub_buf.has_inline_dirty_overlapping(addr, sz)
-                        && sub_buf.is_range_volatile_verified_for_cpu_gen(addr, sz, cur_cpu_gen));
-                if !sub_clean {
-                    cpu_only_ok = false;
-                    break;
-                }
-            }
-        }
-        Some((cached.sub_uid_mask, cpu_only_ok))
+        let cpu_only_ok = cur_cpu_gen != 0
+            && cached.sub_cpu_only_ok
+            && cached.sub_cpu_only_cpu_gen == cur_cpu_gen
+            && cached.sub_cpu_only_gpu_inv_gen == cur_gpu_inv_gen;
+        Some((cached.sub_uid_mask, cpu_only_ok, false))
     }
 
-    /// Recomputes `bound_ubo_uid_mask` and stamps `all_active_synced_*` when
-    /// every active mapped UBO slot in this stage is cached and synchronized
-    /// at `(cache_gen, cur_seq, cur_fdg_ubo)` (including volatile/multi-range
-    /// UBO slots whose backing sub-buffers satisfy pure-CPU invariants).
+    /// Recomputes `bound_ubo_uid_mask` and stamps `all_active_synced_*` from
+    /// cached per-slot metadata (ZERO `buffer_cache.find_buffer_arc` lookups).
+    /// Used ONLY for compute single-stage binds, sync-only `update_buffers`,
+    /// and rare non-partial `!need_sync_all` stages that lacked a prior stamp;
+    /// steady-state graphics `bind_buffers_multi` accumulates inline in Pass 1.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn refresh_ubo_bloom_stamp(
+    fn refresh_ubo_bloom_stamp_cached(
         &mut self,
-        buffer_cache: &BufferCache,
         cache_gen: u64,
         cur_seq: i32,
         cur_cpu_gen: u32,
@@ -8667,30 +9658,48 @@ impl BuffersPerStage {
         if self.count == 0 || cur_seq == i32::MIN {
             self.all_active_synced_seq = i32::MIN;
             self.all_active_cpu_only_ok = false;
+            self.all_active_non_volatile = false;
             return;
         }
         let mut uid_mask = 0u64;
         let mut all_cpu_only = cur_cpu_gen != 0;
+        let mut all_non_volatile = (self.volatile_slots & self.active_slot_mask) == 0;
+        let mut cpu_only_mask = 0u32;
+        let mut non_volatile_mask = 0u32;
         for i in 0..self.count {
             let slot_idx = self.bindings[i].slot as usize;
-            let Some((bit, slot_cpu_only)) = self.ubo_slot_bloom_bit(
+            let Some((bit, slot_cpu_only, slot_non_vol)) = self.ubo_slot_bloom_bit_cached(
                 i,
                 slot_idx,
-                buffer_cache,
                 cache_gen,
                 cur_seq,
                 cur_cpu_gen,
                 cur_vmod,
+                cur_gpu_inv_gen,
                 cur_fdg_ubo,
+                true,
             ) else {
                 self.all_active_synced_seq = i32::MIN;
                 self.all_active_cpu_only_ok = false;
+                self.all_active_non_volatile = false;
                 return;
             };
+            if slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS {
+                self.slot_uid_bits[slot_idx] = bit;
+                if slot_cpu_only {
+                    cpu_only_mask |= 1u32 << slot_idx;
+                }
+                if slot_non_vol {
+                    non_volatile_mask |= 1u32 << slot_idx;
+                }
+            }
             uid_mask |= bit;
             all_cpu_only &= slot_cpu_only;
+            all_non_volatile &= slot_non_vol;
         }
         self.bound_ubo_uid_mask = uid_mask;
+        self.slot_cpu_only_mask = cpu_only_mask;
+        self.slot_non_volatile_mask = non_volatile_mask;
         self.all_active_synced_seq = cur_seq;
         self.all_active_synced_cache_gen = cache_gen;
         self.all_active_synced_fdg_ubo = cur_fdg_ubo;
@@ -8698,71 +9707,225 @@ impl BuffersPerStage {
         self.all_active_synced_vmod = cur_vmod;
         self.all_active_synced_gpu_inv_gen = cur_gpu_inv_gen;
         self.all_active_cpu_only_ok = all_cpu_only;
+        self.all_active_non_volatile = all_non_volatile;
     }
+}
 
-    /// Updates stage-level bloom metadata after Pass 1 skipped unchanged slots
-    /// via `stage_bloom_ok` and resolved only the slots in `dirty_slots_mask`
-    /// (zero `Arc<Buffer>` derefs on skipped clean slots).
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn refresh_ubo_bloom_stamp_partial(
-        &mut self,
-        buffer_cache: &BufferCache,
-        dirty_slots_mask: u32,
-        cache_gen: u64,
-        cur_seq: i32,
-        cur_cpu_gen: u32,
-        cur_vmod: i32,
-        cur_gpu_inv_gen: u64,
-        cur_fdg_ubo: u64,
-    ) {
-        if self.count == 0
-            || (self.volatile_slots & self.active_slot_mask) != 0
-            || cur_seq == i32::MIN
-            || self.all_active_synced_cache_gen != cache_gen
-        {
-            self.all_active_synced_seq = i32::MIN;
-            self.all_active_cpu_only_ok = false;
-            return;
+/// Resolves the UBO dirty-UID bloom mask between `since_fdg` and `cur_fdg_ubo`,
+/// reusing `prev_bloom` when `since_fdg == prev_fdg_ubo`, returning `Some(0)`
+/// when `since_fdg == cur_fdg_ubo`, and falling back to
+/// `ubo_dirty_uid_bloom_since(since_fdg, cur_fdg_ubo)` on cross-stage `fdg`
+/// desync (`since_fdg != prev_fdg_ubo`). Returns `None` when bloom context is
+/// unavailable (`cur_fdg_ubo == 0 || since_fdg == 0`) or ring overflowed.
+#[inline]
+fn resolve_ubo_bloom_for(
+    since_fdg: u64,
+    prev_fdg_ubo: u64,
+    cur_fdg_ubo: u64,
+    prev_bloom: Option<u64>,
+) -> Option<u64> {
+    if cur_fdg_ubo == 0 || since_fdg == 0 {
+        return None;
+    }
+    if since_fdg == cur_fdg_ubo {
+        Some(0)
+    } else if since_fdg == prev_fdg_ubo {
+        prev_bloom
+    } else {
+        super::buffer::ubo_dirty_uid_bloom_since(since_fdg, cur_fdg_ubo)
+    }
+}
+
+/// Computes a 64-bit hash of ONLY `(desc.binding, desc.slot)` across a stage's
+/// uniform-buffer descriptors (excluding `sync_limits`), never returning
+/// [`STAGE_LAYOUT_HASH_UNKNOWN`] (and returning `0` only for empty stages).
+#[inline]
+fn compute_uniform_stage_slots_hash(resolved: &[(BufferDescriptor, u64)]) -> u64 {
+    if resolved.is_empty() {
+        return 0;
+    }
+    let mut h =
+        (0x9E37_79B9_7F4A_7C15u64 ^ (resolved.len() as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    for &(desc, _) in resolved {
+        let v = u64::from(desc.binding as u32) | (u64::from(desc.slot) << 32);
+        h = (h ^ v).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 27;
+    }
+    if h == 0 || h == STAGE_LAYOUT_HASH_UNKNOWN {
+        1
+    } else {
+        h
+    }
+}
+
+/// Number of direct-mapped fallback precomputed graphics buffer-binding caches
+/// for programs whose `program.gp_buf_bindings.layout_hash == (0, 0)` (e.g.
+/// depth-only mesh / compute-emulated graphics shaders).
+const RECENT_FALLBACK_GP_BUF_BINDINGS: usize = 32;
+
+/// Locally precomputed graphics buffer-binding metadata cached on
+/// [`BufferManager`] for programs whose `program.gp_buf_bindings.layout_hash`
+/// is `(0, 0)`, eliminating per-switch `Arc::downgrade` and
+/// `STAGE_LAYOUT_HASH_UNKNOWN` rescans.
+struct CachedFallbackGpBufBindings {
+    program: Weak<CachedShaderProgram>,
+    sizes_key: (usize, usize),
+    nonempty: NonemptyStages,
+    layout_hash: (u64, u64),
+    storage_stage_hashes: [u64; constants::SHADER_STAGES],
+    uniform_stage_hashes: [u64; constants::SHADER_STAGES],
+    uniform_stage_slots_hashes: [u64; constants::SHADER_STAGES],
+    storage_active_slot_mask: [u32; constants::SHADER_STAGES],
+    uniform_active_slot_mask: [u32; constants::SHADER_STAGES],
+    storage_slot_to_binding: [[u8; 32]; constants::SHADER_STAGES],
+    storage_has_aliased_slots: [bool; constants::SHADER_STAGES],
+    uniform_slot_to_binding: [[u8; 32]; constants::SHADER_STAGES],
+    uniform_has_aliased_slots: [bool; constants::SHADER_STAGES],
+    resolved_uniforms: [Box<[(BufferDescriptor, u64)]>; constants::SHADER_STAGES],
+}
+
+impl CachedFallbackGpBufBindings {
+    fn build(
+        program: &Arc<CachedShaderProgram>,
+        sizes_key: (usize, usize),
+        ubo_used_sizes: Option<&[u32]>,
+    ) -> Self {
+        let bindings = &program.bindings;
+        let nonempty = NonemptyStages::of(bindings);
+        let mut storage_stage_hashes = [0u64; constants::SHADER_STAGES];
+        let mut uniform_stage_hashes = [0u64; constants::SHADER_STAGES];
+        let mut uniform_stage_slots_hashes = [0u64; constants::SHADER_STAGES];
+        let mut storage_active_slot_mask = [0u32; constants::SHADER_STAGES];
+        let mut uniform_active_slot_mask = [0u32; constants::SHADER_STAGES];
+        let mut storage_slot_to_binding = [[u8::MAX; 32]; constants::SHADER_STAGES];
+        let mut storage_has_aliased_slots = [false; constants::SHADER_STAGES];
+        let mut uniform_slot_to_binding = [[u8::MAX; 32]; constants::SHADER_STAGES];
+        let mut uniform_has_aliased_slots = [false; constants::SHADER_STAGES];
+        let mut resolved_uniforms: [Box<[(BufferDescriptor, u64)]>; constants::SHADER_STAGES] =
+            Default::default();
+        let mut whole = (0x243F_6A88_85A3_08D3u64, 0x1319_8A2E_0370_7344u64);
+
+        #[inline]
+        const fn mix_hash128(h: &mut (u64, u64), v: u64) {
+            h.0 = (h.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h.0 ^= h.0 >> 32;
+            h.1 =
+                h.1.wrapping_add(v ^ 0xBF58_476D_1CE4_E5B9)
+                    .wrapping_mul(0x94D0_49BB_1331_11EB);
+            h.1 ^= h.1 >> 29;
         }
-        let mut uid_mask = self.bound_ubo_uid_mask;
-        let mut all_cpu_only = self.all_active_cpu_only_ok
-            && cur_cpu_gen != 0
-            && self.all_active_synced_cpu_gen == cur_cpu_gen
-            && self.all_active_synced_vmod == cur_vmod
-            && self.all_active_synced_gpu_inv_gen == cur_gpu_inv_gen;
-        let mut dm = dirty_slots_mask;
-        while dm != 0 {
-            let slot_idx = dm.trailing_zeros() as usize;
-            dm &= dm - 1;
-            let bi = self.slot_to_binding[slot_idx];
-            if bi == u8::MAX {
-                continue;
+        #[inline]
+        const fn mix_hash64(h: u64, v: u64) -> u64 {
+            let x = (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x ^ (x >> 32)
+        }
+
+        for stage in 0..constants::SHADER_STAGES {
+            let sb = &bindings.storage_buffer_bindings[stage];
+            if !sb.is_empty() {
+                let mut sh = mix_hash64(0x9E37_79B9_7F4A_7C15u64, sb.len() as u64);
+                let mut mask = 0u32;
+                let s_map = &mut storage_slot_to_binding[stage];
+                let mut s_aliased = false;
+                for (i, desc) in sb.iter().enumerate() {
+                    let slot_idx = usize::from(desc.slot);
+                    if slot_idx < 32 {
+                        mask |= 1u32 << slot_idx;
+                    } else {
+                        mask = u32::MAX;
+                    }
+                    if !s_aliased {
+                        if slot_idx >= 32 || i >= 254 || s_map[slot_idx] != u8::MAX {
+                            s_aliased = true;
+                        } else {
+                            s_map[slot_idx] = i as u8;
+                        }
+                    }
+                    sh = mix_hash64(
+                        sh,
+                        u64::from(desc.binding as u32) | (u64::from(desc.slot) << 32),
+                    );
+                }
+                if sh == 0 || sh == STAGE_LAYOUT_HASH_UNKNOWN {
+                    sh = 1;
+                }
+                storage_stage_hashes[stage] = sh;
+                storage_active_slot_mask[stage] = mask;
+                storage_has_aliased_slots[stage] = s_aliased;
             }
-            let Some((bit, slot_cpu_only)) = self.ubo_slot_bloom_bit(
-                usize::from(bi),
-                slot_idx,
-                buffer_cache,
-                cache_gen,
-                cur_seq,
-                cur_cpu_gen,
-                cur_vmod,
-                cur_fdg_ubo,
-            ) else {
-                self.all_active_synced_seq = i32::MIN;
-                self.all_active_cpu_only_ok = false;
-                return;
-            };
-            uid_mask |= bit;
-            all_cpu_only &= slot_cpu_only;
+            mix_hash128(&mut whole, ((stage as u64) << 56) | (sb.len() as u64));
+            mix_hash128(&mut whole, storage_stage_hashes[stage]);
+
+            let cb = &bindings.constant_buffer_bindings[stage];
+            if !cb.is_empty() {
+                let mut uh = mix_hash64(0xBF58_476D_1CE4_E5B9u64, cb.len() as u64);
+                let mut mask = 0u32;
+                let u_map = &mut uniform_slot_to_binding[stage];
+                let mut u_aliased = false;
+                let mut resolved = Vec::with_capacity(cb.len());
+                for (i, &desc) in cb.iter().enumerate() {
+                    let slot_idx = usize::from(desc.slot);
+                    if slot_idx < 32 {
+                        mask |= 1u32 << slot_idx;
+                    } else {
+                        mask = u32::MAX;
+                    }
+                    if !u_aliased {
+                        if slot_idx >= 32 || i >= 254 || u_map[slot_idx] != u8::MAX {
+                            u_aliased = true;
+                        } else {
+                            u_map[slot_idx] = i as u8;
+                        }
+                    }
+                    let limit = ubo_used_sizes
+                        .and_then(|sizes| {
+                            usize::try_from(desc.binding)
+                                .ok()
+                                .and_then(|b| sizes.get(b).copied())
+                                .filter(|&sz| sz > 0 && sz < 65536)
+                                .map(u64::from)
+                        })
+                        .unwrap_or(u64::MAX);
+                    uh = mix_hash64(
+                        uh,
+                        u64::from(desc.binding as u32) | (u64::from(desc.slot) << 32),
+                    );
+                    uh = mix_hash64(uh, limit);
+                    resolved.push((desc, limit));
+                }
+                if uh == 0 || uh == STAGE_LAYOUT_HASH_UNKNOWN {
+                    uh = 1;
+                }
+                uniform_stage_hashes[stage] = uh;
+                uniform_stage_slots_hashes[stage] = compute_uniform_stage_slots_hash(&resolved);
+                uniform_active_slot_mask[stage] = mask;
+                uniform_has_aliased_slots[stage] = u_aliased;
+                resolved_uniforms[stage] = resolved.into_boxed_slice();
+            }
+            mix_hash128(
+                &mut whole,
+                0x8000_0000_0000_0000u64 | ((stage as u64) << 56) | (cb.len() as u64),
+            );
+            mix_hash128(&mut whole, uniform_stage_hashes[stage]);
         }
-        self.bound_ubo_uid_mask = uid_mask;
-        self.all_active_synced_seq = cur_seq;
-        self.all_active_synced_fdg_ubo = cur_fdg_ubo;
-        self.all_active_synced_cpu_gen = cur_cpu_gen;
-        self.all_active_synced_vmod = cur_vmod;
-        self.all_active_synced_gpu_inv_gen = cur_gpu_inv_gen;
-        self.all_active_cpu_only_ok = all_cpu_only;
+
+        let layout_hash = if whole == (0, 0) { (1, 0) } else { whole };
+        Self {
+            program: Arc::downgrade(program),
+            sizes_key,
+            nonempty,
+            layout_hash,
+            storage_stage_hashes,
+            uniform_stage_hashes,
+            uniform_stage_slots_hashes,
+            storage_active_slot_mask,
+            uniform_active_slot_mask,
+            storage_slot_to_binding,
+            storage_has_aliased_slots,
+            uniform_slot_to_binding,
+            uniform_has_aliased_slots,
+            resolved_uniforms,
+        }
     }
 }
 
@@ -9263,6 +10426,19 @@ enum FastUboPoolOutcome {
     Fallback,
 }
 
+/// Outcome of resolving one pending graphics UBO slot inline inside the fused
+/// [`BufferManager::bind_ubo_multi_pass1_fused`] pass.
+enum FusedUboResolve {
+    /// Way-0 pool hit with `cached[slot].bufs[0]` already covering `(pa, size)`
+    /// at `cache_gen`; Pass 1 can resolve directly via `try_resolve_clean_way0_buf`.
+    Way0Ready { pa: u64, size: u64 },
+    /// Slot resolved at unchanged `cache_gen`; Pass 1 reads `buffers[slot].range`.
+    Resolved,
+    /// Cold miss created/merged a `Buffer` in `BufferCache` and advanced
+    /// `removal_generation()` to `post_cache_gen`.
+    CacheGenBumped(u64),
+}
+
 /// Orchestrates buffer creation, binding, and synchronization for one GPU
 /// channel's compute and graphics pipelines.
 pub struct BufferManager {
@@ -9290,6 +10466,12 @@ pub struct BufferManager {
     ib_multi_slot_gen: [u32; IB_MULTI_POOL_WAYS],
     /// Bitmask of populated slots in `ib_multi_pools` (`0..32`).
     ib_multi_pool_mask: u32,
+    /// Inclusive lower GPU VA bound across all populated `ib_multi_pools` slots
+    /// (`u64::MAX` when `ib_multi_pool_mask == 0`).
+    ib_multi_min_va: u64,
+    /// Exclusive upper GPU VA bound across all populated `ib_multi_pools` slots
+    /// (`0` when `ib_multi_pool_mask == 0`).
+    ib_multi_max_va: u64,
     /// Number of populated slots in `ib_multi_pools` (`0..=IB_MULTI_POOL_WAYS`).
     ib_multi_pool_count: u8,
     /// Most recently hit slot index in `ib_multi_pools` (`u8::MAX` if none).
@@ -9303,6 +10485,10 @@ pub struct BufferManager {
     /// so `ib_direct_multi_slot` hits verify `(remap_gen, cache_gen, flags, bounds)`
     /// without chasing `Arc<MultiPoolEntry>` or `OnceLock::get()`.
     ib_multi_flat: Box<[IbMultiHashEntry; IB_MULTI_POOL_WAYS]>,
+    /// Flat per-slot commit-side mirror for `ib_multi_pools[0..IB_MULTI_POOL_WAYS]`
+    /// so `commit_graphics_bindings` emits `BufferRange` directly with ZERO
+    /// `Arc<MultiPoolEntry>` / `Arc<MultiRangeBuffer>` derefs when unchanged.
+    ib_multi_commit_flat: Box<[IbMultiCommitFlat; IB_MULTI_POOL_WAYS]>,
     /// Zero-`Arc` active multi-range IB slot `(pool_idx, slot_gen, rel_off, direct_take)`
     /// indexing directly into `ib_multi_pools[pool_idx]`.
     ib_direct_multi_slot: Option<(u16, u32, u64, u64)>,
@@ -9360,6 +10546,13 @@ pub struct BufferManager {
     ubo_multi_pools: Box<[Option<Arc<VirtualMultiSlab>>; VIRTUAL_MULTI_POOL_WAYS]>,
     /// Number of populated MRU slots in `ubo_multi_pools` (`0..=16`).
     ubo_multi_pool_count: u8,
+    /// Inclusive lower GPU VA bound across all populated `ubo_multi_pools` slots
+    /// (`u64::MAX` when empty), gating `ubo_multi_hash` in O(1) ahead of
+    /// `gp_ubo_shared_pools`.
+    ubo_multi_min_va: u64,
+    /// Exclusive upper GPU VA bound across all populated `ubo_multi_pools` slots
+    /// (`0` when empty).
+    ubo_multi_max_va: u64,
     /// 256-entry direct-mapped 64 KiB-granule virtual UBO slab hash behind
     /// `ubo_multi_pools`.
     ubo_multi_hash: Box<[Option<Arc<VirtualMultiSlab>>; VIRTUAL_MULTI_HASH_LEN]>,
@@ -9367,7 +10560,13 @@ pub struct BufferManager {
     ubo_region_hash_gen: u64,
     /// Whether any entry inserted into `ubo_region_hash` since the last reset
     /// crosses a 64 MiB L0 boundary (gating targeted L0 granule clears).
-    ubo_hash_has_cross_l0: bool,
+    /// Exact count of live cross-L0 entries across `ubo_region_hash` and
+    /// `ubo_coarse_region_hash` (returns to `0` when cross-L0 entries are
+    /// overwritten or evicted).
+    ubo_hash_cross_l0_count: u32,
+    /// Reusable scratch storage for [`slice_multi_range_into`] on >8 sub-range
+    /// slices.
+    multi_slice_scratch: Vec<MemoryRange>,
     /// Per-L0 remap preservation domains for IB, VB, and UBO VA->PA caches.
     ib_l0: TrackedL0Domain,
     /// Monotonic generation bumped whenever `ib_l0` invalidates one or more
@@ -9447,10 +10646,12 @@ pub struct BufferManager {
     cp_sb_multi_va_cache: Box<[Option<MultiVaCacheEntry>; CP_SB_MULTI_VA_CACHE_LEN]>,
     /// Per-slot 1-entry enclosing contiguous pool cache for compute UBOs.
     cp_ubo_pool: [CompactPool; constants::TOTAL_CP_UNIFORM_BUFFERS],
-    /// Per-`(stage, slot)` 4-way enclosing contiguous pool cache for streaming
-    /// graphics UBOs (eliminating 2-way pool ping-pong across alternating arenas).
-    gp_ubo_pools: [[[CompactPool; GP_UBO_POOL_WAYS]; constants::TOTAL_GP_UNIFORM_BUFFERS];
-        constants::SHADER_STAGES],
+    /// Per-`(stage, slot)` 8-way enclosing contiguous pool cache for streaming
+    /// graphics UBOs (heap-boxed to keep stack frames compact).
+    gp_ubo_pools: Box<
+        [[[CompactPool; GP_UBO_POOL_WAYS]; constants::TOTAL_GP_UNIFORM_BUFFERS];
+            constants::SHADER_STAGES],
+    >,
     /// 16-way MRU shared enclosing contiguous pool cache for graphics UBOs
     /// behind `gp_ubo_pools` (`640 B`).
     gp_ubo_shared_pools: [CompactPool; GP_UBO_SHARED_POOL_WAYS],
@@ -9514,6 +10715,16 @@ pub struct BufferManager {
     last_gp_buf_layout_hash: (u64, u64),
     /// Direct-mapped cache of recent compute programs' buffer layout hashes.
     recent_compute_programs: Box<[Option<RecentComputeProgram>; RECENT_COMPUTE_PROGRAMS]>,
+    /// Direct-mapped fallback precomputed graphics buffer-binding cache for
+    /// programs whose `program.gp_buf_bindings.layout_hash == (0, 0)` (e.g.
+    /// depth-only mesh / compute-emulated graphics shaders).
+    recent_fallback_gp_buf_bindings:
+        Box<[Option<CachedFallbackGpBufBindings>; RECENT_FALLBACK_GP_BUF_BINDINGS]>,
+    /// 64-entry direct-mapped cache `(uniform_stage_hash -> stage_slots_hash)`
+    /// splitting `(binding, slot)` identity from UBO `sync_limits` so
+    /// `sync_limits`-only shader switches skip `bindings` checks and
+    /// `slot_to_binding` copies.
+    uniform_stage_slots_hash_cache: [(u64, u64); 64],
     /// Last compute program whose buffer descriptors were applied via
     /// [`Self::set_compute_program_buffer_bindings_with_sizes`] (ABA-safe via
     /// [`Weak`]).
@@ -9654,11 +10865,14 @@ impl BufferManager {
             ib_multi_pools: boxed_array(|| None),
             ib_multi_slot_gen: [0; IB_MULTI_POOL_WAYS],
             ib_multi_pool_mask: 0,
+            ib_multi_min_va: u64::MAX,
+            ib_multi_max_va: 0,
             ib_multi_pool_count: 0,
             ib_multi_mru_slot: u8::MAX,
             ib_multi_pool_next: 0,
             ib_multi_hash: boxed_array(|| [IbMultiHashEntry::EMPTY; IB_MULTI_HASH_WAYS]),
             ib_multi_flat: boxed_array(|| IbMultiHashEntry::EMPTY),
+            ib_multi_commit_flat: boxed_array(|| IbMultiCommitFlat::EMPTY),
             ib_direct_multi_slot: None,
             ib_direct_multi_detached: None,
             index_buffer_cached: CachedSlotImpl::default(),
@@ -9691,9 +10905,12 @@ impl BufferManager {
             ubo_coarse_region_hash: boxed_array(|| [UboHashEntry::EMPTY; COARSE_REGION_HASH_WAYS]),
             ubo_multi_pools: boxed_array(|| None),
             ubo_multi_pool_count: 0,
+            ubo_multi_min_va: u64::MAX,
+            ubo_multi_max_va: 0,
             ubo_multi_hash: boxed_array(|| None),
             ubo_region_hash_gen: u64::MAX,
-            ubo_hash_has_cross_l0: false,
+            ubo_hash_cross_l0_count: 0,
+            multi_slice_scratch: Vec::new(),
             ib_l0: TrackedL0Domain::new(),
             ib_l0_invalidation_gen: 0,
             vb_l0: TrackedL0Domain::new(),
@@ -9722,9 +10939,9 @@ impl BufferManager {
             cp_sb_pool: [const { EnclosingPool::EMPTY }; CP_SB_ENCLOSING_POOL_WAYS],
             cp_sb_multi_va_cache: Box::new([const { None }; CP_SB_MULTI_VA_CACHE_LEN]),
             cp_ubo_pool: [CompactPool::EMPTY; constants::TOTAL_CP_UNIFORM_BUFFERS],
-            gp_ubo_pools: [[[CompactPool::EMPTY; GP_UBO_POOL_WAYS];
-                constants::TOTAL_GP_UNIFORM_BUFFERS];
-                constants::SHADER_STAGES],
+            gp_ubo_pools: boxed_array(|| {
+                [[CompactPool::EMPTY; GP_UBO_POOL_WAYS]; constants::TOTAL_GP_UNIFORM_BUFFERS]
+            }),
             gp_ubo_shared_pools: [CompactPool::EMPTY; GP_UBO_SHARED_POOL_WAYS],
             lazy_gp_ubos: false,
             gp_ubo_pending_stages: 0,
@@ -9763,6 +10980,8 @@ impl BufferManager {
             set_graphics_sizes: None,
             last_gp_buf_layout_hash: (0, 0),
             recent_compute_programs: boxed_array(|| None),
+            recent_fallback_gp_buf_bindings: boxed_array(|| None),
+            uniform_stage_slots_hash_cache: [(0, STAGE_LAYOUT_HASH_UNKNOWN); 64],
             last_compute_program: None,
             last_compute_sizes: None,
             last_cp_buf_layout_hash: (0, 0),
@@ -9923,7 +11142,7 @@ impl BufferManager {
                     gpu_va,
                     frame_tag,
                     slot_u16,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 MultiRange::single(pa, size)
             }
@@ -9948,7 +11167,7 @@ impl BufferManager {
             .ubo_contiguous_cache
             .invalidate_l0_slots(epoch, changed);
         if self.ubo_region_hash_gen == epoch {
-            clear_compact_hash_l0_slots::<
+            clear_compact_hash_l0_slots_counted::<
                 UBO_REGION_HASH_SETS,
                 UBO_REGION_HASH_WAYS,
                 UBO_REGION_HASH_SHIFT,
@@ -9956,10 +11175,9 @@ impl BufferManager {
                 &mut self.ubo_region_hash,
                 ubo_region_hash_set,
                 changed,
-                compacted,
-                self.ubo_hash_has_cross_l0,
+                &mut self.ubo_hash_cross_l0_count,
             );
-            clear_compact_hash_l0_slots::<
+            clear_compact_hash_l0_slots_counted::<
                 COARSE_REGION_HASH_SETS,
                 COARSE_REGION_HASH_WAYS,
                 COARSE_REGION_HASH_SHIFT,
@@ -9967,8 +11185,7 @@ impl BufferManager {
                 &mut self.ubo_coarse_region_hash,
                 coarse_region_hash_set,
                 changed,
-                compacted,
-                self.ubo_hash_has_cross_l0,
+                &mut self.ubo_hash_cross_l0_count,
             );
             for stage_pools in &mut self.gp_ubo_pools {
                 for ways in stage_pools {
@@ -10046,6 +11263,8 @@ impl BufferManager {
             epoch,
             changed,
         );
+        (self.ubo_multi_min_va, self.ubo_multi_max_va) =
+            recompute_virtual_multi_bbox(&self.ubo_multi_pools, self.ubo_multi_pool_count);
     }
 
     #[cold]
@@ -10065,8 +11284,10 @@ impl BufferManager {
             &mut self.ubo_multi_pool_count,
             &mut self.ubo_multi_hash,
         );
+        self.ubo_multi_min_va = u64::MAX;
+        self.ubo_multi_max_va = 0;
         self.ubo_region_hash_gen = ubo_epoch;
-        self.ubo_hash_has_cross_l0 = false;
+        self.ubo_hash_cross_l0_count = 0;
     }
 
     /// Ensures [`Self::ib_region_hash`] matches `ib_epoch`, clearing it once
@@ -10160,6 +11381,7 @@ impl BufferManager {
             }
         }
         let mut mask = self.ib_multi_pool_mask;
+        let mut any_ib_multi_evicted = false;
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -10174,8 +11396,11 @@ impl BufferManager {
                     self.ib_direct_multi_slot = None;
                 }
                 self.ib_multi_pools[idx] = None;
+                self.ib_multi_flat[idx] = IbMultiHashEntry::EMPTY;
+                self.ib_multi_commit_flat[idx] = IbMultiCommitFlat::EMPTY;
                 self.ib_multi_slot_gen[idx] = next_ib_multi_slot_gen(self.ib_multi_slot_gen[idx]);
                 self.ib_multi_pool_mask &= !(1u32 << idx);
+                any_ib_multi_evicted = true;
                 if usize::from(self.ib_multi_mru_slot) == idx {
                     self.ib_multi_mru_slot = if self.ib_multi_pool_mask != 0 {
                         self.ib_multi_pool_mask.trailing_zeros() as u8
@@ -10186,6 +11411,9 @@ impl BufferManager {
             }
         }
         self.ib_multi_pool_count = self.ib_multi_pool_mask.count_ones() as u8;
+        if any_ib_multi_evicted {
+            self.recompute_ib_multi_bbox();
+        }
         if self
             .ib_direct_multi_detached
             .as_ref()
@@ -10844,12 +12072,28 @@ impl BufferManager {
         ) {
             return None;
         }
-        let post_cache_gen = if slab.cache_gen.load(Ordering::Relaxed) == cache_gen {
+        let cur_frame = buffer_cache.frame_number();
+        let post_cache_gen = if slab.cache_gen.load(Ordering::Relaxed) == cache_gen
+            || slab.try_reuse_live_sub_bufs(cache_gen, cur_frame)
+        {
             cache_gen
         } else {
             buffer_cache.create_buffer_from_range(&slab.range, stage);
             let pg = buffer_cache.removal_generation();
-            slab.cache_gen.store(pg, Ordering::Relaxed);
+            let _ = record_virtual_multi_slab(
+                &mut self.ubo_multi_pools,
+                &mut self.ubo_multi_pool_count,
+                &mut self.ubo_multi_hash,
+                slab.gpu_va,
+                slab.req_end,
+                gpu_va,
+                ubo_epoch,
+                pg,
+                &slab.range,
+                buffer_cache,
+            );
+            (self.ubo_multi_min_va, self.ubo_multi_max_va) =
+                recompute_virtual_multi_bbox(&self.ubo_multi_pools, self.ubo_multi_pool_count);
             pg
         };
         let sliced = slice_multi_range_trimmed(&slab.range, slab.mapped_size, rel_off, size);
@@ -10982,7 +12226,13 @@ impl BufferManager {
                                 post_ubo_epoch,
                                 post_cache_gen,
                                 &slab_range,
+                                buffer_cache,
                             );
+                            (self.ubo_multi_min_va, self.ubo_multi_max_va) =
+                                recompute_virtual_multi_bbox(
+                                    &self.ubo_multi_pools,
+                                    self.ubo_multi_pool_count,
+                                );
                             let draw_range = slice_multi_range_trimmed(
                                 &slab_range,
                                 slab_range.total_size(),
@@ -11245,6 +12495,31 @@ impl BufferManager {
         }
     }
 
+    /// Recomputes `[ib_multi_min_va, ib_multi_max_va)` from the live flat
+    /// descriptors in `ib_multi_flat` (zero `Arc` derefs).
+    #[inline]
+    fn recompute_ib_multi_bbox(&mut self) {
+        let mut mask = self.ib_multi_pool_mask;
+        if mask == 0 {
+            self.ib_multi_min_va = u64::MAX;
+            self.ib_multi_max_va = 0;
+            return;
+        }
+        let mut min_va = u64::MAX;
+        let mut max_va = 0u64;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let f = self.ib_multi_flat[idx];
+            if f.req_end > f.gpu_va {
+                min_va = min_va.min(f.gpu_va);
+                max_va = max_va.max(f.req_end);
+            }
+        }
+        self.ib_multi_min_va = min_va;
+        self.ib_multi_max_va = max_va;
+    }
+
     #[inline]
     fn clear_ib_multi_pools(&mut self) {
         let mut mask = self.ib_multi_pool_mask;
@@ -11253,12 +12528,407 @@ impl BufferManager {
             mask &= mask - 1;
             self.ib_multi_pools[idx] = None;
             self.ib_multi_flat[idx] = IbMultiHashEntry::EMPTY;
+            self.ib_multi_commit_flat[idx] = IbMultiCommitFlat::EMPTY;
             self.ib_multi_slot_gen[idx] = next_ib_multi_slot_gen(self.ib_multi_slot_gen[idx]);
         }
         self.ib_multi_pool_mask = 0;
+        self.ib_multi_min_va = u64::MAX;
+        self.ib_multi_max_va = 0;
         self.ib_multi_pool_count = 0;
         self.ib_multi_mru_slot = u8::MAX;
         self.ib_multi_pool_next = 0;
+    }
+
+    /// Returns `(va_base, va_end, pa_base)` of the active contiguous IB arena
+    /// enclosing `last_ib_va` at `ib_epoch` when the current IB is contiguous
+    /// (not a multi-range slab), enabling `StateUpdater::IndexBufferSource` to
+    /// fast-path sub-mesh `gpu_va` advances inside the same geometry arena.
+    #[inline]
+    #[must_use]
+    pub(crate) fn current_ib_contig_arena_hint(&self, ib_epoch: u64) -> Option<(u64, u64, u64)> {
+        if self.ib_direct_multi_slot.is_some()
+            || self.ib_direct_multi_detached.is_some()
+            || self.ib_region_hash_gen != ib_epoch
+        {
+            return None;
+        }
+        let (last_va, last_sz, last_ep, _) = self.last_ib_va;
+        if last_ep != ib_epoch || last_va == 0 || last_sz == 0 {
+            return None;
+        }
+        let req_end = last_va.checked_add(last_sz)?;
+        let p0 = self.index_buffer_pools[0];
+        if p0.va_end > p0.va_base && p0.pa_base != PTE_UNMAPPED && p0.contains_va(last_va, req_end)
+        {
+            return Some((p0.va_base, p0.va_end, p0.pa_base));
+        }
+        if self.index_buffer_covering.remap_gen == ib_epoch
+            && self.index_buffer_covering.verified_size != 0
+            && self.index_buffer_covering.pa != PTE_UNMAPPED
+        {
+            let va_base = self.index_buffer_covering.gpu_va;
+            let va_end = va_base.saturating_add(self.index_buffer_covering.verified_size);
+            if last_va >= va_base && req_end <= va_end {
+                return Some((va_base, va_end, self.index_buffer_covering.pa));
+            }
+        }
+        None
+    }
+
+    /// O(1) sub-mesh `gpu_va` advance inside an already-verified contiguous IB
+    /// arena `(va_base, va_end, pa_base)` called directly from
+    /// `StateUpdater::update_index_buffer_state_with_gens` ahead of
+    /// `resolve_ib_epoch` and pool/hash probes.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_update_ib_contig_arena_offset(
+        &mut self,
+        gpu_va: u64,
+        size: u64,
+        max_limit: u64,
+        va_base: u64,
+        va_end: u64,
+        pa_base: u64,
+        index_type: IndexType,
+        ib_epoch: u64,
+        cache_gen: u64,
+        cur_frame: u64,
+    ) -> Option<u64> {
+        let req_end = gpu_va.checked_add(size)?;
+        if gpu_va < va_base || req_end > va_end || pa_base == PTE_UNMAPPED {
+            return None;
+        }
+        let pa = pa_base.checked_add(gpu_va - va_base)?;
+        let cached_ok = self
+            .index_buffer_cached
+            .covers_single_range(cache_gen, pa, size)
+            || (self.index_buffer_cached.cache_gen == cache_gen
+                && self.index_buffer_cached.promote_matching(pa, size))
+            || self
+                .index_buffer_cached
+                .try_reuse_live_any_way(pa, size, cache_gen, cur_frame);
+        if !cached_ok {
+            let buf = self
+                .phys_buf_cache
+                .peek_arc(pa, size)
+                .filter(|b| !b.is_disposed() && b.fully_contains(pa, size))?;
+            self.index_buffer_cached
+                .seed_buf_after_miss(buf, pa, size, cache_gen, BOUND_KIND_IB);
+        }
+        self.index_buffer_cached.touch_used_frame(cur_frame);
+        let clamped_limit = max_limit.min(i32::MAX as u64).max(size);
+        let (_, buf_end) = self.index_buffer_cached.buf_ranges[0];
+        let bind_size = if clamped_limit > size {
+            let max_expand = va_end
+                .saturating_sub(gpu_va)
+                .min(clamped_limit)
+                .min(buf_end.saturating_sub(pa));
+            if max_expand > size
+                && self.index_buffer_cached.bufs[0]
+                    .as_deref()
+                    .is_some_and(|b| {
+                        !b.has_pending_virtual_writes_fast() && b.whole_and_bitmap_clean_fast().0
+                    })
+            {
+                max_expand
+            } else {
+                size
+            }
+        } else {
+            size
+        };
+        if pa.saturating_add(bind_size) > buf_end {
+            return None;
+        }
+        if self.index_buffer.index_type != index_type || self.last_bound_ib.is_none() {
+            self.index_buffer.index_type = index_type;
+            self.index_buffer_dirty = true;
+        }
+        if self.diag_ib_vb.enabled {
+            self.diag_ib_vb.ib_pool_hit += 1;
+        }
+        #[cfg(test)]
+        {
+            self.ib_contiguous_cache.hits += 1;
+        }
+        self.last_ib_va = (gpu_va, size, ib_epoch, cache_gen);
+        self.index_buffer_covering = ContiguousRange {
+            gpu_va,
+            verified_size: bind_size,
+            pa,
+            remap_gen: ib_epoch,
+            cache_gen,
+        };
+        self.index_buffer_multi_covering = (0, 0, u64::MAX, u64::MAX);
+        self.clear_ib_direct_multi();
+        if !is_single_range(&self.index_buffer.range, pa, bind_size) {
+            self.index_buffer.range.set_single(pa, bind_size);
+            self.index_buffer_cached
+                .update_range_or_invalidate_same_buf(pa, bind_size);
+            self.index_buffer_dirty = true;
+        }
+        Some(bind_size)
+    }
+
+    /// O(1) live-way0 revalidation of the currently bound contiguous IB across
+    /// an unrelated `BufferCache::removal_generation` bump when `gpu_va`,
+    /// `index_type`, and `ib_epoch` are unchanged.
+    #[inline]
+    pub(crate) fn try_revalidate_current_ib_live(
+        &mut self,
+        gpu_va: u64,
+        size: u64,
+        ib_epoch: u64,
+        cache_gen: u64,
+        cur_frame: u64,
+    ) -> Option<u64> {
+        if self.ib_direct_multi_slot.is_some() || self.ib_direct_multi_detached.is_some() {
+            return None;
+        }
+        let cov = self.index_buffer_covering;
+        if cov.gpu_va != gpu_va
+            || cov.verified_size < size
+            || cov.remap_gen != ib_epoch
+            || cov.pa == PTE_UNMAPPED
+        {
+            return None;
+        }
+        if !self.index_buffer_cached.try_reuse_live_way0(
+            cov.pa,
+            cov.verified_size,
+            cache_gen,
+            cur_frame,
+        ) {
+            return None;
+        }
+        self.index_buffer_covering.cache_gen = cache_gen;
+        self.last_ib_va = (gpu_va, size, ib_epoch, cache_gen);
+        if self.diag_ib_vb.enabled {
+            self.diag_ib_vb.ib_same += 1;
+        }
+        Some(cov.verified_size)
+    }
+
+    /// Returns `(va_base, va_end, pa_base)` of the active contiguous VB arena
+    /// enclosing `last_vb_va[slot]` at `vb_epoch` so `StateUpdater` can
+    /// fast-path sub-mesh vertex-buffer advances in O(1).
+    #[inline]
+    #[must_use]
+    pub(crate) fn current_vb_contig_arena_hint(
+        &self,
+        slot: usize,
+        vb_epoch: u64,
+    ) -> Option<(u64, u64, u64)> {
+        if slot >= constants::TOTAL_VERTEX_BUFFERS || self.vb_region_hash_gen != vb_epoch {
+            return None;
+        }
+        let (last_va, last_sz, last_ep, _) = self.last_vb_va[slot];
+        if last_ep != vb_epoch || last_va == 0 || last_sz == 0 {
+            return None;
+        }
+        let req_end = last_va.checked_add(last_sz)?;
+        let p0 = self.vertex_buffers_pool[slot][0];
+        if p0.va_end > p0.va_base && p0.pa_base != PTE_UNMAPPED && p0.contains_va(last_va, req_end)
+        {
+            return Some((p0.va_base, p0.va_end, p0.pa_base));
+        }
+        let cov = self.vertex_buffers_covering[slot];
+        if cov.remap_gen == vb_epoch && cov.verified_size != 0 && cov.pa != PTE_UNMAPPED {
+            let va_end = cov.gpu_va.saturating_add(cov.verified_size);
+            if last_va >= cov.gpu_va && req_end <= va_end {
+                return Some((cov.gpu_va, va_end, cov.pa));
+            }
+        }
+        None
+    }
+
+    /// O(1) sub-mesh vertex-buffer offset update inside an already-verified
+    /// contiguous VB arena `(va_base, va_end, pa_base)`, skipping
+    /// `compute_vertex_buffer_size_with_limit`, `probe_vb_clean_full_span_or_hint`,
+    /// and pool/hash probes when `gpu_va + vb_size <= va_end`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_update_vb_contig_arena_offset(
+        &mut self,
+        index: usize,
+        gpu_va: u64,
+        draw_size: u64,
+        vb_size: u64,
+        stride: i32,
+        divisor: i32,
+        va_base: u64,
+        va_end: u64,
+        pa_base: u64,
+        vb_epoch: u64,
+        cache_gen: u64,
+        cur_frame: u64,
+    ) -> Option<u64> {
+        if index >= constants::TOTAL_VERTEX_BUFFERS || vb_size == 0 || pa_base == PTE_UNMAPPED {
+            return None;
+        }
+        let req_end = gpu_va.checked_add(vb_size)?;
+        if gpu_va < va_base || req_end > va_end {
+            return None;
+        }
+        let pa = pa_base.checked_add(gpu_va - va_base)?;
+        let slot_cached = &mut self.vertex_buffers_cached[index];
+        let check_size = draw_size.max(vb_size);
+        let cached_ok = slot_cached.covers_single_range(cache_gen, pa, check_size)
+            || (slot_cached.cache_gen == cache_gen && slot_cached.promote_matching(pa, check_size))
+            || slot_cached.try_reuse_live_any_way(pa, check_size, cache_gen, cur_frame);
+        if !cached_ok {
+            let buf = self
+                .phys_buf_cache
+                .peek_arc(pa, check_size)
+                .filter(|b| !b.is_disposed() && b.fully_contains(pa, check_size))?;
+            slot_cached.seed_buf_after_miss(buf, pa, check_size, cache_gen, BOUND_KIND_VB);
+        }
+        let bind_size = if draw_size > 0
+            && draw_size < vb_size
+            && slot_cached.bufs[0].as_deref().is_some_and(|b| {
+                !b.has_pending_virtual_writes_fast() && b.whole_and_bitmap_clean_fast().0
+            }) {
+            vb_size
+        } else {
+            draw_size.min(vb_size)
+        };
+        slot_cached.touch_used_frame(cur_frame);
+        self.last_vb_va[index] = (gpu_va, bind_size, vb_epoch, cache_gen);
+        self.vertex_buffers_covering[index] = ContiguousRange {
+            gpu_va,
+            verified_size: bind_size,
+            pa,
+            remap_gen: vb_epoch,
+            cache_gen,
+        };
+        self.vertex_buffers_enable_mask |= 1u32 << index;
+        let vb = &mut self.vertex_buffers[index];
+        let mut changed = false;
+        if !is_single_range(&vb.range, pa, bind_size) {
+            vb.range.set_single(pa, bind_size);
+            slot_cached.update_range_or_invalidate_same_buf(pa, bind_size);
+            changed = true;
+        }
+        if vb.stride != stride || vb.divisor != divisor {
+            vb.stride = stride;
+            vb.divisor = divisor;
+            changed = true;
+        }
+        if changed || !self.last_bound_vbs_valid {
+            self.vertex_buffers_dirty_mask |= 1u16 << index;
+        }
+        if self.diag_ib_vb.enabled {
+            self.diag_ib_vb.vb_pool_hit += 1;
+        }
+        #[cfg(test)]
+        {
+            self.vb_contiguous_cache.hits += 1;
+        }
+        Some(bind_size)
+    }
+
+    /// O(1) per-slot live-way0 revalidation for enabled VB slots whose
+    /// `buf_cache_gen` lagged behind an unrelated `BufferCache::removal_generation`
+    /// bump while `vb_epoch` and registers are unchanged.
+    ///
+    /// Returns the bitmask of slots from `stale_mask` that could NOT be
+    /// revalidated in-place (`0` means all stale slots are live at `cache_gen`).
+    #[inline]
+    pub(crate) fn try_revalidate_enabled_vb_slots_live(
+        &mut self,
+        stale_mask: u16,
+        vb_epoch: u64,
+        cache_gen: u64,
+        cur_frame: u64,
+    ) -> u16 {
+        let mut rem = stale_mask;
+        let mut failed = 0u16;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let cov = self.vertex_buffers_covering[idx];
+            if cov.verified_size != 0
+                && cov.remap_gen == vb_epoch
+                && cov.pa != PTE_UNMAPPED
+                && self.vertex_buffers_cached[idx].try_reuse_live_way0(
+                    cov.pa,
+                    cov.verified_size,
+                    cache_gen,
+                    cur_frame,
+                )
+            {
+                self.vertex_buffers_covering[idx].cache_gen = cache_gen;
+                if self.last_vb_va[idx].2 == vb_epoch {
+                    self.last_vb_va[idx].3 = cache_gen;
+                }
+                if self.diag_ib_vb.enabled {
+                    self.diag_ib_vb.vb_same += 1;
+                }
+            } else {
+                failed |= 1u16 << idx;
+            }
+        }
+        failed
+    }
+
+    /// Returns the resolved `(gpu_va, size)` currently bound to graphics
+    /// constant-buffer `(stage, slot)` when live and non-pending, avoiding
+    /// `MultiRange` inspection on bump-pointer CB0 fast paths.
+    #[inline]
+    #[must_use]
+    pub(crate) fn graphics_uniform_slot_va_and_size(
+        &self,
+        stage: usize,
+        slot: usize,
+    ) -> Option<(u64, u64)> {
+        if stage >= constants::SHADER_STAGES || slot >= constants::TOTAL_GP_UNIFORM_BUFFERS {
+            return None;
+        }
+        let bit = 1u32 << slot;
+        if (self.gp_ubo_pending_mask[stage] & bit) != 0
+            || (self.gp_uniform_buffers[stage].use_mask & bit) == 0
+        {
+            return None;
+        }
+        let (gpu_va, size, epoch, _) = self.gp_uniform_buffers[stage].last_ubo_va[slot];
+        if gpu_va == 0 || gpu_va == u64::MAX || size == 0 || epoch == u64::MAX {
+            return None;
+        }
+        Some((gpu_va, size))
+    }
+
+    /// Returns `(va_base, va_end, pa_base)` of the verified contiguous UBO
+    /// pool covering `[gpu_va, req_end)` for `(stage, slot)` at `remap_gen`,
+    /// letting `GraphicsCbufReader` seed its 1-entry direct arena MRU.
+    #[inline]
+    #[must_use]
+    pub(crate) fn graphics_uniform_slot_contig_pool(
+        &self,
+        stage: usize,
+        slot: usize,
+        gpu_va: u64,
+        req_end: u64,
+        remap_gen: u64,
+    ) -> Option<(u64, u64, u64)> {
+        if stage >= constants::SHADER_STAGES || slot >= constants::TOTAL_GP_UNIFORM_BUFFERS {
+            return None;
+        }
+        let ubo_epoch = self.ubo_l0.peek_verified_epoch(remap_gen)?;
+        if self.ubo_region_hash_gen != ubo_epoch {
+            return None;
+        }
+        for p in &self.gp_ubo_pools[stage][slot] {
+            if p.va_end > p.va_base && p.pa_base != PTE_UNMAPPED && p.contains_va(gpu_va, req_end) {
+                return Some((p.va_base, p.va_end, p.pa_base));
+            }
+        }
+        let hset = ubo_region_hash_set(gpu_va);
+        for e in &self.ubo_region_hash[hset] {
+            if e.va_end > e.va_base && e.pa_base != PTE_UNMAPPED && e.contains(gpu_va, req_end) {
+                return Some((e.va_base, e.va_end, e.pa_base));
+            }
+        }
+        None
     }
 
     /// Returns `(va_base, slab_size_u32, pool_idx, slot_gen)` when the
@@ -11315,7 +12985,29 @@ impl BufferManager {
         }
         let req_end = gpu_va.checked_add(size)?;
         let clamped_limit = max_limit.min(i32::MAX as u64).max(size);
-        let (rel_off, covered, direct_take) = {
+        let f = self.ib_multi_flat[idx];
+        let (rel_off, covered, direct_take) = if f.slot_gen == slot_gen
+            && f.remap_gen == ib_epoch
+            && f.cache_gen == cache_gen
+            && (f.flags & IB_MULTI_HASH_FLAG_FAST_DIRECT) == IB_MULTI_HASH_FLAG_FAST_DIRECT
+            && gpu_va >= f.gpu_va
+            && req_end <= f.req_end
+        {
+            let rel_off = gpu_va - f.gpu_va;
+            if rel_off
+                .checked_add(size)
+                .is_none_or(|end| end > f.mapped_size)
+            {
+                return None;
+            }
+            let (covered, direct_take) = if rel_off == 0 {
+                (f.req_end - f.gpu_va, f.mapped_size)
+            } else {
+                let take = clamped_limit.min(f.mapped_size - rel_off);
+                (take, take)
+            };
+            (rel_off, covered, direct_take)
+        } else {
             let entry = self.ib_multi_pools[idx].as_deref()?;
             if entry.remap_gen != ib_epoch
                 || entry.cache_gen.load(Ordering::Relaxed) != cache_gen
@@ -11334,6 +13026,8 @@ impl BufferManager {
             {
                 return None;
             }
+            self.ib_multi_flat[idx] =
+                IbMultiHashEntry::from_entry(entry, pool_idx, slot_gen, cache_gen);
             let (covered, direct_take) = if rel_off == 0 {
                 (entry.req_end - entry.gpu_va, entry.mapped_size)
             } else {
@@ -11462,16 +13156,26 @@ impl BufferManager {
             last_touched_frame: AtomicU64::new(u64::MAX),
             verified_cpu_gen: AtomicU64::new(0),
             all_static_clean: AtomicBool::new(false),
+            sub_uid_mask: AtomicU64::new(u64::MAX),
+            sub_buf_fdgs: OnceLock::new(),
         });
         let pool_idx = slot_idx as u16;
         let slot_gen = next_ib_multi_slot_gen(self.ib_multi_slot_gen[slot_idx]);
         let flat = IbMultiHashEntry::from_entry(&entry, pool_idx, slot_gen, cache_gen);
+        let was_occupied = (self.ib_multi_pool_mask & (1u32 << slot_idx)) != 0;
         self.ib_multi_slot_gen[slot_idx] = slot_gen;
         self.ib_multi_pools[slot_idx] = Some(entry);
         self.ib_multi_flat[slot_idx] = flat;
+        self.ib_multi_commit_flat[slot_idx] = IbMultiCommitFlat::EMPTY;
         self.ib_multi_pool_mask |= 1u32 << slot_idx;
         self.ib_multi_pool_count = self.ib_multi_pool_mask.count_ones() as u8;
         self.ib_multi_mru_slot = slot_idx as u8;
+        if was_occupied {
+            self.recompute_ib_multi_bbox();
+        } else if req_end > gpu_va {
+            self.ib_multi_min_va = self.ib_multi_min_va.min(gpu_va);
+            self.ib_multi_max_va = self.ib_multi_max_va.max(req_end);
+        }
 
         if req_end > gpu_va {
             let first_granule = gpu_va >> 16;
@@ -11545,6 +13249,12 @@ impl BufferManager {
                 .store(mb.modification_sequence_number(), Ordering::Relaxed);
             entry.virtual_mod_seq.store(vmod, Ordering::Relaxed);
             entry.last_touched_frame.store(cur_frame, Ordering::Relaxed);
+            if let Some(sub_fdgs) = entry.sub_buf_fdgs.get() {
+                for (_, fdg, gfdg) in sub_fdgs {
+                    fdg.store(u64::MAX, Ordering::Relaxed);
+                    gfdg.store(u64::MAX, Ordering::Relaxed);
+                }
+            }
         }
         entry.cache_gen.store(post_cache_gen, Ordering::Relaxed);
         Some(post_cache_gen)
@@ -11576,6 +13286,7 @@ impl BufferManager {
         {
             self.ib_multi_flat[usize::from(pool_idx)] =
                 IbMultiHashEntry::from_entry(&entry, pool_idx, slot_gen, post_cache_gen);
+            self.ib_multi_commit_flat[usize::from(pool_idx)] = IbMultiCommitFlat::EMPTY;
             let post_key = (gpu_va, size, ib_epoch, post_cache_gen);
             return self.apply_ib_multi_slot_hit(
                 post_key,
@@ -13457,91 +15168,90 @@ impl BufferManager {
         let mut growing_base: Option<u64> = None;
         if size != 0 {
             if let Some(req_end) = gpu_va.checked_add(size) {
-                let mhset = ib_multi_hash_set(gpu_va);
-                let mut mh_hit: Option<(usize, u16, u32, bool)> = None;
-                for (way, &h) in self.ib_multi_hash[mhset].iter().enumerate() {
-                    if h.slot_gen == 0 {
-                        continue;
-                    }
-                    let idx = usize::from(h.pool_idx);
-                    if idx < IB_MULTI_POOL_WAYS && self.ib_multi_slot_gen[idx] == h.slot_gen {
-                        if let Some(e) = self.ib_multi_pools[idx]
-                            .as_deref()
-                            .filter(|e| e.remap_gen == ib_epoch)
-                        {
-                            if gpu_va >= e.gpu_va && req_end <= e.req_end {
-                                mh_hit = Some((
-                                    way,
-                                    h.pool_idx,
-                                    h.slot_gen,
-                                    e.cache_gen.load(Ordering::Relaxed) == cache_gen,
-                                ));
+                if self.ib_multi_pool_mask != 0
+                    && gpu_va >= self.ib_multi_min_va
+                    && gpu_va < self.ib_multi_max_va
+                {
+                    let mhset = ib_multi_hash_set(gpu_va);
+                    let mut mh_hit: Option<(usize, u16, u32, bool)> = None;
+                    for (way, &h) in self.ib_multi_hash[mhset].iter().enumerate() {
+                        if h.slot_gen == 0 || h.remap_gen != ib_epoch {
+                            continue;
+                        }
+                        let idx = usize::from(h.pool_idx);
+                        if idx < IB_MULTI_POOL_WAYS && self.ib_multi_slot_gen[idx] == h.slot_gen {
+                            if gpu_va >= h.gpu_va && req_end <= h.req_end {
+                                let cg_ok = h.cache_gen == cache_gen
+                                    || self.ib_multi_pools[idx].as_deref().is_some_and(|e| {
+                                        e.cache_gen.load(Ordering::Relaxed) == cache_gen
+                                    });
+                                mh_hit = Some((way, h.pool_idx, h.slot_gen, cg_ok));
                                 break;
                             }
-                            if gpu_va >= e.gpu_va && gpu_va < e.req_end && req_end > e.req_end {
-                                growing_base.get_or_insert(e.gpu_va);
+                            if gpu_va >= h.gpu_va && gpu_va < h.req_end && req_end > h.req_end {
+                                growing_base.get_or_insert(h.gpu_va);
                             }
                         }
                     }
-                }
-                if let Some((way, pool_idx, slot_gen, cg_ok)) = mh_hit {
-                    if way != 0 {
-                        self.ib_multi_hash[mhset][..=way].rotate_right(1);
-                    }
-                    if self.diag_ib_vb.enabled {
-                        self.diag_ib_vb.ib_multi_hit += 1;
-                    }
-                    if cg_ok {
-                        let (cg, cov) = self.apply_ib_multi_slot_hit(
-                            key,
+                    if let Some((way, pool_idx, slot_gen, cg_ok)) = mh_hit {
+                        if way != 0 {
+                            self.ib_multi_hash[mhset][..=way].rotate_right(1);
+                        }
+                        if self.diag_ib_vb.enabled {
+                            self.diag_ib_vb.ib_multi_hit += 1;
+                        }
+                        if cg_ok {
+                            let (cg, cov) = self.apply_ib_multi_slot_hit(
+                                key,
+                                gpu_va,
+                                size,
+                                clamped_limit,
+                                ib_epoch,
+                                cache_gen,
+                                pool_idx,
+                                slot_gen,
+                            );
+                            return (cg, cov, ib_epoch);
+                        }
+                        let (cg, cov) = self.refresh_and_apply_ib_multi_slot(
+                            buffer_cache,
                             gpu_va,
                             size,
                             clamped_limit,
                             ib_epoch,
-                            cache_gen,
                             pool_idx,
                             slot_gen,
                         );
                         return (cg, cov, ib_epoch);
                     }
-                    let (cg, cov) = self.refresh_and_apply_ib_multi_slot(
-                        buffer_cache,
-                        gpu_va,
-                        size,
-                        clamped_limit,
-                        ib_epoch,
-                        pool_idx,
-                        slot_gen,
-                    );
-                    return (cg, cov, ib_epoch);
-                }
 
-                if self.ib_multi_pool_mask != 0 {
                     let mut multi_hit_slot: Option<(u16, u32, IbMultiHashEntry, bool)> = None;
                     let mut m = self.ib_multi_pool_mask;
                     while m != 0 {
                         let idx = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        if let Some(e) = self.ib_multi_pools[idx].as_deref() {
-                            if e.remap_gen == ib_epoch {
-                                if gpu_va >= e.gpu_va && req_end <= e.req_end {
-                                    let sgen = self.ib_multi_slot_gen[idx];
-                                    let e_cg = e.cache_gen.load(Ordering::Relaxed);
-                                    multi_hit_slot = Some((
-                                        idx as u16,
-                                        sgen,
-                                        IbMultiHashEntry::from_entry(e, idx as u16, sgen, e_cg),
-                                        e_cg == cache_gen,
-                                    ));
-                                    break;
-                                }
-                                if gpu_va >= e.gpu_va && gpu_va < e.req_end && req_end > e.req_end {
-                                    if e.gpu_va == gpu_va {
-                                        growing_base = Some(gpu_va);
-                                    } else {
-                                        growing_base.get_or_insert(e.gpu_va);
-                                    }
-                                }
+                        let f = self.ib_multi_flat[idx];
+                        if f.slot_gen == 0 || f.remap_gen != ib_epoch {
+                            continue;
+                        }
+                        if gpu_va >= f.gpu_va && req_end <= f.req_end {
+                            if let Some(e) = self.ib_multi_pools[idx].as_deref() {
+                                let sgen = self.ib_multi_slot_gen[idx];
+                                let e_cg = e.cache_gen.load(Ordering::Relaxed);
+                                multi_hit_slot = Some((
+                                    idx as u16,
+                                    sgen,
+                                    IbMultiHashEntry::from_entry(e, idx as u16, sgen, e_cg),
+                                    e_cg == cache_gen,
+                                ));
+                            }
+                            break;
+                        }
+                        if gpu_va >= f.gpu_va && gpu_va < f.req_end && req_end > f.req_end {
+                            if f.gpu_va == gpu_va {
+                                growing_base = Some(gpu_va);
+                            } else {
+                                growing_base.get_or_insert(f.gpu_va);
                             }
                         }
                     }
@@ -13696,7 +15406,7 @@ impl BufferManager {
                         frame_tag,
                         &mut self.ib_hash_has_cross_l0,
                     );
-                    fill_coarse_hash_from_cache(
+                    fill_ib_coarse_hash_from_cache(
                         &mut self.ib_coarse_region_hash,
                         &self.ib_contiguous_cache,
                         slot_idx,
@@ -13848,7 +15558,7 @@ impl BufferManager {
                         frame_tag,
                         &mut self.ib_hash_has_cross_l0,
                     );
-                    fill_coarse_hash_from_cache(
+                    fill_ib_coarse_hash_from_cache(
                         &mut self.ib_coarse_region_hash,
                         &self.ib_contiguous_cache,
                         slot_idx,
@@ -14389,6 +16099,343 @@ impl BufferManager {
         Some(post_cache_gen)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_set_ib_direct_multi_detached_cold(
+        &mut self,
+        gpu_va: u64,
+        req_end: u64,
+        size: u64,
+        clamped_limit: u64,
+        index_type: IndexType,
+        ib_epoch: u64,
+        cache_gen: u64,
+    ) -> Option<(u64, u64)> {
+        let &mut (ref entry, ref mut cur_off, ref mut cur_len) =
+            self.ib_direct_multi_detached.as_mut()?;
+        if entry.remap_gen != ib_epoch
+            || entry.cache_gen.load(Ordering::Relaxed) != cache_gen
+            || entry.enclosing_mb.get().is_none()
+            || !entry.all_mapped
+            || entry.range.count() <= 1
+            || gpu_va < entry.gpu_va
+            || req_end > entry.req_end
+        {
+            return None;
+        }
+        let rel_off = gpu_va - entry.gpu_va;
+        if rel_off
+            .checked_add(size)
+            .is_none_or(|end| end > entry.mapped_size)
+        {
+            return None;
+        }
+        let (covered, direct_take) = if rel_off == 0 {
+            (entry.req_end - entry.gpu_va, entry.mapped_size)
+        } else {
+            let take = clamped_limit.min(entry.mapped_size - rel_off);
+            (take, take)
+        };
+        if *cur_off != rel_off || *cur_len != direct_take {
+            *cur_off = rel_off;
+            *cur_len = direct_take;
+            if self.index_buffer.range.count() <= 1 {
+                self.index_buffer.range.set_single(PTE_UNMAPPED, u64::MAX);
+            }
+            self.index_buffer_cached.invalidate_range();
+            self.index_buffer_dirty = true;
+        }
+        if self.index_buffer.index_type != index_type || self.last_bound_ib.is_none() {
+            self.index_buffer.index_type = index_type;
+            self.index_buffer_dirty = true;
+        }
+        if self.diag_ib_vb.enabled {
+            self.diag_ib_vb.ib_multi_hit += 1;
+        }
+        self.last_ib_va = (gpu_va, size, ib_epoch, cache_gen);
+        self.index_buffer_covering = ContiguousRange::NONE;
+        self.index_buffer_multi_covering = (gpu_va, covered, ib_epoch, cache_gen);
+        Some((cache_gen, covered))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn probe_ib_contig_cold_tiers(
+        &mut self,
+        gpu_va: u64,
+        req_end: u64,
+        ib_epoch: u64,
+        frame_tag: u32,
+        cur_frame: u64,
+    ) -> Option<(u8, usize, u64, u64, u64, u64, u16, u64, bool)> {
+        if self.ib_region_hash_gen == ib_epoch {
+            if let Some(rel_way) = self.index_buffer_pools[4..]
+                .iter()
+                .position(|p| p.contains_va(gpu_va, req_end))
+            {
+                let p_way = 4 + rel_way;
+                let p = &self.index_buffer_pools[p_way];
+                return Some((
+                    0u8,
+                    p_way,
+                    p.pa_base + (gpu_va - p.va_base),
+                    p.va_base,
+                    p.va_end,
+                    p.pa_base,
+                    p.cache_slot,
+                    p.cache_gen,
+                    p.last_touch_frame != frame_tag,
+                ));
+            }
+            let cset = coarse_region_hash_set(gpu_va);
+            if let Some((c_way, e)) = self.ib_coarse_region_hash[cset]
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.contains(gpu_va, req_end))
+            {
+                return Some((
+                    2u8,
+                    c_way,
+                    e.pa_base + (gpu_va - e.va_base),
+                    e.va_base,
+                    e.va_end,
+                    e.pa_base,
+                    e.cache_slot,
+                    NO_CACHE_GEN,
+                    e.last_touch_frame != frame_tag,
+                ));
+            }
+        }
+        let ic = &mut *self.ib_contiguous_cache;
+        let len = usize::from(ic.len);
+        if len != 0 && ic.remap_gen == ib_epoch {
+            let mut found_slot: Option<usize> = None;
+            let last = usize::from(ic.last_hit);
+            if last < len {
+                let m = ic.hot_meta[last];
+                if gpu_va >= m.va_base && req_end <= m.va_end {
+                    found_slot = Some(last);
+                }
+            }
+            if found_slot.is_none() && gpu_va >= ic.min_va && req_end <= ic.max_va {
+                for slot_u16 in ic.va_hint_for(gpu_va) {
+                    let i = usize::from(slot_u16);
+                    if i < len {
+                        let m = ic.hot_meta[i];
+                        if gpu_va >= m.va_base && req_end <= m.va_end {
+                            found_slot = Some(i);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(slot_idx) = found_slot {
+                ic.last_hit = slot_idx as u16;
+                ic.set_ref(slot_idx);
+                let m = ic.hot_meta[slot_idx];
+                let pa = m.pa_base + (gpu_va - m.va_base);
+                let need_touch = ic.last_touch_frame[slot_idx] != cur_frame;
+                return Some((
+                    3u8,
+                    slot_idx,
+                    pa,
+                    m.va_base,
+                    m.va_end,
+                    m.pa_base,
+                    slot_idx as u16,
+                    m.buf_gen,
+                    need_touch,
+                ));
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_set_ib_multi_pool_scan_cold(
+        &mut self,
+        gpu_va: u64,
+        req_end: u64,
+        size: u64,
+        clamped_limit: u64,
+        index_type: IndexType,
+        ib_epoch: u64,
+        cache_gen: u64,
+    ) -> Option<(u64, u64)> {
+        let mset = ib_multi_hash_set(gpu_va);
+        let mut matched_idx: Option<usize> = None;
+        let mru = usize::from(self.ib_multi_mru_slot);
+        if mru < IB_MULTI_POOL_WAYS && (self.ib_multi_pool_mask & (1u32 << mru)) != 0 {
+            let f = self.ib_multi_flat[mru];
+            if f.slot_gen != 0 && f.remap_gen == ib_epoch && f.contains(gpu_va, req_end) {
+                matched_idx = Some(mru);
+            }
+        }
+        if matched_idx.is_none() {
+            let mut rem = self.ib_multi_pool_mask;
+            if mru < IB_MULTI_POOL_WAYS {
+                rem &= !(1u32 << mru);
+            }
+            while rem != 0 {
+                let idx = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let f = self.ib_multi_flat[idx];
+                if f.slot_gen != 0 && f.remap_gen == ib_epoch && f.contains(gpu_va, req_end) {
+                    matched_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let idx = matched_idx?;
+        let f = self.ib_multi_flat[idx];
+        let sgen = self.ib_multi_slot_gen[idx];
+        if f.slot_gen != sgen {
+            return None;
+        }
+        let resident_flat = f.cache_gen == cache_gen
+            && (f.flags & IB_MULTI_HASH_FLAG_FAST_DIRECT) == IB_MULTI_HASH_FLAG_FAST_DIRECT
+            && (gpu_va - f.gpu_va)
+                .checked_add(size)
+                .is_some_and(|end| end <= f.mapped_size);
+        let validated_flat = if resident_flat {
+            Some(f)
+        } else {
+            self.ib_multi_pools[idx]
+                .as_deref()
+                .filter(|e| {
+                    e.remap_gen == ib_epoch
+                        && e.cache_gen.load(Ordering::Relaxed) == cache_gen
+                        && e.enclosing_mb.get().is_some()
+                        && e.all_mapped
+                        && e.range.count() > 1
+                        && gpu_va >= e.gpu_va
+                        && req_end <= e.req_end
+                        && (gpu_va - e.gpu_va)
+                            .checked_add(size)
+                            .is_some_and(|end| end <= e.mapped_size)
+                })
+                .map(|e| {
+                    let updated = IbMultiHashEntry::from_entry(e, idx as u16, sgen, cache_gen);
+                    self.ib_multi_flat[idx] = updated;
+                    updated
+                })
+        }?;
+        insert_ib_multi_hash_entry(
+            &mut self.ib_multi_hash[mset],
+            validated_flat,
+            &self.ib_multi_slot_gen,
+        );
+        if self.index_buffer.index_type != index_type || self.last_bound_ib.is_none() {
+            self.index_buffer.index_type = index_type;
+            self.index_buffer_dirty = true;
+        }
+        if self.diag_ib_vb.enabled {
+            self.diag_ib_vb.ib_multi_hit += 1;
+        }
+        let key = (gpu_va, size, ib_epoch, cache_gen);
+        let (cg, cov) = self.apply_ib_multi_slot_hit(
+            key,
+            gpu_va,
+            size,
+            clamped_limit,
+            ib_epoch,
+            cache_gen,
+            idx as u16,
+            sgen,
+        );
+        Some((cg, cov))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn update_ib_inline_cold_source(
+        &mut self,
+        src: u8,
+        way: usize,
+        gpu_va: u64,
+        hset: usize,
+        e_va: u64,
+        e_end: u64,
+        e_pa: u64,
+        cslot: u16,
+        ib_epoch: u64,
+        post_cache_gen: u64,
+        frame_tag: u32,
+    ) {
+        if src == 2 {
+            let cset = coarse_region_hash_set(gpu_va);
+            let c_set = &mut self.ib_coarse_region_hash[cset];
+            let e_idx = if way > 1 {
+                c_set[..=way].rotate_right(1);
+                0
+            } else {
+                way
+            };
+            c_set[e_idx].last_touch_frame = frame_tag;
+            insert_ubo_hash_entry(
+                &mut self.ib_region_hash[hset],
+                e_va,
+                e_end,
+                e_pa,
+                frame_tag,
+                cslot,
+            );
+            if va_span_crosses_l0(e_va, e_end) {
+                self.ib_hash_has_cross_l0 = true;
+            }
+            let pool_gen = if self.index_buffer_cached.bufs[0]
+                .as_deref()
+                .is_some_and(|b| b.fully_contains(e_pa, e_end.saturating_sub(e_va)))
+            {
+                post_cache_gen
+            } else {
+                NO_CACHE_GEN
+            };
+            if !self.index_buffer_pools[0].same_linear_va(e_va, e_end, e_pa) {
+                if let Some(rel) = self.index_buffer_pools[1..4]
+                    .iter()
+                    .position(|p| p.same_linear_va(e_va, e_end, e_pa))
+                {
+                    self.index_buffer_pools[..=rel + 1].rotate_right(1);
+                } else {
+                    self.index_buffer_pools[..4].rotate_right(1);
+                }
+            }
+            self.index_buffer_pools[0]
+                .set_meta_raw_with_slot(e_va, e_end, e_pa, pool_gen, frame_tag, cslot);
+        } else {
+            self.ensure_ib_region_hash_gen(ib_epoch);
+            self.record_ib_pool(way);
+            fill_compact_hash_from_cache::<
+                IB_CONTIGUOUS_CACHE_LEN,
+                IB_REGION_HASH_SETS,
+                IB_REGION_HASH_WAYS,
+                IB_REGION_HASH_SHIFT,
+                IB_REGION_HASH_MAX_FILL,
+            >(
+                &mut self.ib_region_hash,
+                ib_region_hash_set,
+                &self.ib_contiguous_cache,
+                way,
+                gpu_va,
+                frame_tag,
+                &mut self.ib_hash_has_cross_l0,
+            );
+            fill_ib_coarse_hash_from_cache(
+                &mut self.ib_coarse_region_hash,
+                &self.ib_contiguous_cache,
+                way,
+                gpu_va,
+                frame_tag,
+                &mut self.ib_hash_has_cross_l0,
+            );
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn try_set_index_buffer_pool_inline_core(
@@ -14476,57 +16523,28 @@ impl BufferManager {
                     }
                 }
             }
-        } else if let Some((ref entry, ref mut cur_off, ref mut cur_len)) =
-            self.ib_direct_multi_detached
-        {
-            if entry.remap_gen == ib_epoch
-                && entry.cache_gen.load(Ordering::Relaxed) == cache_gen
-                && entry.enclosing_mb.get().is_some()
-                && entry.all_mapped
-                && entry.range.count() > 1
-                && gpu_va >= entry.gpu_va
-                && req_end <= entry.req_end
-            {
-                let rel_off = gpu_va - entry.gpu_va;
-                if rel_off
-                    .checked_add(size)
-                    .is_some_and(|end| end <= entry.mapped_size)
-                {
-                    let (covered, direct_take) = if rel_off == 0 {
-                        (entry.req_end - entry.gpu_va, entry.mapped_size)
-                    } else {
-                        let take = clamped_limit.min(entry.mapped_size - rel_off);
-                        (take, take)
-                    };
-                    if *cur_off != rel_off || *cur_len != direct_take {
-                        *cur_off = rel_off;
-                        *cur_len = direct_take;
-                        if self.index_buffer.range.count() <= 1 {
-                            self.index_buffer.range.set_single(PTE_UNMAPPED, u64::MAX);
-                        }
-                        self.index_buffer_cached.invalidate_range();
-                        self.index_buffer_dirty = true;
-                    }
-                    if self.index_buffer.index_type != index_type || self.last_bound_ib.is_none() {
-                        self.index_buffer.index_type = index_type;
-                        self.index_buffer_dirty = true;
-                    }
-                    if self.diag_ib_vb.enabled {
-                        self.diag_ib_vb.ib_multi_hit += 1;
-                    }
-                    self.last_ib_va = (gpu_va, size, ib_epoch, cache_gen);
-                    self.index_buffer_covering = ContiguousRange::NONE;
-                    self.index_buffer_multi_covering = (gpu_va, covered, ib_epoch, cache_gen);
-                    return Some((cache_gen, covered));
-                }
+        } else if self.ib_direct_multi_detached.is_some() {
+            if let Some(res) = self.try_set_ib_direct_multi_detached_cold(
+                gpu_va,
+                req_end,
+                size,
+                clamped_limit,
+                index_type,
+                ib_epoch,
+                cache_gen,
+            ) {
+                return Some(res);
             }
         }
 
-        // Probe flat zero-`Arc` 4-way `ib_multi_hash` and live `ib_multi_pools`
-        // BEFORE falling through all 4 contiguous tiers whenever any virtual
-        // multi-range IB slab is resident, eliminating `Arc<MultiPoolEntry>`
-        // pointer chases and `OnceLock::get()` on `ib[multi]` switches.
-        if self.ib_multi_pool_mask != 0 {
+        let in_multi_bbox = self.ib_multi_pool_mask != 0
+            && gpu_va >= self.ib_multi_min_va
+            && gpu_va < self.ib_multi_max_va;
+
+        // O(1) bbox-gated flat zero-`Arc` 4-way `ib_multi_hash` probe ahead of
+        // contiguous tiers; the 32-slot multi-pool scan runs AFTER contiguous
+        // tiers so contiguous IBs never pay a 32-slot scan on every bind.
+        if in_multi_bbox {
             let mset = ib_multi_hash_set(gpu_va);
             let mut flat_hit: Option<(usize, IbMultiHashEntry)> = None;
             for way in 0..IB_MULTI_HASH_WAYS {
@@ -14603,90 +16621,15 @@ impl BufferManager {
                 }
                 return Some((cache_gen, covered));
             }
-            let is_resident_hit = |e: &MultiPoolEntry| {
-                e.remap_gen == ib_epoch
-                    && e.cache_gen.load(Ordering::Relaxed) == cache_gen
-                    && e.enclosing_mb.get().is_some()
-                    && e.all_mapped
-                    && e.range.count() > 1
-                    && gpu_va >= e.gpu_va
-                    && req_end <= e.req_end
-                    && (gpu_va - e.gpu_va)
-                        .checked_add(size)
-                        .is_some_and(|end| end <= e.mapped_size)
-            };
-            let mut matched_slot: Option<(u16, u32)> = None;
-            let mru = usize::from(self.ib_multi_mru_slot);
-            if mru < IB_MULTI_POOL_WAYS && (self.ib_multi_pool_mask & (1u32 << mru)) != 0 {
-                if let Some(e) = self.ib_multi_pools[mru]
-                    .as_deref()
-                    .filter(|e| is_resident_hit(e))
-                {
-                    let sgen = self.ib_multi_slot_gen[mru];
-                    let flat = IbMultiHashEntry::from_entry(e, mru as u16, sgen, cache_gen);
-                    self.ib_multi_flat[mru] = flat;
-                    insert_ib_multi_hash_entry(
-                        &mut self.ib_multi_hash[mset],
-                        flat,
-                        &self.ib_multi_slot_gen,
-                    );
-                    matched_slot = Some((mru as u16, sgen));
-                }
-            }
-            if matched_slot.is_none() {
-                let mut rem = self.ib_multi_pool_mask;
-                if mru < IB_MULTI_POOL_WAYS {
-                    rem &= !(1u32 << mru);
-                }
-                while rem != 0 {
-                    let idx = rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    if let Some(e) = self.ib_multi_pools[idx]
-                        .as_deref()
-                        .filter(|e| is_resident_hit(e))
-                    {
-                        let sgen = self.ib_multi_slot_gen[idx];
-                        let flat = IbMultiHashEntry::from_entry(e, idx as u16, sgen, cache_gen);
-                        self.ib_multi_flat[idx] = flat;
-                        insert_ib_multi_hash_entry(
-                            &mut self.ib_multi_hash[mset],
-                            flat,
-                            &self.ib_multi_slot_gen,
-                        );
-                        matched_slot = Some((idx as u16, sgen));
-                        break;
-                    }
-                }
-            }
-            if let Some((pool_idx, slot_gen)) = matched_slot {
-                if self.index_buffer.index_type != index_type || self.last_bound_ib.is_none() {
-                    self.index_buffer.index_type = index_type;
-                    self.index_buffer_dirty = true;
-                }
-                if self.diag_ib_vb.enabled {
-                    self.diag_ib_vb.ib_multi_hit += 1;
-                }
-                let key = (gpu_va, size, ib_epoch, cache_gen);
-                let (cg, cov) = self.apply_ib_multi_slot_hit(
-                    key,
-                    gpu_va,
-                    size,
-                    clamped_limit,
-                    ib_epoch,
-                    cache_gen,
-                    pool_idx,
-                    slot_gen,
-                );
-                return Some((cg, cov));
-            }
         }
 
         let frame_tag = (cur_frame & 0x7FFF_FFFF) as u32;
         let hset = ib_region_hash_set(gpu_va);
 
-        // Source: 0 = pool[way], 1 = ib_region_hash[way], 2 = ib_coarse_region_hash[way].
-        // Probe pools[0..4] -> ib_region_hash -> pools[4..16] -> ib_coarse_region_hash.
-        let contig_hit = if self.ib_region_hash_gen == ib_epoch {
+        // Source: 0 = pool[way], 1 = ib_region_hash[way], 2 = ib_coarse_region_hash[way],
+        //         3 = ib_contiguous_cache inline (`last_hit` / `va_hint`).
+        // Hot inline tiers: pools[0..4] -> ib_region_hash; cold tiers outlined.
+        let mut contig_hit = if self.ib_region_hash_gen == ib_epoch {
             if let Some(p_way) = self.index_buffer_pools[..4]
                 .iter()
                 .position(|p| p.contains_va(gpu_va, req_end))
@@ -14719,46 +16662,34 @@ impl BufferManager {
                     NO_CACHE_GEN,
                     e.last_touch_frame != frame_tag,
                 ))
-            } else if let Some(rel_way) = self.index_buffer_pools[4..]
-                .iter()
-                .position(|p| p.contains_va(gpu_va, req_end))
-            {
-                let p_way = 4 + rel_way;
-                let p = &self.index_buffer_pools[p_way];
-                Some((
-                    0u8,
-                    p_way,
-                    p.pa_base + (gpu_va - p.va_base),
-                    p.va_base,
-                    p.va_end,
-                    p.pa_base,
-                    p.cache_slot,
-                    p.cache_gen,
-                    p.last_touch_frame != frame_tag,
-                ))
             } else {
-                let cset = coarse_region_hash_set(gpu_va);
-                self.ib_coarse_region_hash[cset]
-                    .iter()
-                    .enumerate()
-                    .find(|(_, e)| e.contains(gpu_va, req_end))
-                    .map(|(c_way, e)| {
-                        (
-                            2u8,
-                            c_way,
-                            e.pa_base + (gpu_va - e.va_base),
-                            e.va_base,
-                            e.va_end,
-                            e.pa_base,
-                            e.cache_slot,
-                            NO_CACHE_GEN,
-                            e.last_touch_frame != frame_tag,
-                        )
-                    })
+                None
             }
         } else {
             None
         };
+
+        if contig_hit.is_none() {
+            contig_hit =
+                self.probe_ib_contig_cold_tiers(gpu_va, req_end, ib_epoch, frame_tag, cur_frame);
+        }
+
+        // Bbox-gated flat-first 32-slot multi-pool scan AFTER contiguous tiers
+        // (outlined as cold).
+        if contig_hit.is_none() {
+            if in_multi_bbox {
+                return self.try_set_ib_multi_pool_scan_cold(
+                    gpu_va,
+                    req_end,
+                    size,
+                    clamped_limit,
+                    index_type,
+                    ib_epoch,
+                    cache_gen,
+                );
+            }
+            return None;
+        }
 
         let (src, way, pa, e_va, e_end, e_pa, cslot, pool_cache_gen, need_touch) = contig_hit?;
 
@@ -14784,8 +16715,7 @@ impl BufferManager {
                 ib_epoch,
             ) {
                 self.ib_contiguous_cache
-                    .buf_for_gen(cslot_idx, cache_gen)
-                    .filter(|b| !b.is_disposed() && b.fully_contains(pa, size))
+                    .try_reuse_live_buf(cslot_idx, pa, size, cache_gen, cur_frame)
             } else {
                 None
             }
@@ -14849,42 +16779,6 @@ impl BufferManager {
                 way
             };
             set[e_idx].last_touch_frame = frame_tag;
-            // Avoid rotating `index_buffer_pools[..4]` on `ib_region_hash`
-            // hits when way 0 is already populated; seed way 0 directly only
-            // if empty (e.g. cold start or post-clear).
-            if self.index_buffer_pools[0].va_end == 0 {
-                let pool_gen = if self.index_buffer_cached.bufs[0]
-                    .as_deref()
-                    .is_some_and(|b| b.fully_contains(e_pa, e_end.saturating_sub(e_va)))
-                {
-                    post_cache_gen
-                } else {
-                    NO_CACHE_GEN
-                };
-                self.index_buffer_pools[0]
-                    .set_meta_raw_with_slot(e_va, e_end, e_pa, pool_gen, frame_tag, cslot);
-            }
-        } else {
-            let cset = coarse_region_hash_set(gpu_va);
-            let c_set = &mut self.ib_coarse_region_hash[cset];
-            let e_idx = if way > 1 {
-                c_set[..=way].rotate_right(1);
-                0
-            } else {
-                way
-            };
-            c_set[e_idx].last_touch_frame = frame_tag;
-            insert_ubo_hash_entry(
-                &mut self.ib_region_hash[hset],
-                e_va,
-                e_end,
-                e_pa,
-                frame_tag,
-                cslot,
-            );
-            if va_span_crosses_l0(e_va, e_end) {
-                self.ib_hash_has_cross_l0 = true;
-            }
             let pool_gen = if self.index_buffer_cached.bufs[0]
                 .as_deref()
                 .is_some_and(|b| b.fully_contains(e_pa, e_end.saturating_sub(e_va)))
@@ -14905,6 +16799,20 @@ impl BufferManager {
             }
             self.index_buffer_pools[0]
                 .set_meta_raw_with_slot(e_va, e_end, e_pa, pool_gen, frame_tag, cslot);
+        } else {
+            self.update_ib_inline_cold_source(
+                src,
+                way,
+                gpu_va,
+                hset,
+                e_va,
+                e_end,
+                e_pa,
+                cslot,
+                ib_epoch,
+                post_cache_gen,
+                frame_tag,
+            );
         }
 
         let (buf_start, buf_end) = self.index_buffer_cached.buf_ranges[0];
@@ -15970,6 +17878,44 @@ impl BufferManager {
                 return Some(cache_gen);
             }
         }
+        self.try_set_vertex_buffer_pool_cold_tiers(
+            buffer_cache,
+            index,
+            gpu_va,
+            req_end,
+            size,
+            stride,
+            divisor,
+            vb_epoch,
+            cache_gen,
+            cur_frame,
+            frame_tag,
+            valid_hint,
+            p0,
+            p0_hit,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_set_vertex_buffer_pool_cold_tiers(
+        &mut self,
+        buffer_cache: Option<&mut BufferCache>,
+        index: usize,
+        gpu_va: u64,
+        req_end: u64,
+        size: u64,
+        stride: i32,
+        divisor: i32,
+        vb_epoch: u64,
+        cache_gen: u64,
+        cur_frame: u64,
+        frame_tag: u32,
+        valid_hint: Option<VbCachedRegionHint>,
+        p0: CompactPool,
+        p0_hit: bool,
+    ) -> Option<u64> {
         // Only probe `vb_va_mru[index]` on `region_hint` + way-0 pool miss.
         if valid_hint.is_none() && !p0_hit {
             if let Some(m_way) = self.vb_va_mru[index]
@@ -17496,13 +19442,25 @@ impl BufferManager {
                             self.diag_ib_vb.vb_multi_hit += 1;
                         }
                         let post_cache_gen = if slab.cache_gen.load(Ordering::Relaxed) == cache_gen
+                            || slab.try_reuse_live_sub_bufs(cache_gen, cur_frame)
                         {
                             cache_gen
                         } else {
                             buffer_cache
                                 .create_buffer_from_range(&slab.range, BufferStage::VertexBuffer);
                             let pg = buffer_cache.removal_generation();
-                            slab.cache_gen.store(pg, Ordering::Relaxed);
+                            let _ = record_virtual_multi_slab(
+                                &mut self.vb_multi_pools,
+                                &mut self.vb_multi_pool_count,
+                                &mut self.vb_multi_hash,
+                                slab.gpu_va,
+                                slab.req_end,
+                                gpu_va,
+                                vb_epoch,
+                                pg,
+                                &slab.range,
+                                buffer_cache,
+                            );
                             pg
                         };
                         let range =
@@ -17574,6 +19532,7 @@ impl BufferManager {
                         vb_epoch,
                         cache_gen,
                         &cached_range,
+                        buffer_cache,
                     );
                 }
                 (cached_range, ContiguousRange::NONE, true, false)
@@ -17647,6 +19606,7 @@ impl BufferManager {
                             post_ep,
                             post_cg,
                             &slab_range,
+                            buffer_cache,
                         );
                         let draw_range = slice_multi_range_trimmed(
                             &slab_range,
@@ -18686,6 +20646,8 @@ impl BufferManager {
                     &mut self.ubo_multi_pool_count,
                     &mut self.ubo_multi_hash,
                 );
+                self.ubo_multi_min_va = u64::MAX;
+                self.ubo_multi_max_va = 0;
                 epoch
             }
             L0ResolveOutcome::Surgical {
@@ -18846,17 +20808,15 @@ impl BufferManager {
                             req_end,
                             frame_tag,
                         )?;
-                        insert_ubo_hash_entry(
+                        insert_ubo_hash_entry_counted(
                             &mut self.ubo_region_hash[hset],
                             hit.1,
                             hit.3,
                             hit.2,
                             frame_tag,
                             u16::try_from(hit.4).unwrap_or(UBO_HASH_NO_SLOT),
+                            &mut self.ubo_hash_cross_l0_count,
                         );
-                        if va_span_crosses_l0(hit.1, hit.3) {
-                            self.ubo_hash_has_cross_l0 = true;
-                        }
                         Some(hit)
                     });
                     if let Some((pa, e_va, e_pa, e_end, cslot, need_touch)) = hash_hit {
@@ -18970,17 +20930,15 @@ impl BufferManager {
                                     .set_meta_from_cache(&self.ubo_contiguous_cache, cslot);
                             }
                         }
-                        insert_ubo_hash_entry(
+                        insert_ubo_hash_entry_counted(
                             &mut self.ubo_region_hash[hset],
                             p_va,
                             p_end,
                             p_pa,
                             frame_tag,
                             p_slot,
+                            &mut self.ubo_hash_cross_l0_count,
                         );
-                        if va_span_crosses_l0(p_va, p_end) {
-                            self.ubo_hash_has_cross_l0 = true;
-                        }
                         self.cp_ubo_pool[index].set_meta_from_pool(&self.gp_ubo_shared_pools[0]);
                         used_shared_pool = true;
                         Some(pa)
@@ -19157,7 +21115,7 @@ impl BufferManager {
                     gpu_va,
                     frame_tag,
                     slot_u16,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 fill_ubo_coarse_hash_from_cache(
                     &mut self.ubo_coarse_region_hash,
@@ -19165,7 +21123,7 @@ impl BufferManager {
                     slot_idx,
                     gpu_va,
                     frame_tag,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 if !self.cp_uniform_buffers.cached[index].covers_single_range(
                     post_cache_gen,
@@ -19320,17 +21278,15 @@ impl BufferManager {
                             req_end,
                             frame_tag,
                         )?;
-                        insert_ubo_hash_entry(
+                        insert_ubo_hash_entry_counted(
                             &mut self.ubo_region_hash[hset],
                             hit.1,
                             hit.3,
                             hit.2,
                             frame_tag,
                             u16::try_from(hit.4).unwrap_or(UBO_HASH_NO_SLOT),
+                            &mut self.ubo_hash_cross_l0_count,
                         );
-                        if va_span_crosses_l0(hit.1, hit.3) {
-                            self.ubo_hash_has_cross_l0 = true;
-                        }
                         Some(hit)
                     }) {
                 if self.gp_storage_buffers[stage].cached[index]
@@ -19414,17 +21370,15 @@ impl BufferManager {
                             .set_meta_from_cache(&self.ubo_contiguous_cache, cslot);
                     }
                 }
-                insert_ubo_hash_entry(
+                insert_ubo_hash_entry_counted(
                     &mut self.ubo_region_hash[hset],
                     p_va,
                     p_end,
                     p_pa,
                     frame_tag,
                     p_slot,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
-                if va_span_crosses_l0(p_va, p_end) {
-                    self.ubo_hash_has_cross_l0 = true;
-                }
                 hit_shared_pool = true;
                 #[cfg(test)]
                 {
@@ -19575,7 +21529,7 @@ impl BufferManager {
                     gpu_va,
                     frame_tag,
                     slot_u16,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 fill_ubo_coarse_hash_from_cache(
                     &mut self.ubo_coarse_region_hash,
@@ -19583,7 +21537,7 @@ impl BufferManager {
                     slot_idx,
                     gpu_va,
                     frame_tag,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 if !self.gp_storage_buffers[stage].cached[index].covers_single_range(
                     post_cache_gen,
@@ -19868,17 +21822,15 @@ impl BufferManager {
                                 req_end,
                                 frame_tag,
                             )?;
-                            insert_ubo_hash_entry(
+                            insert_ubo_hash_entry_counted(
                                 &mut self.ubo_region_hash[hset],
                                 hit.1,
                                 hit.3,
                                 hit.2,
                                 frame_tag,
                                 u16::try_from(hit.4).unwrap_or(UBO_HASH_NO_SLOT),
+                                &mut self.ubo_hash_cross_l0_count,
                             );
-                            if va_span_crosses_l0(hit.1, hit.3) {
-                                self.ubo_hash_has_cross_l0 = true;
-                            }
                             Some(hit)
                         })
                     {
@@ -20003,17 +21955,15 @@ impl BufferManager {
                                     .set_meta_from_cache(&self.ubo_contiguous_cache, cslot);
                             }
                         }
-                        insert_ubo_hash_entry(
+                        insert_ubo_hash_entry_counted(
                             &mut self.ubo_region_hash[hset],
                             p_va,
                             p_end,
                             p_pa,
                             frame_tag,
                             p_slot,
+                            &mut self.ubo_hash_cross_l0_count,
                         );
-                        if va_span_crosses_l0(p_va, p_end) {
-                            self.ubo_hash_has_cross_l0 = true;
-                        }
                         let shared0 = self.gp_ubo_shared_pools[0];
                         self.push_gp_ubo_pool_way0(stage, index, shared0);
                         hit_src = 2;
@@ -20330,7 +22280,7 @@ impl BufferManager {
                     gpu_va,
                     frame_tag,
                     slot_u16,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 fill_ubo_coarse_hash_from_cache(
                     &mut self.ubo_coarse_region_hash,
@@ -20338,7 +22288,7 @@ impl BufferManager {
                     slot_idx,
                     gpu_va,
                     frame_tag,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 if !self.gp_uniform_buffers[stage].cached[index].covers_single_range(
                     post_cache_gen,
@@ -20604,7 +22554,22 @@ impl BufferManager {
             }
             return FastUboPoolOutcome::Hit;
         }
-        if gpu_va == 0 || size == 0 || self.ubo_region_hash_gen != ubo_epoch {
+        if gpu_va == 0 {
+            let ubo_stage = &mut self.gp_uniform_buffers[stage];
+            ubo_stage.last_ubo_va[index] = key;
+            let old_use_mask = ubo_stage.use_mask;
+            if ubo_stage.set_bounds_single_ubo(index, PTE_UNMAPPED, size) {
+                self.gp_uniform_dirty_stages |= 1u8 << stage;
+                self.gp_uniform_buffers_dirty = true;
+                if ubo_stage.use_mask != old_use_mask {
+                    self.gp_uniform_enable_mask_gen += 1;
+                }
+            } else {
+                self.reconcile_gp_ubo_use_mask(stage, index);
+            }
+            return FastUboPoolOutcome::Hit;
+        }
+        if size == 0 || self.ubo_region_hash_gen != ubo_epoch {
             return FastUboPoolOutcome::Fallback;
         }
         if (self.gp_uniform_buffers[stage].use_mask & bit) == 0 {
@@ -20614,8 +22579,8 @@ impl BufferManager {
             return FastUboPoolOutcome::Fallback;
         };
         // Probe way-0 per-slot pool FIRST (before `ubo_va_mru[index]`): on
-        // steady-state way-0 hits with matching `cache_gen` and `frame_tag`,
-        // skip `ubo_va_mru`, `CompactPool` copy-back, and clean-seq atomics.
+        // steady-state way-0 hits (or live way-0 reuse after an unrelated
+        // `cache_gen` bump), skip `ubo_va_mru`, 4-tier probes, and `BufferCache`.
         let pool0 = self.gp_ubo_pools[stage][index][0];
         let pool0_hit = pool0.contains_va(gpu_va, req_end);
         if pool0_hit {
@@ -20625,9 +22590,25 @@ impl BufferManager {
             }
             let ubo_stage = &mut self.gp_uniform_buffers[stage];
             let slot_cached = &mut ubo_stage.cached[index];
-            if slot_cached.covers_single_range(cache_gen, pa, size)
-                && pool0.last_touch_frame == frame_tag
-            {
+            let mut reused_live = false;
+            let way0_ok = slot_cached.covers_single_range(cache_gen, pa, size) || {
+                reused_live = slot_cached.try_reuse_live_way0(pa, size, cache_gen, cur_frame);
+                reused_live
+            };
+            if way0_ok {
+                if pool0.last_touch_frame != frame_tag || reused_live {
+                    slot_cached.touch_used_frame(cur_frame);
+                    let p0 = &mut self.gp_ubo_pools[stage][index][0];
+                    if reused_live || p0.cache_gen != cache_gen {
+                        if let Some(ref buf) = slot_cached.bufs[0] {
+                            p0.refresh_buf(buf, cache_gen, frame_tag);
+                        } else {
+                            p0.last_touch_frame = frame_tag;
+                        }
+                    } else {
+                        p0.last_touch_frame = frame_tag;
+                    }
+                }
                 if self.diag_ib_vb.enabled {
                     self.diag_ib_vb.ubo_resolve_pool += 1;
                 }
@@ -20642,68 +22623,140 @@ impl BufferManager {
                     cur.flags = BufferUsageFlags::empty();
                     ubo_stage.dirty_slots |= bit;
                     ubo_stage.volatile_slots &= !bit;
-                    if slot_cached.sync_seq != i32::MIN
-                        && slot_cached.buf_clean_seq == slot_cached.sync_seq
-                    {
-                        slot_cached.update_range_or_invalidate_same_buf(pa, size);
-                    } else {
-                        slot_cached.invalidate_range();
-                    }
+                    slot_cached.invalidate_range();
                     self.gp_uniform_dirty_stages |= 1u8 << stage;
                     self.gp_uniform_buffers_dirty = true;
                 }
                 return FastUboPoolOutcome::Hit;
             }
-        } else {
-            // Way-0 missed: probe compact 4-entry per-slot `(gpu_va, size) -> pa`
-            // MRU micro-cache for ping-ponging UBO slots.
-            if let Some(m_way) = self.gp_uniform_buffers[stage].ubo_va_mru[index]
-                .iter()
-                .position(|e| e.gpu_va == gpu_va && e.size == size && e.epoch == ubo_epoch)
-            {
-                let pa = self.gp_uniform_buffers[stage].ubo_va_mru[index][m_way].pa;
-                if pa != PTE_UNMAPPED {
-                    let ubo_stage = &mut self.gp_uniform_buffers[stage];
-                    let slot_cached = &mut ubo_stage.cached[index];
-                    let cached_ok = slot_cached.covers_single_range(cache_gen, pa, size)
-                        || (slot_cached.cache_gen == cache_gen
-                            && slot_cached.promote_matching(pa, size))
-                        || slot_cached.try_reuse_live_way0(pa, size, cache_gen, cur_frame)
-                        || slot_cached.try_reuse_live_any_way(pa, size, cache_gen, cur_frame);
-                    if cached_ok {
-                        slot_cached.touch_used_frame(cur_frame);
-                        if m_way != 0 {
-                            ubo_stage.ubo_va_mru[index][..=m_way].rotate_right(1);
-                        }
-                        ubo_stage.last_ubo_va[index] = key;
-                        let cur = &mut ubo_stage.buffers[index];
-                        if !cur.flags.is_empty() || !is_single_range(&cur.range, pa, size) {
-                            cur.range.set_single(pa, size);
-                            cur.flags = BufferUsageFlags::empty();
-                            ubo_stage.dirty_slots |= bit;
-                            ubo_stage.volatile_slots &= !bit;
-                            if slot_cached.sync_seq != i32::MIN
-                                && slot_cached.buf_clean_seq == slot_cached.sync_seq
-                            {
-                                slot_cached.update_range_or_invalidate_same_buf(pa, size);
-                            } else {
-                                slot_cached.invalidate_range();
-                            }
-                            self.gp_uniform_dirty_stages |= 1u8 << stage;
-                            self.gp_uniform_buffers_dirty = true;
-                        }
-                        if self.diag_ib_vb.enabled {
-                            self.diag_ib_vb.ubo_resolve_pp += 1;
-                        }
-                        #[cfg(test)]
-                        {
-                            self.ubo_contiguous_cache.hits += 1;
-                        }
-                        return FastUboPoolOutcome::Hit;
-                    }
-                }
-            }
         }
+        self.try_resolve_gp_ubo_slot_pool_miss_inner(
+            stage, index, gpu_va, req_end, size, ubo_epoch, cache_gen, cur_frame, frame_tag, pool0,
+            pool0_hit,
+        )
+    }
+
+    /// Probes the bbox-gated `ubo_multi_hash` virtual slab table for
+    /// `(stage, index)` at `(gpu_va, req_end, size, ubo_epoch, cache_gen)`,
+    /// slicing into `gp_uniform_buffers[stage].buffers[index]` in place on hit.
+    ///
+    /// Preserves `all_active_synced_seq` when `volatile_slots` already tracked
+    /// this slot so repeated multi-range slab hits only dirty `bit` instead of
+    /// triggering the `refresh_ubo_bloom_stamp_cached` feedback loop.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn try_resolve_gp_ubo_multi_hash(
+        &mut self,
+        stage: usize,
+        index: usize,
+        gpu_va: u64,
+        req_end: u64,
+        size: u64,
+        ubo_epoch: u64,
+        cache_gen: u64,
+        cur_frame: u64,
+    ) -> bool {
+        if self.ubo_multi_pool_count == 0
+            || gpu_va < self.ubo_multi_min_va
+            || gpu_va >= self.ubo_multi_max_va
+        {
+            return false;
+        }
+        let hslot = virtual_multi_hash_slot(gpu_va);
+        let slab_hit = self.ubo_multi_hash[hslot].as_deref().is_some_and(|slab| {
+            if slab.epoch == ubo_epoch
+                && gpu_va >= slab.gpu_va
+                && req_end <= slab.req_end
+                && (slab.cache_gen.load(Ordering::Relaxed) == cache_gen
+                    || slab.try_reuse_live_sub_bufs(cache_gen, cur_frame))
+            {
+                let rel_off = gpu_va - slab.gpu_va;
+                !matches!(
+                    classify_multi_slice(&slab.range, slab.mapped_size, rel_off, size),
+                    MultiSliceKind::SingleMapped(_, _)
+                )
+            } else {
+                false
+            }
+        });
+        if !slab_hit {
+            return false;
+        }
+        let slab = self.ubo_multi_hash[hslot]
+            .as_deref()
+            .expect("verified slab_hit");
+        let rel_off = gpu_va - slab.gpu_va;
+        if self.diag_ib_vb.enabled {
+            self.diag_ib_vb.ubo_resolve_cache += 1;
+        }
+        let key = (gpu_va, size, ubo_epoch, cache_gen);
+        let bit = 1u32 << index;
+        let ubo_stage = &mut self.gp_uniform_buffers[stage];
+        ubo_stage.last_ubo_va[index] = key;
+        let old_use_mask = ubo_stage.use_mask;
+        let cur = &mut ubo_stage.buffers[index];
+        let range_changed = slice_multi_range_into(
+            &slab.range,
+            slab.mapped_size,
+            rel_off,
+            size,
+            &mut self.multi_slice_scratch,
+            &mut cur.range,
+        );
+        let flags_changed = !cur.flags.is_empty();
+        if range_changed || flags_changed {
+            cur.flags = BufferUsageFlags::empty();
+            let mapped = !cur.range.is_unmapped();
+            let is_multi = cur.range.count() > 1;
+            if mapped {
+                ubo_stage.use_mask |= bit;
+            } else {
+                ubo_stage.use_mask &= !bit;
+            }
+            let was_volatile = (ubo_stage.volatile_slots & bit) != 0;
+            ubo_stage.mark_slot_dirty(index);
+            ubo_stage.update_volatile_slot(index);
+            if is_multi && !was_volatile {
+                ubo_stage.all_active_synced_seq = i32::MIN;
+                ubo_stage.all_active_cpu_only_ok = false;
+                ubo_stage.all_active_non_volatile = false;
+            }
+            ubo_stage.cached[index].invalidate_range();
+            self.gp_uniform_dirty_stages |= 1u8 << stage;
+            self.gp_uniform_buffers_dirty = true;
+            if ubo_stage.use_mask != old_use_mask {
+                self.gp_uniform_enable_mask_gen += 1;
+            }
+        } else {
+            self.reconcile_gp_ubo_use_mask(stage, index);
+        }
+        true
+    }
+
+    /// Outlined 4-tier miss continuation for
+    /// [`Self::try_resolve_gp_ubo_slot_pool_fast_inner`]: probes
+    /// `gp_ubo_pools[1..GP_UBO_POOL_WAYS]`, probes `ubo_multi_hash` early when
+    /// this slot previously held a multi-range slab (`last_multi().is_some()`),
+    /// then probes `ubo_va_mru`, `ubo_region_hash`, `ubo_coarse_region_hash`,
+    /// bbox-gated `ubo_multi_hash`, and finally `gp_ubo_shared_pools`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_resolve_gp_ubo_slot_pool_miss_inner(
+        &mut self,
+        stage: usize,
+        index: usize,
+        gpu_va: u64,
+        req_end: u64,
+        size: u64,
+        ubo_epoch: u64,
+        cache_gen: u64,
+        cur_frame: u64,
+        frame_tag: u32,
+        pool0: CompactPool,
+        pool0_hit: bool,
+    ) -> FastUboPoolOutcome {
+        let key = (gpu_va, size, ubo_epoch, cache_gen);
+        let bit = 1u32 << index;
         let hset = ubo_region_hash_set(gpu_va);
 
         // Source: 0 = gp_ubo_pools[stage][index], 1 = ubo_region_hash,
@@ -20719,24 +22772,64 @@ impl BufferManager {
                 let p_way = rel_way + 1;
                 let p = ways[p_way];
                 (0u8, p_way, p, p.last_touch_frame != frame_tag)
-            } else if let Some((h_way, e)) = self.ubo_region_hash[hset]
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.contains(gpu_va, req_end))
-            {
-                let mut p = CompactPool::EMPTY;
-                p.set_meta_raw_with_slot(
-                    e.va_base,
-                    e.va_end,
-                    e.pa_base,
-                    NO_CACHE_GEN,
-                    e.last_touch_frame,
-                    e.cache_slot,
-                );
-                (1u8, h_way, p, e.last_touch_frame != frame_tag)
             } else {
-                let cset = coarse_region_hash_set(gpu_va);
-                if let Some((c_way, e)) = self.ubo_coarse_region_hash[cset]
+                // When `(stage, index)` previously held a multi-range slab,
+                // probe `ubo_multi_hash` right after the per-slot pool so
+                // virtual UBO slabs skip `ubo_va_mru`, `ubo_region_hash`, and
+                // `ubo_coarse_region_hash`.
+                let probed_multi = self.ubo_multi_pool_count != 0
+                    && self.gp_uniform_buffers[stage].cached[index]
+                        .last_multi()
+                        .is_some();
+                if probed_multi
+                    && self.try_resolve_gp_ubo_multi_hash(
+                        stage, index, gpu_va, req_end, size, ubo_epoch, cache_gen, cur_frame,
+                    )
+                {
+                    return FastUboPoolOutcome::Hit;
+                }
+                // Ways 0..8 missed: probe compact 4-entry per-slot
+                // `(gpu_va, size) -> pa` MRU micro-cache before hash tiers.
+                if let Some(m_way) = self.gp_uniform_buffers[stage].ubo_va_mru[index]
+                    .iter()
+                    .position(|e| e.gpu_va == gpu_va && e.size == size && e.epoch == ubo_epoch)
+                {
+                    let pa = self.gp_uniform_buffers[stage].ubo_va_mru[index][m_way].pa;
+                    if pa != PTE_UNMAPPED {
+                        let ubo_stage = &mut self.gp_uniform_buffers[stage];
+                        let slot_cached = &mut ubo_stage.cached[index];
+                        let cached_ok = slot_cached.covers_single_range(cache_gen, pa, size)
+                            || (slot_cached.cache_gen == cache_gen
+                                && slot_cached.promote_matching(pa, size))
+                            || slot_cached.try_reuse_live_any_way(pa, size, cache_gen, cur_frame);
+                        if cached_ok {
+                            slot_cached.touch_used_frame(cur_frame);
+                            if m_way != 0 {
+                                ubo_stage.ubo_va_mru[index][..=m_way].rotate_right(1);
+                            }
+                            ubo_stage.last_ubo_va[index] = key;
+                            let cur = &mut ubo_stage.buffers[index];
+                            if !cur.flags.is_empty() || !is_single_range(&cur.range, pa, size) {
+                                cur.range.set_single(pa, size);
+                                cur.flags = BufferUsageFlags::empty();
+                                ubo_stage.dirty_slots |= bit;
+                                ubo_stage.volatile_slots &= !bit;
+                                slot_cached.invalidate_range();
+                                self.gp_uniform_dirty_stages |= 1u8 << stage;
+                                self.gp_uniform_buffers_dirty = true;
+                            }
+                            if self.diag_ib_vb.enabled {
+                                self.diag_ib_vb.ubo_resolve_pp += 1;
+                            }
+                            #[cfg(test)]
+                            {
+                                self.ubo_contiguous_cache.hits += 1;
+                            }
+                            return FastUboPoolOutcome::Hit;
+                        }
+                    }
+                }
+                if let Some((h_way, e)) = self.ubo_region_hash[hset]
                     .iter()
                     .enumerate()
                     .find(|(_, e)| e.contains(gpu_va, req_end))
@@ -20750,67 +22843,46 @@ impl BufferManager {
                         e.last_touch_frame,
                         e.cache_slot,
                     );
-                    (2u8, c_way, p, e.last_touch_frame != frame_tag)
-                } else if let Some(s_way) = self
-                    .gp_ubo_shared_pools
-                    .iter()
-                    .position(|p| p.contains_va(gpu_va, req_end))
-                {
-                    let p = self.gp_ubo_shared_pools[s_way];
-                    (3u8, s_way, p, p.last_touch_frame != frame_tag)
+                    (1u8, h_way, p, e.last_touch_frame != frame_tag)
                 } else {
-                    // Probe `ubo_multi_hash` inline BEFORE returning `PoolMiss`
-                    // whenever virtual multi-range UBO slabs are resident,
-                    // avoiding the cold `resolve_gp_ubo_slot_after_pool_miss` tail.
-                    if self.ubo_multi_pool_count != 0 {
-                        let hslot = virtual_multi_hash_slot(gpu_va);
-                        if let Some(sliced) =
-                            self.ubo_multi_hash[hslot].as_deref().and_then(|slab| {
-                                if slab.epoch == ubo_epoch
-                                    && gpu_va >= slab.gpu_va
-                                    && req_end <= slab.req_end
-                                    && slab.cache_gen.load(Ordering::Relaxed) == cache_gen
-                                {
-                                    let rel_off = gpu_va - slab.gpu_va;
-                                    if !matches!(
-                                        classify_multi_slice(
-                                            &slab.range,
-                                            slab.mapped_size,
-                                            rel_off,
-                                            size
-                                        ),
-                                        MultiSliceKind::SingleMapped(_, _)
-                                    ) {
-                                        return Some(slice_multi_range_trimmed(
-                                            &slab.range,
-                                            slab.mapped_size,
-                                            rel_off,
-                                            size,
-                                        ));
-                                    }
-                                }
-                                None
-                            })
+                    let cset = coarse_region_hash_set(gpu_va);
+                    if let Some((c_way, e)) = self.ubo_coarse_region_hash[cset]
+                        .iter()
+                        .enumerate()
+                        .find(|(_, e)| e.contains(gpu_va, req_end))
+                    {
+                        let mut p = CompactPool::EMPTY;
+                        p.set_meta_raw_with_slot(
+                            e.va_base,
+                            e.va_end,
+                            e.pa_base,
+                            NO_CACHE_GEN,
+                            e.last_touch_frame,
+                            e.cache_slot,
+                        );
+                        (2u8, c_way, p, e.last_touch_frame != frame_tag)
+                    } else {
+                        // O(1) bbox-gated `ubo_multi_hash` probe AHEAD OF the
+                        // 16-entry `gp_ubo_shared_pools` linear scan.
+                        if !probed_multi
+                            && self.try_resolve_gp_ubo_multi_hash(
+                                stage, index, gpu_va, req_end, size, ubo_epoch, cache_gen,
+                                cur_frame,
+                            )
                         {
-                            if self.diag_ib_vb.enabled {
-                                self.diag_ib_vb.ubo_resolve_cache += 1;
-                            }
-                            let ubo_stage = &mut self.gp_uniform_buffers[stage];
-                            ubo_stage.last_ubo_va[index] = key;
-                            let old_use_mask = ubo_stage.use_mask;
-                            if ubo_stage.set_bounds(index, sliced, BufferUsageFlags::empty()) {
-                                self.gp_uniform_dirty_stages |= 1u8 << stage;
-                                self.gp_uniform_buffers_dirty = true;
-                                if ubo_stage.use_mask != old_use_mask {
-                                    self.gp_uniform_enable_mask_gen += 1;
-                                }
-                            } else {
-                                self.reconcile_gp_ubo_use_mask(stage, index);
-                            }
                             return FastUboPoolOutcome::Hit;
                         }
+                        if let Some(s_way) = self
+                            .gp_ubo_shared_pools
+                            .iter()
+                            .position(|p| p.contains_va(gpu_va, req_end))
+                        {
+                            let p = self.gp_ubo_shared_pools[s_way];
+                            (3u8, s_way, p, p.last_touch_frame != frame_tag)
+                        } else {
+                            return FastUboPoolOutcome::PoolMiss;
+                        }
                     }
-                    return FastUboPoolOutcome::PoolMiss;
                 }
             }
         };
@@ -20837,8 +22909,7 @@ impl BufferManager {
                 ubo_epoch,
             ) {
                 self.ubo_contiguous_cache
-                    .buf_for_gen(cslot, cache_gen)
-                    .filter(|b| !b.is_disposed() && b.fully_contains(pa, size))
+                    .try_reuse_live_buf(cslot, pa, size, cache_gen, cur_frame)
             } else {
                 None
             }
@@ -20910,7 +22981,7 @@ impl BufferManager {
                     gpu_va,
                     frame_tag,
                     pool.cache_slot,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 self.push_gp_ubo_pool_way0(stage, index, pool);
             }
@@ -20929,7 +23000,7 @@ impl BufferManager {
                     gpu_va,
                     frame_tag,
                     pool.cache_slot,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 self.push_gp_ubo_pool_way0(stage, index, pool);
             }
@@ -20962,13 +23033,7 @@ impl BufferManager {
             cur.flags = BufferUsageFlags::empty();
             ubo_stage.dirty_slots |= bit;
             ubo_stage.volatile_slots &= !bit;
-            let slot_cached = &mut ubo_stage.cached[index];
-            if slot_cached.sync_seq != i32::MIN && slot_cached.buf_clean_seq == slot_cached.sync_seq
-            {
-                slot_cached.update_range_or_invalidate_same_buf(pa, size);
-            } else {
-                slot_cached.invalidate_range();
-            }
+            ubo_stage.cached[index].invalidate_range();
             self.gp_uniform_dirty_stages |= 1u8 << stage;
             self.gp_uniform_buffers_dirty = true;
         }
@@ -21058,7 +23123,7 @@ impl BufferManager {
                     gpu_va,
                     frame_tag,
                     pool.cache_slot,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 self.push_gp_ubo_pool_way0(stage, index, pool);
             }
@@ -21075,7 +23140,7 @@ impl BufferManager {
                     gpu_va,
                     frame_tag,
                     pool.cache_slot,
-                    &mut self.ubo_hash_has_cross_l0,
+                    &mut self.ubo_hash_cross_l0_count,
                 );
                 self.push_gp_ubo_pool_way0(stage, index, pool);
             }
@@ -21348,12 +23413,37 @@ impl BufferManager {
         buffer_cache: &mut BufferCache,
         memory_manager: &MemoryManager,
     ) {
-        let mut stages = self.gp_uniform_nonempty_stages & self.gp_ubo_pending_stages;
-        if stages == 0 {
+        if (self.gp_uniform_nonempty_stages & self.gp_ubo_pending_stages) == 0 {
             return;
         }
+        let remap_gen = memory_manager.remap_generation();
+        let cache_gen = buffer_cache.removal_generation();
+        let _ = self.resolve_active_pending_gp_ubos_with_gens(
+            buffer_cache,
+            memory_manager,
+            remap_gen,
+            cache_gen,
+        );
+    }
+
+    /// Resolves only the pending lazy graphics uniform buffer slots actively
+    /// referenced by the currently installed graphics shader program using
+    /// caller-hoisted `(remap_gen, cache_gen)`, returning the post-resolution
+    /// `cache_gen` so callers avoid redundant `removal_generation()` loads.
+    #[inline]
+    pub fn resolve_active_pending_gp_ubos_with_gens(
+        &mut self,
+        buffer_cache: &mut BufferCache,
+        memory_manager: &MemoryManager,
+        remap_gen: u64,
+        mut cache_gen: u64,
+    ) -> u64 {
+        let mut stages = self.gp_uniform_nonempty_stages & self.gp_ubo_pending_stages;
+        if stages == 0 {
+            return cache_gen;
+        }
         let multi_stage = stages.count_ones() > 1;
-        let mut sampled: Option<(u64, u64, u64, u64, u32)> = None;
+        let mut sampled: Option<(u64, u64, u32)> = None;
         let mut resolved_recent = [(u64::MAX, 0u64, PTE_UNMAPPED, 0usize, 0usize); 4];
         let mut resolved_recent_len = 0usize;
         while stages != 0 {
@@ -21368,22 +23458,19 @@ impl BufferManager {
             if self.gp_ubo_pending_mask[stage] == 0 {
                 self.gp_ubo_pending_stages &= !(1u8 << stage);
             }
-            let (remap_gen, mut ubo_epoch, mut cache_gen, cur_frame, frame_tag) =
-                if let Some(meta) = sampled {
-                    meta
+            let (mut ubo_epoch, cur_frame, frame_tag) = if let Some(meta) = sampled {
+                meta
+            } else {
+                let ubo_epoch = if let Some(ep) = self.ubo_l0.peek_verified_epoch(remap_gen) {
+                    ep
                 } else {
-                    let remap_gen = memory_manager.remap_generation();
-                    let ubo_epoch = if let Some(ep) = self.ubo_l0.peek_verified_epoch(remap_gen) {
-                        ep
-                    } else {
-                        self.resolve_ubo_epoch(memory_manager, remap_gen)
-                    };
-                    self.ensure_ubo_region_hash_gen(ubo_epoch);
-                    let cache_gen = buffer_cache.removal_generation();
-                    let cur_frame = buffer_cache.frame_number();
-                    let frame_tag = (cur_frame & 0x7FFF_FFFF) as u32;
-                    (remap_gen, ubo_epoch, cache_gen, cur_frame, frame_tag)
+                    self.resolve_ubo_epoch(memory_manager, remap_gen)
                 };
+                self.ensure_ubo_region_hash_gen(ubo_epoch);
+                let cur_frame = buffer_cache.frame_number();
+                let frame_tag = (cur_frame & 0x7FFF_FFFF) as u32;
+                (ubo_epoch, cur_frame, frame_tag)
+            };
             while todo != 0 {
                 let index = todo.trailing_zeros() as usize;
                 todo &= todo - 1;
@@ -21488,8 +23575,9 @@ impl BufferManager {
                     );
                 }
             }
-            sampled = Some((remap_gen, ubo_epoch, cache_gen, cur_frame, frame_tag));
+            sampled = Some((ubo_epoch, cur_frame, frame_tag));
         }
+        cache_gen
     }
 
     /// Resolves all pending lazy graphics uniform buffer slots across every
@@ -21760,12 +23848,7 @@ impl BufferManager {
     ) {
         let pre = &program.gp_buf_bindings;
         if pre.layout_hash == (0, 0) {
-            let sizes = if program.switch_summary.is_compute_emulated_graphics {
-                None
-            } else {
-                program.host_program.ubo_used_sizes()
-            };
-            self.set_graphics_program_buffer_bindings(program, sizes);
+            self.set_graphics_program_buffer_bindings_fallback_cached(program);
             return;
         }
         if self.last_gp_buf_layout_hash == pre.layout_hash {
@@ -21775,6 +23858,91 @@ impl BufferManager {
         self.last_graphics_program = None;
         self.set_graphics_sizes = None;
         self.last_gp_buf_layout_hash = pre.layout_hash;
+    }
+
+    /// Cached fallback precomputation for graphics programs whose
+    /// `gp_buf_bindings.layout_hash == (0, 0)` (e.g. compute-emulated / mesh
+    /// graphics shaders), avoiding `Arc::downgrade` and full
+    /// `STAGE_LAYOUT_HASH_UNKNOWN` rescans on repeated switches.
+    #[cold]
+    #[inline(never)]
+    fn set_graphics_program_buffer_bindings_fallback_cached(
+        &mut self,
+        program: &Arc<CachedShaderProgram>,
+    ) {
+        let sizes = if program.switch_summary.is_compute_emulated_graphics {
+            None
+        } else {
+            program.host_program.ubo_used_sizes()
+        };
+        let sizes_key = sizes.map_or((0, 0), |s| (s.as_ptr() as usize, s.len()));
+        let prog_ptr = Arc::as_ptr(program);
+        const { assert!(RECENT_FALLBACK_GP_BUF_BINDINGS == 32) };
+        let slot =
+            (((prog_ptr as usize as u64) >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize;
+        let hit = self.recent_fallback_gp_buf_bindings[slot]
+            .as_ref()
+            .is_some_and(|r| {
+                r.program.strong_count() > 0
+                    && std::ptr::eq(r.program.as_ptr(), prog_ptr)
+                    && r.sizes_key == sizes_key
+            });
+        if !hit {
+            self.recent_fallback_gp_buf_bindings[slot] = Some(CachedFallbackGpBufBindings::build(
+                program, sizes_key, sizes,
+            ));
+        }
+        let fb = self.recent_fallback_gp_buf_bindings[slot]
+            .as_ref()
+            .expect("just populated fallback bindings");
+        if self.last_gp_buf_layout_hash == fb.layout_hash {
+            return;
+        }
+        let mut s_mask = 0u8;
+        let mut visit = fb.nonempty.storage | self.gp_storage_nonempty_stages;
+        while visit != 0 {
+            let i = visit.trailing_zeros() as usize;
+            visit &= visit - 1;
+            if self.gp_storage_buffers[i].set_storage_bindings_precomputed(
+                &program.bindings.storage_buffer_bindings[i],
+                fb.storage_active_slot_mask[i],
+                fb.storage_stage_hashes[i],
+                &fb.storage_slot_to_binding[i],
+                fb.storage_has_aliased_slots[i],
+            ) {
+                s_mask |= 1u8 << i;
+            }
+        }
+        let mut u_mask = 0u8;
+        let mut visit = fb.nonempty.uniform | self.gp_uniform_nonempty_stages;
+        while visit != 0 {
+            let i = visit.trailing_zeros() as usize;
+            visit &= visit - 1;
+            if self.gp_uniform_buffers[i].set_uniform_bindings_precomputed(
+                &fb.resolved_uniforms[i],
+                fb.uniform_active_slot_mask[i],
+                fb.uniform_stage_hashes[i],
+                fb.uniform_stage_slots_hashes[i],
+                &fb.uniform_slot_to_binding[i],
+                fb.uniform_has_aliased_slots[i],
+            ) {
+                u_mask |= 1u8 << i;
+            }
+        }
+        let layout_hash = fb.layout_hash;
+        self.gp_storage_nonempty_stages = fb.nonempty.storage;
+        self.gp_uniform_nonempty_stages = fb.nonempty.uniform;
+        if s_mask != 0 {
+            self.gp_storage_dirty_stages |= s_mask;
+            self.gp_storage_buffers_dirty = true;
+        }
+        if u_mask != 0 {
+            self.gp_uniform_dirty_stages |= u_mask;
+            self.gp_uniform_buffers_dirty = true;
+        }
+        self.last_graphics_program = None;
+        self.set_graphics_sizes = None;
+        self.last_gp_buf_layout_hash = layout_hash;
     }
 
     /// Set the graphics buffer binding descriptors of `program`, like
@@ -21853,10 +24021,25 @@ impl BufferManager {
         while visit != 0 {
             let i = visit.trailing_zeros() as usize;
             visit &= visit - 1;
+            let stage_hash = pre.uniform_stage_hashes[i];
+            let stage_slots_hash = if stage_hash == 0 {
+                0
+            } else {
+                let slot = (stage_hash as usize) & 63;
+                let (cached_key, cached_slots) = self.uniform_stage_slots_hash_cache[slot];
+                if cached_key == stage_hash {
+                    cached_slots
+                } else {
+                    let sh = compute_uniform_stage_slots_hash(&pre.resolved_uniforms[i]);
+                    self.uniform_stage_slots_hash_cache[slot] = (stage_hash, sh);
+                    sh
+                }
+            };
             if self.gp_uniform_buffers[i].set_uniform_bindings_precomputed(
                 &pre.resolved_uniforms[i],
                 pre.uniform_active_slot_mask[i],
-                pre.uniform_stage_hashes[i],
+                stage_hash,
+                stage_slots_hash,
                 &pre.uniform_slot_to_binding[i],
                 pre.uniform_has_aliased_slots[i],
             ) {
@@ -22056,6 +24239,42 @@ impl BufferManager {
         h
     }
 
+    /// Single-stage specialization of [`Self::graphics_ubo_slots_signature`]
+    /// producing a bit-identical hash for `(stage, mask)` without constructing
+    /// a 5-stage `[u32; SHADER_STAGES]` array or looping over other stages.
+    #[inline]
+    #[must_use]
+    pub fn graphics_ubo_stage_slots_signature(&self, stage: usize, mut mask: u32) -> u64 {
+        let mut h =
+            0x517C_C1B7_2722_0A95u64 ^ self.channel_rebind_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if mask == 0 || stage >= constants::SHADER_STAGES {
+            return h;
+        }
+        let pending_mask = self.gp_ubo_pending_mask[stage];
+        let pending_va = &self.gp_ubo_pending_va[stage];
+        let last_va = &self.gp_uniform_buffers[stage].last_ubo_va;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if slot < constants::TOTAL_GP_UNIFORM_BUFFERS {
+                let (va, size, bound) = if (pending_mask & (1u32 << slot)) != 0 {
+                    let (v, s) = pending_va[slot];
+                    (v, s, 1u64)
+                } else {
+                    let (v, s, e, _) = last_va[slot];
+                    (v, s, u64::from(e != u64::MAX))
+                };
+                let tag = ((stage as u64) << 8) | (slot as u64);
+                h = (h ^ va.wrapping_add(tag.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+                    .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h = (h ^ size.wrapping_add(bound.wrapping_mul(0x94D0_49BB_1331_11EB)))
+                    .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 27;
+            }
+        }
+        h
+    }
+
     /// Generation of the compute uniform buffer bindings. As long as it stays the same,
     /// so do the bounds that [`Self::get_uniform_buffer_bounds`] returns for them.
     #[must_use]
@@ -22210,9 +24429,22 @@ impl BufferManager {
         self.clean_ib.fill(CleanIbSpan::EMPTY);
         // Preserve verified VA->PA region tables across `removal_generation`,
         // dropping only stale `Arc<Buffer>` references.
-        self.ubo_contiguous_cache.drop_buffers_except(cache_gen);
+        self.ubo_contiguous_cache
+            .drop_disposed_buffers_except(cache_gen);
         self.ib_contiguous_cache.drop_buffers_except(cache_gen);
         self.vb_contiguous_cache.drop_buffers_except(cache_gen);
+        prune_disposed_virtual_multi_slabs(
+            &mut self.ubo_multi_pools,
+            &mut self.ubo_multi_pool_count,
+            &mut self.ubo_multi_hash,
+        );
+        (self.ubo_multi_min_va, self.ubo_multi_max_va) =
+            recompute_virtual_multi_bbox(&self.ubo_multi_pools, self.ubo_multi_pool_count);
+        prune_disposed_virtual_multi_slabs(
+            &mut self.vb_multi_pools,
+            &mut self.vb_multi_pool_count,
+            &mut self.vb_multi_hash,
+        );
         {
             let cp_len = usize::from(self.cp_sb_contiguous_cache.len);
             for i in 0..cp_len {
@@ -23117,11 +25349,73 @@ impl BufferManager {
         indexed: bool,
         support_buffer_updater: &mut super::support_buffer_updater::SupportBufferUpdater,
     ) {
+        self.commit_graphics_bindings_with_cache_gen(
+            renderer,
+            buffer_cache,
+            capabilities,
+            indexed,
+            support_buffer_updater,
+            None,
+            None,
+        );
+    }
+
+    /// Like [`Self::commit_graphics_bindings`], accepting an optional
+    /// caller-hoisted `pre_cache_gen` (`BufferCache::removal_generation()`) so
+    /// steady-state draws where `restore_evicted_graphics_buffers` is a no-op
+    /// skip a redundant `removal_generation()` load, and an optional
+    /// `pending_ubo_ctx` (`(&MemoryManager, remap_gen)`) that fuses lazy active
+    /// UBO VA->PA resolution directly into UBO Pass 1 when `!reads_raw && !force_all_ubos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_graphics_bindings_with_cache_gen<R: Renderer>(
+        &mut self,
+        renderer: &R,
+        buffer_cache: &mut BufferCache,
+        capabilities: &Capabilities,
+        indexed: bool,
+        support_buffer_updater: &mut super::support_buffer_updater::SupportBufferUpdater,
+        pre_cache_gen: Option<u64>,
+        pending_ubo_ctx: Option<(&MemoryManager, u64)>,
+    ) {
+        let pre_evict = self.graphics_eviction_generation;
         self.restore_evicted_graphics_buffers(buffer_cache);
-        let buffer_cache = &*buffer_cache;
-        let cache_gen = buffer_cache.removal_generation();
+        let mut cache_gen = if self.graphics_eviction_generation == pre_evict {
+            pre_cache_gen.unwrap_or_else(|| buffer_cache.removal_generation())
+        } else {
+            buffer_cache.removal_generation()
+        };
+
+        let mut pending_ubo_stages = 0u8;
+        if pending_ubo_ctx.is_some() {
+            let mut pm = self.gp_uniform_nonempty_stages & self.gp_ubo_pending_stages;
+            while pm != 0 {
+                let st = pm.trailing_zeros() as usize;
+                pm &= pm - 1;
+                if (self.gp_ubo_pending_mask[st] & self.gp_uniform_buffers[st].active_slot_mask)
+                    != 0
+                {
+                    pending_ubo_stages |= 1u8 << st;
+                }
+            }
+        }
+        let has_any_mapped_tfb = self
+            .transform_feedback_buffers
+            .iter()
+            .any(|t| !t.is_unmapped());
+        if pending_ubo_stages != 0 && has_any_mapped_tfb {
+            if let Some((memory_manager, remap_gen)) = pending_ubo_ctx {
+                cache_gen = self.resolve_active_pending_gp_ubos_with_gens(
+                    buffer_cache,
+                    memory_manager,
+                    remap_gen,
+                    cache_gen,
+                );
+                pending_ubo_stages = 0;
+            }
+        }
+
         self.check_cache_generation(cache_gen);
-        let rebind = self.rebind;
+        let mut rebind = self.rebind;
         if rebind {
             self.pending_cp_restore_gfx = false;
             self.pending_cp_clobber_storage.clear();
@@ -23137,29 +25431,31 @@ impl BufferManager {
         } else {
             self.flush_pending_compute_restore_gfx();
         }
-        let cur_seq = buffer_cache.sequence_number();
-        let cur_cpu_gen = compact_cpu_gen(buffer_cache.guest_cpu_write_gen());
-        let (fdg_ib, fdg_vb, fdg_ssbo, fdg_ubo, fdg_tf) =
+        let mut cur_seq = buffer_cache.sequence_number();
+        let mut cur_cpu_gen = compact_cpu_gen(buffer_cache.guest_cpu_write_gen());
+        let (mut fdg_ib, mut fdg_vb, mut fdg_ssbo, mut fdg_ubo, mut fdg_tf) =
             super::buffer::global_buffer_fdg_by_kind();
         let dispatched = std::mem::take(&mut self.dispatched);
         if dispatched {
             // Also covers an indexed draw that only follows after others.
             self.last_synced_seq_ib = cur_seq.wrapping_sub(1);
         }
-        let seq_changed = rebind || dispatched || self.last_synced_seq != cur_seq;
-        let cpu_gen_changed = cur_cpu_gen != 0 && self.last_synced_cpu_gen != cur_cpu_gen;
-        let need_sync_ib =
+        let mut seq_changed = rebind || dispatched || self.last_synced_seq != cur_seq;
+        let mut cpu_gen_changed = cur_cpu_gen != 0 && self.last_synced_cpu_gen != cur_cpu_gen;
+        let mut need_sync_ib =
             rebind || self.last_synced_seq_ib != cur_seq || self.last_synced_fdg_ib != fdg_ib;
-        let need_sync_vb = seq_changed || self.last_synced_fdg_vb != fdg_vb;
-        let need_sync_ssbo = seq_changed || self.last_synced_fdg_ssbo != fdg_ssbo;
-        let need_sync_ubo = seq_changed || cpu_gen_changed || self.last_synced_fdg_ubo != fdg_ubo;
-        let need_sync_tf = seq_changed || self.last_synced_fdg_tf != fdg_tf;
+        let mut need_sync_vb = seq_changed || self.last_synced_fdg_vb != fdg_vb;
+        let mut need_sync_ssbo = seq_changed || self.last_synced_fdg_ssbo != fdg_ssbo;
+        let mut need_sync_ubo =
+            seq_changed || cpu_gen_changed || self.last_synced_fdg_ubo != fdg_ubo;
+        let mut need_sync_tf = seq_changed || self.last_synced_fdg_tf != fdg_tf;
         // When buffers received `force_dirty` inside the same sequence number, only
         // the slots that belong to them have to be looked at. The host bindings of
         // all others are known to be in place.
-        let skip_unchanged = !seq_changed;
-        let skip_unchanged_ubo = !seq_changed && !cpu_gen_changed;
-        let skip_unchanged_ubo_cpu_only = cur_cpu_gen != 0
+        let mut skip_unchanged = !seq_changed;
+        let mut skip_unchanged_ubo = !seq_changed && !cpu_gen_changed;
+        let mut skip_unchanged_ubo_non_volatile = !seq_changed && cpu_gen_changed;
+        let mut skip_unchanged_ubo_cpu_only = cur_cpu_gen != 0
             && !rebind
             && !cpu_gen_changed
             && self.last_synced_cpu_gen == cur_cpu_gen;
@@ -23171,6 +25467,126 @@ impl BufferManager {
             }
         }
         let diag_cbuf = self.diag_ib_vb.enabled;
+
+        // -- Fused pending UBO resolve + Uniform buffers (Pass 1) --
+        // When `!reads_raw && !force_all_ubos` passed `pending_ubo_ctx` and
+        // active UBO slots are pending, resolve and bind them in ONE pass ahead
+        // of IB/VB/SSBO while `buffer_cache` is still `&mut BufferCache`.
+        let mut ubo_was_bind = false;
+        let mut ubo_bind_pass1: Option<MultiPass1> = None;
+        let mut ubo_update_pass1: Option<UpdatePass1> = None;
+        let mut ubo_elapsed_ns = 0u64;
+        let mut ubo_pass1_done = false;
+        if pending_ubo_stages != 0 {
+            if let Some((memory_manager, remap_gen)) = pending_ubo_ctx {
+                let t_ubo_p1 = (prof || diag_cbuf).then(std::time::Instant::now);
+                let ubo_dirty_bloom = if skip_unchanged_ubo
+                    || skip_unchanged_ubo_non_volatile
+                    || (skip_unchanged_ubo_cpu_only && need_sync_ubo)
+                {
+                    if self.last_synced_fdg_ubo == fdg_ubo {
+                        Some(0)
+                    } else {
+                        super::buffer::ubo_dirty_uid_bloom_since(self.last_synced_fdg_ubo, fdg_ubo)
+                    }
+                } else {
+                    None
+                };
+                let ubo_bloom_ctx = (ubo_dirty_bloom, self.last_synced_fdg_ubo, fdg_ubo);
+                let stage_mask = if rebind || need_sync_ubo {
+                    self.gp_uniform_nonempty_stages
+                } else {
+                    (self.gp_uniform_dirty_stages | pending_ubo_stages)
+                        & self.gp_uniform_nonempty_stages
+                };
+                self.gp_uniform_buffers_dirty = false;
+                self.gp_uniform_dirty_stages = 0;
+                match self.bind_ubo_multi_pass1_fused(
+                    buffer_cache,
+                    memory_manager,
+                    remap_gen,
+                    cache_gen,
+                    cur_seq,
+                    cur_cpu_gen,
+                    stage_mask,
+                    need_sync_ubo,
+                    skip_unchanged_ubo,
+                    skip_unchanged_ubo_non_volatile,
+                    skip_unchanged_ubo_cpu_only,
+                    ubo_bloom_ctx,
+                    diag_cbuf,
+                ) {
+                    Ok(p1) => {
+                        ubo_was_bind = true;
+                        ubo_bind_pass1 = Some(p1);
+                        ubo_pass1_done = true;
+                        ubo_elapsed_ns = t_ubo_p1
+                            .map_or(0, |t| u64::try_from(t.elapsed().as_nanos()).unwrap_or(0));
+                    }
+                    Err(post_cache_gen) => {
+                        let final_cache_gen = self.resolve_active_pending_gp_ubos_with_gens(
+                            buffer_cache,
+                            memory_manager,
+                            remap_gen,
+                            post_cache_gen,
+                        );
+                        cache_gen = final_cache_gen;
+                        self.check_cache_generation(cache_gen);
+                        self.gp_uniform_buffers_dirty = true;
+                        self.gp_uniform_dirty_stages = self.gp_uniform_nonempty_stages;
+                        let mut restore_mask = stage_mask;
+                        while restore_mask != 0 {
+                            let st = restore_mask.trailing_zeros() as usize;
+                            restore_mask &= restore_mask - 1;
+                            if st < self.gp_uniform_buffers.len() {
+                                let am = self.gp_uniform_buffers[st].active_slot_mask;
+                                self.gp_uniform_buffers[st].dirty_slots |= am;
+                            }
+                        }
+                        rebind = self.rebind;
+                        if rebind {
+                            self.pending_cp_restore_gfx = false;
+                            self.pending_cp_clobber_storage.clear();
+                            self.pending_cp_clobber_uniform.clear();
+                            self.last_bound_ib = None;
+                            self.last_bound_vbs_valid = false;
+                            for stage in &mut self.gp_storage_buffers {
+                                stage.clear_last_bound_host();
+                            }
+                            for stage in &mut self.gp_uniform_buffers {
+                                stage.clear_last_bound_host();
+                            }
+                        }
+                        cur_seq = buffer_cache.sequence_number();
+                        cur_cpu_gen = compact_cpu_gen(buffer_cache.guest_cpu_write_gen());
+                        (fdg_ib, fdg_vb, fdg_ssbo, fdg_ubo, fdg_tf) =
+                            super::buffer::global_buffer_fdg_by_kind();
+                        seq_changed = rebind || dispatched || self.last_synced_seq != cur_seq;
+                        cpu_gen_changed =
+                            cur_cpu_gen != 0 && self.last_synced_cpu_gen != cur_cpu_gen;
+                        need_sync_ib = rebind
+                            || self.last_synced_seq_ib != cur_seq
+                            || self.last_synced_fdg_ib != fdg_ib;
+                        need_sync_vb = seq_changed || self.last_synced_fdg_vb != fdg_vb;
+                        need_sync_ssbo = seq_changed || self.last_synced_fdg_ssbo != fdg_ssbo;
+                        need_sync_ubo =
+                            seq_changed || cpu_gen_changed || self.last_synced_fdg_ubo != fdg_ubo;
+                        need_sync_tf = seq_changed || self.last_synced_fdg_tf != fdg_tf;
+                        skip_unchanged = !seq_changed;
+                        skip_unchanged_ubo = !seq_changed && !cpu_gen_changed;
+                        skip_unchanged_ubo_non_volatile = !seq_changed && cpu_gen_changed;
+                        skip_unchanged_ubo_cpu_only = cur_cpu_gen != 0
+                            && !rebind
+                            && !cpu_gen_changed
+                            && self.last_synced_cpu_gen == cur_cpu_gen;
+                        self.ranges.clear();
+                        ubo_elapsed_ns = t_ubo_p1
+                            .map_or(0, |t| u64::try_from(t.elapsed().as_nanos()).unwrap_or(0));
+                    }
+                }
+            }
+        }
+        let buffer_cache = &*buffer_cache;
         // -- Index buffer (Pass 1) --
         let t_ib = diag_cbuf.then(std::time::Instant::now);
         let mut ib_assign = None;
@@ -23178,10 +25594,61 @@ impl BufferManager {
         if indexed {
             let mut direct_multi_handled = false;
             let mut populated_mb_slot: Option<(usize, u32)> = None;
+            let mut commit_flat_update: Option<(usize, IbMultiCommitFlat)> = None;
             let direct_multi_slot_id = self
                 .ib_direct_multi_slot
                 .map(|(p, g, _, _)| (usize::from(p), g));
-            let direct_multi_active = if let Some((pool_idx, slot_gen, rel_off, direct_take)) =
+            // Zero-`Arc`, zero-`MultiRangeBuffer`-deref commit fast path when
+            // `ib_multi_commit_flat[idx]` already holds a live host handle for
+            // `(slot_gen, cache_gen, cur_frame)` and `(fdg_ib, vmod, cur_seq /
+            // static_clean_cpu_gen)` are unchanged.
+            if let Some((pool_idx, slot_gen, rel_off, direct_take)) = self.ib_direct_multi_slot {
+                let idx = usize::from(pool_idx);
+                if idx < IB_MULTI_POOL_WAYS && self.ib_multi_slot_gen[idx] == slot_gen {
+                    let cf = self.ib_multi_commit_flat[idx];
+                    if cf.slot_gen == slot_gen
+                        && cf.cache_gen == cache_gen
+                        && cf.mb_handle != BufferHandle::NULL
+                    {
+                        let cur_frame = buffer_cache.frame_number();
+                        if cf.last_touched_frame == cur_frame {
+                            if self.index_buffer_dirty || rebind || need_sync_ib {
+                                let vmod = buffer_cache.virtual_modified_sequence();
+                                let raw_cpu_gen = buffer_cache.guest_cpu_write_gen();
+                                if cf.last_fdg_ib == fdg_ib
+                                    && cf.last_vmod == vmod
+                                    && (cf.last_clean_seq == cur_seq
+                                        || (raw_cpu_gen != 0
+                                            && cf.static_clean_cpu_gen == raw_cpu_gen))
+                                {
+                                    if cf.last_clean_seq != cur_seq {
+                                        self.ib_multi_commit_flat[idx].last_clean_seq = cur_seq;
+                                    }
+                                    if self.index_buffer_dirty || rebind {
+                                        self.index_buffer_dirty = false;
+                                        let buffer = BufferRange::new(
+                                            cf.mb_handle,
+                                            (cf.base_off + rel_off) as i32,
+                                            direct_take as i32,
+                                        );
+                                        let key = Some((buffer, self.index_buffer.index_type));
+                                        if self.last_bound_ib != key {
+                                            self.last_bound_ib = key;
+                                            ib_assign = key;
+                                        }
+                                    }
+                                    direct_multi_handled = true;
+                                }
+                            } else {
+                                direct_multi_handled = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let direct_multi_active = if direct_multi_handled {
+                None
+            } else if let Some((pool_idx, slot_gen, rel_off, direct_take)) =
                 self.ib_direct_multi_slot
             {
                 let idx = usize::from(pool_idx);
@@ -23240,6 +25707,51 @@ impl BufferManager {
                         }
                         true
                     };
+                    let refresh_sub_buf_fdgs = |entry: &MultiPoolEntry| {
+                        if let Some(sub_fdgs) = entry.sub_buf_fdgs.get() {
+                            for (weak, fdg_a, gfdg_a) in sub_fdgs {
+                                if let Some(b) = weak.upgrade().filter(|b| !b.is_disposed()) {
+                                    fdg_a.store(b.force_dirty_gen(), Ordering::Relaxed);
+                                    gfdg_a.store(b.granular_fdg(), Ordering::Relaxed);
+                                } else {
+                                    fdg_a.store(u64::MAX, Ordering::Relaxed);
+                                    gfdg_a.store(u64::MAX, Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            let mut list = Vec::with_capacity(entry.range.count());
+                            let mut uid_mask = 0u64;
+                            let mut all_ok = true;
+                            for i in 0..entry.range.count() {
+                                let sub = entry.range.get_sub_range(i);
+                                let addr = sub.address();
+                                let sz = sub.size();
+                                if addr == PTE_UNMAPPED || sz == 0 {
+                                    continue;
+                                }
+                                let found = self
+                                    .phys_buf_cache
+                                    .peek_arc(addr, sz)
+                                    .cloned()
+                                    .or_else(|| buffer_cache.find_buffer_arc(addr, sz));
+                                if let Some(b) = found.filter(|b| b.fully_contains(addr, sz)) {
+                                    uid_mask |= 1u64 << (b.uid() & 63);
+                                    list.push((
+                                        Arc::downgrade(&b),
+                                        AtomicU64::new(b.force_dirty_gen()),
+                                        AtomicU64::new(b.granular_fdg()),
+                                    ));
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if all_ok && !list.is_empty() {
+                                entry.sub_uid_mask.store(uid_mask, Ordering::Relaxed);
+                                let _ = entry.sub_buf_fdgs.set(list.into_boxed_slice());
+                            }
+                        }
+                    };
                     let resolved_mb = if let Some(pair) = entry.enclosing_mb.get() {
                         Some(pair)
                     } else if let Some((base_range, mb)) = buffer_cache
@@ -23254,6 +25766,7 @@ impl BufferManager {
                         let base_off = base_range.offset as u64;
                         let mod_seq = mb.modification_sequence_number();
                         let static_clean = check_entry_static_clean(&entry.range);
+                        refresh_sub_buf_fdgs(entry);
                         entry.sync_seq.store(cur_seq, Ordering::Relaxed);
                         entry.kind_fdg.store(fdg_ib, Ordering::Relaxed);
                         entry.mod_seq.store(mod_seq, Ordering::Relaxed);
@@ -23272,15 +25785,41 @@ impl BufferManager {
                     if let Some((mb, base_off)) = resolved_mb {
                         if self.index_buffer_dirty || rebind || need_sync_ib {
                             let cur_mod_seq = mb.modification_sequence_number();
-                            let meta_unchanged = entry.kind_fdg.load(Ordering::Relaxed) == fdg_ib
-                                && entry.mod_seq.load(Ordering::Relaxed) == cur_mod_seq
+                            let vmod_and_mod_ok = entry.mod_seq.load(Ordering::Relaxed)
+                                == cur_mod_seq
                                 && entry.virtual_mod_seq.load(Ordering::Relaxed) == vmod;
-                            let clean = meta_unchanged
-                                && (entry.sync_seq.load(Ordering::Relaxed) == cur_seq
-                                    || (raw_cpu_gen != 0
-                                        && entry.all_static_clean.load(Ordering::Relaxed)
-                                        && entry.verified_cpu_gen.load(Ordering::Relaxed)
-                                            == raw_cpu_gen));
+                            let entry_sync_seq = entry.sync_seq.load(Ordering::Relaxed);
+                            let seq_or_static_ok = entry_sync_seq == cur_seq
+                                || (raw_cpu_gen != 0
+                                    && entry.all_static_clean.load(Ordering::Relaxed)
+                                    && entry.verified_cpu_gen.load(Ordering::Relaxed)
+                                        == raw_cpu_gen);
+                            let mut clean = false;
+                            if vmod_and_mod_ok && seq_or_static_ok {
+                                if entry.kind_fdg.load(Ordering::Relaxed) == fdg_ib {
+                                    clean = true;
+                                } else if let Some(sub_fdgs) = entry.sub_buf_fdgs.get() {
+                                    let same_seq = entry_sync_seq == cur_seq;
+                                    let all_sub_unchanged = !sub_fdgs.is_empty()
+                                        && sub_fdgs.iter().all(|(weak, saved_fdg, saved_gfdg)| {
+                                            let sf = saved_fdg.load(Ordering::Relaxed);
+                                            let sg = saved_gfdg.load(Ordering::Relaxed);
+                                            sf != u64::MAX
+                                                && sg != u64::MAX
+                                                && weak.upgrade().is_some_and(|b| {
+                                                    !b.is_disposed()
+                                                        && !b.has_pending_virtual_writes_fast()
+                                                        && (same_seq || !b.has_non_ubo_gpu_write())
+                                                        && b.force_dirty_gen() == sf
+                                                        && b.granular_fdg() == sg
+                                                })
+                                        });
+                                    if all_sub_unchanged {
+                                        entry.kind_fdg.store(fdg_ib, Ordering::Relaxed);
+                                        clean = true;
+                                    }
+                                }
+                            }
                             if !clean {
                                 let _ = buffer_cache.synchronize_multi_range_for_seq(
                                     &entry.range,
@@ -23288,6 +25827,7 @@ impl BufferManager {
                                     BOUND_KIND_IB,
                                 );
                                 let static_clean = check_entry_static_clean(&entry.range);
+                                refresh_sub_buf_fdgs(entry);
                                 entry.sync_seq.store(cur_seq, Ordering::Relaxed);
                                 entry.kind_fdg.store(fdg_ib, Ordering::Relaxed);
                                 entry.mod_seq.store(cur_mod_seq, Ordering::Relaxed);
@@ -23296,13 +25836,36 @@ impl BufferManager {
                                 entry
                                     .all_static_clean
                                     .store(static_clean, Ordering::Relaxed);
-                            } else if entry.sync_seq.load(Ordering::Relaxed) != cur_seq {
+                            } else if entry_sync_seq != cur_seq {
                                 entry.sync_seq.store(cur_seq, Ordering::Relaxed);
                             }
                         }
                         if entry.last_touched_frame.load(Ordering::Relaxed) != cur_frame {
                             entry.last_touched_frame.store(cur_frame, Ordering::Relaxed);
                             buffer_cache.touch_multi_range_buffer(mb);
+                        }
+                        if let Some((idx, sgen)) = direct_multi_slot_id {
+                            if idx < IB_MULTI_POOL_WAYS && self.ib_multi_slot_gen[idx] == sgen {
+                                let sc_cpu_gen = if entry.all_static_clean.load(Ordering::Relaxed) {
+                                    entry.verified_cpu_gen.load(Ordering::Relaxed)
+                                } else {
+                                    0
+                                };
+                                commit_flat_update = Some((
+                                    idx,
+                                    IbMultiCommitFlat {
+                                        slot_gen: sgen,
+                                        last_clean_seq: entry.sync_seq.load(Ordering::Relaxed),
+                                        last_vmod: entry.virtual_mod_seq.load(Ordering::Relaxed),
+                                        cache_gen,
+                                        mb_handle: mb.handle(),
+                                        base_off: *base_off,
+                                        last_fdg_ib: entry.kind_fdg.load(Ordering::Relaxed),
+                                        static_clean_cpu_gen: sc_cpu_gen,
+                                        last_touched_frame: cur_frame,
+                                    },
+                                ));
+                            }
                         }
                         if self.index_buffer_dirty || rebind {
                             self.index_buffer_dirty = false;
@@ -23320,6 +25883,9 @@ impl BufferManager {
                         direct_multi_handled = true;
                     }
                 }
+            }
+            if let Some((idx, cf)) = commit_flat_update {
+                self.ib_multi_commit_flat[idx] = cf;
             }
             if let Some((idx, sgen)) = populated_mb_slot {
                 if idx < IB_MULTI_POOL_WAYS && self.ib_multi_flat[idx].slot_gen == sgen {
@@ -23497,9 +26063,11 @@ impl BufferManager {
                     true,
                     cache_gen,
                     cur_seq,
+                    0,
                     stage_mask,
                     need_sync_ssbo,
                     skip_unchanged,
+                    false,
                     false,
                     (None, 0, 0),
                     None,
@@ -23513,7 +26081,9 @@ impl BufferManager {
                 BOUND_KIND_SSBO,
                 cache_gen,
                 cur_seq,
+                0,
                 skip_unchanged,
+                false,
                 false,
                 (None, 0, 0),
                 None,
@@ -23523,10 +26093,12 @@ impl BufferManager {
             self.diag_ib_vb.cbuf_ssbo_ns += u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
         }
 
-        let t_ubo_p1 = (prof || diag_cbuf).then(std::time::Instant::now);
-        let mut ubo_was_bind = false;
-        let ubo_dirty_bloom =
-            if skip_unchanged_ubo || (skip_unchanged_ubo_cpu_only && need_sync_ubo) {
+        if !ubo_pass1_done {
+            let t_ubo_p1 = (prof || diag_cbuf).then(std::time::Instant::now);
+            let ubo_dirty_bloom = if skip_unchanged_ubo
+                || skip_unchanged_ubo_non_volatile
+                || (skip_unchanged_ubo_cpu_only && need_sync_ubo)
+            {
                 if self.last_synced_fdg_ubo == fdg_ubo {
                     Some(0)
                 } else {
@@ -23535,61 +26107,65 @@ impl BufferManager {
             } else {
                 None
             };
-        let ubo_bloom_ctx = (ubo_dirty_bloom, self.last_synced_fdg_ubo, fdg_ubo);
-        // -- Uniform buffers (Pass 1) --
-        self.ranges.clear();
-        let mut ubo_bind_pass1: Option<MultiPass1> = None;
-        let mut ubo_update_pass1: Option<UpdatePass1> = None;
-        if self.gp_uniform_buffers_dirty || rebind {
-            ubo_was_bind = true;
-            let stage_mask = if rebind || need_sync_ubo {
-                self.gp_uniform_nonempty_stages
-            } else {
-                self.gp_uniform_dirty_stages & self.gp_uniform_nonempty_stages
-            };
-            self.gp_uniform_buffers_dirty = false;
-            self.gp_uniform_dirty_stages = 0;
-            if stage_mask != 0 {
-                let ubo_diag = diag_cbuf.then_some(&mut self.diag_ib_vb);
-                ubo_bind_pass1 = Some(Self::bind_buffers_multi_pass1(
-                    &mut self.ranges,
+            let ubo_bloom_ctx = (ubo_dirty_bloom, self.last_synced_fdg_ubo, fdg_ubo);
+            // -- Uniform buffers (Pass 1) --
+            self.ranges.clear();
+            if self.gp_uniform_buffers_dirty || rebind {
+                ubo_was_bind = true;
+                let stage_mask = if rebind || need_sync_ubo {
+                    self.gp_uniform_nonempty_stages
+                } else {
+                    self.gp_uniform_dirty_stages & self.gp_uniform_nonempty_stages
+                };
+                self.gp_uniform_buffers_dirty = false;
+                self.gp_uniform_dirty_stages = 0;
+                if stage_mask != 0 {
+                    let ubo_diag = diag_cbuf.then_some(&mut self.diag_ib_vb);
+                    ubo_bind_pass1 = Some(Self::bind_buffers_multi_pass1(
+                        &mut self.ranges,
+                        buffer_cache,
+                        &mut self.phys_buf_cache,
+                        &mut self.multi_buf_cache,
+                        Some(&mut self.draw_vol_pages),
+                        &mut self.gp_uniform_buffers,
+                        false,
+                        cache_gen,
+                        cur_seq,
+                        cur_cpu_gen,
+                        stage_mask,
+                        need_sync_ubo,
+                        skip_unchanged_ubo,
+                        skip_unchanged_ubo_non_volatile,
+                        skip_unchanged_ubo_cpu_only,
+                        ubo_bloom_ctx,
+                        ubo_diag,
+                    ));
+                }
+            } else if need_sync_ubo && self.gp_uniform_nonempty_stages != 0 {
+                let ubo_diag_opt = if self.diag_ib_vb.enabled {
+                    Some(&mut self.diag_ib_vb)
+                } else {
+                    None
+                };
+                ubo_update_pass1 = Self::update_buffers_pass1(
                     buffer_cache,
-                    &mut self.phys_buf_cache,
-                    &mut self.multi_buf_cache,
-                    Some(&mut self.draw_vol_pages),
                     &mut self.gp_uniform_buffers,
-                    false,
+                    self.gp_uniform_nonempty_stages,
+                    BOUND_KIND_UBO,
                     cache_gen,
                     cur_seq,
-                    stage_mask,
-                    need_sync_ubo,
+                    cur_cpu_gen,
                     skip_unchanged_ubo,
+                    skip_unchanged_ubo_non_volatile,
                     skip_unchanged_ubo_cpu_only,
                     ubo_bloom_ctx,
-                    ubo_diag,
-                ));
+                    ubo_diag_opt,
+                );
             }
-        } else if need_sync_ubo && self.gp_uniform_nonempty_stages != 0 {
-            let ubo_diag_opt = if self.diag_ib_vb.enabled {
-                Some(&mut self.diag_ib_vb)
-            } else {
-                None
-            };
-            ubo_update_pass1 = Self::update_buffers_pass1(
-                buffer_cache,
-                &mut self.gp_uniform_buffers,
-                self.gp_uniform_nonempty_stages,
-                BOUND_KIND_UBO,
-                cache_gen,
-                cur_seq,
-                skip_unchanged_ubo,
-                skip_unchanged_ubo_cpu_only,
-                ubo_bloom_ctx,
-                ubo_diag_opt,
+            ubo_elapsed_ns = ubo_elapsed_ns.saturating_add(
+                t_ubo_p1.map_or(0, |t| u64::try_from(t.elapsed().as_nanos()).unwrap_or(0)),
             );
         }
-        let mut ubo_elapsed_ns =
-            t_ubo_p1.map_or(0, |t| u64::try_from(t.elapsed().as_nanos()).unwrap_or(0));
 
         // -- Cross-stage Pass 2: coalesce IB + VB + SSBO + UBO into ONE ReprotectBatch --
         let total_deferred = usize::from(ib_deferred != IbDeferred::None)
@@ -23985,9 +26561,15 @@ impl BufferManager {
             is_storage,
             cache_gen,
             cur_seq,
+            if is_storage {
+                0
+            } else {
+                compact_cpu_gen(buffer_cache.guest_cpu_write_gen())
+            },
             stage_mask,
             need_sync_all,
             skip_unchanged,
+            false,
             skip_unchanged_cpu_only,
             ubo_bloom_ctx,
             ubo_diag.as_deref_mut(),
@@ -24035,6 +26617,1168 @@ impl BufferManager {
         );
     }
 
+    /// Resolves one pending lazy graphics UBO slot `(stage, index)` inline
+    /// during [`Self::bind_ubo_multi_pass1_fused`], keeping way-0 `(pa, size)`
+    /// hot in registers and returning [`FusedUboResolve::CacheGenBumped`] if a
+    /// rare cold buffer creation/merge bumped `BufferCache::removal_generation`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_one_pending_gp_ubo_fused(
+        &mut self,
+        buffer_cache: &mut BufferCache,
+        memory_manager: &MemoryManager,
+        stage: usize,
+        index: usize,
+        remap_gen: u64,
+        ubo_epoch: &mut u64,
+        cache_gen: u64,
+        cur_frame: u64,
+        frame_tag: u32,
+        multi_stage: bool,
+        resolved_recent: &mut [(u64, u64, u64, usize, usize); 4],
+        resolved_recent_len: &mut usize,
+    ) -> FusedUboResolve {
+        let (gpu_va, size) = self.gp_ubo_pending_va[stage][index];
+        if self.diag_ib_vb.enabled {
+            self.diag_ib_vb.ubo_resolve += 1;
+        }
+        let ep = *ubo_epoch;
+        if gpu_va != 0 && size != 0 && *resolved_recent_len != 0 {
+            if let Some(&(_, _, pa, src_stage, src_slot)) = resolved_recent[..*resolved_recent_len]
+                .iter()
+                .find(|&&(r_va, r_sz, ..)| r_va == gpu_va && r_sz == size)
+            {
+                self.apply_cross_stage_ubo_dedup(
+                    stage, index, gpu_va, size, pa, src_stage, src_slot, ep, cache_gen,
+                );
+                return FusedUboResolve::Resolved;
+            }
+        }
+        let key = (gpu_va, size, ep, cache_gen);
+        let bit = 1u32 << index;
+        if self.gp_uniform_buffers[stage].last_ubo_va[index] == key {
+            if self.diag_ib_vb.enabled {
+                self.diag_ib_vb.ubo_resolve_pp += 1;
+            }
+            let ubo_stage = &self.gp_uniform_buffers[stage];
+            let mapped = !ubo_stage.buffers[index].is_unmapped();
+            if ((ubo_stage.use_mask & bit) != 0) != mapped {
+                self.reconcile_gp_ubo_use_mask(stage, index);
+            }
+            if multi_stage {
+                self.record_cross_stage_ubo_dedup(
+                    resolved_recent,
+                    resolved_recent_len,
+                    stage,
+                    index,
+                    gpu_va,
+                    size,
+                );
+            }
+            return FusedUboResolve::Resolved;
+        }
+        if gpu_va == 0 {
+            let ubo_stage = &mut self.gp_uniform_buffers[stage];
+            ubo_stage.last_ubo_va[index] = key;
+            let old_use_mask = ubo_stage.use_mask;
+            if ubo_stage.set_bounds_single_ubo(index, PTE_UNMAPPED, size) {
+                if ubo_stage.use_mask != old_use_mask {
+                    self.gp_uniform_enable_mask_gen += 1;
+                }
+            } else {
+                self.reconcile_gp_ubo_use_mask(stage, index);
+            }
+            return FusedUboResolve::Resolved;
+        }
+        let outcome = if size != 0
+            && self.ubo_region_hash_gen == ep
+            && (self.gp_uniform_buffers[stage].use_mask & bit) != 0
+        {
+            if let Some(req_end) = gpu_va.checked_add(size) {
+                let pool0 = self.gp_ubo_pools[stage][index][0];
+                let pool0_hit = pool0.contains_va(gpu_va, req_end);
+                if pool0_hit {
+                    let pa = pool0.pa_base + (gpu_va - pool0.va_base);
+                    if pa == PTE_UNMAPPED {
+                        FastUboPoolOutcome::Fallback
+                    } else {
+                        let ubo_stage = &mut self.gp_uniform_buffers[stage];
+                        let slot_cached = &mut ubo_stage.cached[index];
+                        let mut reused_live = false;
+                        let way0_ok = slot_cached.covers_single_range(cache_gen, pa, size) || {
+                            reused_live =
+                                slot_cached.try_reuse_live_way0(pa, size, cache_gen, cur_frame);
+                            reused_live
+                        };
+                        if way0_ok {
+                            if pool0.last_touch_frame != frame_tag || reused_live {
+                                let p0 = &mut self.gp_ubo_pools[stage][index][0];
+                                if reused_live || p0.cache_gen != cache_gen {
+                                    if let Some(ref buf) = slot_cached.bufs[0] {
+                                        p0.refresh_buf(buf, cache_gen, frame_tag);
+                                    } else {
+                                        p0.last_touch_frame = frame_tag;
+                                    }
+                                } else {
+                                    p0.last_touch_frame = frame_tag;
+                                }
+                            }
+                            if self.diag_ib_vb.enabled {
+                                self.diag_ib_vb.ubo_resolve_pool += 1;
+                            }
+                            #[cfg(test)]
+                            {
+                                self.ubo_contiguous_cache.hits += 1;
+                            }
+                            ubo_stage.last_ubo_va[index] = key;
+                            let cur = &mut ubo_stage.buffers[index];
+                            if !cur.flags.is_empty() || !is_single_range(&cur.range, pa, size) {
+                                cur.range.set_single(pa, size);
+                                cur.flags = BufferUsageFlags::empty();
+                                ubo_stage.volatile_slots &= !bit;
+                            }
+                            if multi_stage {
+                                self.record_cross_stage_ubo_dedup(
+                                    resolved_recent,
+                                    resolved_recent_len,
+                                    stage,
+                                    index,
+                                    gpu_va,
+                                    size,
+                                );
+                            }
+                            return FusedUboResolve::Way0Ready { pa, size };
+                        }
+                        self.try_resolve_gp_ubo_slot_pool_miss_inner(
+                            stage, index, gpu_va, req_end, size, ep, cache_gen, cur_frame,
+                            frame_tag, pool0, true,
+                        )
+                    }
+                } else {
+                    self.try_resolve_gp_ubo_slot_pool_miss_inner(
+                        stage, index, gpu_va, req_end, size, ep, cache_gen, cur_frame, frame_tag,
+                        pool0, false,
+                    )
+                }
+            } else {
+                FastUboPoolOutcome::Fallback
+            }
+        } else {
+            FastUboPoolOutcome::Fallback
+        };
+
+        let (post_cache_gen, post_ubo_epoch) = match outcome {
+            FastUboPoolOutcome::Hit => {
+                if multi_stage {
+                    self.record_cross_stage_ubo_dedup(
+                        resolved_recent,
+                        resolved_recent_len,
+                        stage,
+                        index,
+                        gpu_va,
+                        size,
+                    );
+                }
+                return FusedUboResolve::Resolved;
+            }
+            FastUboPoolOutcome::NeedBufRefresh { src, way, pa, pool } => {
+                let post_cg = self.finish_gp_ubo_pool_refresh(
+                    buffer_cache,
+                    stage,
+                    index,
+                    gpu_va,
+                    size,
+                    ep,
+                    cur_frame,
+                    frame_tag,
+                    src,
+                    way,
+                    pa,
+                    pool,
+                );
+                (post_cg, ep)
+            }
+            FastUboPoolOutcome::PoolMiss => self.resolve_gp_ubo_slot_after_pool_miss(
+                buffer_cache,
+                memory_manager,
+                stage,
+                index,
+                gpu_va,
+                size,
+                remap_gen,
+                ep,
+                cache_gen,
+                cur_frame,
+            ),
+            FastUboPoolOutcome::Fallback => self.resolve_gp_ubo_slot_inner(
+                buffer_cache,
+                memory_manager,
+                stage,
+                index,
+                gpu_va,
+                size,
+                remap_gen,
+                ep,
+                cache_gen,
+                cur_frame,
+                frame_tag,
+                false,
+                true,
+            ),
+        };
+        if post_cache_gen != cache_gen {
+            return FusedUboResolve::CacheGenBumped(post_cache_gen);
+        }
+        if post_ubo_epoch != ep {
+            *ubo_epoch = post_ubo_epoch;
+            *resolved_recent_len = 0;
+            self.ensure_ubo_region_hash_gen(post_ubo_epoch);
+        }
+        if multi_stage {
+            self.record_cross_stage_ubo_dedup(
+                resolved_recent,
+                resolved_recent_len,
+                stage,
+                index,
+                gpu_va,
+                size,
+            );
+        }
+        FusedUboResolve::Resolved
+    }
+
+    /// Fused pending-UBO VA->PA resolution + UBO Pass 1 for
+    /// `!reads_raw && !force_all_ubos` draws, keeping way-0 `(pa, size)` and
+    /// `cached[slot].bufs[0]` hot in registers without iterating dirty
+    /// stages/slots twice.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_ubo_multi_pass1_fused(
+        &mut self,
+        buffer_cache: &mut BufferCache,
+        memory_manager: &MemoryManager,
+        remap_gen: u64,
+        cache_gen: u64,
+        cur_seq: i32,
+        cur_cpu_gen: u32,
+        stage_mask: u8,
+        need_sync_all: bool,
+        skip_unchanged: bool,
+        skip_unchanged_non_volatile: bool,
+        skip_unchanged_cpu_only: bool,
+        ubo_bloom_ctx: (Option<u64>, u64, u64),
+        diag_cbuf: bool,
+    ) -> Result<MultiPass1, u64> {
+        let t_p1 = diag_cbuf.then(std::time::Instant::now);
+        self.ranges.clear();
+        let cur_vmod = buffer_cache.virtual_modified_sequence();
+        let cur_gpu_inv_gen = super::buffer::global_cpu_only_ubo_inv_gen();
+        let (ubo_dirty_bloom, prev_fdg_ubo, cur_fdg_ubo) = ubo_bloom_ctx;
+        let frame = buffer_cache.frame_number();
+        let frame_tag = (frame & 0x7FFF_FFFF) as u32;
+        let multi_stage = (stage_mask & self.gp_ubo_pending_stages).count_ones() > 1;
+        let mut ubo_epoch_opt: Option<u64> = None;
+        let mut resolved_recent = [(u64::MAX, 0u64, PTE_UNMAPPED, 0usize, 0usize); 4];
+        let mut resolved_recent_len = 0usize;
+
+        let mut deferred = [(0u8, 0u8, 0u8); MULTI_PASS1_MAX_DEFERRED];
+        let mut deferred_count = 0usize;
+        let mut deferred_overflow: Vec<(usize, usize)> = Vec::new();
+        let mut visited_ubo_stages = 0u8;
+        let mut partial_ubo_stages = 0u8;
+        let mut full_ubo_stages = 0u8;
+        let mut disqualified_ubo_stages = 0u8;
+        let mut uid_changed_ubo_stages = 0u8;
+        let mut stage_uid_mask = [0u64; constants::SHADER_STAGES];
+        let mut stage_all_cpu_only = [false; constants::SHADER_STAGES];
+        let mut stage_all_non_volatile = [false; constants::SHADER_STAGES];
+        let mut ubo_p1_dedup = [(u64::MAX, 0u64, 0u64, BufferRange::EMPTY); 4];
+        let mut ubo_p1_dedup_meta = [(0u64, 0u64, 0u32, false, false); 4];
+        let mut ubo_p1_dedup_len = 0usize;
+        let mut ubo_p1_dedup_next = 0usize;
+        let mut multi_clean_ctx: Option<(u64, i32)> = None;
+
+        let mut mask = stage_mask;
+        while mask != 0 {
+            let stage_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if stage_idx >= self.gp_uniform_buffers.len() {
+                break;
+            }
+            let mut pending_active = if stage_idx < constants::SHADER_STAGES {
+                self.gp_ubo_pending_mask[stage_idx]
+                    & self.gp_uniform_buffers[stage_idx].active_slot_mask
+            } else {
+                0
+            };
+            let stage_bit = 1u8 << stage_idx;
+            let (raw_dirty, mut dirty_bit_iter, is_full_ubo, is_partial_ubo) = {
+                let buffers = &mut self.gp_uniform_buffers[stage_idx];
+                let raw_dirty = buffers.dirty_slots | pending_active;
+                buffers.dirty_slots = 0;
+                let dirty_active = raw_dirty & buffers.active_slot_mask;
+                if buffers.count == 0 || (!need_sync_all && dirty_active == 0) {
+                    continue;
+                }
+                let mut dirty_bit_iter: Option<u32> = None;
+                let active_volatile_mask = buffers.volatile_slots & buffers.active_slot_mask;
+                let active_volatile = active_volatile_mask != 0;
+                if buffers.active_slot_mask != u32::MAX
+                    && buffers.all_active_synced_cache_gen == cache_gen
+                {
+                    let cpu_only_stamp_ok = skip_unchanged_cpu_only
+                        && cur_cpu_gen != 0
+                        && buffers.all_active_cpu_only_ok
+                        && buffers.all_active_synced_cpu_gen == cur_cpu_gen
+                        && buffers.all_active_synced_vmod == cur_vmod
+                        && buffers.all_active_synced_gpu_inv_gen == cur_gpu_inv_gen;
+                    let seq_stamp_ok = (skip_unchanged
+                        || (skip_unchanged_non_volatile
+                            && buffers.all_active_non_volatile
+                            && !active_volatile))
+                        && buffers.all_active_synced_seq == cur_seq
+                        && (!active_volatile || buffers.all_active_synced_vmod == cur_vmod);
+                    if seq_stamp_ok || cpu_only_stamp_ok {
+                        if let Some(bloom) = resolve_ubo_bloom_for(
+                            buffers.all_active_synced_fdg_ubo,
+                            prev_fdg_ubo,
+                            cur_fdg_ubo,
+                            ubo_dirty_bloom,
+                        ) {
+                            if (buffers.bound_ubo_uid_mask & bloom) == 0 && dirty_active == 0 {
+                                buffers.all_active_synced_seq = cur_seq;
+                                buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
+                                if diag_cbuf {
+                                    self.diag_ib_vb.ubo_bind_unchanged_skips +=
+                                        buffers.count as u64;
+                                }
+                                continue;
+                            }
+                            if !buffers.has_aliased_slots
+                                && buffers.active_slot_mask
+                                    < (1u32 << constants::TOTAL_GP_UNIFORM_BUFFERS)
+                                && stage_idx < constants::SHADER_STAGES
+                            {
+                                let mut bloom_hit_mask = 0u32;
+                                if (buffers.bound_ubo_uid_mask & bloom) != 0 {
+                                    let mut check = buffers.active_slot_mask
+                                        & !dirty_active
+                                        & !active_volatile_mask;
+                                    while check != 0 {
+                                        let s = check.trailing_zeros() as usize;
+                                        check &= check - 1;
+                                        if (buffers.slot_uid_bits[s] & bloom) != 0 {
+                                            bloom_hit_mask |= 1u32 << s;
+                                        }
+                                    }
+                                }
+                                let iter_mask =
+                                    dirty_active | bloom_hit_mask | active_volatile_mask;
+                                if iter_mask == 0 {
+                                    buffers.all_active_synced_seq = cur_seq;
+                                    buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
+                                    if diag_cbuf {
+                                        self.diag_ib_vb.ubo_bind_unchanged_skips +=
+                                            buffers.count as u64;
+                                    }
+                                    continue;
+                                }
+                                dirty_bit_iter = Some(iter_mask);
+                                partial_ubo_stages |= stage_bit;
+                                if diag_cbuf && need_sync_all {
+                                    let skipped = buffers
+                                        .count
+                                        .saturating_sub(iter_mask.count_ones() as usize);
+                                    self.diag_ib_vb.ubo_bind_unchanged_skips += skipped as u64;
+                                }
+                            }
+                        }
+                    }
+                }
+                if dirty_bit_iter.is_none()
+                    && !need_sync_all
+                    && !buffers.has_aliased_slots
+                    && buffers.active_slot_mask < (1u32 << constants::TOTAL_GP_UNIFORM_BUFFERS)
+                {
+                    dirty_bit_iter = Some(dirty_active);
+                    if stage_idx < constants::SHADER_STAGES
+                        && buffers.all_active_synced_cache_gen == cache_gen
+                        && buffers.all_active_synced_seq == cur_seq
+                        && buffers.all_active_synced_fdg_ubo == cur_fdg_ubo
+                        && (!active_volatile || buffers.all_active_synced_vmod == cur_vmod)
+                    {
+                        partial_ubo_stages |= stage_bit;
+                    }
+                }
+                let is_full_ubo = need_sync_all
+                    && dirty_bit_iter.is_none()
+                    && stage_idx < constants::SHADER_STAGES;
+                let is_partial_ubo = (partial_ubo_stages & stage_bit) != 0;
+                visited_ubo_stages |= stage_bit;
+                if is_full_ubo {
+                    full_ubo_stages |= stage_bit;
+                    stage_uid_mask[stage_idx] = 0;
+                    stage_all_cpu_only[stage_idx] = cur_cpu_gen != 0;
+                    stage_all_non_volatile[stage_idx] = !active_volatile;
+                }
+                (raw_dirty, dirty_bit_iter, is_full_ubo, is_partial_ubo)
+            };
+
+            let mut scan_idx = 0usize;
+            loop {
+                let i = if let Some(ref mut dm) = dirty_bit_iter {
+                    if *dm == 0 {
+                        break;
+                    }
+                    let s = dm.trailing_zeros() as usize;
+                    *dm &= *dm - 1;
+                    let bi = self.gp_uniform_buffers[stage_idx].slot_to_binding[s];
+                    if bi == u8::MAX {
+                        continue;
+                    }
+                    usize::from(bi)
+                } else {
+                    if scan_idx >= self.gp_uniform_buffers[stage_idx].count {
+                        break;
+                    }
+                    let cur = scan_idx;
+                    scan_idx += 1;
+                    cur
+                };
+                let desc = self.gp_uniform_buffers[stage_idx].bindings[i];
+                let binding = desc.binding;
+                let slot_idx = usize::from(desc.slot);
+                let is_slot_dirty = slot_idx >= 32 || (raw_dirty & (1u32 << slot_idx)) != 0;
+                if !need_sync_all && !is_slot_dirty {
+                    continue;
+                }
+
+                // Inline lazy UBO VA->PA resolution fused ahead of Pass-1 sync.
+                let mut way0_ready: Option<(u64, u64)> = None;
+                if slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS {
+                    let sbit = 1u32 << slot_idx;
+                    if (pending_active & sbit) != 0 {
+                        pending_active &= !sbit;
+                        self.gp_ubo_pending_mask[stage_idx] &= !sbit;
+                        if self.gp_ubo_pending_mask[stage_idx] == 0 {
+                            self.gp_ubo_pending_stages &= !(1u8 << stage_idx);
+                        }
+                        let mut ep = if let Some(ep) = ubo_epoch_opt {
+                            ep
+                        } else {
+                            let ep = if let Some(ep) = self.ubo_l0.peek_verified_epoch(remap_gen) {
+                                ep
+                            } else {
+                                self.resolve_ubo_epoch(memory_manager, remap_gen)
+                            };
+                            self.ensure_ubo_region_hash_gen(ep);
+                            ep
+                        };
+                        let resolved = self.resolve_one_pending_gp_ubo_fused(
+                            buffer_cache,
+                            memory_manager,
+                            stage_idx,
+                            slot_idx,
+                            remap_gen,
+                            &mut ep,
+                            cache_gen,
+                            frame,
+                            frame_tag,
+                            multi_stage,
+                            &mut resolved_recent,
+                            &mut resolved_recent_len,
+                        );
+                        ubo_epoch_opt = Some(ep);
+                        self.gp_uniform_buffers[stage_idx].dirty_slots &= !sbit;
+                        match resolved {
+                            FusedUboResolve::Way0Ready { pa, size } => {
+                                way0_ready = Some((pa, size));
+                            }
+                            FusedUboResolve::Resolved => {}
+                            FusedUboResolve::CacheGenBumped(post_cg) => {
+                                if let Some(t) = t_p1 {
+                                    self.diag_ib_vb.ubo_bind_p1_ns +=
+                                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
+                                }
+                                return Err(post_cg);
+                            }
+                        }
+                    }
+                }
+
+                let buffers = &mut self.gp_uniform_buffers[stage_idx];
+                let phys_buf_cache = &mut self.phys_buf_cache;
+                let multi_buf_cache = &mut self.multi_buf_cache;
+                let draw_vol_pages = &mut self.draw_vol_pages;
+                let ranges_buf = &mut self.ranges;
+                let diag = &mut self.diag_ib_vb;
+                let sync_limit = buffers.sync_limits[i];
+
+                let mut resolved_multi_meta: Option<(u64, bool)> = None;
+                let mut res = if let Some((pa, sz)) = way0_ready {
+                    let sync_sz = sz.min(sync_limit);
+                    if ubo_p1_dedup_len != 0 {
+                        if let Some(d_idx) = ubo_p1_dedup[..ubo_p1_dedup_len].iter().position(
+                            |&(c_pa, c_sz, c_sync, _)| {
+                                c_pa == pa && c_sz == sz && c_sync >= sync_sz
+                            },
+                        ) {
+                            let range = ubo_p1_dedup[d_idx].3;
+                            let (src_fdg, src_gfdg, src_cpu_gen, src_cpu_only, src_non_vol) =
+                                ubo_p1_dedup_meta[d_idx];
+                            let slot = &mut buffers.cached[slot_idx];
+                            if slot.granular_fdg != src_gfdg
+                                || slot.force_dirty_gen != src_fdg
+                                || (src_cpu_gen != 0 && slot.verified_cpu_gen != src_cpu_gen)
+                            {
+                                if slot.buf_clean_seq == cur_seq
+                                    && (slot.granular_fdg != src_gfdg
+                                        || slot.force_dirty_gen != src_fdg)
+                                {
+                                    slot.buf_clean_seq = i32::MIN;
+                                }
+                                slot.clear_verified_pages();
+                            }
+                            slot.set_cached_range(range);
+                            slot.last_addr = pa;
+                            slot.last_size = sz;
+                            slot.last_sync_size = sync_sz;
+                            slot.sync_seq = cur_seq;
+                            slot.force_dirty_gen = src_fdg;
+                            slot.granular_fdg = src_gfdg;
+                            slot.synced_ubo_fdg = cur_fdg_ubo;
+                            if src_non_vol && cur_seq != i32::MIN {
+                                slot.buf_clean_seq = cur_seq;
+                            }
+                            if src_cpu_gen != 0 {
+                                slot.verified_cpu_gen = src_cpu_gen;
+                            }
+                            let slot_cpu_ok = src_cpu_only && cur_cpu_gen != 0;
+                            slot.slot_cpu_only_ok = slot_cpu_ok;
+                            slot.slot_cpu_only_cpu_gen = if slot_cpu_ok { cur_cpu_gen } else { 0 };
+                            slot.touch_used_frame(frame);
+                            let uid = slot.cached_buf_uid;
+                            if uid == 0 {
+                                disqualified_ubo_stages |= stage_bit;
+                            } else {
+                                let uid_bit = 1u64 << (uid & 63);
+                                let changed = buffers.record_slot_bloom_meta(
+                                    slot_idx,
+                                    uid_bit,
+                                    slot_cpu_ok,
+                                    src_non_vol,
+                                    cur_cpu_gen,
+                                    cur_vmod,
+                                    cur_gpu_inv_gen,
+                                );
+                                if is_full_ubo {
+                                    stage_uid_mask[stage_idx] |= uid_bit;
+                                    stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                    stage_all_non_volatile[stage_idx] &= src_non_vol;
+                                } else if is_partial_ubo && changed {
+                                    uid_changed_ubo_stages |= stage_bit;
+                                }
+                            }
+                            if ryujinx_common::performance_counter::perf_prof::enabled() {
+                                CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let key = (binding, range);
+                            if buffers.last_bound_host[i] != key {
+                                buffers.last_bound_host[i] = key;
+                                ranges_buf.push(BufferAssignment::new(binding, range));
+                            }
+                            continue;
+                        }
+                    }
+                    let vol_page_span =
+                        CachedSlot::vol_page_span_for(pa, sync_sz, BOUND_KIND_UBO, cur_cpu_gen);
+                    let r = buffers.cached[slot_idx]
+                        .try_resolve_clean_way0_buf(
+                            pa,
+                            sz,
+                            sync_sz,
+                            false,
+                            BOUND_KIND_UBO,
+                            cur_seq,
+                            cur_cpu_gen,
+                            vol_page_span,
+                            if cur_cpu_gen == 0 {
+                                None
+                            } else {
+                                Some(&mut *draw_vol_pages)
+                            },
+                        )
+                        .unwrap_or(Err(CachedSlot::P2_WHY_SLOT_MISS));
+                    if r.is_err() {
+                        buffers.cached[slot_idx].invalidate_range();
+                    }
+                    r
+                } else {
+                    let Some(bounds) = buffers.buffers.get(slot_idx) else {
+                        disqualified_ubo_stages |= stage_bit;
+                        continue;
+                    };
+                    if bounds.is_unmapped() {
+                        let changed = buffers.record_slot_bloom_meta(
+                            slot_idx,
+                            0,
+                            true,
+                            true,
+                            cur_cpu_gen,
+                            cur_vmod,
+                            cur_gpu_inv_gen,
+                        );
+                        if is_partial_ubo && changed {
+                            uid_changed_ubo_stages |= stage_bit;
+                        }
+                        continue;
+                    }
+                    let slot_skip_unchanged = skip_unchanged
+                        || (skip_unchanged_non_volatile
+                            && cur_seq != i32::MIN
+                            && buffers.cached[slot_idx].buf_clean_seq == cur_seq);
+                    if slot_skip_unchanged && !is_slot_dirty {
+                        let slot = &mut buffers.cached[slot_idx];
+                        if slot.cache_gen == cache_gen
+                            && slot.last_addr != u64::MAX
+                            && slot.sync_seq == cur_seq
+                            && slot.last_sync_size >= slot.last_size.min(sync_limit)
+                            && slot.cached_buf_uid != 0
+                        {
+                            if let Some(bloom) = resolve_ubo_bloom_for(
+                                slot.synced_ubo_fdg,
+                                prev_fdg_ubo,
+                                cur_fdg_ubo,
+                                ubo_dirty_bloom,
+                            ) {
+                                let uid_bit = 1u64 << (slot.cached_buf_uid & 63);
+                                if (uid_bit & bloom) == 0 {
+                                    slot.synced_ubo_fdg = cur_fdg_ubo;
+                                    let slot_non_vol =
+                                        cur_seq != i32::MIN && slot.buf_clean_seq == cur_seq;
+                                    let slot_cpu_ok = cur_cpu_gen != 0
+                                        && slot.slot_cpu_only_ok
+                                        && slot.slot_cpu_only_cpu_gen == cur_cpu_gen
+                                        && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS
+                                        && buffers.slot_cpu_only_vmod[slot_idx] == cur_vmod
+                                        && buffers.slot_cpu_only_gpu_inv_gen[slot_idx]
+                                            == cur_gpu_inv_gen;
+                                    let changed = buffers.record_slot_bloom_meta(
+                                        slot_idx,
+                                        uid_bit,
+                                        slot_cpu_ok,
+                                        slot_non_vol,
+                                        cur_cpu_gen,
+                                        cur_vmod,
+                                        cur_gpu_inv_gen,
+                                    );
+                                    if is_full_ubo {
+                                        stage_uid_mask[stage_idx] |= uid_bit;
+                                        stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                        stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                    } else if is_partial_ubo && changed {
+                                        uid_changed_ubo_stages |= stage_bit;
+                                    }
+                                    if diag_cbuf {
+                                        diag.ubo_bind_unchanged_skips += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let status = slot.unchanged_status(cache_gen, cur_seq, sync_limit);
+                        if status != 0 {
+                            slot.synced_ubo_fdg = cur_fdg_ubo;
+                            let uid = slot.cached_buf_uid;
+                            if uid == 0 {
+                                disqualified_ubo_stages |= stage_bit;
+                            } else {
+                                let uid_bit = 1u64 << (uid & 63);
+                                let slot_non_vol =
+                                    cur_seq != i32::MIN && slot.buf_clean_seq == cur_seq;
+                                let slot_cpu_ok = if cur_cpu_gen == 0 {
+                                    false
+                                } else if slot.slot_cpu_only_ok
+                                    && slot.slot_cpu_only_cpu_gen == cur_cpu_gen
+                                    && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS
+                                    && buffers.slot_cpu_only_vmod[slot_idx] == cur_vmod
+                                    && buffers.slot_cpu_only_gpu_inv_gen[slot_idx]
+                                        == cur_gpu_inv_gen
+                                {
+                                    true
+                                } else {
+                                    slot.stamp_ubo_cpu_only_from_way0(cur_cpu_gen, true)
+                                        .unwrap_or(false)
+                                };
+                                let changed = buffers.record_slot_bloom_meta(
+                                    slot_idx,
+                                    uid_bit,
+                                    slot_cpu_ok,
+                                    slot_non_vol,
+                                    cur_cpu_gen,
+                                    cur_vmod,
+                                    cur_gpu_inv_gen,
+                                );
+                                if is_full_ubo {
+                                    stage_uid_mask[stage_idx] |= uid_bit;
+                                    stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                    stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                } else if is_partial_ubo && changed {
+                                    uid_changed_ubo_stages |= stage_bit;
+                                }
+                            }
+                            if diag_cbuf {
+                                diag.ubo_bind_unchanged_skips += 1;
+                                if status == 2 {
+                                    diag.ubo_bind_sfdg_hits += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if skip_unchanged_cpu_only && !is_slot_dirty {
+                        let slot = &mut buffers.cached[slot_idx];
+                        if cur_cpu_gen != 0
+                            && slot.cache_gen == cache_gen
+                            && slot.last_addr != u64::MAX
+                            && slot.last_sync_size >= slot.last_size.min(sync_limit)
+                            && slot.cached_buf_uid != 0
+                            && slot.slot_cpu_only_ok
+                            && slot.slot_cpu_only_cpu_gen == cur_cpu_gen
+                            && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS
+                            && buffers.slot_cpu_only_vmod[slot_idx] == cur_vmod
+                            && buffers.slot_cpu_only_gpu_inv_gen[slot_idx] == cur_gpu_inv_gen
+                        {
+                            if let Some(bloom) = resolve_ubo_bloom_for(
+                                slot.synced_ubo_fdg,
+                                prev_fdg_ubo,
+                                cur_fdg_ubo,
+                                ubo_dirty_bloom,
+                            ) {
+                                let uid_bit = 1u64 << (slot.cached_buf_uid & 63);
+                                if (uid_bit & bloom) == 0 {
+                                    slot.sync_seq = cur_seq;
+                                    slot.synced_ubo_fdg = cur_fdg_ubo;
+                                    let slot_non_vol =
+                                        (buffers.slot_non_volatile_mask & (1u32 << slot_idx)) != 0;
+                                    let changed = buffers.record_slot_bloom_meta(
+                                        slot_idx,
+                                        uid_bit,
+                                        true,
+                                        slot_non_vol,
+                                        cur_cpu_gen,
+                                        cur_vmod,
+                                        cur_gpu_inv_gen,
+                                    );
+                                    if is_full_ubo {
+                                        stage_uid_mask[stage_idx] |= uid_bit;
+                                        stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                    } else if is_partial_ubo && changed {
+                                        uid_changed_ubo_stages |= stage_bit;
+                                    }
+                                    if diag_cbuf {
+                                        diag.ubo_bind_unchanged_skips += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let status =
+                            slot.unchanged_status_cpu_only(cache_gen, cur_cpu_gen, sync_limit);
+                        if status != 0 {
+                            slot.sync_seq = cur_seq;
+                            slot.synced_ubo_fdg = cur_fdg_ubo;
+                            let uid = slot.cached_buf_uid;
+                            if uid == 0 {
+                                disqualified_ubo_stages |= stage_bit;
+                            } else {
+                                let uid_bit = 1u64 << (uid & 63);
+                                let slot_cpu_ok = status == 1;
+                                let slot_non_vol = cur_seq != i32::MIN
+                                    && (slot.buf_clean_seq == cur_seq
+                                        || slot.bufs[0]
+                                            .as_deref()
+                                            .is_some_and(|b| !b.has_volatile_pages()));
+                                slot.slot_cpu_only_ok = slot_cpu_ok;
+                                slot.slot_cpu_only_cpu_gen =
+                                    if slot_cpu_ok { cur_cpu_gen } else { 0 };
+                                let changed = buffers.record_slot_bloom_meta(
+                                    slot_idx,
+                                    uid_bit,
+                                    slot_cpu_ok,
+                                    slot_non_vol,
+                                    cur_cpu_gen,
+                                    cur_vmod,
+                                    cur_gpu_inv_gen,
+                                );
+                                if is_full_ubo {
+                                    stage_uid_mask[stage_idx] |= uid_bit;
+                                    stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                    stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                } else if is_partial_ubo && changed {
+                                    uid_changed_ubo_stages |= stage_bit;
+                                }
+                            }
+                            if diag_cbuf {
+                                diag.ubo_bind_unchanged_skips += 1;
+                                if status == 2 {
+                                    diag.ubo_bind_sfdg_hits += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if ubo_p1_dedup_len != 0
+                        && (bounds.range.count() == 1
+                            || CachedSlot::can_collapse_sub0(
+                                &bounds.range,
+                                false,
+                                false,
+                                sync_limit,
+                            ))
+                    {
+                        let sub = bounds.range.get_sub_range(0);
+                        let pa = sub.address();
+                        if pa != PTE_UNMAPPED {
+                            let sz = sub.size();
+                            let sync_sz = sz.min(sync_limit);
+                            if let Some(d_idx) = ubo_p1_dedup[..ubo_p1_dedup_len].iter().position(
+                                |&(c_pa, c_sz, c_sync, _)| {
+                                    c_pa == pa && c_sz == sz && c_sync >= sync_sz
+                                },
+                            ) {
+                                let range = ubo_p1_dedup[d_idx].3;
+                                let (src_fdg, src_gfdg, src_cpu_gen, src_cpu_only, src_non_vol) =
+                                    ubo_p1_dedup_meta[d_idx];
+                                let slot = &mut buffers.cached[slot_idx];
+                                if slot.covers_single_range(cache_gen, pa, sz)
+                                    || (slot.cache_gen == cache_gen
+                                        && slot.promote_matching(pa, sz))
+                                {
+                                    if slot.granular_fdg != src_gfdg
+                                        || slot.force_dirty_gen != src_fdg
+                                        || (src_cpu_gen != 0
+                                            && slot.verified_cpu_gen != src_cpu_gen)
+                                    {
+                                        if slot.buf_clean_seq == cur_seq
+                                            && (slot.granular_fdg != src_gfdg
+                                                || slot.force_dirty_gen != src_fdg)
+                                        {
+                                            slot.buf_clean_seq = i32::MIN;
+                                        }
+                                        slot.clear_verified_pages();
+                                    }
+                                    slot.set_cached_range(range);
+                                    slot.last_addr = pa;
+                                    slot.last_size = sz;
+                                    slot.last_sync_size = sync_sz;
+                                    slot.sync_seq = cur_seq;
+                                    slot.force_dirty_gen = src_fdg;
+                                    slot.granular_fdg = src_gfdg;
+                                    slot.synced_ubo_fdg = cur_fdg_ubo;
+                                    if src_non_vol && cur_seq != i32::MIN {
+                                        slot.buf_clean_seq = cur_seq;
+                                    }
+                                    if src_cpu_gen != 0 {
+                                        slot.verified_cpu_gen = src_cpu_gen;
+                                    }
+                                    let slot_cpu_ok = src_cpu_only && cur_cpu_gen != 0;
+                                    slot.slot_cpu_only_ok = slot_cpu_ok;
+                                    slot.slot_cpu_only_cpu_gen =
+                                        if slot_cpu_ok { cur_cpu_gen } else { 0 };
+                                    slot.touch_used_frame(frame);
+                                    let uid = slot.cached_buf_uid;
+                                    if uid == 0 {
+                                        disqualified_ubo_stages |= stage_bit;
+                                    } else {
+                                        let uid_bit = 1u64 << (uid & 63);
+                                        let changed = buffers.record_slot_bloom_meta(
+                                            slot_idx,
+                                            uid_bit,
+                                            slot_cpu_ok,
+                                            src_non_vol,
+                                            cur_cpu_gen,
+                                            cur_vmod,
+                                            cur_gpu_inv_gen,
+                                        );
+                                        if is_full_ubo {
+                                            stage_uid_mask[stage_idx] |= uid_bit;
+                                            stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                            stage_all_non_volatile[stage_idx] &= src_non_vol;
+                                        } else if is_partial_ubo && changed {
+                                            uid_changed_ubo_stages |= stage_bit;
+                                        }
+                                    }
+                                } else {
+                                    disqualified_ubo_stages |= stage_bit;
+                                }
+                                if ryujinx_common::performance_counter::perf_prof::enabled() {
+                                    CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let key = (binding, range);
+                                if buffers.last_bound_host[i] != key {
+                                    buffers.last_bound_host[i] = key;
+                                    ranges_buf.push(BufferAssignment::new(binding, range));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    buffers.cached[slot_idx].try_resolve_clean_with_vol_cache(
+                        &bounds.range,
+                        phys_buf_cache,
+                        false,
+                        false,
+                        BOUND_KIND_UBO,
+                        cache_gen,
+                        cur_seq,
+                        cur_cpu_gen,
+                        sync_limit,
+                        if cur_cpu_gen == 0 {
+                            None
+                        } else {
+                            Some(&mut *draw_vol_pages)
+                        },
+                    )
+                };
+
+                if matches!(res, Err(CachedSlot::P2_WHY_SLOT_MISS)) {
+                    let bounds = &buffers.buffers[slot_idx];
+                    let sub = bounds.range.get_sub_range(0);
+                    let addr = sub.address();
+                    let sz = sub.size();
+                    if let Some(found) = buffer_cache
+                        .find_buffer_arc(addr, sz)
+                        .filter(|b| b.fully_contains(addr, sz))
+                    {
+                        phys_buf_cache.insert(addr, &found);
+                        res = buffers.cached[slot_idx].try_resolve_clean_with_vol_cache(
+                            &bounds.range,
+                            phys_buf_cache,
+                            false,
+                            false,
+                            BOUND_KIND_UBO,
+                            cache_gen,
+                            cur_seq,
+                            cur_cpu_gen,
+                            sync_limit,
+                            if cur_cpu_gen == 0 {
+                                None
+                            } else {
+                                Some(&mut *draw_vol_pages)
+                            },
+                        );
+                    }
+                } else if matches!(res, Err(CachedSlot::P2_WHY_MULTI)) {
+                    let bounds = &buffers.buffers[slot_idx];
+                    let (cur_fdg, cur_vmod_m) = *multi_clean_ctx.get_or_insert_with(|| {
+                        (
+                            super::buffer::global_buffer_fdg_for_kind(BOUND_KIND_UBO),
+                            buffer_cache.virtual_modified_sequence(),
+                        )
+                    });
+                    if let Some((range, sub_uid_mask, sub_cpu_only)) = buffers.cached[slot_idx]
+                        .try_resolve_clean_multi(
+                            &bounds.range,
+                            buffer_cache,
+                            multi_buf_cache,
+                            false,
+                            BOUND_KIND_UBO,
+                            cache_gen,
+                            cur_seq,
+                            cur_cpu_gen,
+                            cur_gpu_inv_gen,
+                            cur_fdg,
+                            cur_vmod_m,
+                            frame,
+                            sync_limit,
+                            ubo_dirty_bloom,
+                            prev_fdg_ubo,
+                        )
+                    {
+                        resolved_multi_meta = Some((sub_uid_mask, sub_cpu_only));
+                        res = Ok((range, 0));
+                    }
+                }
+
+                match res {
+                    Ok((range, flags)) => {
+                        let slot = &mut buffers.cached[slot_idx];
+                        slot.synced_ubo_fdg = cur_fdg_ubo;
+                        if let Some((sub_uid_mask, sub_cpu_only)) = resolved_multi_meta {
+                            if sub_uid_mask != u64::MAX
+                                && cur_fdg_ubo != 0
+                                && multi_clean_ctx.is_none_or(|(fdg, _)| fdg == cur_fdg_ubo)
+                            {
+                                let slot_cpu_ok = cur_cpu_gen != 0 && sub_cpu_only;
+                                let changed = buffers.record_slot_bloom_meta(
+                                    slot_idx,
+                                    sub_uid_mask,
+                                    slot_cpu_ok,
+                                    false,
+                                    cur_cpu_gen,
+                                    cur_vmod,
+                                    cur_gpu_inv_gen,
+                                );
+                                if is_full_ubo {
+                                    stage_uid_mask[stage_idx] |= sub_uid_mask;
+                                    stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                    stage_all_non_volatile[stage_idx] = false;
+                                } else if is_partial_ubo && changed {
+                                    uid_changed_ubo_stages |= stage_bit;
+                                }
+                            } else {
+                                disqualified_ubo_stages |= stage_bit;
+                            }
+                        } else {
+                            let slot_cpu_ok =
+                                cur_cpu_gen != 0 && (flags & CachedSlot::FLAGS_CPU_ONLY_OK) != 0;
+                            let slot_non_vol = cur_seq != i32::MIN && slot.buf_clean_seq == cur_seq;
+                            slot.slot_cpu_only_ok = slot_cpu_ok;
+                            slot.slot_cpu_only_cpu_gen = if slot_cpu_ok { cur_cpu_gen } else { 0 };
+                            let uid = slot.cached_buf_uid;
+                            let last_addr = slot.last_addr;
+                            let last_size = slot.last_size;
+                            let sync_seq = slot.sync_seq;
+                            let force_dirty_gen = slot.force_dirty_gen;
+                            let granular_fdg = slot.granular_fdg;
+                            let verified_cpu_gen = slot.verified_cpu_gen;
+                            let bounds = &buffers.buffers[slot_idx];
+                            if let Some((pa, sz)) = way0_ready.or_else(|| {
+                                (bounds.range.count() == 1
+                                    || CachedSlot::can_collapse_sub0(
+                                        &bounds.range,
+                                        false,
+                                        false,
+                                        sync_limit,
+                                    ))
+                                .then(|| {
+                                    let sub = bounds.range.get_sub_range(0);
+                                    (sub.address(), sub.size())
+                                })
+                            }) {
+                                if pa != PTE_UNMAPPED && last_addr == pa && last_size == sz {
+                                    let sync_sz = sz.min(sync_limit);
+                                    let propagated_cpu_gen = if verified_cpu_gen == cur_cpu_gen {
+                                        cur_cpu_gen
+                                    } else {
+                                        0
+                                    };
+                                    let meta = (
+                                        force_dirty_gen,
+                                        granular_fdg,
+                                        propagated_cpu_gen,
+                                        slot_cpu_ok,
+                                        slot_non_vol,
+                                    );
+                                    if let Some(pos) = ubo_p1_dedup[..ubo_p1_dedup_len]
+                                        .iter()
+                                        .position(|&(c_pa, c_sz, ..)| c_pa == pa && c_sz == sz)
+                                    {
+                                        if sync_sz > ubo_p1_dedup[pos].2 {
+                                            ubo_p1_dedup[pos] = (pa, sz, sync_sz, range);
+                                            ubo_p1_dedup_meta[pos] = meta;
+                                        }
+                                    } else if ubo_p1_dedup_len < 4 {
+                                        ubo_p1_dedup[ubo_p1_dedup_len] = (pa, sz, sync_sz, range);
+                                        ubo_p1_dedup_meta[ubo_p1_dedup_len] = meta;
+                                        ubo_p1_dedup_len += 1;
+                                    } else {
+                                        let idx = ubo_p1_dedup_next & 3;
+                                        ubo_p1_dedup[idx] = (pa, sz, sync_sz, range);
+                                        ubo_p1_dedup_meta[idx] = meta;
+                                        ubo_p1_dedup_next = (idx + 1) & 3;
+                                    }
+                                }
+                            }
+                            if uid != 0 && last_addr != u64::MAX && sync_seq == cur_seq {
+                                let uid_bit = 1u64 << (uid & 63);
+                                let changed = buffers.record_slot_bloom_meta(
+                                    slot_idx,
+                                    uid_bit,
+                                    slot_cpu_ok,
+                                    slot_non_vol,
+                                    cur_cpu_gen,
+                                    cur_vmod,
+                                    cur_gpu_inv_gen,
+                                );
+                                if is_full_ubo {
+                                    stage_uid_mask[stage_idx] |= uid_bit;
+                                    stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                    stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                } else if is_partial_ubo && changed {
+                                    uid_changed_ubo_stages |= stage_bit;
+                                }
+                            } else {
+                                disqualified_ubo_stages |= stage_bit;
+                            }
+                        }
+                        if diag_cbuf {
+                            if (flags & 1) != 0 {
+                                diag.ubo_bind_sfdg_hits += 1;
+                            }
+                            if (flags & 2) != 0 {
+                                diag.ubo_bind_p1_dirty_syncs += 1;
+                            }
+                            if (flags & 4) != 0 {
+                                diag.ubo_bind_p1_vol_syncs += 1;
+                            }
+                        }
+                        buffers.cached[slot_idx].touch_used_frame(frame);
+                        let key = (binding, range);
+                        if buffers.last_bound_host[i] != key {
+                            buffers.last_bound_host[i] = key;
+                            ranges_buf.push(BufferAssignment::new(binding, range));
+                        }
+                    }
+                    Err(why) => {
+                        if diag_cbuf {
+                            match why {
+                                CachedSlot::P2_WHY_MULTI => diag.ubo_p2_multi += 1,
+                                CachedSlot::P2_WHY_SLOT_MISS => diag.ubo_p2_slot_miss += 1,
+                                CachedSlot::P2_WHY_VDEPS => diag.ubo_p2_vdeps += 1,
+                                CachedSlot::P2_WHY_DIRTY_RANGE => diag.ubo_p2_dirty_range += 1,
+                                CachedSlot::P2_WHY_NON_GRAN => diag.ubo_p2_non_gran += 1,
+                                _ => {}
+                            }
+                        }
+                        if deferred_count < MULTI_PASS1_MAX_DEFERRED
+                            && u8::try_from(stage_idx).is_ok()
+                            && u8::try_from(i).is_ok()
+                        {
+                            deferred[deferred_count] = (stage_idx as u8, i as u8, why);
+                            deferred_count += 1;
+                        } else {
+                            deferred_overflow.push((stage_idx, i));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.gp_uniform_buffers_dirty = false;
+        self.gp_uniform_dirty_stages = 0;
+        if let Some(t) = t_p1 {
+            self.diag_ib_vb.ubo_bind_p1_ns += u64::try_from(t.elapsed().as_nanos()).unwrap_or(0);
+        }
+
+        Ok(MultiPass1 {
+            deferred,
+            deferred_count,
+            deferred_overflow,
+            visited_ubo_stages,
+            partial_ubo_stages,
+            full_ubo_stages,
+            disqualified_ubo_stages,
+            uid_changed_ubo_stages,
+            stage_uid_mask,
+            stage_all_cpu_only,
+            stage_all_non_volatile,
+            cur_cpu_gen,
+            cur_vmod,
+            cur_gpu_inv_gen,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bind_buffers_multi_pass1(
         ranges_buf: &mut Vec<BufferAssignment>,
@@ -24046,23 +27790,21 @@ impl BufferManager {
         is_storage: bool,
         cache_gen: u64,
         cur_seq: i32,
+        cur_cpu_gen: u32,
         stage_mask: u8,
         need_sync_all: bool,
         skip_unchanged: bool,
+        skip_unchanged_non_volatile: bool,
         skip_unchanged_cpu_only: bool,
         ubo_bloom_ctx: (Option<u64>, u64, u64),
         mut ubo_diag: Option<&mut IbVbUboDiag>,
     ) -> MultiPass1 {
+        let t_p1 = ubo_diag.is_some().then(std::time::Instant::now);
         ranges_buf.clear();
         let bound_kind = if is_storage {
             BOUND_KIND_SSBO
         } else {
             BOUND_KIND_UBO
-        };
-        let cur_cpu_gen = if is_storage {
-            0
-        } else {
-            compact_cpu_gen(buffer_cache.guest_cpu_write_gen())
         };
         let cur_vmod = if is_storage {
             0
@@ -24080,13 +27822,18 @@ impl BufferManager {
         let mut deferred_count = 0usize;
         let mut deferred_overflow: Vec<(usize, usize)> = Vec::new();
         let mut visited_ubo_stages = 0u8;
-        let mut partial_bloom_dirty = [0u32; constants::SHADER_STAGES];
+        let mut partial_ubo_stages = 0u8;
+        let mut full_ubo_stages = 0u8;
+        let mut disqualified_ubo_stages = 0u8;
+        let mut uid_changed_ubo_stages = 0u8;
+        let mut stage_uid_mask = [0u64; constants::SHADER_STAGES];
+        let mut stage_all_cpu_only = [false; constants::SHADER_STAGES];
+        let mut stage_all_non_volatile = [false; constants::SHADER_STAGES];
         let mut ubo_p1_dedup = [(u64::MAX, 0u64, 0u64, BufferRange::EMPTY); 4];
-        let mut ubo_p1_dedup_meta = [(0u64, 0u64, 0u32); 4];
+        let mut ubo_p1_dedup_meta = [(0u64, 0u64, 0u32, false, false); 4];
         let mut ubo_p1_dedup_len = 0usize;
         let mut ubo_p1_dedup_next = 0usize;
         let mut multi_clean_ctx: Option<(u64, i32)> = None;
-        let t_p1 = ubo_diag.is_some().then(std::time::Instant::now);
 
         // Pass 1: resolve clean and volatile-only single-range slots directly
         // in one pass, deferring only non-volatile tracked-dirty, writable,
@@ -24106,54 +27853,108 @@ impl BufferManager {
                 continue;
             }
             let mut dirty_bit_iter: Option<u32> = None;
-            let active_volatile = (buffers.volatile_slots & buffers.active_slot_mask) != 0;
-            if let Some(bloom) = ubo_dirty_bloom.filter(|_| {
-                !is_storage
-                    && buffers.active_slot_mask != u32::MAX
-                    && buffers.all_active_synced_cache_gen == cache_gen
-                    && buffers.all_active_synced_fdg_ubo == prev_fdg_ubo
-            }) {
+            let active_volatile_mask = buffers.volatile_slots & buffers.active_slot_mask;
+            let active_volatile = active_volatile_mask != 0;
+            let stage_bit = 1u8 << stage_idx;
+            if !is_storage
+                && buffers.active_slot_mask != u32::MAX
+                && buffers.all_active_synced_cache_gen == cache_gen
+            {
                 let cpu_only_stamp_ok = skip_unchanged_cpu_only
                     && cur_cpu_gen != 0
                     && buffers.all_active_cpu_only_ok
                     && buffers.all_active_synced_cpu_gen == cur_cpu_gen
                     && buffers.all_active_synced_vmod == cur_vmod
                     && buffers.all_active_synced_gpu_inv_gen == cur_gpu_inv_gen;
-                let stamp_ok = if active_volatile {
-                    (skip_unchanged
-                        && buffers.all_active_synced_seq == cur_seq
-                        && buffers.all_active_synced_vmod == cur_vmod)
-                        || cpu_only_stamp_ok
-                } else {
-                    (skip_unchanged && buffers.all_active_synced_seq == cur_seq)
-                        || cpu_only_stamp_ok
-                };
-                if stamp_ok && (buffers.bound_ubo_uid_mask & bloom) == 0 {
-                    if dirty_active == 0 {
-                        buffers.all_active_synced_seq = cur_seq;
-                        buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
-                        if let Some(diag) = ubo_diag.as_deref_mut() {
-                            diag.ubo_bind_unchanged_skips += buffers.count as u64;
+                let seq_stamp_ok = (skip_unchanged
+                    || (skip_unchanged_non_volatile
+                        && buffers.all_active_non_volatile
+                        && !active_volatile))
+                    && buffers.all_active_synced_seq == cur_seq
+                    && (!active_volatile || buffers.all_active_synced_vmod == cur_vmod);
+                if seq_stamp_ok || cpu_only_stamp_ok {
+                    if let Some(bloom) = resolve_ubo_bloom_for(
+                        buffers.all_active_synced_fdg_ubo,
+                        prev_fdg_ubo,
+                        cur_fdg_ubo,
+                        ubo_dirty_bloom,
+                    ) {
+                        if (buffers.bound_ubo_uid_mask & bloom) == 0 && dirty_active == 0 {
+                            buffers.all_active_synced_seq = cur_seq;
+                            buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
+                            if let Some(diag) = ubo_diag.as_deref_mut() {
+                                diag.ubo_bind_unchanged_skips += buffers.count as u64;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if !active_volatile
-                        && !buffers.has_aliased_slots
-                        && stage_idx < partial_bloom_dirty.len()
-                    {
-                        dirty_bit_iter = Some(dirty_active);
-                        partial_bloom_dirty[stage_idx] = dirty_active;
-                        if let Some(diag) = ubo_diag.as_deref_mut().filter(|_| need_sync_all) {
-                            let skipped = buffers
-                                .count
-                                .saturating_sub(dirty_active.count_ones() as usize);
-                            diag.ubo_bind_unchanged_skips += skipped as u64;
+                        if !buffers.has_aliased_slots
+                            && buffers.active_slot_mask
+                                < (1u32 << constants::TOTAL_GP_UNIFORM_BUFFERS)
+                            && stage_idx < constants::SHADER_STAGES
+                        {
+                            let mut bloom_hit_mask = 0u32;
+                            if (buffers.bound_ubo_uid_mask & bloom) != 0 {
+                                let mut check = buffers.active_slot_mask
+                                    & !dirty_active
+                                    & !active_volatile_mask;
+                                while check != 0 {
+                                    let s = check.trailing_zeros() as usize;
+                                    check &= check - 1;
+                                    if (buffers.slot_uid_bits[s] & bloom) != 0 {
+                                        bloom_hit_mask |= 1u32 << s;
+                                    }
+                                }
+                            }
+                            let iter_mask = dirty_active | bloom_hit_mask | active_volatile_mask;
+                            if iter_mask == 0 {
+                                buffers.all_active_synced_seq = cur_seq;
+                                buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
+                                if let Some(diag) = ubo_diag.as_deref_mut() {
+                                    diag.ubo_bind_unchanged_skips += buffers.count as u64;
+                                }
+                                continue;
+                            }
+                            dirty_bit_iter = Some(iter_mask);
+                            partial_ubo_stages |= stage_bit;
+                            if let Some(diag) = ubo_diag.as_deref_mut().filter(|_| need_sync_all) {
+                                let skipped = buffers
+                                    .count
+                                    .saturating_sub(iter_mask.count_ones() as usize);
+                                diag.ubo_bind_unchanged_skips += skipped as u64;
+                            }
                         }
                     }
                 }
             }
+            if dirty_bit_iter.is_none()
+                && !need_sync_all
+                && !buffers.has_aliased_slots
+                && buffers.active_slot_mask < (1u32 << constants::TOTAL_GP_UNIFORM_BUFFERS)
+            {
+                dirty_bit_iter = Some(dirty_active);
+                if !is_storage
+                    && stage_idx < constants::SHADER_STAGES
+                    && buffers.all_active_synced_cache_gen == cache_gen
+                    && buffers.all_active_synced_seq == cur_seq
+                    && buffers.all_active_synced_fdg_ubo == cur_fdg_ubo
+                    && (!active_volatile || buffers.all_active_synced_vmod == cur_vmod)
+                {
+                    partial_ubo_stages |= stage_bit;
+                }
+            }
+            let is_full_ubo = !is_storage
+                && need_sync_all
+                && dirty_bit_iter.is_none()
+                && stage_idx < constants::SHADER_STAGES;
+            let is_partial_ubo = (partial_ubo_stages & stage_bit) != 0;
             if !is_storage {
-                visited_ubo_stages |= 1u8 << stage_idx;
+                visited_ubo_stages |= stage_bit;
+                if is_full_ubo {
+                    full_ubo_stages |= stage_bit;
+                    stage_uid_mask[stage_idx] = 0;
+                    stage_all_cpu_only[stage_idx] = cur_cpu_gen != 0;
+                    stage_all_non_volatile[stage_idx] = !active_volatile;
+                }
             }
 
             let mut scan_idx = 0usize;
@@ -24177,32 +27978,84 @@ impl BufferManager {
                     scan_idx += 1;
                     cur
                 };
-                let binding_info = &buffers.bindings[i];
-                let slot_idx = binding_info.slot as usize;
+                let binding = buffers.bindings[i].binding;
+                let slot_idx = buffers.bindings[i].slot as usize;
                 let is_slot_dirty = slot_idx >= 32 || (raw_dirty & (1u32 << slot_idx)) != 0;
                 if !need_sync_all && !is_slot_dirty {
                     continue;
                 }
                 let Some(bounds) = buffers.buffers.get(slot_idx) else {
+                    if !is_storage {
+                        disqualified_ubo_stages |= stage_bit;
+                    }
                     continue;
                 };
                 if bounds.is_unmapped() {
+                    if !is_storage {
+                        let changed = buffers.record_slot_bloom_meta(
+                            slot_idx,
+                            0,
+                            true,
+                            true,
+                            cur_cpu_gen,
+                            cur_vmod,
+                            cur_gpu_inv_gen,
+                        );
+                        if is_partial_ubo && changed {
+                            uid_changed_ubo_stages |= stage_bit;
+                        }
+                    }
                     continue;
                 }
                 let sync_limit = buffers.sync_limits[i];
-                if skip_unchanged && !is_slot_dirty {
+                let slot_skip_unchanged = skip_unchanged
+                    || (skip_unchanged_non_volatile
+                        && !is_storage
+                        && cur_seq != i32::MIN
+                        && buffers.cached[slot_idx].buf_clean_seq == cur_seq);
+                if slot_skip_unchanged && !is_slot_dirty {
                     let slot = &mut buffers.cached[slot_idx];
-                    if !is_storage {
-                        if let Some(bloom) = ubo_dirty_bloom {
-                            if slot.cache_gen == cache_gen
-                                && slot.last_addr != u64::MAX
-                                && slot.sync_seq == cur_seq
-                                && slot.synced_ubo_fdg == prev_fdg_ubo
-                                && slot.last_sync_size >= slot.last_size.min(sync_limit)
-                                && slot.cached_buf_uid != 0
-                                && ((1u64 << (slot.cached_buf_uid & 63)) & bloom) == 0
-                            {
+                    if !is_storage
+                        && slot.cache_gen == cache_gen
+                        && slot.last_addr != u64::MAX
+                        && slot.sync_seq == cur_seq
+                        && slot.last_sync_size >= slot.last_size.min(sync_limit)
+                        && slot.cached_buf_uid != 0
+                    {
+                        if let Some(bloom) = resolve_ubo_bloom_for(
+                            slot.synced_ubo_fdg,
+                            prev_fdg_ubo,
+                            cur_fdg_ubo,
+                            ubo_dirty_bloom,
+                        ) {
+                            let uid_bit = 1u64 << (slot.cached_buf_uid & 63);
+                            if (uid_bit & bloom) == 0 {
                                 slot.synced_ubo_fdg = cur_fdg_ubo;
+                                let slot_non_vol =
+                                    cur_seq != i32::MIN && slot.buf_clean_seq == cur_seq;
+                                let slot_cpu_ok = cur_cpu_gen != 0
+                                    && slot.slot_cpu_only_ok
+                                    && slot.slot_cpu_only_cpu_gen == cur_cpu_gen
+                                    && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS
+                                    && buffers.slot_cpu_only_vmod[slot_idx] == cur_vmod
+                                    && buffers.slot_cpu_only_gpu_inv_gen[slot_idx]
+                                        == cur_gpu_inv_gen;
+                                let changed = buffers.record_slot_bloom_meta(
+                                    slot_idx,
+                                    uid_bit,
+                                    slot_cpu_ok,
+                                    slot_non_vol,
+                                    cur_cpu_gen,
+                                    cur_vmod,
+                                    cur_gpu_inv_gen,
+                                );
+                                if is_full_ubo {
+                                    stage_uid_mask[stage_idx] |= uid_bit;
+                                    stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                    stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                } else if is_partial_ubo && changed {
+                                    uid_changed_ubo_stages |= stage_bit;
+                                }
                                 if let Some(diag) = ubo_diag.as_deref_mut() {
                                     diag.ubo_bind_unchanged_skips += 1;
                                 }
@@ -24214,6 +28067,44 @@ impl BufferManager {
                     if status != 0 {
                         if !is_storage {
                             slot.synced_ubo_fdg = cur_fdg_ubo;
+                            let uid = slot.cached_buf_uid;
+                            if uid != 0 {
+                                let uid_bit = 1u64 << (uid & 63);
+                                let slot_non_vol =
+                                    cur_seq != i32::MIN && slot.buf_clean_seq == cur_seq;
+                                let slot_cpu_ok = if cur_cpu_gen == 0 {
+                                    false
+                                } else if slot.slot_cpu_only_ok
+                                    && slot.slot_cpu_only_cpu_gen == cur_cpu_gen
+                                    && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS
+                                    && buffers.slot_cpu_only_vmod[slot_idx] == cur_vmod
+                                    && buffers.slot_cpu_only_gpu_inv_gen[slot_idx]
+                                        == cur_gpu_inv_gen
+                                {
+                                    true
+                                } else {
+                                    slot.stamp_ubo_cpu_only_from_way0(cur_cpu_gen, true)
+                                        .unwrap_or(false)
+                                };
+                                let changed = buffers.record_slot_bloom_meta(
+                                    slot_idx,
+                                    uid_bit,
+                                    slot_cpu_ok,
+                                    slot_non_vol,
+                                    cur_cpu_gen,
+                                    cur_vmod,
+                                    cur_gpu_inv_gen,
+                                );
+                                if is_full_ubo {
+                                    stage_uid_mask[stage_idx] |= uid_bit;
+                                    stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                    stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                } else if is_partial_ubo && changed {
+                                    uid_changed_ubo_stages |= stage_bit;
+                                }
+                            } else {
+                                disqualified_ubo_stages |= stage_bit;
+                            }
                         }
                         if let Some(diag) = ubo_diag.as_deref_mut() {
                             diag.ubo_bind_unchanged_skips += 1;
@@ -24223,12 +28114,88 @@ impl BufferManager {
                         }
                         continue;
                     }
-                } else if !is_storage && skip_unchanged_cpu_only && !is_slot_dirty {
+                }
+                if !is_storage && skip_unchanged_cpu_only && !is_slot_dirty {
                     let slot = &mut buffers.cached[slot_idx];
+                    if cur_cpu_gen != 0
+                        && slot.cache_gen == cache_gen
+                        && slot.last_addr != u64::MAX
+                        && slot.last_sync_size >= slot.last_size.min(sync_limit)
+                        && slot.cached_buf_uid != 0
+                        && slot.slot_cpu_only_ok
+                        && slot.slot_cpu_only_cpu_gen == cur_cpu_gen
+                        && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS
+                        && buffers.slot_cpu_only_vmod[slot_idx] == cur_vmod
+                        && buffers.slot_cpu_only_gpu_inv_gen[slot_idx] == cur_gpu_inv_gen
+                    {
+                        if let Some(bloom) = resolve_ubo_bloom_for(
+                            slot.synced_ubo_fdg,
+                            prev_fdg_ubo,
+                            cur_fdg_ubo,
+                            ubo_dirty_bloom,
+                        ) {
+                            let uid_bit = 1u64 << (slot.cached_buf_uid & 63);
+                            if (uid_bit & bloom) == 0 {
+                                slot.sync_seq = cur_seq;
+                                slot.synced_ubo_fdg = cur_fdg_ubo;
+                                let slot_non_vol =
+                                    (buffers.slot_non_volatile_mask & (1u32 << slot_idx)) != 0;
+                                let changed = buffers.record_slot_bloom_meta(
+                                    slot_idx,
+                                    uid_bit,
+                                    true,
+                                    slot_non_vol,
+                                    cur_cpu_gen,
+                                    cur_vmod,
+                                    cur_gpu_inv_gen,
+                                );
+                                if is_full_ubo {
+                                    stage_uid_mask[stage_idx] |= uid_bit;
+                                    stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                } else if is_partial_ubo && changed {
+                                    uid_changed_ubo_stages |= stage_bit;
+                                }
+                                if let Some(diag) = ubo_diag.as_deref_mut() {
+                                    diag.ubo_bind_unchanged_skips += 1;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let status = slot.unchanged_status_cpu_only(cache_gen, cur_cpu_gen, sync_limit);
                     if status != 0 {
                         slot.sync_seq = cur_seq;
                         slot.synced_ubo_fdg = cur_fdg_ubo;
+                        let uid = slot.cached_buf_uid;
+                        if uid != 0 {
+                            let uid_bit = 1u64 << (uid & 63);
+                            let slot_cpu_ok = status == 1;
+                            let slot_non_vol = cur_seq != i32::MIN
+                                && (slot.buf_clean_seq == cur_seq
+                                    || slot.bufs[0]
+                                        .as_deref()
+                                        .is_some_and(|b| !b.has_volatile_pages()));
+                            slot.slot_cpu_only_ok = slot_cpu_ok;
+                            slot.slot_cpu_only_cpu_gen = if slot_cpu_ok { cur_cpu_gen } else { 0 };
+                            let changed = buffers.record_slot_bloom_meta(
+                                slot_idx,
+                                uid_bit,
+                                slot_cpu_ok,
+                                slot_non_vol,
+                                cur_cpu_gen,
+                                cur_vmod,
+                                cur_gpu_inv_gen,
+                            );
+                            if is_full_ubo {
+                                stage_uid_mask[stage_idx] |= uid_bit;
+                                stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                            } else if is_partial_ubo && changed {
+                                uid_changed_ubo_stages |= stage_bit;
+                            }
+                        } else {
+                            disqualified_ubo_stages |= stage_bit;
+                        }
                         if let Some(diag) = ubo_diag.as_deref_mut() {
                             diag.ubo_bind_unchanged_skips += 1;
                             if status == 2 {
@@ -24255,7 +28222,8 @@ impl BufferManager {
                             },
                         ) {
                             let range = ubo_p1_dedup[d_idx].3;
-                            let (src_fdg, src_gfdg, src_cpu_gen) = ubo_p1_dedup_meta[d_idx];
+                            let (src_fdg, src_gfdg, src_cpu_gen, src_cpu_only, src_non_vol) =
+                                ubo_p1_dedup_meta[d_idx];
                             let slot = &mut buffers.cached[slot_idx];
                             if slot.covers_single_range(cache_gen, pa, sz)
                                 || (slot.cache_gen == cache_gen && slot.promote_matching(pa, sz))
@@ -24280,23 +28248,55 @@ impl BufferManager {
                                 slot.force_dirty_gen = src_fdg;
                                 slot.granular_fdg = src_gfdg;
                                 slot.synced_ubo_fdg = cur_fdg_ubo;
+                                if src_non_vol && cur_seq != i32::MIN {
+                                    slot.buf_clean_seq = cur_seq;
+                                }
                                 if src_cpu_gen != 0 {
                                     slot.verified_cpu_gen = src_cpu_gen;
                                 }
+                                let slot_cpu_ok = src_cpu_only && cur_cpu_gen != 0;
+                                slot.slot_cpu_only_ok = slot_cpu_ok;
+                                slot.slot_cpu_only_cpu_gen =
+                                    if slot_cpu_ok { cur_cpu_gen } else { 0 };
                                 slot.touch_used_frame(frame);
+                                let uid = slot.cached_buf_uid;
+                                if uid != 0 {
+                                    let uid_bit = 1u64 << (uid & 63);
+                                    let changed = buffers.record_slot_bloom_meta(
+                                        slot_idx,
+                                        uid_bit,
+                                        slot_cpu_ok,
+                                        src_non_vol,
+                                        cur_cpu_gen,
+                                        cur_vmod,
+                                        cur_gpu_inv_gen,
+                                    );
+                                    if is_full_ubo {
+                                        stage_uid_mask[stage_idx] |= uid_bit;
+                                        stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                        stage_all_non_volatile[stage_idx] &= src_non_vol;
+                                    } else if is_partial_ubo && changed {
+                                        uid_changed_ubo_stages |= stage_bit;
+                                    }
+                                } else {
+                                    disqualified_ubo_stages |= stage_bit;
+                                }
+                            } else {
+                                disqualified_ubo_stages |= stage_bit;
                             }
                             if ryujinx_common::performance_counter::perf_prof::enabled() {
                                 CBUF_PROF_UBO_FAST_HIT.fetch_add(1, Ordering::Relaxed);
                             }
-                            let key = (binding_info.binding, range);
+                            let key = (binding, range);
                             if buffers.last_bound_host[i] != key {
                                 buffers.last_bound_host[i] = key;
-                                ranges_buf.push(BufferAssignment::new(binding_info.binding, range));
+                                ranges_buf.push(BufferAssignment::new(binding, range));
                             }
                             continue;
                         }
                     }
                 }
+                let mut resolved_multi_meta: Option<(u64, bool)> = None;
                 let mut res = if is_write {
                     if bounds.range.count() == 1 {
                         let stage = BufferStage::from_graphics_stage_index(stage_idx);
@@ -24358,27 +28358,32 @@ impl BufferManager {
                         );
                     }
                 } else if matches!(res, Err(CachedSlot::P2_WHY_MULTI)) {
-                    let (cur_fdg, cur_vmod) = *multi_clean_ctx.get_or_insert_with(|| {
+                    let (cur_fdg, cur_vmod_m) = *multi_clean_ctx.get_or_insert_with(|| {
                         (
                             super::buffer::global_buffer_fdg_for_kind(bound_kind),
                             buffer_cache.virtual_modified_sequence(),
                         )
                     });
-                    if let Some(range) = buffers.cached[slot_idx].try_resolve_clean_multi(
-                        &bounds.range,
-                        buffer_cache,
-                        multi_buf_cache,
-                        is_storage,
-                        bound_kind,
-                        cache_gen,
-                        cur_seq,
-                        cur_fdg,
-                        cur_vmod,
-                        frame,
-                        sync_limit,
-                        ubo_dirty_bloom,
-                        prev_fdg_ubo,
-                    ) {
+                    if let Some((range, sub_uid_mask, sub_cpu_only)) = buffers.cached[slot_idx]
+                        .try_resolve_clean_multi(
+                            &bounds.range,
+                            buffer_cache,
+                            multi_buf_cache,
+                            is_storage,
+                            bound_kind,
+                            cache_gen,
+                            cur_seq,
+                            cur_cpu_gen,
+                            cur_gpu_inv_gen,
+                            cur_fdg,
+                            cur_vmod_m,
+                            frame,
+                            sync_limit,
+                            ubo_dirty_bloom,
+                            prev_fdg_ubo,
+                        )
+                    {
+                        resolved_multi_meta = Some((sub_uid_mask, sub_cpu_only));
                         res = Ok((range, 0));
                     }
                 }
@@ -24387,51 +28392,113 @@ impl BufferManager {
                         if !is_storage {
                             let slot = &mut buffers.cached[slot_idx];
                             slot.synced_ubo_fdg = cur_fdg_ubo;
-                            if bounds.range.count() == 1
-                                || CachedSlot::can_collapse_sub0(
-                                    &bounds.range,
-                                    false,
-                                    false,
-                                    sync_limit,
-                                )
-                            {
-                                let sub = bounds.range.get_sub_range(0);
-                                let pa = sub.address();
-                                let sz = sub.size();
-                                if pa != PTE_UNMAPPED
-                                    && slot.last_addr == pa
-                                    && slot.last_size == sz
+                            if let Some((sub_uid_mask, sub_cpu_only)) = resolved_multi_meta {
+                                if sub_uid_mask != u64::MAX
+                                    && cur_fdg_ubo != 0
+                                    && multi_clean_ctx.is_none_or(|(fdg, _)| fdg == cur_fdg_ubo)
                                 {
-                                    let sync_sz = sz.min(sync_limit);
-                                    let propagated_cpu_gen = if slot.verified_cpu_gen == cur_cpu_gen
-                                    {
-                                        cur_cpu_gen
-                                    } else {
-                                        0
-                                    };
-                                    let meta = (
-                                        slot.force_dirty_gen,
-                                        slot.granular_fdg,
-                                        propagated_cpu_gen,
+                                    let slot_cpu_ok = cur_cpu_gen != 0 && sub_cpu_only;
+                                    let changed = buffers.record_slot_bloom_meta(
+                                        slot_idx,
+                                        sub_uid_mask,
+                                        slot_cpu_ok,
+                                        false,
+                                        cur_cpu_gen,
+                                        cur_vmod,
+                                        cur_gpu_inv_gen,
                                     );
-                                    if let Some(pos) = ubo_p1_dedup[..ubo_p1_dedup_len]
-                                        .iter()
-                                        .position(|&(c_pa, c_sz, ..)| c_pa == pa && c_sz == sz)
-                                    {
-                                        if sync_sz > ubo_p1_dedup[pos].2 {
-                                            ubo_p1_dedup[pos] = (pa, sz, sync_sz, range);
-                                            ubo_p1_dedup_meta[pos] = meta;
-                                        }
-                                    } else if ubo_p1_dedup_len < 4 {
-                                        ubo_p1_dedup[ubo_p1_dedup_len] = (pa, sz, sync_sz, range);
-                                        ubo_p1_dedup_meta[ubo_p1_dedup_len] = meta;
-                                        ubo_p1_dedup_len += 1;
-                                    } else {
-                                        let idx = ubo_p1_dedup_next & 3;
-                                        ubo_p1_dedup[idx] = (pa, sz, sync_sz, range);
-                                        ubo_p1_dedup_meta[idx] = meta;
-                                        ubo_p1_dedup_next = (idx + 1) & 3;
+                                    if is_full_ubo {
+                                        stage_uid_mask[stage_idx] |= sub_uid_mask;
+                                        stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                        stage_all_non_volatile[stage_idx] = false;
+                                    } else if is_partial_ubo && changed {
+                                        uid_changed_ubo_stages |= stage_bit;
                                     }
+                                } else {
+                                    disqualified_ubo_stages |= stage_bit;
+                                }
+                            } else {
+                                let slot_cpu_ok = cur_cpu_gen != 0
+                                    && (flags & CachedSlot::FLAGS_CPU_ONLY_OK) != 0;
+                                let slot_non_vol =
+                                    cur_seq != i32::MIN && slot.buf_clean_seq == cur_seq;
+                                slot.slot_cpu_only_ok = slot_cpu_ok;
+                                slot.slot_cpu_only_cpu_gen =
+                                    if slot_cpu_ok { cur_cpu_gen } else { 0 };
+                                let uid = slot.cached_buf_uid;
+                                let last_addr = slot.last_addr;
+                                let last_size = slot.last_size;
+                                let sync_seq = slot.sync_seq;
+                                let force_dirty_gen = slot.force_dirty_gen;
+                                let granular_fdg = slot.granular_fdg;
+                                let verified_cpu_gen = slot.verified_cpu_gen;
+                                if bounds.range.count() == 1
+                                    || CachedSlot::can_collapse_sub0(
+                                        &bounds.range,
+                                        false,
+                                        false,
+                                        sync_limit,
+                                    )
+                                {
+                                    let sub = bounds.range.get_sub_range(0);
+                                    let pa = sub.address();
+                                    let sz = sub.size();
+                                    if pa != PTE_UNMAPPED && last_addr == pa && last_size == sz {
+                                        let sync_sz = sz.min(sync_limit);
+                                        let propagated_cpu_gen = if verified_cpu_gen == cur_cpu_gen
+                                        {
+                                            cur_cpu_gen
+                                        } else {
+                                            0
+                                        };
+                                        let meta = (
+                                            force_dirty_gen,
+                                            granular_fdg,
+                                            propagated_cpu_gen,
+                                            slot_cpu_ok,
+                                            slot_non_vol,
+                                        );
+                                        if let Some(pos) = ubo_p1_dedup[..ubo_p1_dedup_len]
+                                            .iter()
+                                            .position(|&(c_pa, c_sz, ..)| c_pa == pa && c_sz == sz)
+                                        {
+                                            if sync_sz > ubo_p1_dedup[pos].2 {
+                                                ubo_p1_dedup[pos] = (pa, sz, sync_sz, range);
+                                                ubo_p1_dedup_meta[pos] = meta;
+                                            }
+                                        } else if ubo_p1_dedup_len < 4 {
+                                            ubo_p1_dedup[ubo_p1_dedup_len] =
+                                                (pa, sz, sync_sz, range);
+                                            ubo_p1_dedup_meta[ubo_p1_dedup_len] = meta;
+                                            ubo_p1_dedup_len += 1;
+                                        } else {
+                                            let idx = ubo_p1_dedup_next & 3;
+                                            ubo_p1_dedup[idx] = (pa, sz, sync_sz, range);
+                                            ubo_p1_dedup_meta[idx] = meta;
+                                            ubo_p1_dedup_next = (idx + 1) & 3;
+                                        }
+                                    }
+                                }
+                                if uid != 0 && last_addr != u64::MAX && sync_seq == cur_seq {
+                                    let uid_bit = 1u64 << (uid & 63);
+                                    let changed = buffers.record_slot_bloom_meta(
+                                        slot_idx,
+                                        uid_bit,
+                                        slot_cpu_ok,
+                                        slot_non_vol,
+                                        cur_cpu_gen,
+                                        cur_vmod,
+                                        cur_gpu_inv_gen,
+                                    );
+                                    if is_full_ubo {
+                                        stage_uid_mask[stage_idx] |= uid_bit;
+                                        stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                                        stage_all_non_volatile[stage_idx] &= slot_non_vol;
+                                    } else if is_partial_ubo && changed {
+                                        uid_changed_ubo_stages |= stage_bit;
+                                    }
+                                } else {
+                                    disqualified_ubo_stages |= stage_bit;
                                 }
                             }
                         }
@@ -24447,10 +28514,10 @@ impl BufferManager {
                             }
                         }
                         buffers.cached[slot_idx].touch_used_frame(frame);
-                        let key = (binding_info.binding, range);
+                        let key = (binding, range);
                         if buffers.last_bound_host[i] != key {
                             buffers.last_bound_host[i] = key;
-                            ranges_buf.push(BufferAssignment::new(binding_info.binding, range));
+                            ranges_buf.push(BufferAssignment::new(binding, range));
                         }
                     }
                     Err(why) => {
@@ -24489,7 +28556,13 @@ impl BufferManager {
             deferred_count,
             deferred_overflow,
             visited_ubo_stages,
-            partial_bloom_dirty,
+            partial_ubo_stages,
+            full_ubo_stages,
+            disqualified_ubo_stages,
+            uid_changed_ubo_stages,
+            stage_uid_mask,
+            stage_all_cpu_only,
+            stage_all_non_volatile,
             cur_cpu_gen,
             cur_vmod,
             cur_gpu_inv_gen,
@@ -24617,6 +28690,61 @@ impl BufferManager {
         batched_mask
     }
 
+    /// Folds one Pass-2 resolved UBO slot's cached `(uid_bit, cpu_only_ok)`
+    /// into `pass1`'s inline bloom accumulators (zero `find_buffer_arc`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn fold_pass2_ubo_bloom_slot(
+        buffers: &mut BuffersPerStage,
+        pass1: &mut MultiPass1,
+        stage_idx: usize,
+        binding_idx: usize,
+        slot_idx: usize,
+        cache_gen: u64,
+        cur_seq: i32,
+        cur_fdg_ubo: u64,
+    ) {
+        if stage_idx >= constants::SHADER_STAGES {
+            return;
+        }
+        let bit = 1u8 << stage_idx;
+        if ((pass1.full_ubo_stages | pass1.partial_ubo_stages) & bit) == 0
+            || (pass1.disqualified_ubo_stages & bit) != 0
+        {
+            return;
+        }
+        if let Some((uid_bit, slot_cpu_ok, slot_non_vol)) = buffers.ubo_slot_bloom_bit_cached(
+            binding_idx,
+            slot_idx,
+            cache_gen,
+            cur_seq,
+            pass1.cur_cpu_gen,
+            pass1.cur_vmod,
+            pass1.cur_gpu_inv_gen,
+            cur_fdg_ubo,
+            true,
+        ) {
+            let changed = buffers.record_slot_bloom_meta(
+                slot_idx,
+                uid_bit,
+                slot_cpu_ok,
+                slot_non_vol,
+                pass1.cur_cpu_gen,
+                pass1.cur_vmod,
+                pass1.cur_gpu_inv_gen,
+            );
+            if (pass1.full_ubo_stages & bit) != 0 {
+                pass1.stage_uid_mask[stage_idx] |= uid_bit;
+                pass1.stage_all_cpu_only[stage_idx] &= slot_cpu_ok;
+                pass1.stage_all_non_volatile[stage_idx] &= slot_non_vol;
+            } else if changed {
+                pass1.uid_changed_ubo_stages |= bit;
+            }
+        } else {
+            pass1.disqualified_ubo_stages |= bit;
+        }
+    }
+
     /// Pass 2 finalizer for multi-stage SSBO/UBO bindings after any shared
     /// `SyncBatch` has executed.
     #[allow(clippy::too_many_arguments)]
@@ -24632,7 +28760,7 @@ impl BufferManager {
         cache_gen: u64,
         cur_seq: i32,
         cur_fdg_ubo: u64,
-        pass1: MultiPass1,
+        mut pass1: MultiPass1,
         batch_ran: bool,
         batched_mask: u32,
         ubo_diag: Option<&mut IbVbUboDiag>,
@@ -24673,6 +28801,16 @@ impl BufferManager {
                 ) {
                     buffers.cached[slot_idx].synced_ubo_fdg = cur_fdg_ubo;
                     buffers.cached[slot_idx].touch_used_frame(frame);
+                    Self::fold_pass2_ubo_bloom_slot(
+                        buffers,
+                        &mut pass1,
+                        stage_idx,
+                        i,
+                        slot_idx,
+                        cache_gen,
+                        cur_seq,
+                        cur_fdg_ubo,
+                    );
                     let key = (binding, range);
                     if buffers.last_bound_host[i] != key {
                         buffers.last_bound_host[i] = key;
@@ -24682,9 +28820,8 @@ impl BufferManager {
                 }
             }
             if !single_resident_done {
-                for (d_idx, &(stage_u8, idx_u8, why)) in
-                    pass1.deferred[..pass1.deferred_count].iter().enumerate()
-                {
+                for d_idx in 0..pass1.deferred_count {
+                    let (stage_u8, idx_u8, why) = pass1.deferred[d_idx];
                     let stage_idx = usize::from(stage_u8);
                     let i = usize::from(idx_u8);
                     let buffers = &mut bindings[stage_idx];
@@ -24742,6 +28879,16 @@ impl BufferManager {
                     });
                     if !is_storage {
                         buffers.cached[slot_idx].synced_ubo_fdg = cur_fdg_ubo;
+                        Self::fold_pass2_ubo_bloom_slot(
+                            buffers,
+                            &mut pass1,
+                            stage_idx,
+                            i,
+                            slot_idx,
+                            cache_gen,
+                            cur_seq,
+                            cur_fdg_ubo,
+                        );
                     }
                     buffers.cached[slot_idx].touch_used_frame(frame);
                     let key = (binding, range);
@@ -24750,7 +28897,8 @@ impl BufferManager {
                         ranges_buf.push(BufferAssignment::new(binding, range));
                     }
                 }
-                for &(stage_idx, i) in &pass1.deferred_overflow {
+                for ov_idx in 0..pass1.deferred_overflow.len() {
+                    let (stage_idx, i) = pass1.deferred_overflow[ov_idx];
                     let buffers = &mut bindings[stage_idx];
                     let stage = BufferStage::from_graphics_stage_index(stage_idx);
                     let binding = buffers.bindings[i].binding;
@@ -24776,6 +28924,16 @@ impl BufferManager {
                     );
                     if !is_storage {
                         buffers.cached[slot_idx].synced_ubo_fdg = cur_fdg_ubo;
+                        Self::fold_pass2_ubo_bloom_slot(
+                            buffers,
+                            &mut pass1,
+                            stage_idx,
+                            i,
+                            slot_idx,
+                            cache_gen,
+                            cur_seq,
+                            cur_fdg_ubo,
+                        );
                     }
                     buffers.cached[slot_idx].touch_used_frame(frame);
                     let key = (binding, range);
@@ -24797,34 +28955,64 @@ impl BufferManager {
             while m != 0 {
                 let stage_idx = m.trailing_zeros() as usize;
                 m &= m - 1;
-                if stage_idx < bindings.len() {
-                    let partial_dirty = pass1
-                        .partial_bloom_dirty
-                        .get(stage_idx)
-                        .copied()
-                        .unwrap_or(0);
-                    if partial_dirty == 0 {
-                        bindings[stage_idx].refresh_ubo_bloom_stamp(
-                            buffer_cache,
-                            cache_gen,
-                            cur_seq,
-                            cur_cpu_gen,
-                            pass1.cur_vmod,
-                            pass1.cur_gpu_inv_gen,
-                            cur_fdg_ubo,
-                        );
+                if stage_idx >= bindings.len() {
+                    break;
+                }
+                let buffers = &mut bindings[stage_idx];
+                let bit = 1u8 << stage_idx;
+                if cur_seq == i32::MIN
+                    || buffers.count == 0
+                    || (pass1.disqualified_ubo_stages & bit) != 0
+                {
+                    buffers.all_active_synced_seq = i32::MIN;
+                    buffers.all_active_cpu_only_ok = false;
+                    buffers.all_active_non_volatile = false;
+                } else if (pass1.full_ubo_stages & bit) != 0 {
+                    buffers.bound_ubo_uid_mask = pass1.stage_uid_mask[stage_idx];
+                    buffers.all_active_synced_seq = cur_seq;
+                    buffers.all_active_synced_cache_gen = cache_gen;
+                    buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
+                    buffers.all_active_synced_cpu_gen = cur_cpu_gen;
+                    buffers.all_active_synced_vmod = pass1.cur_vmod;
+                    buffers.all_active_synced_gpu_inv_gen = pass1.cur_gpu_inv_gen;
+                    buffers.all_active_cpu_only_ok = pass1.stage_all_cpu_only[stage_idx];
+                    buffers.all_active_non_volatile = pass1.stage_all_non_volatile[stage_idx]
+                        && (buffers.volatile_slots & buffers.active_slot_mask) == 0;
+                } else if (pass1.partial_ubo_stages & bit) != 0 {
+                    let uid_ok = if (pass1.uid_changed_ubo_stages & bit) != 0 {
+                        buffers.recompute_bound_ubo_uid_mask_from_slots()
                     } else {
-                        bindings[stage_idx].refresh_ubo_bloom_stamp_partial(
-                            buffer_cache,
-                            partial_dirty,
-                            cache_gen,
-                            cur_seq,
-                            cur_cpu_gen,
-                            pass1.cur_vmod,
-                            pass1.cur_gpu_inv_gen,
-                            cur_fdg_ubo,
-                        );
+                        true
+                    };
+                    if uid_ok {
+                        let prev_cpu_meta_ok = cur_cpu_gen != 0
+                            && buffers.all_active_synced_cpu_gen == cur_cpu_gen
+                            && buffers.all_active_synced_vmod == pass1.cur_vmod
+                            && buffers.all_active_synced_gpu_inv_gen == pass1.cur_gpu_inv_gen;
+                        buffers.all_active_synced_seq = cur_seq;
+                        buffers.all_active_synced_cache_gen = cache_gen;
+                        buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
+                        buffers.all_active_cpu_only_ok = prev_cpu_meta_ok
+                            && (buffers.slot_cpu_only_mask & buffers.active_slot_mask)
+                                == buffers.active_slot_mask;
+                        buffers.all_active_non_volatile =
+                            (buffers.volatile_slots & buffers.active_slot_mask) == 0
+                                && (buffers.slot_non_volatile_mask & buffers.active_slot_mask)
+                                    == buffers.active_slot_mask;
+                    } else {
+                        buffers.all_active_synced_seq = i32::MIN;
+                        buffers.all_active_cpu_only_ok = false;
+                        buffers.all_active_non_volatile = false;
                     }
+                } else if buffers.all_active_synced_seq != i32::MIN {
+                    buffers.refresh_ubo_bloom_stamp_cached(
+                        cache_gen,
+                        cur_seq,
+                        cur_cpu_gen,
+                        pass1.cur_vmod,
+                        pass1.cur_gpu_inv_gen,
+                        cur_fdg_ubo,
+                    );
                 }
             }
         }
@@ -24904,11 +29092,15 @@ impl BufferManager {
             && (buffers.dirty_slots & buffers.active_slot_mask) == 0
             && buffers.all_active_synced_seq == cur_seq
             && buffers.all_active_synced_cache_gen == cache_gen
-            && buffers.all_active_synced_fdg_ubo == prev_fdg_ubo
             && ((buffers.volatile_slots & buffers.active_slot_mask) == 0
                 || buffers.all_active_synced_vmod == buffer_cache.virtual_modified_sequence())
         {
-            if let Some(bloom) = ubo_dirty_bloom {
+            if let Some(bloom) = resolve_ubo_bloom_for(
+                buffers.all_active_synced_fdg_ubo,
+                prev_fdg_ubo,
+                cur_fdg_ubo,
+                ubo_dirty_bloom,
+            ) {
                 if (buffers.bound_ubo_uid_mask & bloom) == 0 {
                     buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
                     return;
@@ -24957,16 +29149,20 @@ impl BufferManager {
                     buffers.sync_limits[i]
                 };
                 let slot = &mut buffers.cached[slot_idx];
-                if !is_storage {
-                    if let Some(bloom) = ubo_dirty_bloom {
-                        if slot.cache_gen == cache_gen
-                            && slot.last_addr != u64::MAX
-                            && slot.sync_seq == cur_seq
-                            && slot.synced_ubo_fdg == prev_fdg_ubo
-                            && slot.last_sync_size >= slot.last_size.min(sync_limit)
-                            && slot.cached_buf_uid != 0
-                            && ((1u64 << (slot.cached_buf_uid & 63)) & bloom) == 0
-                        {
+                if !is_storage
+                    && slot.cache_gen == cache_gen
+                    && slot.last_addr != u64::MAX
+                    && slot.sync_seq == cur_seq
+                    && slot.last_sync_size >= slot.last_size.min(sync_limit)
+                    && slot.cached_buf_uid != 0
+                {
+                    if let Some(bloom) = resolve_ubo_bloom_for(
+                        slot.synced_ubo_fdg,
+                        prev_fdg_ubo,
+                        cur_fdg_ubo,
+                        ubo_dirty_bloom,
+                    ) {
+                        if ((1u64 << (slot.cached_buf_uid & 63)) & bloom) == 0 {
                             slot.synced_ubo_fdg = cur_fdg_ubo;
                             continue;
                         }
@@ -25016,8 +29212,7 @@ impl BufferManager {
                 buffers.all_active_synced_seq = i32::MIN;
                 buffers.all_active_cpu_only_ok = false;
             } else {
-                buffers.refresh_ubo_bloom_stamp(
-                    buffer_cache,
+                buffers.refresh_ubo_bloom_stamp_cached(
                     cache_gen,
                     cur_seq,
                     cur_cpu_gen,
@@ -25484,8 +29679,8 @@ impl BufferManager {
 
             for &idx_u8 in &deferred[..deferred_count] {
                 let i = usize::from(idx_u8);
-                let binding_info = &buffers.bindings[i];
-                let slot_idx = binding_info.slot as usize;
+                let binding = buffers.bindings[i].binding;
+                let slot_idx = buffers.bindings[i].slot as usize;
                 let bounds = &buffers.buffers[slot_idx];
                 let is_write = is_storage && bounds.flags.contains(BufferUsageFlags::WRITE);
                 let sync_limit = if is_storage {
@@ -25542,15 +29737,15 @@ impl BufferManager {
                 }
                 slot.touch_used_frame(frame);
 
-                let key = (binding_info.binding, range);
+                let key = (binding, range);
                 if buffers.last_bound_host[i] != key {
                     buffers.last_bound_host[i] = key;
-                    ranges_buf.push(BufferAssignment::new(binding_info.binding, range));
+                    ranges_buf.push(BufferAssignment::new(binding, range));
                 }
             }
             for &i in &deferred_overflow {
-                let binding_info = &buffers.bindings[i];
-                let slot_idx = binding_info.slot as usize;
+                let binding = buffers.bindings[i].binding;
+                let slot_idx = buffers.bindings[i].slot as usize;
                 let bounds = &buffers.buffers[slot_idx];
                 let is_write = is_storage && bounds.flags.contains(BufferUsageFlags::WRITE);
                 let sync_limit = if is_storage {
@@ -25607,16 +29802,15 @@ impl BufferManager {
                 }
                 slot.touch_used_frame(frame);
 
-                let key = (binding_info.binding, range);
+                let key = (binding, range);
                 if buffers.last_bound_host[i] != key {
                     buffers.last_bound_host[i] = key;
-                    ranges_buf.push(BufferAssignment::new(binding_info.binding, range));
+                    ranges_buf.push(BufferAssignment::new(binding, range));
                 }
             }
         }
         if !is_storage {
-            buffers.refresh_ubo_bloom_stamp(
-                buffer_cache,
+            buffers.refresh_ubo_bloom_stamp_cached(
                 cache_gen,
                 cur_seq,
                 cur_cpu_gen,
@@ -25639,17 +29833,14 @@ impl BufferManager {
         bound_kind: u8,
         cache_gen: u64,
         cur_seq: i32,
+        cur_cpu_gen: u32,
         skip_unchanged: bool,
+        skip_unchanged_non_volatile: bool,
         skip_unchanged_cpu_only: bool,
         ubo_bloom_ctx: (Option<u64>, u64, u64),
         mut ubo_diag: Option<&mut IbVbUboDiag>,
     ) -> Option<UpdatePass1> {
         let is_ubo = bound_kind == BOUND_KIND_UBO;
-        let cur_cpu_gen = if is_ubo {
-            compact_cpu_gen(buffer_cache.guest_cpu_write_gen())
-        } else {
-            0
-        };
         let cur_vmod = if is_ubo {
             buffer_cache.virtual_modified_sequence()
         } else {
@@ -25662,8 +29853,10 @@ impl BufferManager {
         };
         let (ubo_dirty_bloom, prev_fdg_ubo, cur_fdg_ubo) = ubo_bloom_ctx;
         let mut active_stages = nonempty_stages;
-        if let Some(bloom) = ubo_dirty_bloom
-            .filter(|_| is_ubo && (skip_unchanged || (skip_unchanged_cpu_only && cur_cpu_gen != 0)))
+        if is_ubo
+            && (skip_unchanged
+                || skip_unchanged_non_volatile
+                || (skip_unchanged_cpu_only && cur_cpu_gen != 0))
         {
             let mut m = active_stages;
             while m != 0 {
@@ -25679,6 +29872,10 @@ impl BufferManager {
                     && buffers.all_active_synced_cpu_gen == cur_cpu_gen
                     && buffers.all_active_synced_vmod == cur_vmod
                     && buffers.all_active_synced_gpu_inv_gen == cur_gpu_inv_gen;
+                let non_vol_stamp_ok = skip_unchanged_non_volatile
+                    && buffers.all_active_non_volatile
+                    && !active_volatile
+                    && buffers.all_active_synced_seq == cur_seq;
                 let stamp_ok = if active_volatile {
                     (skip_unchanged
                         && buffers.all_active_synced_seq == cur_seq
@@ -25686,20 +29883,28 @@ impl BufferManager {
                         || cpu_only_stamp_ok
                 } else {
                     (skip_unchanged && buffers.all_active_synced_seq == cur_seq)
+                        || non_vol_stamp_ok
                         || cpu_only_stamp_ok
                 };
                 if (buffers.dirty_slots & buffers.active_slot_mask) == 0
                     && stamp_ok
                     && buffers.all_active_synced_cache_gen == cache_gen
-                    && buffers.all_active_synced_fdg_ubo == prev_fdg_ubo
-                    && (buffers.bound_ubo_uid_mask & bloom) == 0
                 {
-                    buffers.all_active_synced_seq = cur_seq;
-                    buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
-                    if let Some(diag) = ubo_diag.as_deref_mut() {
-                        diag.ubo_bind_unchanged_skips += buffers.count as u64;
+                    if let Some(bloom) = resolve_ubo_bloom_for(
+                        buffers.all_active_synced_fdg_ubo,
+                        prev_fdg_ubo,
+                        cur_fdg_ubo,
+                        ubo_dirty_bloom,
+                    ) {
+                        if (buffers.bound_ubo_uid_mask & bloom) == 0 {
+                            buffers.all_active_synced_seq = cur_seq;
+                            buffers.all_active_synced_fdg_ubo = cur_fdg_ubo;
+                            if let Some(diag) = ubo_diag.as_deref_mut() {
+                                diag.ubo_bind_unchanged_skips += buffers.count as u64;
+                            }
+                            active_stages &= !(1u8 << stage_idx);
+                        }
                     }
-                    active_stages &= !(1u8 << stage_idx);
                 }
             }
         }
@@ -25725,18 +29930,27 @@ impl BufferManager {
                     continue;
                 }
                 let sync_limit = buffers.sync_limits[i];
-                if skip_unchanged {
+                let slot_skip_unchanged = skip_unchanged
+                    || (is_ubo
+                        && skip_unchanged_non_volatile
+                        && cur_seq != i32::MIN
+                        && buffers.cached[slot_idx].buf_clean_seq == cur_seq);
+                if slot_skip_unchanged {
                     let slot = &mut buffers.cached[slot_idx];
-                    if is_ubo {
-                        if let Some(bloom) = ubo_dirty_bloom {
-                            if slot.cache_gen == cache_gen
-                                && slot.last_addr != u64::MAX
-                                && slot.sync_seq == cur_seq
-                                && slot.synced_ubo_fdg == prev_fdg_ubo
-                                && slot.last_sync_size >= slot.last_size.min(sync_limit)
-                                && slot.cached_buf_uid != 0
-                                && ((1u64 << (slot.cached_buf_uid & 63)) & bloom) == 0
-                            {
+                    if is_ubo
+                        && slot.cache_gen == cache_gen
+                        && slot.last_addr != u64::MAX
+                        && slot.sync_seq == cur_seq
+                        && slot.last_sync_size >= slot.last_size.min(sync_limit)
+                        && slot.cached_buf_uid != 0
+                    {
+                        if let Some(bloom) = resolve_ubo_bloom_for(
+                            slot.synced_ubo_fdg,
+                            prev_fdg_ubo,
+                            cur_fdg_ubo,
+                            ubo_dirty_bloom,
+                        ) {
+                            if ((1u64 << (slot.cached_buf_uid & 63)) & bloom) == 0 {
                                 slot.synced_ubo_fdg = cur_fdg_ubo;
                                 continue;
                             }
@@ -25748,11 +29962,45 @@ impl BufferManager {
                         }
                         continue;
                     }
-                } else if is_ubo && skip_unchanged_cpu_only {
+                }
+                if is_ubo && skip_unchanged_cpu_only {
                     let slot = &mut buffers.cached[slot_idx];
-                    if slot.unchanged_status_cpu_only(cache_gen, cur_cpu_gen, sync_limit) != 0 {
+                    if cur_cpu_gen != 0
+                        && slot.cache_gen == cache_gen
+                        && slot.last_addr != u64::MAX
+                        && slot.last_sync_size >= slot.last_size.min(sync_limit)
+                        && slot.cached_buf_uid != 0
+                        && slot.slot_cpu_only_ok
+                        && slot.slot_cpu_only_cpu_gen == cur_cpu_gen
+                        && slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS
+                        && buffers.slot_cpu_only_vmod[slot_idx] == cur_vmod
+                        && buffers.slot_cpu_only_gpu_inv_gen[slot_idx] == cur_gpu_inv_gen
+                    {
+                        if let Some(bloom) = resolve_ubo_bloom_for(
+                            slot.synced_ubo_fdg,
+                            prev_fdg_ubo,
+                            cur_fdg_ubo,
+                            ubo_dirty_bloom,
+                        ) {
+                            if ((1u64 << (slot.cached_buf_uid & 63)) & bloom) == 0 {
+                                slot.sync_seq = cur_seq;
+                                slot.synced_ubo_fdg = cur_fdg_ubo;
+                                continue;
+                            }
+                        }
+                    }
+                    let status = slot.unchanged_status_cpu_only(cache_gen, cur_cpu_gen, sync_limit);
+                    if status != 0 {
                         slot.sync_seq = cur_seq;
                         slot.synced_ubo_fdg = cur_fdg_ubo;
+                        if status == 1 {
+                            slot.slot_cpu_only_ok = true;
+                            slot.slot_cpu_only_cpu_gen = cur_cpu_gen;
+                            if slot_idx < constants::TOTAL_GP_UNIFORM_BUFFERS {
+                                buffers.slot_cpu_only_vmod[slot_idx] = cur_vmod;
+                                buffers.slot_cpu_only_gpu_inv_gen[slot_idx] = cur_gpu_inv_gen;
+                            }
+                        }
                         continue;
                     }
                 }
@@ -25781,8 +30029,7 @@ impl BufferManager {
                                 buffers.cached[slot_idx].synced_ubo_fdg = cur_fdg_ubo;
                             }
                         }
-                        buffers.refresh_ubo_bloom_stamp(
-                            buffer_cache,
+                        buffers.refresh_ubo_bloom_stamp_cached(
                             cache_gen,
                             cur_seq,
                             cur_cpu_gen,
@@ -25974,8 +30221,7 @@ impl BufferManager {
                             super::buffer::global_cpu_only_ubo_inv_gen(),
                         )
                     });
-                    buffers.refresh_ubo_bloom_stamp(
-                        buffer_cache,
+                    buffers.refresh_ubo_bloom_stamp_cached(
                         cache_gen,
                         cur_seq,
                         cur_cpu_gen,
@@ -26132,6 +30378,7 @@ impl BufferManager {
         }
         for stage in &mut self.gp_uniform_buffers {
             stage.stage_layout_hash = STAGE_LAYOUT_HASH_UNKNOWN;
+            stage.stage_slots_hash = STAGE_LAYOUT_HASH_UNKNOWN;
         }
         self.last_compute_program = None;
         self.last_compute_sizes = None;
@@ -27398,7 +31645,11 @@ mod tests {
         bm.check_cache_generation(cache.removal_generation());
         assert!(bm.rebind);
         assert_eq!(lens(&bm), [1, 1, 0]);
-        assert!(bm.ubo_contiguous_cache.buffers[0].is_none());
+        // UBO buffer (`0x10000`) is still live so its `Arc<Buffer>` stays cached
+        // (with stale `buf_gen == NO_CACHE_GEN`), while the replaced IB buffer
+        // (`0x14000`) is disposed and dropped immediately.
+        assert!(bm.ubo_contiguous_cache.buffers[0].is_some());
+        assert_eq!(bm.ubo_contiguous_cache.hot_meta[0].buf_gen, NO_CACHE_GEN);
         assert!(bm.ib_contiguous_cache.buffers[0].is_none());
         assert!(bm.index_buffer_cached.bufs[0].is_none() && !known(&mut bm));
         bind(&mut bm, &mut cache);
@@ -33672,7 +37923,7 @@ mod tests {
         };
         use crate::memory::buffer::{BufferContextOps, BufferRendererOps};
 
-        const { assert!(DRAW_VOL_PAGE_CACHE_LEN == 2048) };
+        const { assert!(DRAW_VOL_PAGE_CACHE_LEN == 512) };
 
         let renderer: Arc<dyn BufferRendererOps> = Arc::new(MockRendererOps::new());
         let phys = Arc::new(PhysicalMemory::new(Box::new(MockCpuMemory::new(0x10_0000))));
@@ -34489,6 +38740,1001 @@ mod tests {
         assert_eq!(
             bm.gp_uniform_buffers[0].all_active_synced_cpu_gen,
             compact_cpu_gen(8)
+        );
+    }
+
+    #[test]
+    fn wave_21_81_ib_multi_bbox_flat_scan_order_and_l0_invalidation() {
+        use crate::memory::pte_kind::PteKind;
+
+        let (mut bm, mut cache, mm) = make_geometry();
+        const CONTIG_VA: u64 = 0x5000_0000;
+        const MULTI_VA: u64 = 0x2_0000_0000;
+        mm.map(0x4000, CONTIG_VA, 0x4000, PteKind::Pitch);
+        // Non-contiguous 2-page virtual IB slab at `MULTI_VA`.
+        mm.map(0x10000, MULTI_VA, 0x1000, PteKind::Pitch);
+        mm.map(0x18000, MULTI_VA + 0x1000, 0x1000, PteKind::Pitch);
+
+        // Initially empty bbox.
+        assert_eq!(bm.ib_multi_pool_mask, 0);
+        assert_eq!(bm.ib_multi_min_va, u64::MAX);
+        assert_eq!(bm.ib_multi_max_va, 0);
+
+        // Bind contiguous IB first (populates `index_buffer_pools` / `ib_region_hash`).
+        bm.set_index_buffer(&mut cache, &mm, CONTIG_VA, 0x1000, IndexType::UShort);
+        assert_eq!(bm.ib_multi_pool_mask, 0);
+
+        // Bind non-contiguous multi-range IB (populates `ib_multi_pools` + bbox + `ib_multi_flat`).
+        bm.set_index_buffer(&mut cache, &mm, MULTI_VA, 0x2000, IndexType::UShort);
+        assert_ne!(bm.ib_multi_pool_mask, 0);
+        assert!(bm.ib_multi_min_va <= MULTI_VA);
+        assert!(bm.ib_multi_max_va >= MULTI_VA + 0x2000);
+        let slot_idx = bm.ib_multi_pool_mask.trailing_zeros() as usize;
+        assert_ne!(bm.ib_multi_flat[slot_idx].slot_gen, 0);
+
+        // Contiguous IB below `ib_multi_min_va` bypasses multi bbox and hits contiguous inline.
+        let remap_gen = mm.remap_generation();
+        let ib_epoch = bm.resolve_ib_epoch(&mm, remap_gen);
+        let cache_gen = cache.removal_generation();
+        let cur_frame = cache.frame_number();
+        let contig_res = bm.try_set_index_buffer_pool_inline_with_refresh(
+            &mut cache,
+            CONTIG_VA + 0x100,
+            0x200,
+            0x1000,
+            IndexType::UShort,
+            ib_epoch,
+            cache_gen,
+            cur_frame,
+        );
+        assert!(contig_res.is_some());
+        assert!(bm.ib_direct_multi_slot.is_none());
+
+        // Surgical L0 invalidation on `MULTI_VA`'s L0 slot must clear `ib_multi_flat[slot_idx]`
+        // and reset the bbox back to empty (`(u64::MAX, 0)`).
+        let multi_l0 = gpu_va_to_l0(MULTI_VA) as u16;
+        bm.invalidate_ib_l0_slots(ib_epoch, &[multi_l0]);
+        assert_eq!(bm.ib_multi_pool_mask, 0);
+        assert_eq!(bm.ib_multi_flat[slot_idx].slot_gen, 0);
+        assert_eq!(bm.ib_multi_min_va, u64::MAX);
+        assert_eq!(bm.ib_multi_max_va, 0);
+    }
+
+    #[test]
+    fn wave_21_81_ubo_contiguous_cache_live_reuse_and_cross_l0_counter() {
+        use crate::memory::pte_kind::PteKind;
+
+        let (mut bm, mut cache, mm) = make_geometry();
+        const UBO_VA: u64 = 0x3000_0000;
+        const UNRELATED_PA: u64 = 0x28000;
+        mm.map(0x4000, UBO_VA, 0x8000, PteKind::Pitch);
+
+        bm.set_graphics_uniform_buffer(&mut cache, &mm, 0, 0, UBO_VA, 0x1000);
+        let ubo_buf = cache.find_buffer_arc(0x4000, 0x1000).expect("live ubo buf");
+        assert_eq!(bm.ubo_contiguous_cache.len, 1);
+
+        // Unrelated buffer merge bumps `removal_generation` without disposing `ubo_buf`.
+        cache.create_buffer(UNRELATED_PA, 0x2000, BufferStage::Compute);
+        cache.create_buffer(UNRELATED_PA + 0x1000, 0x3000, BufferStage::Compute);
+        let new_cg = cache.removal_generation();
+        bm.check_cache_generation(new_cg);
+        assert!(
+            bm.ubo_contiguous_cache.buffers[0]
+                .as_ref()
+                .is_some_and(|b| Arc::ptr_eq(b, &ubo_buf)),
+            "live UBO buffer must be retained across unrelated cache_gen bump"
+        );
+        assert_eq!(bm.ubo_contiguous_cache.hot_meta[0].buf_gen, NO_CACHE_GEN);
+
+        // `try_reuse_live_buf` re-stamps `hot_meta[0].buf_gen = new_cg` in place.
+        let reused = bm
+            .ubo_contiguous_cache
+            .try_reuse_live_buf(0, 0x4000, 0x400, new_cg, 42)
+            .expect("must reuse live buffer");
+        assert!(Arc::ptr_eq(reused, &ubo_buf));
+        assert_eq!(bm.ubo_contiguous_cache.hot_meta[0].buf_gen, new_cg);
+
+        // Cross-L0 counter increments on cross-L0 UBO hash insert and returns to 0 after eviction.
+        assert_eq!(bm.ubo_hash_cross_l0_count, 0);
+        let cross_va = (1u64 << GPU_VA_L0_SHIFT) - 0x2000;
+        let hset = ubo_region_hash_set(cross_va);
+        insert_ubo_hash_entry_counted(
+            &mut bm.ubo_region_hash[hset],
+            cross_va,
+            cross_va + 0x4000,
+            0x4000,
+            1,
+            UBO_HASH_NO_SLOT,
+            &mut bm.ubo_hash_cross_l0_count,
+        );
+        assert_eq!(bm.ubo_hash_cross_l0_count, 1);
+        clear_compact_hash_l0_slots_counted::<
+            UBO_REGION_HASH_SETS,
+            UBO_REGION_HASH_WAYS,
+            UBO_REGION_HASH_SHIFT,
+        >(
+            &mut bm.ubo_region_hash,
+            ubo_region_hash_set,
+            &[gpu_va_to_l0(cross_va) as u16],
+            &mut bm.ubo_hash_cross_l0_count,
+        );
+        assert_eq!(bm.ubo_hash_cross_l0_count, 0);
+    }
+
+    #[test]
+    fn wave_21_81_slice_multi_range_into_matches_trimmed_and_reuses_unchanged() {
+        let src = MultiRange::new(vec![
+            MemoryRange::new(0x1000, 0x1000),
+            MemoryRange::new(0x9000, 0x1000),
+            MemoryRange::unmapped(0x1000),
+            MemoryRange::new(0x20000, 0x1000),
+            MemoryRange::unmapped(0x1000),
+        ]);
+        let mapped_size = src.total_size();
+        let mut scratch = Vec::new();
+        let mut dst = MultiRange::single(PTE_UNMAPPED, 0);
+
+        let cases = [
+            (0x0, 0x800),    // single sub-range
+            (0x800, 0x1000), // spans 2 mapped sub-ranges
+            (0x800, 0x2000), // spans 2 mapped + trailing unmapped (trimmed!)
+            (0x800, 0x3800), // spans mapped + hole + mapped + trailing unmapped
+            (0x2000, 0x800), // pure unmapped hole
+            (0x6000, 0x400), // past mapped_size
+            (0x0, mapped_size),
+        ];
+        for (off, sz) in cases {
+            let expected = slice_multi_range_trimmed(&src, mapped_size, off, sz);
+            let changed1 =
+                slice_multi_range_into(&src, mapped_size, off, sz, &mut scratch, &mut dst);
+            assert_eq!(dst, expected, "parity mismatch for off={off:#x} sz={sz:#x}");
+            // Calling a second time with identical slice must report `false` (zero reallocation).
+            let changed2 =
+                slice_multi_range_into(&src, mapped_size, off, sz, &mut scratch, &mut dst);
+            assert!(!changed2, "unchanged re-slice must return false");
+            assert_eq!(dst, expected);
+            let _ = changed1;
+        }
+    }
+
+    #[test]
+    fn wave_21_81b_draw_vol_page_cache_64k_read_ahead_hits_in_four_probes() {
+        let mut cache = DrawVolPageCache::new();
+        const UID: u64 = 0x1234;
+        const BASE_ADDR: u64 = 0x20_0000;
+        const CPU_GEN: u32 = 17;
+        const GFDG: u64 = 5;
+
+        // Insert a 16-page (64 KiB) sequential read-ahead verified span.
+        cache.insert(UID, BASE_ADDR, 16, CPU_GEN, GFDG, true);
+
+        // Every single page 0..16 and every straddling 2-page sub-span must hit
+        // within the 4-probe lookup cap (thanks to 4-page aligned suffix anchors).
+        for p in 0..16u64 {
+            let addr = BASE_ADDR + p * CONTIGUOUS_PAGE_SIZE;
+            assert_eq!(
+                cache.lookup(UID, addr, 1, CPU_GEN, GFDG),
+                Some(true),
+                "page offset {p} in 16-page span must hit"
+            );
+            if p + 2 <= 16 {
+                assert_eq!(
+                    cache.lookup(UID, addr, 2, CPU_GEN, GFDG),
+                    Some(true),
+                    "2-page sub-span at offset {p} in 16-page span must hit"
+                );
+            }
+        }
+        // Pages beyond the 16-page span or with mismatched uid / cpu_gen / gfdg must miss.
+        assert_eq!(
+            cache.lookup(UID, BASE_ADDR + 16 * CONTIGUOUS_PAGE_SIZE, 1, CPU_GEN, GFDG),
+            None
+        );
+        assert_eq!(
+            cache.lookup(UID, BASE_ADDR + 15 * CONTIGUOUS_PAGE_SIZE, 2, CPU_GEN, GFDG),
+            None
+        );
+        assert_eq!(cache.lookup(UID + 1, BASE_ADDR, 1, CPU_GEN, GFDG), None);
+        assert_eq!(cache.lookup(UID, BASE_ADDR, 1, CPU_GEN + 1, GFDG), None);
+        assert_eq!(cache.lookup(UID, BASE_ADDR, 1, CPU_GEN, GFDG + 1), None);
+    }
+
+    #[test]
+    fn wave_21_81b_cross_stage_fdg_ubo_bloom_desync_and_partial_collision_bloom_hit_mask() {
+        use crate::engine::test_utils::MockRenderer;
+        use crate::memory::PteKind;
+        use crate::memory::buffer::BufferContextOps;
+        use crate::memory::buffer::tests_support::{
+            MockContextOps, MockCpuMemory, MockRendererOps,
+        };
+        use crate::memory::support_buffer_updater::SupportBufferUpdater;
+
+        let renderer: Arc<dyn crate::memory::buffer::BufferRendererOps> =
+            Arc::new(MockRendererOps::new());
+        let phys = Arc::new(crate::memory::physical_memory::PhysicalMemory::new(
+            Box::new(MockCpuMemory::new(0x10_0000)),
+        ));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        // 6 distinct non-adjacent physical buffers so they never coalesce and get unique UIDs.
+        let pas = [
+            0x0_4000u64,
+            0x1_0000,
+            0x2_0000,
+            0x3_0000,
+            0x4_0000,
+            0x5_0000,
+        ];
+        let vas = [
+            0x1000_0000u64,
+            0x1100_0000,
+            0x1200_0000,
+            0x1300_0000,
+            0x1400_0000,
+            0x1500_0000,
+        ];
+        for i in 0..6 {
+            mm.map(pas[i], vas[i], 0x1000, PteKind::Pitch);
+        }
+        // Extra unrelated UBO buffer to bump GLOBAL_FDG_UBO without touching bound slots.
+        const UNREL_PA: u64 = 0x7_0000;
+        const UNREL_VA: u64 = 0x1700_0000;
+        mm.map(UNREL_PA, UNREL_VA, 0x1000, PteKind::Pitch);
+
+        let ctx = Arc::new(MockContextOps::new());
+        ctx.sequence_number.store(1, Ordering::Relaxed);
+        ctx.guest_cpu_write_gen.store(5, Ordering::Release);
+        let ctx_ops: Arc<dyn BufferContextOps> = Arc::clone(&ctx) as Arc<dyn BufferContextOps>;
+        let mut cache = BufferCache::new(renderer, Arc::clone(&phys), ctx_ops);
+        let mut bm = BufferManager::new();
+        bm.diag_ib_vb.enabled = true;
+        let caps = Capabilities::default();
+        let mut support = SupportBufferUpdater::new();
+
+        // Create and tag unrelated UBO buffer so force_dirty bumps GLOBAL_FDG_UBO.
+        cache.create_buffer(UNREL_PA, 0x1000, BufferStage::Vertex);
+        let unrel_buf = cache
+            .find_buffer_arc(UNREL_PA, 0x1000)
+            .expect("unrelated ubo buf");
+        unrel_buf.mark_bound_kind(BOUND_KIND_UBO);
+
+        // Stage 0 (VS): CB0..CB3 bound to vas[0..4]; Stage 4 (FS): CB0..CB1 bound to vas[4..6].
+        for slot in 0..4 {
+            bm.set_graphics_uniform_buffer(&mut cache, &mm, 0, slot, vas[slot], 0x1000);
+        }
+        for slot in 0..2 {
+            bm.set_graphics_uniform_buffer(&mut cache, &mm, 4, slot, vas[4 + slot], 0x1000);
+        }
+        bm.set_graphics_buffer_bindings(&CachedShaderBindings {
+            texture_bindings: vec![],
+            image_bindings: vec![],
+            constant_buffer_bindings: (0..constants::SHADER_STAGES)
+                .map(|stage| match stage {
+                    0 => (0..4i32)
+                        .map(|s| BufferDescriptor::new(0, s, s as u8))
+                        .collect(),
+                    4 => (0..2i32)
+                        .map(|s| BufferDescriptor::new(0, 10 + s, s as u8))
+                        .collect(),
+                    _ => vec![],
+                })
+                .collect(),
+            storage_buffer_bindings: vec![vec![]; constants::SHADER_STAGES],
+            texture_counts: vec![],
+            max_texture_binding: -1,
+            max_image_binding: -1,
+        });
+
+        // Initial commit resolves and stamps both stages inline (no second loop).
+        bm.commit_graphics_bindings(&MockRenderer, &mut cache, &caps, false, &mut support);
+        let fdg1 = bm.gp_uniform_buffers[0].all_active_synced_fdg_ubo;
+        assert_ne!(fdg1, 0);
+        assert_eq!(bm.gp_uniform_buffers[4].all_active_synced_fdg_ubo, fdg1);
+        assert!(bm.gp_uniform_buffers[0].all_active_cpu_only_ok);
+        assert!(bm.gp_uniform_buffers[4].all_active_cpu_only_ok);
+        assert_ne!(bm.gp_uniform_buffers[0].slot_uid_bits[0], 0);
+        assert_ne!(bm.gp_uniform_buffers[0].slot_uid_bits[1], 0);
+        assert_ne!(bm.gp_uniform_buffers[0].slot_uid_bits[2], 0);
+        assert_ne!(bm.gp_uniform_buffers[0].slot_uid_bits[3], 0);
+
+        // 1) Cross-stage `fdg_ubo` desync: dirty UNREL_PA twice; leave FS at `fdg1`
+        // while `prev_fdg_ubo` is `fdg2` and `cur_fdg_ubo` is `fdg3`.
+        // `resolve_ubo_bloom_for(fdg1, fdg2, fdg3, ...)` must fall back to
+        // `ubo_dirty_uid_bloom_since(fdg1, fdg3)` instead of returning `None`.
+        assert!(cache.force_dirty(UNREL_PA, 0x40));
+        let fdg2 = crate::memory::buffer::global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        assert!(fdg2 > fdg1);
+        assert!(cache.force_dirty(UNREL_PA, 0x40));
+        let fdg3 = crate::memory::buffer::global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        assert!(fdg3 > fdg2);
+        let desync_bloom = resolve_ubo_bloom_for(fdg1, fdg2, fdg3, Some(u64::MAX));
+        assert!(
+            desync_bloom.is_some(),
+            "cross-stage desync must resolve bloom via ubo_dirty_uid_bloom_since"
+        );
+        let fs_clean_in_desync =
+            desync_bloom.is_some_and(|b| (bm.gp_uniform_buffers[4].bound_ubo_uid_mask & b) == 0);
+        let cache_gen = cache.removal_generation();
+        let cur_seq = cache.sequence_number();
+        let mut ranges = Vec::new();
+        let skips_before_desync = bm.diag_ib_vb.ubo_bind_unchanged_skips;
+        BufferManager::bind_buffers_multi_with_cpu_only(
+            &mut ranges,
+            &cache,
+            &mut bm.phys_buf_cache,
+            &mut bm.multi_buf_cache,
+            &mut bm.recent_multi_bufs,
+            None,
+            Some(&mut bm.draw_vol_pages),
+            &mut bm.gp_uniform_buffers,
+            false,
+            cache_gen,
+            cur_seq,
+            1u8 << 4,
+            true,
+            true,
+            true,
+            (Some(u64::MAX), fdg2, fdg3),
+            Some(&mut bm.diag_ib_vb),
+        );
+        if fs_clean_in_desync {
+            assert_eq!(
+                bm.diag_ib_vb.ubo_bind_unchanged_skips - skips_before_desync,
+                2,
+                "desynced FS stage at fdg1 != prev_fdg_ubo (fdg2) must still skip all 2 slots"
+            );
+        }
+        assert_eq!(bm.gp_uniform_buffers[4].all_active_synced_fdg_ubo, fdg3);
+
+        // 2) Partial-collision `bloom_hit_mask`: dirty ONLY VS CB0 (`pas[0]`), pass
+        // deterministic bloom matching ONLY CB0's UID bit, and verify Pass 1
+        // iterates ONLY CB0 while skipping all non-colliding VS slots (CB1..CB3).
+        let buf0 = cache.find_buffer_arc(pas[0], 0x1000).expect("vs cb0 buf");
+        assert!(cache.force_dirty(pas[0], 0x40));
+        let fdg4 = crate::memory::buffer::global_buffer_fdg_for_kind(BOUND_KIND_UBO);
+        assert!(fdg4 > fdg3);
+        let cb0_bit = bm.gp_uniform_buffers[0].slot_uid_bits[0];
+        let non_colliding_vs_slots = (1..4)
+            .filter(|&s| (bm.gp_uniform_buffers[0].slot_uid_bits[s] & cb0_bit) == 0)
+            .count() as u64;
+        assert!(
+            non_colliding_vs_slots > 0,
+            "at least one VS CB1..CB3 slot must not collide with CB0's 64-bit bloom bit"
+        );
+        bm.gp_uniform_buffers[0].all_active_synced_fdg_ubo = fdg3;
+        let skips_before_partial = bm.diag_ib_vb.ubo_bind_unchanged_skips;
+        BufferManager::bind_buffers_multi_with_cpu_only(
+            &mut ranges,
+            &cache,
+            &mut bm.phys_buf_cache,
+            &mut bm.multi_buf_cache,
+            &mut bm.recent_multi_bufs,
+            None,
+            Some(&mut bm.draw_vol_pages),
+            &mut bm.gp_uniform_buffers,
+            false,
+            cache_gen,
+            cur_seq,
+            1u8 << 0,
+            true,
+            true,
+            true,
+            (Some(cb0_bit), fdg3, fdg4),
+            Some(&mut bm.diag_ib_vb),
+        );
+        assert_eq!(
+            bm.diag_ib_vb.ubo_bind_unchanged_skips - skips_before_partial,
+            non_colliding_vs_slots,
+            "partial collision on VS CB0 must skip non-colliding VS slots via bloom_hit_mask"
+        );
+        assert_eq!(
+            bm.gp_uniform_buffers[0].cached[0].force_dirty_gen,
+            buf0.force_dirty_gen(),
+            "colliding VS CB0 must have been synchronized"
+        );
+        assert_eq!(bm.gp_uniform_buffers[0].all_active_synced_fdg_ubo, fdg4);
+    }
+
+    #[test]
+    fn wave_21_81b_ib_multi_flat_commit_hit_and_invalidation_on_vmod_and_fdg_ib() {
+        use crate::engine::test_utils::MockRenderer;
+        use crate::memory::PteKind;
+        use crate::memory::buffer::BufferContextOps;
+        use crate::memory::buffer::tests_support::{
+            MockContextOps, MockCpuMemory, MockRendererOps,
+        };
+        use crate::memory::support_buffer_updater::SupportBufferUpdater;
+
+        const MULTI_VA: u64 = 0x2_0000_0000;
+        const OTHER_IB_PA: u64 = 0x6_0000;
+        let renderer: Arc<dyn crate::memory::buffer::BufferRendererOps> =
+            Arc::new(MockRendererOps::new());
+        let phys = Arc::new(crate::memory::physical_memory::PhysicalMemory::new(
+            Box::new(MockCpuMemory::new(0x10_0000)),
+        ));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        mm.map(0x1_0000, MULTI_VA, 0x1000, PteKind::Pitch);
+        mm.map(0x2_0000, MULTI_VA + 0x1000, 0x1000, PteKind::Pitch);
+
+        let ctx = Arc::new(MockContextOps::new());
+        ctx.sequence_number.store(1, Ordering::Relaxed);
+        ctx.guest_cpu_write_gen.store(9, Ordering::Release);
+        let ctx_ops: Arc<dyn BufferContextOps> = Arc::clone(&ctx) as Arc<dyn BufferContextOps>;
+        let mut cache = BufferCache::new(renderer, Arc::clone(&phys), ctx_ops);
+        let mut bm = BufferManager::new();
+        let caps = Capabilities::default();
+        let mut support = SupportBufferUpdater::new();
+
+        // Separate IB buffer to bump GLOBAL_FDG_IB without touching MULTI_VA's sub-buffers.
+        cache.create_buffer(OTHER_IB_PA, 0x1000, BufferStage::IndexBuffer);
+        let other_ib = cache
+            .find_buffer_arc(OTHER_IB_PA, 0x1000)
+            .expect("other ib");
+        other_ib.mark_bound_kind(BOUND_KIND_IB);
+
+        // Bind and commit non-contiguous multi-range IB.
+        bm.set_index_buffer(&mut cache, &mm, MULTI_VA, 0x2000, IndexType::UShort);
+        bm.commit_graphics_bindings(&MockRenderer, &mut cache, &caps, true, &mut support);
+        let (pool_idx, slot_gen, _, _) = bm
+            .ib_direct_multi_slot
+            .expect("multi-range IB must use ib_direct_multi_slot");
+        let idx = usize::from(pool_idx);
+        let cf1 = bm.ib_multi_commit_flat[idx];
+        assert_eq!(cf1.slot_gen, slot_gen);
+        assert_ne!(cf1.mb_handle, BufferHandle::NULL);
+        assert_eq!(cf1.last_vmod, cache.virtual_modified_sequence());
+        let entry = bm.ib_multi_pools[idx]
+            .as_ref()
+            .expect("resident MultiPoolEntry");
+        assert!(
+            entry.sub_buf_fdgs.get().is_some(),
+            "MultiPoolEntry::sub_buf_fdgs must be populated on commit"
+        );
+
+        // 1) Sub-mesh offset advance inside same multi slab hits `ib_multi_commit_flat` fast path.
+        let remap_gen = mm.remap_generation();
+        let ib_epoch = bm.resolve_ib_epoch(&mm, remap_gen);
+        let cg = cache.removal_generation();
+        let frame = cache.frame_number();
+        assert!(
+            bm.try_set_index_buffer_pool_inline_with_refresh(
+                &mut cache,
+                MULTI_VA + 0x100,
+                0x1F00,
+                0x1F00,
+                IndexType::UShort,
+                ib_epoch,
+                cg,
+                frame,
+            )
+            .is_some()
+        );
+        bm.commit_graphics_bindings(&MockRenderer, &mut cache, &caps, true, &mut support);
+        let (bound_range, _) = bm.last_bound_ib.expect("bound ib");
+        assert_eq!(bound_range.handle, cf1.mb_handle);
+        assert_eq!(bound_range.offset, (cf1.base_off + 0x100) as i32);
+        assert_eq!(bound_range.size, 0x1F00);
+
+        // 2) Unrelated `GLOBAL_FDG_IB` bump invalidates `ib_multi_commit_flat.last_fdg_ib`
+        // check, verifies `sub_buf_fdgs` unchanged, and advances `last_fdg_ib` cleanly.
+        assert!(cache.force_dirty(OTHER_IB_PA, 0x40));
+        let fdg_unrel = crate::memory::buffer::global_buffer_fdg_for_kind(BOUND_KIND_IB);
+        assert!(fdg_unrel > cf1.last_fdg_ib);
+        bm.commit_graphics_bindings(&MockRenderer, &mut cache, &caps, true, &mut support);
+        assert!(bm.ib_multi_commit_flat[idx].last_fdg_ib >= fdg_unrel);
+
+        // 3) Dirtying one of `MULTI_VA`'s own sub-buffers forces resync and refreshes `last_fdg_ib`.
+        assert!(cache.force_dirty(0x1_0000, 0x40));
+        let fdg_sub = crate::memory::buffer::global_buffer_fdg_for_kind(BOUND_KIND_IB);
+        assert!(fdg_sub > fdg_unrel);
+        bm.commit_graphics_bindings(&MockRenderer, &mut cache, &caps, true, &mut support);
+        assert!(bm.ib_multi_commit_flat[idx].last_fdg_ib >= fdg_sub);
+
+        // 4) Bumping `virtual_modified_sequence` invalidates `ib_multi_commit_flat.last_vmod`
+        // and re-mirrors the new `vmod` on commit.
+        let multi_range = bm.ib_multi_pools[idx]
+            .as_ref()
+            .expect("resident MultiPoolEntry")
+            .range
+            .clone();
+        let _ = cache.get_buffer_range_multi_cached(
+            &multi_range,
+            BufferStage::Compute,
+            true,
+            BOUND_KIND_SSBO,
+            cache.sequence_number(),
+        );
+        let new_vmod = cache.virtual_modified_sequence();
+        assert!(new_vmod > cf1.last_vmod);
+        bm.index_buffer_dirty = true;
+        bm.commit_graphics_bindings(&MockRenderer, &mut cache, &caps, true, &mut support);
+        assert_eq!(bm.ib_multi_commit_flat[idx].last_vmod, new_vmod);
+    }
+
+    #[test]
+    fn wave_21_81b_graphics_ubo_stage_slots_signature_and_slots_hash_limits_only() {
+        use crate::memory::PteKind;
+
+        let (mut bm, mut cache, mm) = make_geometry();
+        mm.map(0x4000, 0x3000_0000, 0x4000, PteKind::Pitch);
+        bm.set_graphics_uniform_buffer(&mut cache, &mm, 0, 0, 0x3000_0000, 0x400);
+        bm.set_graphics_uniform_buffer(&mut cache, &mm, 0, 3, 0x3000_1000, 0x800);
+        bm.set_graphics_uniform_buffer(&mut cache, &mm, 4, 1, 0x3000_2000, 0x200);
+
+        for stage in 0..constants::SHADER_STAGES {
+            for mask in [0u32, 0b1, 0b1001, 0b11, 0x3FFFF] {
+                let mut masks = [0u32; constants::SHADER_STAGES];
+                masks[stage] = mask;
+                assert_eq!(
+                    bm.graphics_ubo_stage_slots_signature(stage, mask),
+                    bm.graphics_ubo_slots_signature(&masks),
+                    "stage={stage} mask={mask:#x} must match multi-stage signature bit-for-bit"
+                );
+            }
+        }
+
+        // Verify `set_uniform_bindings_precomputed` sync_limits-only fast path preserves
+        // `last_bound_host` and `all_active_synced_seq` on shrink, and only dirties grown slots.
+        let mut stage = BuffersPerStage::new(constants::TOTAL_GP_UNIFORM_BUFFERS);
+        let d0 = BufferDescriptor::new(0, 0, 0);
+        let d1 = BufferDescriptor::new(0, 1, 2);
+        let mut map = [u8::MAX; 32];
+        map[0] = 0;
+        map[2] = 1;
+        let resolved_a = [(d0, 0x400u64), (d1, 0x800u64)];
+        let slots_hash = compute_uniform_stage_slots_hash(&resolved_a);
+        assert!(stage.set_uniform_bindings_precomputed(
+            &resolved_a,
+            (1 << 0) | (1 << 2),
+            0xAAAA,
+            slots_hash,
+            &map,
+            false,
+        ));
+        stage.dirty_slots = 0;
+        stage.all_active_synced_seq = 42;
+        let sentinel_range = BufferRange::new(BufferHandle::from_raw(7), 16, 256);
+        stage.last_bound_host[0] = (0, sentinel_range);
+        stage.last_bound_host[1] = (1, sentinel_range);
+
+        // Shrink limit on binding 0: must return false, keep last_bound_host & synced_seq!
+        let resolved_shrink = [(d0, 0x200u64), (d1, 0x800u64)];
+        assert!(!stage.set_uniform_bindings_precomputed(
+            &resolved_shrink,
+            (1 << 0) | (1 << 2),
+            0xBBBB,
+            slots_hash,
+            &map,
+            false,
+        ));
+        assert_eq!(stage.sync_limits[0], 0x200);
+        assert_eq!(stage.dirty_slots, 0);
+        assert_eq!(stage.all_active_synced_seq, 42);
+        assert_eq!(stage.last_bound_host[0], (0, sentinel_range));
+        assert_eq!(stage.last_bound_host[1], (1, sentinel_range));
+
+        // Grow limit on binding 1 (slot 2): must dirty ONLY slot 2 and preserve last_bound_host!
+        let resolved_grow = [(d0, 0x200u64), (d1, 0x1000u64)];
+        assert!(stage.set_uniform_bindings_precomputed(
+            &resolved_grow,
+            (1 << 0) | (1 << 2),
+            0xCCCC,
+            slots_hash,
+            &map,
+            false,
+        ));
+        assert_eq!(stage.sync_limits[1], 0x1000);
+        assert_eq!(stage.dirty_slots, 1 << 2);
+        assert_eq!(stage.all_active_synced_seq, i32::MIN);
+        assert_eq!(stage.last_bound_host[0], (0, sentinel_range));
+        assert_eq!(stage.last_bound_host[1], (1, sentinel_range));
+    }
+
+    #[test]
+    fn wave_21_81c_draw_vol_page_cache_16page_survives_1page_hits_non_volatile_skip_and_fused_ubo()
+    {
+        use crate::engine::test_utils::MockRenderer;
+        use crate::memory::PteKind;
+        use crate::memory::buffer::BufferContextOps;
+        use crate::memory::buffer::tests_support::{
+            MockContextOps, MockCpuMemory, MockRendererOps,
+        };
+        use crate::memory::support_buffer_updater::SupportBufferUpdater;
+
+        assert!(std::mem::size_of::<CachedSlot>() <= 320);
+        assert_eq!(DRAW_VOL_PAGE_CACHE_SETS, 256);
+        assert_eq!(DRAW_VOL_PAGE_CACHE_LEN, 512);
+        assert_eq!(GP_UBO_POOL_WAYS, 8);
+        assert_eq!(VB_SLOT_POOL_WAYS, 8);
+
+        // 1) `DrawVolPageCache::insert_one` must NOT let narrower 1-page spans
+        //    evict or overwrite wider 16-page sequential read-ahead spans.
+        let mut vol_cache = DrawVolPageCache::new();
+        const UID: u64 = 0x55AA;
+        const BASE_PA: u64 = 0x10_0000;
+        const CPU_GEN: u32 = 11;
+        const GFDG: u64 = 7;
+        vol_cache.insert(UID, BASE_PA, 16, CPU_GEN, GFDG, true);
+        for p in 0..16u64 {
+            let page_pa = BASE_PA + p * CONTIGUOUS_PAGE_SIZE;
+            vol_cache.insert(UID, page_pa, 1, CPU_GEN, GFDG, true);
+            vol_cache.insert(UID, page_pa, 1, CPU_GEN, GFDG, false);
+        }
+        assert_eq!(
+            vol_cache.lookup(UID, BASE_PA, 16, CPU_GEN, GFDG),
+            Some(true),
+            "16-page read-ahead span must survive 1-page inserts without eviction"
+        );
+        for p in 0..16u64 {
+            assert_eq!(
+                vol_cache.lookup(UID, BASE_PA + p * CONTIGUOUS_PAGE_SIZE, 1, CPU_GEN, GFDG),
+                Some(true),
+                "every page {p} of 16-page span must remain cached after 1-page hits"
+            );
+        }
+
+        // 2) `page_verified` hit does NOT clobber 16-page `DrawVolPageCache`
+        //    entry, survives an unrelated inline `force_dirty` on another page
+        //    without advancing `force_dirty_gen`, and still flushes the dirty page.
+        let renderer = Arc::new(MockRendererOps::new());
+        let renderer_ops: Arc<dyn crate::memory::buffer::BufferRendererOps> =
+            Arc::clone(&renderer) as Arc<dyn crate::memory::buffer::BufferRendererOps>;
+        let phys = Arc::new(crate::memory::physical_memory::PhysicalMemory::new(
+            Box::new(MockCpuMemory::new(0x10_0000)),
+        ));
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        const VOL_PA: u64 = 0x1_0000;
+        const VOL_VA: u64 = 0x2000_0000;
+        const VOL_SZ: u64 = 0x1_0000; // 64 KiB = 16 pages
+        const CLEAN0_PA: u64 = 0x4_0000;
+        const CLEAN0_VA: u64 = 0x3000_0000;
+        const CLEAN1_PA: u64 = 0x5_0000;
+        const CLEAN1_VA: u64 = 0x3100_0000;
+        mm.map(VOL_PA, VOL_VA, VOL_SZ, PteKind::Pitch);
+        mm.map(CLEAN0_PA, CLEAN0_VA, 0x2000, PteKind::Pitch);
+        mm.map(CLEAN1_PA, CLEAN1_VA, 0x2000, PteKind::Pitch);
+
+        let ctx = Arc::new(MockContextOps::new());
+        ctx.sequence_number.store(1, Ordering::Relaxed);
+        ctx.guest_cpu_write_gen.store(5, Ordering::Release);
+        let ctx_ops: Arc<dyn BufferContextOps> = Arc::clone(&ctx) as Arc<dyn BufferContextOps>;
+        let mut cache = BufferCache::new(renderer_ops, Arc::clone(&phys), ctx_ops);
+        cache.create_buffer(VOL_PA, VOL_SZ, BufferStage::Vertex);
+        let vol_buf = cache.find_buffer_arc(VOL_PA, VOL_SZ).expect("vol buf");
+        vol_buf.synchronize_memory(VOL_PA, VOL_SZ);
+        for iter in 0u32..8 {
+            ctx.sequence_number.fetch_add(1, Ordering::Relaxed);
+            phys.write_untracked(VOL_PA, &iter.to_le_bytes());
+            phys.cpu_memory()
+                .signal_memory_tracking(VOL_PA, 0x1000, true, false, None);
+            vol_buf.synchronize_memory_exact(VOL_PA, 0x1000);
+        }
+        assert!(vol_buf.is_range_volatile_only_fast(VOL_PA, 0x1000));
+
+        let cur_seq = ctx.sequence_number.fetch_add(1, Ordering::Relaxed) + 1;
+        let cur_cpu_gen = compact_cpu_gen(ctx.guest_cpu_write_gen.load(Ordering::Acquire));
+        let cg = cache.removal_generation();
+        let mut bm = BufferManager::new();
+        bm.diag_ib_vb.enabled = true;
+        let mut slot = CachedSlot::default();
+        slot.seed_buf(&vol_buf, VOL_PA, 0x100, cg, BOUND_KIND_UBO);
+        // Seed a 16-page read-ahead span in `bm.draw_vol_pages`, then resolve
+        // page 0 twice (2nd resolve hits `page_verified`): 16-page span survives.
+        bm.draw_vol_pages.insert(
+            vol_buf.uid(),
+            VOL_PA,
+            16,
+            cur_cpu_gen,
+            vol_buf.granular_fdg(),
+            true,
+        );
+        let r0 = MultiRange::single(VOL_PA, 0x100);
+        assert!(
+            slot.try_resolve_clean_with_vol_cache(
+                &r0,
+                &mut bm.phys_buf_cache,
+                false,
+                false,
+                BOUND_KIND_UBO,
+                cg,
+                cur_seq,
+                cur_cpu_gen,
+                0x100,
+                Some(&mut bm.draw_vol_pages),
+            )
+            .is_ok()
+        );
+        // Move to offset +0x100 on the same verified page 0 -> `page_verified` hit!
+        let r0_b = MultiRange::single(VOL_PA + 0x100, 0x100);
+        assert!(
+            slot.try_resolve_clean_with_vol_cache(
+                &r0_b,
+                &mut bm.phys_buf_cache,
+                false,
+                false,
+                BOUND_KIND_UBO,
+                cg,
+                cur_seq,
+                cur_cpu_gen,
+                0x100,
+                Some(&mut bm.draw_vol_pages),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            bm.draw_vol_pages.lookup(
+                vol_buf.uid(),
+                VOL_PA,
+                16,
+                cur_cpu_gen,
+                vol_buf.granular_fdg()
+            ),
+            Some(true),
+            "page_verified hit must not evict 16-page DrawVolPageCache span"
+        );
+        // Unrelated inline `force_dirty` on page 15 bumps `fdg` (same `gfdg`):
+        // page 0 still hits `page_verified` without stamping the higher `fdg`,
+        // and binding page 15 flushes the new inline dirty bytes.
+        let fdg_before_inline = slot.force_dirty_gen;
+        let gfdg_before_inline = vol_buf.granular_fdg();
+        phys.write_untracked(VOL_PA + 0xF000, &[0x12, 0x34, 0x56, 0x78]);
+        assert!(cache.force_dirty_ubo_inline(VOL_PA + 0xF000, 4));
+        assert!(vol_buf.force_dirty_gen() > fdg_before_inline);
+        assert_eq!(vol_buf.granular_fdg(), gfdg_before_inline);
+        let r0_c = MultiRange::single(VOL_PA + 0x200, 0x100);
+        assert!(
+            slot.try_resolve_clean_with_vol_cache(
+                &r0_c,
+                &mut bm.phys_buf_cache,
+                false,
+                false,
+                BOUND_KIND_UBO,
+                cg,
+                cur_seq,
+                cur_cpu_gen,
+                0x100,
+                Some(&mut bm.draw_vol_pages),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            slot.force_dirty_gen, fdg_before_inline,
+            "page_verified hit with pending unrelated inline dirty must preserve old force_dirty_gen"
+        );
+        let r15 = MultiRange::single(VOL_PA + 0xF000, 0x100);
+        assert!(
+            slot.try_resolve_clean_with_vol_cache(
+                &r15,
+                &mut bm.phys_buf_cache,
+                false,
+                false,
+                BOUND_KIND_UBO,
+                cg,
+                cur_seq,
+                cur_cpu_gen,
+                0x100,
+                Some(&mut bm.draw_vol_pages),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            crate::memory::buffer::BufferRendererOps::get_buffer_data(
+                renderer.as_ref(),
+                vol_buf.handle(),
+                0xF000,
+                4,
+            ),
+            vec![0x12, 0x34, 0x56, 0x78]
+        );
+
+        // 3) Fused `commit_graphics_bindings_with_cache_gen(..., Some((&mm, remap_gen)))`
+        //    resolves lazy pending UBOs inline, stamps `all_active_non_volatile`,
+        //    and keeps stage-level unchanged skip active across `cpu_gen_changed`.
+        let caps = Capabilities::default();
+        let mut support = SupportBufferUpdater::new();
+        bm.enable_lazy_gp_ubos();
+        bm.set_graphics_buffer_bindings(&CachedShaderBindings {
+            texture_bindings: vec![],
+            image_bindings: vec![],
+            constant_buffer_bindings: (0..constants::SHADER_STAGES)
+                .map(|stage| match stage {
+                    0 => vec![
+                        BufferDescriptor::new(0, 0, 0),
+                        BufferDescriptor::new(0, 1, 1),
+                    ],
+                    _ => vec![],
+                })
+                .collect(),
+            storage_buffer_bindings: vec![vec![]; constants::SHADER_STAGES],
+            texture_counts: vec![],
+            max_texture_binding: -1,
+            max_image_binding: -1,
+        });
+        bm.set_graphics_uniform_buffer(&mut cache, &mm, 0, 0, CLEAN0_VA, 0x400);
+        bm.set_graphics_uniform_buffer(&mut cache, &mm, 0, 1, CLEAN1_VA, 0x400);
+        assert_eq!(bm.gp_ubo_pending_mask[0], 0b11);
+
+        let remap_gen = mm.remap_generation();
+        bm.commit_graphics_bindings_with_cache_gen(
+            &MockRenderer,
+            &mut cache,
+            &caps,
+            false,
+            &mut support,
+            None,
+            Some((&mm, remap_gen)),
+        );
+        assert_eq!(
+            bm.gp_ubo_pending_mask[0], 0,
+            "fused commit must resolve all active pending UBO slots inline"
+        );
+        assert!(
+            bm.gp_uniform_buffers[0].all_active_non_volatile,
+            "clean non-volatile UBO stage must stamp all_active_non_volatile = true"
+        );
+
+        // Bump `guest_cpu_write_gen` WITHOUT bumping `sequence_number`:
+        // non-volatile stage must still take the O(1) stage-level unchanged skip!
+        ctx.guest_cpu_write_gen.fetch_add(1, Ordering::AcqRel);
+        let skips_before = bm.diag_ib_vb.ubo_bind_unchanged_skips;
+        bm.commit_graphics_bindings_with_cache_gen(
+            &MockRenderer,
+            &mut cache,
+            &caps,
+            false,
+            &mut support,
+            None,
+            Some((&mm, remap_gen)),
+        );
+        assert_eq!(
+            bm.diag_ib_vb.ubo_bind_unchanged_skips - skips_before,
+            2,
+            "non-volatile clean UBO stage must keep unchanged skip across cpu_gen_changed"
+        );
+
+        // 4) `!need_sync_all` draw with `all_active_synced_seq == i32::MIN`
+        //    must NOT run `refresh_ubo_bloom_stamp_cached` feedback loop.
+        bm.gp_uniform_buffers[0].all_active_synced_seq = i32::MIN;
+        bm.set_graphics_uniform_buffer(&mut cache, &mm, 0, 0, CLEAN0_VA + 0x100, 0x400);
+        bm.commit_graphics_bindings_with_cache_gen(
+            &MockRenderer,
+            &mut cache,
+            &caps,
+            false,
+            &mut support,
+            None,
+            Some((&mm, remap_gen)),
+        );
+        assert_eq!(
+            bm.gp_uniform_buffers[0].all_active_synced_seq,
+            i32::MIN,
+            "!need_sync_all draw must wait for next need_sync_all instead of calling refresh_ubo_bloom_stamp_cached"
+        );
+    }
+
+    #[test]
+    fn wave_21_81c_ib_hash_src1_promotes_full_arena_and_contig_offset_phys_cache_fallback() {
+        use crate::memory::PteKind;
+        use crate::memory::buffer::tests_support::make_test_deps;
+
+        let (renderer, phys, ctx) = make_test_deps(0x10_0000);
+        let mm = MemoryManager::new(Box::new(Arc::clone(&phys)));
+        const ARENA_A_PA: u64 = 0x1_0000;
+        const ARENA_A_VA: u64 = 0x1000_0000;
+        const ARENA_B_PA: u64 = 0x2_0000;
+        const ARENA_B_VA: u64 = 0x2000_0000;
+        const ARENA_SZ: u64 = 0x4000;
+        mm.map(ARENA_A_PA, ARENA_A_VA, ARENA_SZ, PteKind::Pitch);
+        mm.map(ARENA_B_PA, ARENA_B_VA, ARENA_SZ, PteKind::Pitch);
+
+        let mut cache = BufferCache::new(renderer, Arc::clone(&phys), ctx);
+        cache.create_buffer(ARENA_A_PA, ARENA_SZ, BufferStage::IndexBuffer);
+        cache.create_buffer(ARENA_B_PA, ARENA_SZ, BufferStage::IndexBuffer);
+        let buf_a = cache
+            .find_buffer_arc(ARENA_A_PA, ARENA_SZ)
+            .expect("arena A buf");
+        let mut bm = BufferManager::new();
+
+        let remap_gen = mm.remap_generation();
+        let ib_epoch = bm.resolve_ib_epoch(&mm, remap_gen);
+        let cg = cache.removal_generation();
+        let frame = cache.frame_number();
+
+        // Populate `ib_region_hash` and `index_buffer_pools` with full 16 KiB Arena A, then Arena B.
+        let (cg, _, _) = bm.set_index_buffer_fast(
+            &mut cache,
+            &mm,
+            ARENA_A_VA,
+            ARENA_SZ,
+            ARENA_SZ,
+            ryujinx_graphics_gal::IndexType::UShort,
+            remap_gen,
+            ib_epoch,
+            cg,
+            frame,
+        );
+        let (cg, _, _) = bm.set_index_buffer_fast(
+            &mut cache,
+            &mm,
+            ARENA_B_VA,
+            ARENA_SZ,
+            ARENA_SZ,
+            ryujinx_graphics_gal::IndexType::UShort,
+            remap_gen,
+            ib_epoch,
+            cg,
+            frame,
+        );
+        // Leave Arena B populated in `index_buffer_pools[0]` (`va_end != 0`)
+        // and remove Arena A from `index_buffer_pools[1..4]` so binding Arena A
+        // MUST hit `ib_region_hash` (`src == 1`).
+        let pool_b = bm.index_buffer_pools[0];
+        assert!(pool_b.va_end > pool_b.va_base);
+        bm.index_buffer_pools.fill(CompactPool::EMPTY);
+        bm.index_buffer_pools[0] = pool_b;
+
+        let hit = bm.try_set_index_buffer_pool_inline_with_refresh(
+            &mut cache,
+            ARENA_A_VA + 0x200,
+            0x20,
+            0x20,
+            ryujinx_graphics_gal::IndexType::UShort,
+            ib_epoch,
+            cg,
+            frame,
+        );
+        assert!(hit.is_some(), "Arena A must hit ib_region_hash (src == 1)");
+        assert_eq!(
+            bm.index_buffer_pools[0].va_base, ARENA_A_VA,
+            "src == 1 hit must promote full Arena A into index_buffer_pools[0]"
+        );
+        assert_eq!(bm.index_buffer_pools[0].va_end, ARENA_A_VA + ARENA_SZ);
+        assert_eq!(bm.index_buffer_pools[1].va_base, ARENA_B_VA);
+        assert_eq!(
+            bm.current_ib_contig_arena_hint(ib_epoch),
+            Some((ARENA_A_VA, ARENA_A_VA + ARENA_SZ, ARENA_A_PA)),
+            "current_ib_contig_arena_hint must return the full arena, not the 32B draw slice"
+        );
+
+        // Verify `try_update_ib_contig_arena_offset` and `try_update_vb_contig_arena_offset`
+        // fall back to `phys_buf_cache.peek_arc` -> `seed_buf_after_miss` when slot cache misses.
+        bm.index_buffer_cached.invalidate();
+        bm.vertex_buffers_cached[0].invalidate();
+        bm.phys_buf_cache.insert(ARENA_A_PA, &buf_a);
+
+        let ib_upd = bm.try_update_ib_contig_arena_offset(
+            ARENA_A_VA + 0x400,
+            0x80,
+            0x80,
+            ARENA_A_VA,
+            ARENA_A_VA + ARENA_SZ,
+            ARENA_A_PA,
+            ryujinx_graphics_gal::IndexType::UShort,
+            ib_epoch,
+            cg,
+            frame,
+        );
+        assert!(
+            ib_upd.is_some(),
+            "try_update_ib_contig_arena_offset must seed from phys_buf_cache on slot miss"
+        );
+        let vb_epoch = bm.resolve_vb_epoch(&mm, remap_gen);
+        let vb_upd = bm.try_update_vb_contig_arena_offset(
+            0,
+            ARENA_A_VA + 0x400,
+            0x100,
+            0x100,
+            16,
+            0,
+            ARENA_A_VA,
+            ARENA_A_VA + ARENA_SZ,
+            ARENA_A_PA,
+            vb_epoch,
+            cg,
+            frame,
+        );
+        assert!(
+            vb_upd.is_some(),
+            "try_update_vb_contig_arena_offset must seed from phys_buf_cache on slot miss"
         );
     }
 }

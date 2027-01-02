@@ -626,6 +626,8 @@ pub enum Arm32Emitter {
     Vuzp,
     /// Emit `InstEmit32::Vzip`.
     Vzip,
+    /// Emit the spin-wait hint shared by `YIELD` and `WFE`.
+    Yield,
 }
 
 // ---------------------------------------------------------------------------
@@ -2434,7 +2436,7 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         "<<<<0011001000001111000000000010",
         a32,
         InstName::Wfe,
-        Arm32Emitter::Nop,
+        Arm32Emitter::Yield,
         OpCode32::create,
     );
     set_a32(
@@ -2448,7 +2450,7 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         "<<<<0011001000001111000000000001",
         a32,
         InstName::Yield,
-        Arm32Emitter::Nop,
+        Arm32Emitter::Yield,
         OpCode32::create,
     );
 
@@ -4741,14 +4743,14 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         "1011111100010000",
         t32,
         InstName::Yield,
-        Arm32Emitter::Nop,
+        Arm32Emitter::Yield,
         OpCodeT16::create,
     );
     set_t16(
         "1011111100100000",
         t32,
         InstName::Wfe,
-        Arm32Emitter::Nop,
+        Arm32Emitter::Yield,
         OpCodeT16::create,
     );
     set_t16(
@@ -6143,7 +6145,7 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         "11110011101011111000000000000010",
         t32,
         InstName::Wfe,
-        Arm32Emitter::Nop,
+        Arm32Emitter::Yield,
         OpCodeT32::create,
     );
     set_t32(
@@ -6157,7 +6159,7 @@ fn register_all(a32: &mut Vec<InstInfoA32>, t32: &mut Vec<InstInfoT32>) {
         "11110011101011111000000000000001",
         t32,
         InstName::Yield,
-        Arm32Emitter::Nop,
+        Arm32Emitter::Yield,
         OpCodeT32::create,
     );
 }

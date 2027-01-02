@@ -4,13 +4,15 @@
 //! Basic block and phi-operation types.
 //!
 //! A basic block is a straight-line sequence of operations with a single entry
-//! point and at most two successors (fall-through and branch target).
+//! point and at most two successors (fall-through and branch target), plus the cases
+//! if it ends in a `switch`.
 
 use super::basic_block_frequency::BasicBlockFrequency;
 use super::operand::OperandId;
 use super::operation::OperationId;
 
-/// Maximum number of successors for a basic block (fall-through + branch).
+/// Maximum number of successors for a basic block (fall-through + branch), not
+/// counting the cases of a `switch`.
 const MAX_SUCCESSORS: usize = 2;
 
 /// Index-based handle for a basic block.
@@ -49,7 +51,8 @@ impl Default for BasicBlockId {
 /// A basic block in the control-flow graph.
 ///
 /// Mirrors the C# `BasicBlock` class. Successor storage is inline (max 2)
-/// to match the C# design that uses `Unsafe.Add` for a two-slot array.
+/// to match the C# design that uses `Unsafe.Add` for a two-slot array. Only the cases
+/// of a `switch`, which C# does not have, go on the heap.
 #[derive(Debug, Clone)]
 pub struct BasicBlock {
     /// Block index in the CFG (-1 if unassigned).
@@ -70,8 +73,10 @@ pub struct BasicBlock {
     pub predecessors: Vec<BasicBlockId>,
     /// Successor blocks (inline, max 2).
     successors: [BasicBlockId; MAX_SUCCESSORS],
-    /// Number of successors currently stored.
+    /// Number of successors currently stored inline.
     succ_count: usize,
+    /// The successors after those, for the cases of a `switch`.
+    case_successors: Vec<BasicBlockId>,
     /// Immediate dominator in the dominator tree.
     pub immediate_dominator: BasicBlockId,
     /// Dominance frontier set.
@@ -93,6 +98,7 @@ impl BasicBlock {
             predecessors: Vec::new(),
             successors: [BasicBlockId::NONE; MAX_SUCCESSORS],
             succ_count: 0,
+            case_successors: Vec::new(),
             immediate_dominator: BasicBlockId::NONE,
             dominance_frontiers: None,
         }
@@ -100,8 +106,8 @@ impl BasicBlock {
 
     /// Number of successor blocks.
     #[must_use]
-    pub const fn successors_count(&self) -> usize {
-        self.succ_count
+    pub fn successors_count(&self) -> usize {
+        self.succ_count + self.case_successors.len()
     }
 
     /// Get successor at `index`.
@@ -111,8 +117,15 @@ impl BasicBlock {
     /// Panics if `index >= successors_count()`.
     #[must_use]
     pub fn get_successor(&self, index: usize) -> BasicBlockId {
-        assert!(index < self.succ_count, "successor index out of range");
-        self.successors[index]
+        assert!(
+            index < self.successors_count(),
+            "successor index out of range"
+        );
+        if index < self.succ_count {
+            self.successors[index]
+        } else {
+            self.case_successors[index - self.succ_count]
+        }
     }
 
     /// Add a successor block. The predecessor list of `block_id` must be
@@ -130,13 +143,26 @@ impl BasicBlock {
         self.succ_count += 1;
     }
 
+    /// Add the successor for the next case of the `switch` that ends the block, after
+    /// those from [`add_successor`](Self::add_successor). The predecessor list of
+    /// `block_id` must be updated separately by the caller.
+    pub fn add_case_successor(&mut self, block_id: BasicBlockId) {
+        self.case_successors.push(block_id);
+    }
+
     /// Remove the successor at `index`.  Shifts remaining successors left.
     ///
     /// # Panics
     ///
     /// Panics if `index >= successors_count()`.
     pub fn remove_successor(&mut self, index: usize) -> BasicBlockId {
-        assert!(index < self.succ_count, "successor index out of range");
+        assert!(
+            index < self.successors_count(),
+            "successor index out of range"
+        );
+        if index >= self.succ_count {
+            return self.case_successors.remove(index - self.succ_count);
+        }
         let old = self.successors[index];
 
         // Shift left if we removed the first of two.
@@ -154,10 +180,16 @@ impl BasicBlock {
     ///
     /// Panics if `index >= successors_count()`.
     pub fn set_successor(&mut self, index: usize, block_id: BasicBlockId) -> BasicBlockId {
-        assert!(index < self.succ_count, "successor index out of range");
-        let old = self.successors[index];
-        self.successors[index] = block_id;
-        old
+        assert!(
+            index < self.successors_count(),
+            "successor index out of range"
+        );
+        let successor = if index < self.succ_count {
+            &mut self.successors[index]
+        } else {
+            &mut self.case_successors[index - self.succ_count]
+        };
+        std::mem::replace(successor, block_id)
     }
 
     /// Get or create the dominance frontier set.
@@ -278,6 +310,28 @@ mod tests {
         bb.add_successor(BasicBlockId::new(0));
         bb.add_successor(BasicBlockId::new(1));
         bb.add_successor(BasicBlockId::new(2)); // panic
+    }
+
+    #[test]
+    fn case_successors_follow_the_default() {
+        let mut bb = BasicBlock::new(0);
+        bb.add_successor(BasicBlockId::new(9));
+        for case in [1, 2, 1, 3] {
+            bb.add_case_successor(BasicBlockId::new(case));
+        }
+        let successors = |bb: &BasicBlock| {
+            (0..bb.successors_count())
+                .map(|i| bb.get_successor(i).index())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(successors(&bb), [9, 1, 2, 1, 3]);
+
+        let old = bb.set_successor(3, BasicBlockId::new(4));
+        assert_eq!(old, BasicBlockId::new(1));
+        assert_eq!(bb.remove_successor(1), BasicBlockId::new(1));
+        assert_eq!(successors(&bb), [9, 2, 4, 3]);
+        assert_eq!(bb.remove_successor(0), BasicBlockId::new(9));
+        assert_eq!(successors(&bb), [2, 4, 3]);
     }
 
     #[test]

@@ -49,6 +49,9 @@ struct Host1xClassRegisters {
     channel_xref_lo: i32,
 }
 
+/// Number of hardware syncpoints, which the 8-bit ids of `WaitSyncpt32` exceed.
+const MAX_HARDWARE_SYNCPOINTS: u32 = 192;
+
 /// Byte offset of `load_syncpt_payload32` within the register struct.
 const LOAD_SYNCPT_PAYLOAD32_OFFSET: usize = 0x100;
 /// Byte offset of `wait_syncpt32` within the register struct.
@@ -95,8 +98,14 @@ impl Host1xClass {
 
     /// Process `WaitSyncpt32`: extract syncpt ID from low 8 bits of data,
     /// read threshold from `LoadSyncptPayload32`, wait indefinitely.
+    ///
+    /// Waiting for a syncpoint that does not exist would never end, so it is skipped.
     fn process_wait_syncpt32(&self, data: i32) {
         let syncpt_id = (data & 0xFF) as u32;
+        if syncpt_id >= MAX_HARDWARE_SYNCPOINTS {
+            tracing::warn!("Host1x: ignoring wait on invalid syncpoint {syncpt_id}");
+            return;
+        }
         let threshold = self.state.read(LOAD_SYNCPT_PAYLOAD32_OFFSET as i32) as u32;
         // Wait with infinite timeout (matches C# Timeout.InfiniteTimeSpan).
         self.sync_mgr
@@ -154,6 +163,22 @@ mod tests {
         assert!(sync.wait_called.load(Ordering::Relaxed));
         assert_eq!(sync.last_syncpt_id.load(Ordering::Relaxed), 5);
         assert_eq!(sync.last_threshold.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn wait_syncpt32_ignores_ids_out_of_range() {
+        let sync = Arc::new(MockSync::new());
+        let sync_dyn: Arc<dyn SynchronizationManager> = Arc::clone(&sync) as _;
+        let mut cls = Host1xClass::new(sync_dyn);
+        cls.write(LOAD_SYNCPT_PAYLOAD32_OFFSET as i32, 100);
+
+        for id in 192..=255 {
+            cls.write(WAIT_SYNCPT32_OFFSET as i32, id);
+            assert!(!sync.wait_called.load(Ordering::Relaxed), "syncpoint {id}");
+        }
+        cls.write(WAIT_SYNCPT32_OFFSET as i32, 191);
+        assert!(sync.wait_called.load(Ordering::Relaxed));
+        assert_eq!(sync.last_syncpt_id.load(Ordering::Relaxed), 191);
     }
 
     #[test]

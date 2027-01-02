@@ -10,7 +10,7 @@
 //! Everything else in the backend (textures, buffers, pipelines, render passes)
 //! is built on this.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char};
 use std::sync::{Arc, Mutex};
 
@@ -18,11 +18,14 @@ use ash::vk::Handle as _;
 use ash::{Device, Entry, Instance, vk};
 use ryujinx_graphics_gal::{Capabilities, TargetApi};
 
+use crate::cb_pool::{HoistedImageUpload, UploadImage};
 use crate::checkpoints::{CheckpointKind, GpuCheckpoints};
 use crate::compute_prewarm::{ComputePrewarmer, MAX_PREWARMED_LIVE_PIPELINES};
 use crate::driver_cache::{DriverPipelineCache, PsoWork, SHARDS};
 use crate::graphics_prewarm::{GraphicsGplPrewarmer, MAX_PREWARMED_LIVE_PROGRAMS};
 use crate::memory::Allocator;
+use crate::sparse_image::{RetiredSparseMemory, SparseImageState};
+use crate::texture::ImageLayoutCell;
 
 /// Identifying Vulkan physical device & driver properties used to detect stale
 /// pipeline caches across GPU hardware or driver updates.
@@ -397,11 +400,46 @@ impl DummyResources {
 /// Tracks live `VkImageView`, `VkBufferView`, and `VkSampler` raw handles so
 /// stale raw handles lingering in `PipelineState` after a texture or sampler
 /// drops never reach `vkUpdateDescriptorSets` or `vkCreateFramebuffer`.
+///
+/// Drivers hand out the handle of a destroyed view again right away. Image and buffer
+/// views therefore also get an ID that is never reused, which tells a view from an older
+/// one with the same handle.
 #[derive(Default)]
 struct LiveDescriptorHandles {
-    image_views: HashSet<u64>,
-    buffer_views: HashSet<u64>,
+    /// IDs of the live image views by raw handle.
+    image_views: HashMap<u64, u64>,
+    /// IDs of the live buffer views by raw handle.
+    buffer_views: HashMap<u64, u64>,
     samplers: HashSet<u64>,
+    /// ID of the newest view. No view has the ID `0`.
+    last_view_id: u64,
+}
+
+impl LiveDescriptorHandles {
+    const fn next_view_id(&mut self) -> u64 {
+        self.last_view_id += 1;
+        self.last_view_id
+    }
+
+    fn insert_image_view(&mut self, view: vk::ImageView) {
+        let id = self.next_view_id();
+        self.image_views.insert(view.as_raw(), id);
+    }
+
+    fn insert_buffer_view(&mut self, view: vk::BufferView) {
+        let id = self.next_view_id();
+        self.buffer_views.insert(view.as_raw(), id);
+    }
+
+    /// Whether `view` is live and the one that got `id`.
+    fn is_image_view(&self, view: vk::ImageView, id: u64) -> bool {
+        self.image_views.get(&view.as_raw()) == Some(&id)
+    }
+
+    /// Whether `view` is live and the one that got `id`.
+    fn is_buffer_view(&self, view: vk::BufferView, id: u64) -> bool {
+        self.buffer_views.get(&view.as_raw()) == Some(&id)
+    }
 }
 
 /// Optional Vulkan device extensions enabled when supported by the physical
@@ -957,6 +995,9 @@ pub(crate) struct ForegroundCompiles {
     /// Microseconds since `epoch` when the latest compilation finished (`0` if none
     /// yet).
     last_end_us: std::sync::atomic::AtomicU64,
+    /// Number of foreground threads that create or link graphics pipeline libraries, or wait
+    /// for their turn to do so (`DriverPipelineCache::lock_gpl_compile`).
+    foreground_gpl_waiters: std::sync::atomic::AtomicU32,
     epoch: std::time::Instant,
 }
 
@@ -965,6 +1006,7 @@ impl Default for ForegroundCompiles {
         Self {
             active: std::sync::atomic::AtomicUsize::new(0),
             last_end_us: std::sync::atomic::AtomicU64::new(0),
+            foreground_gpl_waiters: std::sync::atomic::AtomicU32::new(0),
             epoch: std::time::Instant::now(),
         }
     }
@@ -974,6 +1016,10 @@ impl ForegroundCompiles {
     /// Cooldown after a compilation, so multi-PSO burst frames finish before
     /// background pre-warm resumes.
     const COOLDOWN_US: u64 = 200_000;
+
+    /// How often a background thread checks whether the foreground is done with graphics
+    /// pipeline libraries.
+    const GPL_YIELD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 
     pub(crate) fn begin(&self) {
         self.active
@@ -987,9 +1033,48 @@ impl ForegroundCompiles {
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 
-    /// Whether a compilation is in flight or finished within the cooldown.
+    /// Marks that the caller needs its turn to create or link graphics pipeline libraries,
+    /// until the guard is dropped. Background threads let it go first. Linking is so fast that
+    /// there is no cooldown afterwards.
+    pub(crate) fn begin_gpl(&self) -> ForegroundGplGuard<'_> {
+        self.foreground_gpl_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ForegroundGplGuard { compiles: self }
+    }
+
+    fn has_gpl_waiters(&self) -> bool {
+        self.foreground_gpl_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    }
+
+    /// The turn of a background thread to create a graphics pipeline library, which `lock`
+    /// waits for, or `None` if that says that nobody takes turns. Every foreground thread goes
+    /// first, even if it arrives while this one is in `lock`. `cancelled` ends the waiting.
+    pub(crate) fn background_gpl_turn<T>(
+        &self,
+        lock: impl Fn() -> Option<T>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Option<T> {
+        let must_yield =
+            || self.has_gpl_waiters() && !cancelled.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let turn = lock()?;
+            if !must_yield() {
+                return Some(turn);
+            }
+            drop(turn);
+            while must_yield() {
+                std::thread::sleep(Self::GPL_YIELD_POLL_INTERVAL);
+            }
+        }
+    }
+
+    /// Whether a compilation is in flight or finished within the cooldown, or a foreground
+    /// thread needs its turn to link one.
     pub(crate) fn is_busy(&self) -> bool {
         self.is_active()
+            || self.has_gpl_waiters()
             || (self.last_end_us.load(std::sync::atomic::Ordering::Acquire) != 0
                 && self.idle_us() < Self::COOLDOWN_US)
     }
@@ -1015,6 +1100,32 @@ impl ForegroundCompiles {
 
     fn now_us(&self) -> u64 {
         u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+/// RAII guard of a foreground thread that creates or links graphics pipeline libraries, see
+/// [`ForegroundCompiles::begin_gpl`].
+pub(crate) struct ForegroundGplGuard<'a> {
+    compiles: &'a ForegroundCompiles,
+}
+
+impl Drop for ForegroundGplGuard<'_> {
+    fn drop(&mut self) {
+        self.compiles
+            .foreground_gpl_waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// RAII guard tracking an active synchronous pipeline compile on the device.
+pub(crate) struct SyncPsoCompileGuard<'a> {
+    counter: &'a std::sync::atomic::AtomicU64,
+}
+
+impl Drop for SyncPsoCompileGuard<'_> {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1122,7 +1233,38 @@ impl LiveHandlesGuard<'_> {
     /// Whether `view` is non-null and still live on this device.
     #[must_use]
     pub(crate) fn is_image_view_live(&self, view: vk::ImageView) -> bool {
-        view != vk::ImageView::null() && self.guard.image_views.contains(&view.as_raw())
+        view != vk::ImageView::null() && self.guard.image_views.contains_key(&view.as_raw())
+    }
+
+    /// Return `view` if it is still the live view with the ID `id`, and not a newer one
+    /// that got the same handle, otherwise `fallback`.
+    #[must_use]
+    pub(crate) fn identified_image_view_or(
+        &self,
+        view: vk::ImageView,
+        id: u64,
+        fallback: vk::ImageView,
+    ) -> vk::ImageView {
+        if self.guard.is_image_view(view, id) {
+            view
+        } else {
+            fallback
+        }
+    }
+
+    /// Return `view` if it is still the live view with the ID `id`, and not a newer one
+    /// that got the same handle, otherwise the device dummy buffer view.
+    #[must_use]
+    pub(crate) fn identified_buffer_view_or_dummy(
+        &self,
+        view: vk::BufferView,
+        id: u64,
+    ) -> vk::BufferView {
+        if self.guard.is_buffer_view(view, id) {
+            view
+        } else {
+            self.dummy_buffer_view
+        }
     }
 
     /// Return `view` if non-null and still live, otherwise `fallback`.
@@ -1142,7 +1284,7 @@ impl LiveHandlesGuard<'_> {
     /// Return `view` if non-null and still live, otherwise the device dummy buffer view.
     #[must_use]
     pub(crate) fn buffer_view_or_dummy(&self, view: vk::BufferView) -> vk::BufferView {
-        if view != vk::BufferView::null() && self.guard.buffer_views.contains(&view.as_raw()) {
+        if view != vk::BufferView::null() && self.guard.buffer_views.contains_key(&view.as_raw()) {
             view
         } else {
             self.dummy_buffer_view
@@ -1612,6 +1754,9 @@ pub struct VulkanDevice {
     /// Lock-free mirror of `CommandRecorder::highest_retired_sync` for zero-lock
     /// `get_current_sync` and fast-path `wait_sync`.
     highest_retired_sync_atomic: std::sync::atomic::AtomicU64,
+    /// Same, but without what only the lock-free paths found to be finished: the recorder
+    /// has yet to destroy what was deleted before that.
+    cleanup_sync_atomic: std::sync::atomic::AtomicU64,
     /// Lock-free 32-slot ring mapping recent `sub_id -> max guest sync_id` so
     /// `wait_sync` can confirm retirement from `timeline_sem` with zero locks.
     sync_sub_ring: [SyncSubRingSlot; 32],
@@ -1717,6 +1862,11 @@ pub struct VulkanDevice {
     sparse_timeline_sem: vk::Semaphore,
     sparse_timeline_val: std::sync::atomic::AtomicU64,
     pending_sparse_wait_val: std::sync::atomic::AtomicU64,
+    /// Value of `sparse_timeline_sem` after the last `vkQueueBindSparse` that waits for
+    /// the GPU. The next ones must not overtake it.
+    last_sparse_unbind_val: std::sync::atomic::AtomicU64,
+    /// Sparse images that have memory to give back once the GPU is done with it.
+    sparse_releases: parking_lot::Mutex<Vec<std::sync::Weak<parking_lot::Mutex<SparseImageState>>>>,
     /// Live `VkImageView`/`VkBufferView`/`VkSampler` registry (leaf lock).
     live_handles: parking_lot::Mutex<LiveDescriptorHandles>,
     /// Device-level `VkBufferView` cache grouped by owning `VkBuffer` (leaf lock).
@@ -1765,6 +1915,9 @@ pub struct VulkanDevice {
     /// Microseconds since `epoch_instant` of the last background save of
     /// `driver_cache` (`0` if none yet).
     last_cache_save_us: std::sync::atomic::AtomicU64,
+    /// Microsecond timestamp (since `epoch_instant`) of the last background idle
+    /// `DriverPipelineCache` shard eviction check.
+    last_shard_evict_us: std::sync::atomic::AtomicU64,
     /// Logical device.
     device: Device,
     /// The graphics+compute queue.
@@ -1914,6 +2067,8 @@ pub struct VulkanDevice {
     subgroup_size: u32,
     /// Whether fragment shaders can use subgroup quad operations.
     fragment_quad_ops: bool,
+    /// Whether compute and fragment shaders can use subgroup arithmetic.
+    subgroup_arithmetic: bool,
     /// Required subgroup size pinned on compute pipelines via `VK_EXT_subgroup_size_control`
     /// (`Some(32)` to match Maxwell's 32-lane warp on variable-width GPUs like Intel Gen12+).
     compute_required_subgroup_size: Option<u32>,
@@ -1991,6 +2146,9 @@ pub struct VulkanDevice {
     skip_draw_while_compiling: std::sync::atomic::AtomicBool,
     /// Number of background pipeline/LTO compile jobs currently running.
     compiling_pipelines: Arc<std::sync::atomic::AtomicU64>,
+    /// Number of synchronous foreground `vkCreate*Pipelines` (or blocking
+    /// compute-prewarm claim) calls currently active.
+    sync_compiling_pipelines: std::sync::atomic::AtomicU64,
     /// Number of pipelines created via `VK_EXT_graphics_pipeline_library` fast-link.
     gpl_fast_links: std::sync::atomic::AtomicU64,
     /// Bounded worker pool for async shader & GPL LTO tasks (joined first in `Drop`).
@@ -2981,6 +3139,12 @@ impl VulkanDevice {
             && subgroup_props
                 .supported_stages
                 .contains(vk::ShaderStageFlags::FRAGMENT);
+        let subgroup_arithmetic = subgroup_props
+            .supported_operations
+            .contains(vk::SubgroupFeatureFlags::ARITHMETIC)
+            && subgroup_props
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT);
         let (
             ssc_feature_avail,
             compute_full_subgroups_avail,
@@ -3579,26 +3743,16 @@ impl VulkanDevice {
         ));
 
         let mut initial_live = LiveDescriptorHandles::default();
-        initial_live.image_views.insert(dummy.image_view.as_raw());
-        initial_live
-            .image_views
-            .insert(dummy.image_view_2d_array.as_raw());
-        initial_live
-            .image_views
-            .insert(dummy.image_view_cube.as_raw());
+        initial_live.insert_image_view(dummy.image_view);
+        initial_live.insert_image_view(dummy.image_view_2d_array);
+        initial_live.insert_image_view(dummy.image_view_cube);
         if let Some(ca) = dummy.image_view_cube_array {
-            initial_live.image_views.insert(ca.as_raw());
+            initial_live.insert_image_view(ca);
         }
-        initial_live
-            .image_views
-            .insert(dummy.image_view_1d.as_raw());
-        initial_live
-            .image_views
-            .insert(dummy.image_view_1d_array.as_raw());
-        initial_live
-            .image_views
-            .insert(dummy.image_view_3d.as_raw());
-        initial_live.buffer_views.insert(dummy.buffer_view.as_raw());
+        initial_live.insert_image_view(dummy.image_view_1d);
+        initial_live.insert_image_view(dummy.image_view_1d_array);
+        initial_live.insert_image_view(dummy.image_view_3d);
+        initial_live.insert_buffer_view(dummy.buffer_view);
         initial_live.samplers.insert(dummy.sampler.as_raw());
 
         let max_uab_descriptors_in_all_pools =
@@ -3656,6 +3810,7 @@ impl VulkanDevice {
             current_submission_atomic: std::sync::atomic::AtomicU64::new(1),
             retired_submission_atomic: std::sync::atomic::AtomicU64::new(0),
             highest_retired_sync_atomic: std::sync::atomic::AtomicU64::new(0),
+            cleanup_sync_atomic: std::sync::atomic::AtomicU64::new(0),
             sync_sub_ring: std::array::from_fn(|_| SyncSubRingSlot::default()),
             sync_sub_map: parking_lot::RwLock::new(std::collections::HashMap::new()),
             epoch_instant: std::time::Instant::now(),
@@ -3687,6 +3842,8 @@ impl VulkanDevice {
             sparse_timeline_sem,
             sparse_timeline_val: std::sync::atomic::AtomicU64::new(0),
             pending_sparse_wait_val: std::sync::atomic::AtomicU64::new(0),
+            last_sparse_unbind_val: std::sync::atomic::AtomicU64::new(0),
+            sparse_releases: parking_lot::Mutex::new(Vec::new()),
             live_handles: parking_lot::Mutex::new(initial_live),
             buffer_view_cache: parking_lot::Mutex::new(BufferViewCache::default()),
             texel_buffer_format_support: std::array::from_fn(|_| {
@@ -3712,6 +3869,7 @@ impl VulkanDevice {
             claiming_compute: parking_lot::Mutex::new(None),
             cache_saved: Arc::new(parking_lot::Mutex::new(false)),
             last_cache_save_us: std::sync::atomic::AtomicU64::new(0),
+            last_shard_evict_us: std::sync::atomic::AtomicU64::new(0),
             device,
             queue,
             queue_family_index,
@@ -3820,6 +3978,7 @@ impl VulkanDevice {
             non_uab_descriptor_limits,
             subgroup_size,
             fragment_quad_ops,
+            subgroup_arithmetic,
             compute_required_subgroup_size,
             compute_full_subgroups_max_subgroups,
             prefer_cached_host_buffers,
@@ -3848,6 +4007,7 @@ impl VulkanDevice {
             async_pipeline_compile: std::sync::atomic::AtomicBool::new(true),
             skip_draw_while_compiling: std::sync::atomic::AtomicBool::new(false),
             compiling_pipelines: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            sync_compiling_pipelines: std::sync::atomic::AtomicU64::new(0),
             gpl_fast_links: std::sync::atomic::AtomicU64::new(0),
             worker_pool: Some(BackgroundWorkerPool::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 8).clamp(1, 2)),
@@ -4169,6 +4329,7 @@ impl VulkanDevice {
             .sample_rate_shading(supported.sample_rate_shading != 0)
             .multi_draw_indirect(supported.multi_draw_indirect != 0)
             .draw_indirect_first_instance(supported.draw_indirect_first_instance != 0)
+            .full_draw_index_uint32(supported.full_draw_index_uint32 != 0)
             .fragment_stores_and_atomics(supported.fragment_stores_and_atomics != 0)
             .vertex_pipeline_stores_and_atomics(supported.vertex_pipeline_stores_and_atomics != 0)
             .shader_storage_image_extended_formats(
@@ -4361,10 +4522,22 @@ impl VulkanDevice {
         self.queue_family_index
     }
 
-    /// Keep the transfer queue unused while the guard lives. `vkDeviceWaitIdle` needs
-    /// that, since it accesses every queue of the device.
-    pub(crate) fn lock_transfer_queue(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
-        self.transfer_queue.as_ref().map(|(_, _, lock)| lock.lock())
+    /// Wait until every queue of the device is idle.
+    ///
+    /// `vkDeviceWaitIdle` accesses all queues, so no other thread may use one meanwhile.
+    /// This takes the recorder lock, which guards the graphics queue, and then the lock of
+    /// the transfer queue, always in this order. The caller must not hold either of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if the driver call fails, such as on a lost device.
+    pub fn wait_idle(&self) -> Result<(), VulkanError> {
+        let _graphics_queue = self.recorder.lock();
+        let _transfer_queue = self.transfer_queue.as_ref().map(|(_, _, lock)| lock.lock());
+        // SAFETY: the guards keep both queues of the device unused.
+        unsafe { self.device.device_wait_idle() }
+            .inspect_err(|&err| self.note_device_lost(err, "device_wait_idle"))?;
+        Ok(())
     }
 
     /// The queue families that device-local buffers are shared between, if there is more
@@ -5170,6 +5343,13 @@ impl VulkanDevice {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Size of the primary `DEVICE_LOCAL` VRAM heap, or 0 if it is not known.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn primary_vram_bytes(&self) -> u64 {
+        self.primary_vram_bytes
+    }
+
     /// Returns `true` when the primary `DEVICE_LOCAL` VRAM heap is `<= 6 GiB`
     /// (e.g., 4 GiB GTX 1650 / RX 6400 / entry laptop GPUs).
     #[inline]
@@ -5416,13 +5596,30 @@ impl VulkanDevice {
         Arc::clone(&self.compiling_pipelines)
     }
 
+    /// RAII guard incrementing `sync_compiling_pipelines` around synchronous
+    /// `vkCreateComputePipelines` / `vkCreateGraphicsPipelines` calls so
+    /// [`Self::pipeline_stats`] and the mid-game compile stall overlay see
+    /// synchronous shader stalls in real time.
+    pub(crate) fn begin_sync_pso_compile(&self) -> SyncPsoCompileGuard<'_> {
+        self.sync_compiling_pipelines
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SyncPsoCompileGuard {
+            counter: &self.sync_compiling_pipelines,
+        }
+    }
+
     /// Returns `(compiled_pipelines, compiling_pipelines, gpl_fast_links)`.
     #[must_use]
     pub fn pipeline_stats(&self) -> (u64, u64, u64) {
+        let async_compiling = self
+            .compiling_pipelines
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let sync_compiling = self
+            .sync_compiling_pipelines
+            .load(std::sync::atomic::Ordering::Relaxed);
         (
             self.driver_cache.compiled(),
-            self.compiling_pipelines
-                .load(std::sync::atomic::Ordering::Relaxed),
+            async_compiling.saturating_add(sync_compiling),
             self.gpl_fast_links
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
@@ -5722,6 +5919,7 @@ impl VulkanDevice {
             }
         }
         let _fg_pso = self.begin_foreground_pso_compile();
+        let _sync_compile = self.begin_sync_pso_compile();
         let claim_t0 = std::time::Instant::now();
         let claimed = self.claim_compute(key);
         if let Some(pipeline) = claimed {
@@ -5814,6 +6012,16 @@ impl VulkanDevice {
         ForegroundPsoGuard {
             compiles: &self.foreground_compiles,
         }
+    }
+
+    /// Marks that the foreground needs its turn to create or link graphics pipeline libraries.
+    pub(crate) fn begin_foreground_gpl(&self) -> ForegroundGplGuard<'_> {
+        self.foreground_compiles.begin_gpl()
+    }
+
+    /// Foreground compiles, which background ones yield to.
+    pub(crate) const fn foreground_compiles(&self) -> &Arc<ForegroundCompiles> {
+        &self.foreground_compiles
     }
 
     /// Returns `true` while foreground PSO compilation is active or within a
@@ -6008,21 +6216,49 @@ impl VulkanDevice {
     fn save_pipeline_cache_when_settled(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         const SETTLE_US: u64 = 5_000_000;
-        if !self.driver_cache.has_unsaved() || self.foreground_compiles.is_active() {
+        const EVICT_INTERVAL_US: u64 = 15_000_000;
+        if self.foreground_compiles.is_active() {
             return;
         }
         let now_us = u64::try_from(self.epoch_instant.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let prewarm_active =
+            self.compute_prewarm.has_active_workers() || self.graphics_prewarm.has_active_workers();
+        let any_compiling = self.compiling_pipelines.load(Relaxed) > 0
+            || self.sync_compiling_pipelines.load(Relaxed) > 0;
+
+        // Periodically reclaim idle `DriverPipelineCache` shards and in-memory
+        // `LegacyCache` handles off the render thread once startup lookup and
+        // active compilations have settled.
+        if !self.driver_cache.is_startup_lookup() && !prewarm_active && !any_compiling {
+            let last_evict = self.last_shard_evict_us.load(Relaxed);
+            if now_us.saturating_sub(last_evict) >= EVICT_INTERVAL_US {
+                self.last_shard_evict_us.store(now_us, Relaxed);
+                let small_ram = crate::compile_gate::is_small_host_ram(
+                    crate::compile_gate::total_host_ram_kib(),
+                );
+                let (min_idle, target_bytes) = if small_ram {
+                    (std::time::Duration::from_secs(45), 128 * 1024 * 1024)
+                } else {
+                    (std::time::Duration::from_secs(90), 512 * 1024 * 1024)
+                };
+                let driver_cache = Arc::clone(&self.driver_cache);
+                self.spawn_background(Box::new(move || {
+                    let _ = driver_cache.evict_idle_shards(min_idle, target_bytes, true);
+                }));
+            }
+        }
+
+        if !self.driver_cache.has_unsaved() {
+            return;
+        }
         let interval = self.driver_cache.save_interval().as_micros();
         let interval_us = u64::try_from(interval).unwrap_or(u64::MAX);
         let elapsed_since_save = now_us.saturating_sub(self.last_cache_save_us.load(Relaxed));
         if elapsed_since_save < interval_us {
             return;
         }
-        let prewarm_active =
-            self.compute_prewarm.has_active_workers() || self.graphics_prewarm.has_active_workers();
-        let fully_settled = self.foreground_compiles.idle_us() >= SETTLE_US
-            && self.compiling_pipelines.load(Relaxed) == 0
-            && !prewarm_active;
+        let fully_settled =
+            self.foreground_compiles.idle_us() >= SETTLE_US && !any_compiling && !prewarm_active;
         if fully_settled {
             self.last_cache_save_us.store(now_us, Relaxed);
             self.save_pipeline_cache_in_background();
@@ -6255,6 +6491,23 @@ impl VulkanDevice {
     pub(crate) fn set_highest_retired_sync_fast(&self, id: u64) {
         self.highest_retired_sync_atomic
             .fetch_max(id, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Highest guest sync id for which everything that was deleted before its creation has
+    /// been destroyed.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cleanup_sync_fast(&self) -> u64 {
+        self.cleanup_sync_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Update [`Self::cleanup_sync_fast`] (called by `CommandRecorder` after it destroyed
+    /// the resources).
+    #[inline]
+    pub(crate) fn set_cleanup_sync_fast(&self, id: u64) {
+        self.cleanup_sync_atomic
+            .store(id, std::sync::atomic::Ordering::Release);
     }
 
     /// Publish `(sync_id -> sub_id)` into the lock-free ring and `sync_sub_map`.
@@ -6857,6 +7110,20 @@ impl VulkanDevice {
         (val > 0).then_some((self.sparse_timeline_sem, val))
     }
 
+    /// Give back what [`Self::take_pending_sparse_wait`] returned, for a submission that
+    /// failed: the next one waits instead.
+    pub(crate) fn restore_pending_sparse_wait(&self, value: u64) {
+        self.pending_sparse_wait_val
+            .fetch_max(value, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the next submission waits for sparse memory to be bound.
+    pub(crate) fn has_pending_sparse_wait(&self) -> bool {
+        self.pending_sparse_wait_val
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+
     /// Lock-free wait until the GPU timeline semaphore reaches `target_sub`.
     /// Caller must guarantee `target_sub` has already been submitted to `self.queue`.
     fn wait_timeline_value(&self, target_sub: u64, reason: u8) -> Result<(), VulkanError> {
@@ -6909,11 +7176,10 @@ impl VulkanDevice {
         self.layout_cache.lock()
     }
 
-    /// Lock the application-level graphics and compute pipeline cache.
-    pub(crate) fn pso_cache(
-        &self,
-    ) -> parking_lot::MutexGuard<'_, crate::pipeline_cache::PipelineCacheStore> {
-        self.pso_cache.lock()
+    /// Lock the application-level graphics and compute pipeline cache. It is unlocked again
+    /// whenever the driver compiles something for it.
+    pub(crate) fn pso_cache(&self) -> crate::pipeline_cache::PsoCacheGuard<'_> {
+        crate::pipeline_cache::PsoCacheGuard::lock(&self.pso_cache)
     }
 
     /// Fallback 64 KiB zeroed buffer for unbound buffer slots / zero vertex attrs.
@@ -6997,17 +7263,59 @@ impl VulkanDevice {
     ///
     /// Returns [`VulkanError`] if submission fails.
     pub(crate) fn flush(&self) -> Result<Option<u64>, VulkanError> {
+        self.flush_inner(None)
+    }
+
+    /// Tagged variant of [`Self::flush`] attributing any open render-pass break
+    /// to `cause` when `RYUJINX_DIAG_STATS` is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if submission fails.
+    pub(crate) fn flush_tagged(
+        &self,
+        cause: crate::cb_pool::FlushRpCause,
+    ) -> Result<Option<u64>, VulkanError> {
+        self.flush_inner(Some(cause))
+    }
+
+    fn flush_inner(
+        &self,
+        cause: Option<crate::cb_pool::FlushRpCause>,
+    ) -> Result<Option<u64>, VulkanError> {
+        if self.flushes_count_as_frames() {
+            self.release_unused_sparse_memory();
+        }
         let mut rec = self.recorder.lock();
-        let res = rec.flush(self);
-        if !self.headless_surface_supported
-            && !self
-                .has_seen_present_pass
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let res = match cause {
+            Some(cause) => rec.flush_tagged(self, cause),
+            None => rec.flush(self),
+        };
+        if self.flushes_count_as_frames() {
             let frame = self.advance_frame_number();
             rec.set_frame_number(frame);
         }
         res
+    }
+
+    /// Whether every [`Self::flush`] counts as a frame, because no present pass does.
+    fn flushes_count_as_frames(&self) -> bool {
+        !self.headless_surface_supported
+            && !self
+                .has_seen_present_pass
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Submit the work of a frame that is not presented. It counts as one nevertheless, so
+    /// that everything that depends on the age of resources goes on.
+    pub(crate) fn flush_unpresented_frame(&self) -> Result<Option<u64>, VulkanError> {
+        let flushed = self.flush_tagged(crate::cb_pool::FlushRpCause::Present);
+        if !self.flushes_count_as_frames() {
+            self.release_unused_sparse_memory();
+            let frame = self.advance_frame_number();
+            self.recorder.lock().set_frame_number(frame);
+        }
+        flushed
     }
 
     /// Flush all recorded commands and wait for all in-flight GPU work to finish.
@@ -7135,7 +7443,12 @@ impl VulkanDevice {
                         return Ok(());
                     }
                     if rec.has_active_slot() && sub_id >= rec.current_submission_id() {
-                        let _ = rec.flush(self)?;
+                        let cause = if reason == 6 {
+                            crate::cb_pool::FlushRpCause::WaitQuery
+                        } else {
+                            crate::cb_pool::FlushRpCause::WaitBuf
+                        };
+                        let _ = rec.flush_tagged(self, cause)?;
                     }
                     self.clear_urgent_sync_sub_up_to(sub_id);
                     sub_id < rec.current_submission_id()
@@ -7320,10 +7633,16 @@ impl VulkanDevice {
     }
 
     /// Non-blockingly poll signaled in-flight fences and return the updated
-    /// retired submission ID.
+    /// retired submission ID. Uses `try_lock` on `recorder` so OOM recovery
+    /// triggered while the current thread already holds `recorder` (e.g.
+    /// staging allocation inside recording) never self-deadlocks.
     #[must_use]
     pub(crate) fn reclaim_nonblocking(&self) -> u64 {
-        let retired = self.recorder.lock().reclaim_nonblocking(self);
+        let Some(mut rec) = self.recorder.try_lock() else {
+            return self.retired_submission_id_fast();
+        };
+        let retired = rec.reclaim_nonblocking(self);
+        drop(rec);
         if let Some(state) = self.primary_counters.get() {
             state
                 .last_reclaimed_sub
@@ -7416,9 +7735,7 @@ impl VulkanDevice {
     /// recover memory under OOM pressure.
     pub(crate) fn reclaim_memory_under_pressure(&self) {
         self.trim_prewarmed_pipelines();
-        {
-            // Another thread recording for a moment is no reason to skip the drain.
-            let mut rec = self.recorder.lock();
+        if let Some(mut rec) = self.recorder.try_lock() {
             let _ = rec.flush_and_wait(self);
             rec.release_free_staging(self);
         }
@@ -8149,15 +8466,20 @@ impl VulkanDevice {
     where
         F: FnOnce(&ash::Device, vk::CommandBuffer, vk::DescriptorSet, Option<vk::DescriptorSet>),
     {
+        #[cfg(test)]
+        if let Some(err) = PRESENT_FAILURE.take() {
+            return Err(err.into());
+        }
         self.has_seen_present_pass
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let frame = self.advance_frame_number();
         self.save_pipeline_cache_when_settled();
+        self.release_unused_sparse_memory();
         let mut rec = self.recorder.lock();
         rec.set_frame_number(frame);
         // Keep any open frame draws and the present pass in a single command
         // buffer submission (1 WDDM `vkQueueSubmit` per frame instead of 2).
-        rec.end_render_pass_reason(self, 9);
+        rec.end_render_pass_flush(self, crate::cb_pool::FlushRpCause::Present);
         let (_slot, cmd) = rec.ensure_recording(self)?;
         let ds = rec.allocate_descriptor_set(
             self,
@@ -8192,6 +8514,13 @@ impl VulkanDevice {
         }
     }
 
+    /// Has the live image view `view` pass for a new one that got the same handle.
+    #[cfg(test)]
+    pub(crate) fn renew_image_view(&self, view: vk::ImageView) {
+        assert!(self.is_image_view_live(view));
+        self.live_handles.lock().insert_image_view(view);
+    }
+
     /// Whether `view` is non-null and still a live (not retired) `VkImageView`.
     #[must_use]
     pub(crate) fn is_image_view_live(&self, view: vk::ImageView) -> bool {
@@ -8200,7 +8529,22 @@ impl VulkanDevice {
                 .live_handles
                 .lock()
                 .image_views
-                .contains(&view.as_raw())
+                .contains_key(&view.as_raw())
+    }
+
+    /// ID of the live image view `view`, or `0` if there is none. IDs only ever go up, and
+    /// unlike handles they are never reused.
+    #[must_use]
+    pub(crate) fn image_view_id(&self, view: vk::ImageView) -> u64 {
+        let live = self.live_handles.lock();
+        live.image_views.get(&view.as_raw()).copied().unwrap_or(0)
+    }
+
+    /// ID of the live buffer view `view`, like [`Self::image_view_id`].
+    #[must_use]
+    pub(crate) fn buffer_view_id(&self, view: vk::BufferView) -> u64 {
+        let live = self.live_handles.lock();
+        live.buffer_views.get(&view.as_raw()).copied().unwrap_or(0)
     }
 
     /// Whether `view` is non-null and still a live (not retired) `VkBufferView`.
@@ -8212,7 +8556,7 @@ impl VulkanDevice {
                     .live_handles
                     .lock()
                     .buffer_views
-                    .contains(&view.as_raw()))
+                    .contains_key(&view.as_raw()))
     }
 
     /// Unregister any descriptor/attachment handle carried by `resource` so no
@@ -8220,12 +8564,18 @@ impl VulkanDevice {
     pub(crate) fn unregister_deferred_handle(&self, resource: &crate::cb_pool::DeferredResource) {
         use crate::cb_pool::DeferredResource;
         let removed = match resource {
-            DeferredResource::ImageView(v) => {
-                self.live_handles.lock().image_views.remove(&v.as_raw())
-            }
-            DeferredResource::BufferView(v) => {
-                self.live_handles.lock().buffer_views.remove(&v.as_raw())
-            }
+            DeferredResource::ImageView(v) => self
+                .live_handles
+                .lock()
+                .image_views
+                .remove(&v.as_raw())
+                .is_some(),
+            DeferredResource::BufferView(v) => self
+                .live_handles
+                .lock()
+                .buffer_views
+                .remove(&v.as_raw())
+                .is_some(),
             DeferredResource::Sampler(s) => self.live_handles.lock().samplers.remove(&s.as_raw()),
             _ => false,
         };
@@ -8254,7 +8604,7 @@ impl VulkanDevice {
         byte_weight: u64,
     ) -> Option<crate::cb_pool::DeferredResource> {
         let (crate::cb_pool::DeferredResource::Image(image, _)
-        | crate::cb_pool::DeferredResource::SparseImage(image, _)) = &resource
+        | crate::cb_pool::DeferredResource::SparseImage(image, ..)) = &resource
         else {
             return Some(resource);
         };
@@ -8312,10 +8662,10 @@ impl VulkanDevice {
     pub(crate) fn destroy_retired_sparse_image(
         &self,
         image: vk::Image,
-        slabs: Vec<vk::DeviceMemory>,
+        memory: RetiredSparseMemory,
     ) {
         self.destroy_retired_image(
-            crate::cb_pool::DeferredResource::SparseImage(image, slabs),
+            crate::cb_pool::DeferredResource::SparseImage(image, memory.slabs, memory.last_bind),
             0,
         );
     }
@@ -8354,7 +8704,7 @@ impl VulkanDevice {
         self.bump_draw_inval_epoch();
         crate::pipeline_cache::forget_pre_compile_program_spirv(program_id);
         self.driver_cache.remove_program(program_id);
-        let mut retired = self.pso_cache.lock().evict_program(program_id);
+        let mut retired = self.pso_cache().evict_program(program_id);
         retired.extend(
             self.compute_prewarm
                 .evict(program_id)
@@ -8373,6 +8723,22 @@ impl VulkanDevice {
                 rec.defer_drop(self, res, 0);
             }
         }
+    }
+
+    /// The layout that commands recorded from now on find the image behind `cell` in.
+    ///
+    /// A clear of the image that still waits for its render pass is recorded first, since
+    /// it changes the layout. [`Self::record_batched`] and the functions that copy or upload
+    /// images would record it too, but only after their caller chose the old layout for
+    /// its barriers. With `UNDEFINED`, those would then discard what was just cleared.
+    ///
+    /// The caller must not hold the recorder.
+    pub(crate) fn settled_layout(&self, cell: &ImageLayoutCell) -> vk::ImageLayout {
+        let mut rec = self.recorder.lock();
+        rec.flush_pending_clear_of(self, cell);
+        let layout = cell.get();
+        drop(rec);
+        layout
     }
 
     /// Record image-only commands onto the active batched command buffer outside
@@ -8811,6 +9177,7 @@ impl VulkanDevice {
             ),
         );
         caps.supports_subgroup_quad = self.fragment_quad_ops;
+        caps.supports_subgroup_arithmetic = self.subgroup_arithmetic;
         caps.supports_shader_float64 = features.shader_float64 == vk::TRUE;
         caps.supports_shader_non_uniform_indexing = self.shader_non_uniform_indexing_supported();
         caps.supports_texture_gather_offsets = features.shader_image_gather_extended == vk::TRUE;
@@ -8891,6 +9258,10 @@ impl VulkanDevice {
 
         let device = &self.device;
         let byte_len = (width as usize) * (height as usize) * 4;
+
+        // Guards the graphics queue for `record_and_submit_clear`. It is taken up here
+        // because the recorder is always locked before the allocator.
+        let _graphics_queue = self.recorder.lock();
 
         // -- Color image (render target + transfer source) ------------------
         let image_info = vk::ImageCreateInfo::default()
@@ -11163,7 +11534,7 @@ impl VulkanDevice {
         record: impl FnOnce(vk::CommandBuffer),
     ) -> Result<(), VulkanError> {
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_reason(self, 9);
+        rec.end_render_pass_flush(self, crate::cb_pool::FlushRpCause::OneTime);
         let (_, cmd) = rec.ensure_recording(self)?;
         // SAFETY: `cmd` is recording.
         unsafe { self.checkpoint(cmd, CheckpointKind::ImageOps, 0) };
@@ -11389,7 +11760,7 @@ impl VulkanDevice {
         }
         // SAFETY: `image` is live on this device; caller manages view lifetime.
         let view = unsafe { self.device.create_image_view(&info, None) }?;
-        self.live_handles.lock().image_views.insert(view.as_raw());
+        self.live_handles.lock().insert_image_view(view);
         Ok(view)
     }
 
@@ -11437,7 +11808,7 @@ impl VulkanDevice {
         new_layout: vk::ImageLayout,
     ) -> vk::ImageMemoryBarrier<'static> {
         #[cfg(test)]
-        note_barrier_to(new_layout);
+        note_barrier(old_layout, new_layout);
         vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
@@ -12262,7 +12633,7 @@ impl VulkanDevice {
     /// buffer is deferred until fence retirement).
     pub(crate) fn upload_pixels(
         &self,
-        image: vk::Image,
+        image: impl Into<UploadImage>,
         old_layout: vk::ImageLayout,
         width: u32,
         height: u32,
@@ -12285,6 +12656,46 @@ impl VulkanDevice {
         )
     }
 
+    /// Allocate `byte_len` bytes of staging memory for a chunk of an upload, as the buffer
+    /// with the offset and the pointer to write to. The fourth value owns the buffer if the
+    /// chunk does not fit in the staging ring, which never happens if the upload is hoisted.
+    ///
+    /// The image is back in its old layout if this fails.
+    fn alloc_upload_staging(
+        &self,
+        rec: &mut crate::cb_pool::CommandRecorder,
+        transition: &UploadTransition,
+        byte_len: usize,
+    ) -> Result<UploadStaging, VulkanError> {
+        let alloc = |rec: &mut crate::cb_pool::CommandRecorder| {
+            #[cfg(test)]
+            spend_upload_staging_budget()?;
+            // The ring keeps the memory until the current submission retires. The
+            // `defer_drop` of the previous chunk may have submitted the last one.
+            if transition.hoisted.is_none() {
+                rec.ensure_recording(self)?;
+            }
+            if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
+                return Ok((buf, off, ptr, None));
+            }
+            if transition.hoisted.is_some() {
+                return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY.into());
+            }
+            let (buf, alloc) = self.create_host_buffer(
+                byte_len,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                self.host_buffer_location(),
+            )?;
+            let ptr = alloc
+                .mapped_ptr()
+                .expect("host staging mapped")
+                .as_ptr()
+                .cast::<u8>();
+            Ok((buf, 0, ptr, Some((buf, alloc))))
+        };
+        alloc(rec).inspect_err(|_| transition.roll_back(self, rec))
+    }
+
     /// Format-agnostic batched upload of `data` into `(level, layer)` of `image`,
     /// leaving it in `final_layout`. Safe for arbitrary color/compressed/depth formats
     /// (zero-pads staging buffer if `data` is shorter than the Vulkan-required
@@ -12296,7 +12707,7 @@ impl VulkanDevice {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn upload_image_bytes(
         &self,
-        image: vk::Image,
+        image: impl Into<UploadImage>,
         old_layout: vk::ImageLayout,
         final_layout: vk::ImageLayout,
         aspect: vk::ImageAspectFlags,
@@ -12314,23 +12725,8 @@ impl VulkanDevice {
         if data.is_empty() || width == 0 || height == 0 {
             return Ok(old_layout);
         }
-        let device = &self.device;
+        let image = image.into();
         let range = single_subresource(aspect, level, layer);
-        let to_dst = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .old_layout(old_layout)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(range);
-        let to_final = final_barrier(
-            image,
-            range,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            final_layout,
-        );
 
         // Combined Depth+Stencil formats must upload DEPTH (4 BPP) and STENCIL
         // (1 BPP) as two distinct `VkBufferImageCopy` regions (Vulkan forbids
@@ -12359,8 +12755,17 @@ impl VulkanDevice {
             } else {
                 height
             };
+            // The planes of every strip are aligned on their own.
+            let total_len = byte_len + 16 * (height.div_ceil(strip_rows.max(1)) as usize);
             let mut rec = self.recorder.lock();
-            rec.end_render_pass_keep_mirrors(self, 7);
+            let mut transition = UploadTransition::start(
+                self,
+                &mut rec,
+                &image,
+                range,
+                (old_layout, final_layout),
+                total_len,
+            );
             let mut y0 = 0u32;
             while y0 < height {
                 let rows = strip_rows.min(height - y0);
@@ -12374,29 +12779,8 @@ impl VulkanDevice {
                 let s_slice = &stencil_plane[tex_start..tex_start + tex_cnt];
                 let s_off = (d_slice.len() + 15) & !15;
                 let chunk_bytes = s_off + s_slice.len();
-                let (_, cmd) = rec.ensure_recording(self)?;
-                if y0 == 0 {
-                    // SAFETY: `cmd` is recording outside a render pass.
-                    unsafe { cmd_barrier(device, cmd, &to_dst) };
-                }
-                let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
-                let (staging, staging_offset, dst_ptr) =
-                    if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
-                        (buf, off, ptr)
-                    } else {
-                        let (buf, alloc) = self.create_host_buffer(
-                            chunk_bytes,
-                            vk::BufferUsageFlags::TRANSFER_SRC,
-                            self.host_buffer_location(),
-                        )?;
-                        let ptr = alloc
-                            .mapped_ptr()
-                            .expect("host staging mapped")
-                            .as_ptr()
-                            .cast::<u8>();
-                        dedicated_staging = Some((buf, alloc));
-                        (buf, 0u64, ptr)
-                    };
+                let (staging, staging_offset, dst_ptr, dedicated_staging) =
+                    self.alloc_upload_staging(&mut rec, &transition, chunk_bytes)?;
                 // SAFETY: staging covers `chunk_bytes` bytes.
                 unsafe {
                     std::ptr::copy_nonoverlapping(d_slice.as_ptr(), dst_ptr, d_slice.len());
@@ -12409,7 +12793,7 @@ impl VulkanDevice {
                 if let Some((_, ref alloc)) = dedicated_staging {
                     self.flush_allocation(alloc, 0, chunk_bytes as u64);
                 }
-                let depth_region = [vk::BufferImageCopy::default()
+                let depth_region = vk::BufferImageCopy::default()
                     .buffer_offset(staging_offset)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
@@ -12427,8 +12811,8 @@ impl VulkanDevice {
                         width,
                         height: rows,
                         depth,
-                    })];
-                let stencil_region = [vk::BufferImageCopy::default()
+                    });
+                let stencil_region = vk::BufferImageCopy::default()
                     .buffer_offset(staging_offset + s_off as u64)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
@@ -12446,25 +12830,8 @@ impl VulkanDevice {
                         width,
                         height: rows,
                         depth,
-                    })];
-                // SAFETY: `cmd` is recording outside a render pass.
-                unsafe {
-                    self.checkpoint(cmd, CheckpointKind::Copy, 0);
-                    device.cmd_copy_buffer_to_image(
-                        cmd,
-                        staging,
-                        image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &depth_region,
-                    );
-                    device.cmd_copy_buffer_to_image(
-                        cmd,
-                        staging,
-                        image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &stencil_region,
-                    );
-                }
+                    });
+                transition.copy(self, &mut rec, staging, &[depth_region, stencil_region])?;
                 if let Some((buf, alloc)) = dedicated_staging {
                     rec.defer_drop(
                         self,
@@ -12474,10 +12841,7 @@ impl VulkanDevice {
                 }
                 y0 += rows;
             }
-            let (_, cmd) = rec.ensure_recording(self)?;
-            // SAFETY: `cmd` is recording outside a render pass.
-            unsafe { cmd_final_barriers(device, cmd, [to_final]) };
-            rec.note_command(self)?;
+            transition.finish(self, &mut rec)?;
             drop(rec);
             return Ok(final_layout);
         }
@@ -12510,7 +12874,14 @@ impl VulkanDevice {
         };
 
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_keep_mirrors(self, 7);
+        let mut transition = UploadTransition::start(
+            self,
+            &mut rec,
+            &image,
+            range,
+            (old_layout, final_layout),
+            byte_len,
+        );
 
         // Stream `> 8 MiB` color/compressed uploads in `4 MiB` block-row-aligned
         // strips through `StagingRing` (mirroring the depth-stencil strip loop)
@@ -12527,9 +12898,6 @@ impl VulkanDevice {
         if byte_len > strip_upload_threshold && dst_row_stride > 0 && blocks_y > 0 {
             let slice_dst_bytes = blocks_y.saturating_mul(dst_row_stride);
             let slice_src_bytes = blocks_y.saturating_mul(src_row_stride);
-            let (_, first_cmd) = rec.ensure_recording(self)?;
-            // SAFETY: `first_cmd` is recording outside a render pass.
-            unsafe { cmd_barrier(device, first_cmd, &to_dst) };
 
             if depth > 1 && slice_dst_bytes <= max_strip_bytes {
                 let z_step = u32::try_from(
@@ -12540,26 +12908,8 @@ impl VulkanDevice {
                 while z0 < depth {
                     let z_cnt = z_step.min(depth - z0);
                     let chunk_bytes = (z_cnt as usize).saturating_mul(slice_dst_bytes);
-                    let (_, cmd) = rec.ensure_recording(self)?;
-                    let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> =
-                        None;
-                    let (staging, staging_offset, dst_ptr) =
-                        if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
-                            (buf, off, ptr)
-                        } else {
-                            let (buf, alloc) = self.create_host_buffer(
-                                chunk_bytes,
-                                vk::BufferUsageFlags::TRANSFER_SRC,
-                                self.host_buffer_location(),
-                            )?;
-                            let ptr = alloc
-                                .mapped_ptr()
-                                .expect("host staging mapped")
-                                .as_ptr()
-                                .cast::<u8>();
-                            dedicated_staging = Some((buf, alloc));
-                            (buf, 0u64, ptr)
-                        };
+                    let (staging, staging_offset, dst_ptr, dedicated_staging) =
+                        self.alloc_upload_staging(&mut rec, &transition, chunk_bytes)?;
                     // SAFETY: staging covers `chunk_bytes` bytes; non-overlapping.
                     unsafe {
                         if repack_rows {
@@ -12622,17 +12972,7 @@ impl VulkanDevice {
                             height,
                             depth: z_cnt,
                         })];
-                    // SAFETY: `cmd` is recording outside a render pass.
-                    unsafe {
-                        self.checkpoint(cmd, CheckpointKind::Copy, 0);
-                        device.cmd_copy_buffer_to_image(
-                            cmd,
-                            staging,
-                            image,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &region,
-                        );
-                    }
+                    transition.copy(self, &mut rec, staging, &region)?;
                     if let Some((buf, alloc)) = dedicated_staging {
                         rec.defer_drop(
                             self,
@@ -12655,27 +12995,8 @@ impl VulkanDevice {
                             .min(height.saturating_sub(y0))
                             .max(1);
                         let chunk_bytes = b_rows.saturating_mul(dst_row_stride);
-                        let (_, cmd) = rec.ensure_recording(self)?;
-                        let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> =
-                            None;
-                        let (staging, staging_offset, dst_ptr) = if let Some((buf, off, ptr)) =
-                            rec.alloc_staging(self, chunk_bytes, 256)?
-                        {
-                            (buf, off, ptr)
-                        } else {
-                            let (buf, alloc) = self.create_host_buffer(
-                                chunk_bytes,
-                                vk::BufferUsageFlags::TRANSFER_SRC,
-                                self.host_buffer_location(),
-                            )?;
-                            let ptr = alloc
-                                .mapped_ptr()
-                                .expect("host staging mapped")
-                                .as_ptr()
-                                .cast::<u8>();
-                            dedicated_staging = Some((buf, alloc));
-                            (buf, 0u64, ptr)
-                        };
+                        let (staging, staging_offset, dst_ptr, dedicated_staging) =
+                            self.alloc_upload_staging(&mut rec, &transition, chunk_bytes)?;
                         // SAFETY: staging covers `chunk_bytes` bytes; non-overlapping.
                         unsafe {
                             if repack_rows {
@@ -12742,17 +13063,7 @@ impl VulkanDevice {
                                 height: rows,
                                 depth: 1,
                             })];
-                        // SAFETY: `cmd` is recording outside a render pass.
-                        unsafe {
-                            self.checkpoint(cmd, CheckpointKind::Copy, 0);
-                            device.cmd_copy_buffer_to_image(
-                                cmd,
-                                staging,
-                                image,
-                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                &region,
-                            );
-                        }
+                        transition.copy(self, &mut rec, staging, &region)?;
                         if let Some((buf, alloc)) = dedicated_staging {
                             rec.defer_drop(
                                 self,
@@ -12765,36 +13076,15 @@ impl VulkanDevice {
                 }
             }
 
-            let (_, last_cmd) = rec.ensure_recording(self)?;
-            // SAFETY: `last_cmd` is recording outside a render pass.
-            unsafe { cmd_final_barriers(device, last_cmd, [to_final]) };
-            rec.note_command(self)?;
+            transition.finish(self, &mut rec)?;
             drop(rec);
             return Ok(final_layout);
         }
 
-        let (_, cmd) = rec.ensure_recording(self)?;
-
         // Fast path: sub-allocate from the persistently-mapped staging ring
         // (zero `vkCreateBuffer` / allocator / `vkDestroyBuffer` churn).
-        let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
-        let (staging, staging_offset, dst_ptr) =
-            if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
-                (buf, off, ptr)
-            } else {
-                let (buf, alloc) = self.create_host_buffer(
-                    byte_len,
-                    vk::BufferUsageFlags::TRANSFER_SRC,
-                    self.host_buffer_location(),
-                )?;
-                let ptr = alloc
-                    .mapped_ptr()
-                    .expect("host staging mapped")
-                    .as_ptr()
-                    .cast::<u8>();
-                dedicated_staging = Some((buf, alloc));
-                (buf, 0u64, ptr)
-            };
+        let (staging, staging_offset, dst_ptr, dedicated_staging) =
+            self.alloc_upload_staging(&mut rec, &transition, byte_len)?;
 
         // SAFETY: mapped region covers `byte_len`; not aliased.
         unsafe {
@@ -12841,20 +13131,7 @@ impl VulkanDevice {
                 height,
                 depth,
             })];
-        // SAFETY: `cmd` is recording outside a render pass; `staging` stays
-        // alive until this submission retires (either ring-managed or deferred).
-        unsafe {
-            self.checkpoint(cmd, CheckpointKind::Copy, 0);
-            cmd_barrier(device, cmd, &to_dst);
-            device.cmd_copy_buffer_to_image(
-                cmd,
-                staging,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &region,
-            );
-            cmd_final_barriers(device, cmd, [to_final]);
-        }
+        transition.copy(self, &mut rec, staging, &region)?;
         if let Some((buf, alloc)) = dedicated_staging {
             rec.defer_drop(
                 self,
@@ -12862,9 +13139,41 @@ impl VulkanDevice {
                 byte_len as u64,
             );
         }
-        rec.note_command(self)?;
+        transition.finish(self, &mut rec)?;
         drop(rec);
         Ok(final_layout)
+    }
+
+    /// Transition `range` of `image` from `UNDEFINED` to `new_layout` ahead of the active
+    /// command buffer, if that keeps a render pass open. Returns whether it did.
+    pub(crate) fn try_hoist_initialization(
+        &self,
+        image: &UploadImage,
+        range: vk::ImageSubresourceRange,
+        new_layout: vk::ImageLayout,
+    ) -> bool {
+        let old_layout = vk::ImageLayout::UNDEFINED;
+        let aspect = range.aspect_mask;
+        let mut rec = self.recorder.lock();
+        let Some(hoisted) = rec.try_hoist_image_upload(self, image, aspect, old_layout, 0) else {
+            return false;
+        };
+        #[cfg(test)]
+        note_barrier(old_layout, new_layout);
+        let (src_stages, src_access) = hoisted.follows;
+        let (dst_stages, dst_access) = next_image_use(new_layout, aspect);
+        let barrier = vk::ImageMemoryBarrier::default()
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image.image)
+            .subresource_range(range);
+        rec.push_hoisted_barrier(hoisted, &barrier, (src_stages, dst_stages));
+        rec.bump_layout_transition_gen();
+        true
     }
 
     /// Upload multiple `(level, layer, z_offset, width, height, depth, data)`
@@ -12878,7 +13187,7 @@ impl VulkanDevice {
     )]
     pub(crate) fn upload_image_subresources_batch(
         &self,
-        image: vk::Image,
+        image: impl Into<UploadImage>,
         old_layout: vk::ImageLayout,
         final_layout: vk::ImageLayout,
         aspect: vk::ImageAspectFlags,
@@ -12893,7 +13202,7 @@ impl VulkanDevice {
         if slices.is_empty() {
             return Ok(old_layout);
         }
-        let device = &self.device;
+        let image = image.into();
         let (bw, bh, bpb) = crate::format_table::vk_format_block_info(vk_format);
         let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
             vk::ImageAspectFlags::DEPTH
@@ -12906,21 +13215,6 @@ impl VulkanDevice {
             .level_count(level_count.max(1))
             .base_array_layer(base_layer)
             .layer_count(layer_count.max(1));
-        let to_dst = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .old_layout(old_layout)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(range);
-        let to_final = final_barrier(
-            image,
-            range,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            final_layout,
-        );
 
         let compute_slice_layout = |w: u32, h: u32, d: u32, data_len: usize| {
             let blocks_x = w.div_ceil(bw) as usize;
@@ -12951,14 +13245,23 @@ impl VulkanDevice {
             )
         };
 
+        let total_len = slices
+            .iter()
+            .map(|&(_, _, _, w, h, d, data)| {
+                let (_, byte_len, _, _, _, _) = compute_slice_layout(w, h, d, data.len());
+                byte_len.next_multiple_of(16)
+            })
+            .sum();
+
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_keep_mirrors(self, 7);
-        let (_, cmd) = rec.ensure_recording(self)?;
-        // SAFETY: `cmd` is recording outside a render pass.
-        unsafe {
-            self.checkpoint(cmd, CheckpointKind::Barrier, 0);
-            cmd_barrier(device, cmd, &to_dst);
-        }
+        let mut transition = UploadTransition::start(
+            self,
+            &mut rec,
+            &image,
+            range,
+            (old_layout, final_layout),
+            total_len,
+        );
 
         let mut idx = 0usize;
         while idx < slices.len() {
@@ -12979,24 +13282,8 @@ impl VulkanDevice {
                 continue;
             }
 
-            let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
-            let (staging, staging_offset, dst_ptr) =
-                if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
-                    (buf, off, ptr)
-                } else {
-                    let (buf, alloc) = self.create_host_buffer(
-                        chunk_bytes,
-                        vk::BufferUsageFlags::TRANSFER_SRC,
-                        self.host_buffer_location(),
-                    )?;
-                    let ptr = alloc
-                        .mapped_ptr()
-                        .expect("host staging mapped")
-                        .as_ptr()
-                        .cast::<u8>();
-                    dedicated_staging = Some((buf, alloc));
-                    (buf, 0u64, ptr)
-                };
+            let (staging, staging_offset, dst_ptr, dedicated_staging) =
+                self.alloc_upload_staging(&mut rec, &transition, chunk_bytes)?;
 
             let mut copies: Vec<vk::BufferImageCopy> = Vec::with_capacity(end - idx);
             let mut cursor = 0usize;
@@ -13059,20 +13346,7 @@ impl VulkanDevice {
                 self.flush_allocation(alloc, 0, chunk_bytes as u64);
             }
             if !copies.is_empty() {
-                // The previous chunk's `defer_drop` may have submitted the command buffer.
-                let (_, cmd) = rec.ensure_recording(self)?;
-                // SAFETY: `cmd` is recording outside a render pass; `staging` stays
-                // alive until this submission retires.
-                unsafe {
-                    self.checkpoint(cmd, CheckpointKind::Copy, 0);
-                    device.cmd_copy_buffer_to_image(
-                        cmd,
-                        staging,
-                        image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &copies,
-                    );
-                }
+                transition.copy(self, &mut rec, staging, &copies)?;
             }
             if let Some((buf, alloc)) = dedicated_staging {
                 rec.defer_drop(
@@ -13084,11 +13358,7 @@ impl VulkanDevice {
             idx = end;
         }
 
-        // The last chunk's `defer_drop` may have submitted the command buffer.
-        let (_, cmd) = rec.ensure_recording(self)?;
-        // SAFETY: `cmd` is recording outside a render pass.
-        unsafe { cmd_final_barriers(device, cmd, [to_final]) };
-        rec.note_command(self)?;
+        transition.finish(self, &mut rec)?;
         drop(rec);
         Ok(final_layout)
     }
@@ -13103,7 +13373,7 @@ impl VulkanDevice {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn upload_pixels_region(
         &self,
-        image: vk::Image,
+        image: impl Into<UploadImage>,
         old_layout: vk::ImageLayout,
         final_layout: vk::ImageLayout,
         aspect: vk::ImageAspectFlags,
@@ -13120,21 +13390,8 @@ impl VulkanDevice {
         if pixels.is_empty() || min_bytes == 0 || width == 0 || height == 0 {
             return Ok(old_layout);
         }
-        let device = &self.device;
-        let to_dst = Self::subresource_barrier(
-            image,
-            aspect,
-            level,
-            layer,
-            old_layout,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
-        let to_final = final_barrier(
-            image,
-            single_subresource(aspect, level, layer),
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            final_layout,
-        );
+        let image = image.into();
+        let range = single_subresource(aspect, level, layer);
         let texel_count = (width as usize).saturating_mul(height as usize);
         if let Some((depth_plane, stencil_plane)) = crate::format_table::unpack_depth_stencil_planes(
             gal_format,
@@ -13147,26 +13404,16 @@ impl VulkanDevice {
             let stencil_off = (depth_len + 15) & !15;
             let byte_len = stencil_off + stencil_plane.len();
             let mut rec = self.recorder.lock();
-            rec.end_render_pass_keep_mirrors(self, 7);
-            let (_, cmd) = rec.ensure_recording(self)?;
-            let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
-            let (staging, staging_offset, dst_ptr) =
-                if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
-                    (buf, off, ptr)
-                } else {
-                    let (buf, alloc) = self.create_host_buffer(
-                        byte_len,
-                        vk::BufferUsageFlags::TRANSFER_SRC,
-                        self.host_buffer_location(),
-                    )?;
-                    let ptr = alloc
-                        .mapped_ptr()
-                        .expect("host staging mapped")
-                        .as_ptr()
-                        .cast::<u8>();
-                    dedicated_staging = Some((buf, alloc));
-                    (buf, 0u64, ptr)
-                };
+            let mut transition = UploadTransition::start(
+                self,
+                &mut rec,
+                &image,
+                range,
+                (old_layout, final_layout),
+                byte_len,
+            );
+            let (staging, staging_offset, dst_ptr, dedicated_staging) =
+                self.alloc_upload_staging(&mut rec, &transition, byte_len)?;
             // SAFETY: staging covers `byte_len` bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(depth_plane.as_ptr(), dst_ptr, depth_len);
@@ -13219,19 +13466,7 @@ impl VulkanDevice {
                         depth: 1,
                     }),
             ];
-            // SAFETY: `cmd` is recording outside a render pass.
-            unsafe {
-                self.checkpoint(cmd, CheckpointKind::Copy, 0);
-                cmd_barrier(device, cmd, &to_dst);
-                device.cmd_copy_buffer_to_image(
-                    cmd,
-                    staging,
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &regions,
-                );
-                cmd_final_barriers(device, cmd, [to_final]);
-            }
+            transition.copy(self, &mut rec, staging, &regions)?;
             if let Some((buf, alloc)) = dedicated_staging {
                 rec.defer_drop(
                     self,
@@ -13239,7 +13474,7 @@ impl VulkanDevice {
                     byte_len as u64,
                 );
             }
-            rec.note_command(self)?;
+            transition.finish(self, &mut rec)?;
             drop(rec);
             return Ok(final_layout);
         }
@@ -13250,27 +13485,16 @@ impl VulkanDevice {
             aspect
         };
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_keep_mirrors(self, 7);
-        let (_, cmd) = rec.ensure_recording(self)?;
-
-        let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
-        let (staging, staging_offset, dst_ptr) =
-            if let Some((buf, off, ptr)) = rec.alloc_staging(self, byte_len, 256)? {
-                (buf, off, ptr)
-            } else {
-                let (buf, alloc) = self.create_host_buffer(
-                    byte_len,
-                    vk::BufferUsageFlags::TRANSFER_SRC,
-                    self.host_buffer_location(),
-                )?;
-                let ptr = alloc
-                    .mapped_ptr()
-                    .expect("host staging mapped")
-                    .as_ptr()
-                    .cast::<u8>();
-                dedicated_staging = Some((buf, alloc));
-                (buf, 0u64, ptr)
-            };
+        let mut transition = UploadTransition::start(
+            self,
+            &mut rec,
+            &image,
+            range,
+            (old_layout, final_layout),
+            byte_len,
+        );
+        let (staging, staging_offset, dst_ptr, dedicated_staging) =
+            self.alloc_upload_staging(&mut rec, &transition, byte_len)?;
 
         // SAFETY: mapped region covers `byte_len` >= `pixels.len()`; not aliased.
         unsafe {
@@ -13302,20 +13526,7 @@ impl VulkanDevice {
                 height,
                 depth: 1,
             })];
-        // SAFETY: `cmd` is recording outside a render pass; `staging` stays
-        // alive until this submission retires.
-        unsafe {
-            self.checkpoint(cmd, CheckpointKind::Copy, 0);
-            cmd_barrier(device, cmd, &to_dst);
-            device.cmd_copy_buffer_to_image(
-                cmd,
-                staging,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &region,
-            );
-            cmd_final_barriers(device, cmd, [to_final]);
-        }
+        transition.copy(self, &mut rec, staging, &region)?;
         if let Some((buf, alloc)) = dedicated_staging {
             rec.defer_drop(
                 self,
@@ -13323,7 +13534,7 @@ impl VulkanDevice {
                 byte_len as u64,
             );
         }
-        rec.note_command(self)?;
+        transition.finish(self, &mut rec)?;
         drop(rec);
         Ok(final_layout)
     }
@@ -13335,7 +13546,7 @@ impl VulkanDevice {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn upload_pixels_regions_batch(
         &self,
-        image: vk::Image,
+        image: impl Into<UploadImage>,
         old_layout: vk::ImageLayout,
         final_layout: vk::ImageLayout,
         aspect: vk::ImageAspectFlags,
@@ -13348,7 +13559,7 @@ impl VulkanDevice {
         if regions.is_empty() {
             return Ok(old_layout);
         }
-        let device = &self.device;
+        let image = image.into();
         let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
             vk::ImageAspectFlags::DEPTH
         } else {
@@ -13360,30 +13571,23 @@ impl VulkanDevice {
             .level_count(levels.max(1))
             .base_array_layer(0)
             .layer_count(layers.max(1));
-        let to_dst = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .old_layout(old_layout)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(range);
-        let to_final = final_barrier(
-            image,
-            range,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            final_layout,
-        );
+        let total_len = regions
+            .iter()
+            .map(|&(_, _, _, _, _, w, h, pixels)| {
+                let min_b = crate::format_table::vk_format_image_byte_size(vk_format, w, h);
+                pixels.len().max(min_b).next_multiple_of(16)
+            })
+            .sum();
 
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_keep_mirrors(self, 7);
-        let (_, cmd) = rec.ensure_recording(self)?;
-        // SAFETY: `cmd` is recording outside a render pass.
-        unsafe {
-            self.checkpoint(cmd, CheckpointKind::Barrier, 0);
-            cmd_barrier(device, cmd, &to_dst);
-        }
+        let mut transition = UploadTransition::start(
+            self,
+            &mut rec,
+            &image,
+            range,
+            (old_layout, final_layout),
+            total_len,
+        );
 
         let mut idx = 0usize;
         while idx < regions.len() {
@@ -13404,24 +13608,8 @@ impl VulkanDevice {
                 continue;
             }
 
-            let mut dedicated_staging: Option<(vk::Buffer, crate::memory::Allocation)> = None;
-            let (staging, staging_offset, dst_ptr) =
-                if let Some((buf, off, ptr)) = rec.alloc_staging(self, chunk_bytes, 256)? {
-                    (buf, off, ptr)
-                } else {
-                    let (buf, alloc) = self.create_host_buffer(
-                        chunk_bytes,
-                        vk::BufferUsageFlags::TRANSFER_SRC,
-                        self.host_buffer_location(),
-                    )?;
-                    let ptr = alloc
-                        .mapped_ptr()
-                        .expect("host staging mapped")
-                        .as_ptr()
-                        .cast::<u8>();
-                    dedicated_staging = Some((buf, alloc));
-                    (buf, 0u64, ptr)
-                };
+            let (staging, staging_offset, dst_ptr, dedicated_staging) =
+                self.alloc_upload_staging(&mut rec, &transition, chunk_bytes)?;
 
             let mut copies: Vec<vk::BufferImageCopy> = Vec::with_capacity(end - idx);
             let mut cursor = 0usize;
@@ -13472,20 +13660,7 @@ impl VulkanDevice {
                 self.flush_allocation(alloc, 0, chunk_bytes as u64);
             }
             if !copies.is_empty() {
-                // The previous chunk's `defer_drop` may have submitted the command buffer.
-                let (_, cmd) = rec.ensure_recording(self)?;
-                // SAFETY: `cmd` is recording outside a render pass; `staging` lives
-                // until this submission retires.
-                unsafe {
-                    self.checkpoint(cmd, CheckpointKind::Copy, 0);
-                    device.cmd_copy_buffer_to_image(
-                        cmd,
-                        staging,
-                        image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &copies,
-                    );
-                }
+                transition.copy(self, &mut rec, staging, &copies)?;
             }
             if let Some((buf, alloc)) = dedicated_staging {
                 rec.defer_drop(
@@ -13497,11 +13672,7 @@ impl VulkanDevice {
             idx = end;
         }
 
-        // The last chunk's `defer_drop` may have submitted the command buffer.
-        let (_, cmd) = rec.ensure_recording(self)?;
-        // SAFETY: `cmd` is recording outside a render pass.
-        unsafe { cmd_final_barriers(device, cmd, [to_final]) };
-        rec.note_command(self)?;
+        transition.finish(self, &mut rec)?;
         drop(rec);
         Ok(final_layout)
     }
@@ -13953,7 +14124,7 @@ impl VulkanDevice {
             .size(total_bytes);
 
         let mut rec = self.recorder.lock();
-        rec.end_render_pass_reason(self, 9);
+        rec.end_render_pass_flush(self, crate::cb_pool::FlushRpCause::ImageDownload);
         let (_, cmd) = rec.ensure_recording(self)?;
         // SAFETY: `cmd` is recording outside a render pass, and the caller keeps
         // `staging` until the submission retires.
@@ -14334,7 +14505,7 @@ impl VulkanDevice {
         range: vk::DeviceSize,
     ) -> Result<vk::BufferView, VulkanError> {
         let view = self.create_buffer_view_raw(buffer, format, offset, range)?;
-        self.live_handles.lock().buffer_views.insert(view.as_raw());
+        self.live_handles.lock().insert_buffer_view(view);
         Ok(view)
     }
 
@@ -14409,7 +14580,7 @@ impl VulkanDevice {
             let mut cache = self.buffer_view_cache.lock();
             let res = cache.get_touch_pin(buffer, key, cur_frame).map_or_else(
                 || {
-                    self.live_handles.lock().buffer_views.insert(view.as_raw());
+                    self.live_handles.lock().insert_buffer_view(view);
                     if cache.has_capacity_for(buffer, is_very_low_vram, is_low_vram) {
                         cache.insert_pinned(buffer, key, view, cur_frame);
                         (view, true)
@@ -14846,78 +15017,11 @@ impl VulkanDevice {
             let buf_bind = [vk::SparseBufferMemoryBindInfo::default()
                 .buffer(buffer)
                 .binds(binds)];
-            if self.sparse_timeline_sem == vk::Semaphore::null() {
-                let bind_info = [vk::BindSparseInfo::default().buffer_binds(&buf_bind)];
-                // Fallback when timeline semaphores are unavailable: wait on a fence
-                // so page-table updates are resident before any draw or compute dispatch.
-                // SAFETY: valid default fence create info; destroyed immediately below.
-                let fence = unsafe {
-                    self.device
-                        .create_fence(&vk::FenceCreateInfo::default(), None)
-                };
-                let fence = match fence {
-                    Ok(f) => f,
-                    Err(err) => {
-                        // SAFETY: buffer was not exposed externally.
-                        unsafe { self.device.destroy_buffer(buffer, None) };
-                        return Err(err.into());
-                    }
-                };
-                let res = {
-                    let _rec = self.recorder.lock();
-                    // SAFETY: queue access externally synchronized via `self.recorder`;
-                    // every bound memory range is 64 KiB-aligned and live.
-                    unsafe { self.device.queue_bind_sparse(self.queue, &bind_info, fence) }
-                };
-                let wait_res = if res.is_ok() {
-                    // SAFETY: `fence` was submitted to `queue_bind_sparse` above.
-                    unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
-                } else {
-                    Ok(())
-                };
-                // SAFETY: fence wait completed (or submit failed); safe to destroy.
-                unsafe { self.device.destroy_fence(fence, None) };
-                if let Err(err) = res.and(wait_res) {
-                    // SAFETY: buffer was not exposed externally.
-                    unsafe { self.device.destroy_buffer(buffer, None) };
-                    return Err(err.into());
-                }
-            } else {
-                let sig_sems = [self.sparse_timeline_sem];
-                let res = {
-                    let _rec = self.recorder.lock();
-                    // Allocate strictly monotonic signal value while holding `recorder`
-                    // so queue submission order matches timeline value order, mirroring
-                    // `bind_sparse_image_memory` with zero blocking CPU fence wait.
-                    let sig_val = self
-                        .sparse_timeline_val
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                        + 1;
-                    let sig_vals = [sig_val];
-                    let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
-                        .signal_semaphore_values(&sig_vals);
-                    let bind_info = [vk::BindSparseInfo::default()
-                        .buffer_binds(&buf_bind)
-                        .signal_semaphores(&sig_sems)
-                        .push_next(&mut timeline_info)];
-                    // SAFETY: queue access externally synchronized via `self.recorder`;
-                    // every bound memory range is 64 KiB-aligned and live; timeline
-                    // signal values are strictly monotonic.
-                    let r = unsafe {
-                        self.device
-                            .queue_bind_sparse(self.queue, &bind_info, vk::Fence::null())
-                    };
-                    if r.is_ok() {
-                        self.pending_sparse_wait_val
-                            .fetch_max(sig_val, std::sync::atomic::Ordering::Release);
-                    }
-                    r
-                };
-                if let Err(err) = res {
-                    // SAFETY: buffer was not exposed externally.
-                    unsafe { self.device.destroy_buffer(buffer, None) };
-                    return Err(err.into());
-                }
+            let bind = vk::BindSparseInfo::default().buffer_binds(&buf_bind);
+            if let Err(err) = self.queue_bind_sparse(bind, false) {
+                // SAFETY: buffer was not exposed externally.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(err);
             }
         }
         Ok(buffer)
@@ -15186,19 +15290,153 @@ impl VulkanDevice {
         allocate_primary()
     }
 
+    /// Submits `bind`, and returns the value that `sparse_timeline_sem` has afterwards
+    /// (see [`Self::is_sparse_bind_done`]). When Vulkan 1.2 timeline semaphores are
+    /// available, signals `sparse_timeline_sem` asynchronously and attaches a GPU-side wait
+    /// to the next `vkQueueSubmit` (zero CPU fence stall!). Falls back to a fence wait only
+    /// when timeline semaphores are unavailable, and returns 0.
+    ///
+    /// With `after_gpu_work`, the GPU first finishes everything submitted so far.
+    fn queue_bind_sparse(
+        &self,
+        bind: vk::BindSparseInfo<'_>,
+        after_gpu_work: bool,
+    ) -> Result<u64, VulkanError> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let mut rec = self.recorder.lock();
+        // The id of a submission that failed is used again, so this one was submitted.
+        let last_submission = rec.current_submission_id().saturating_sub(1);
+        if self.sparse_timeline_sem == vk::Semaphore::null()
+            || self.timeline_sem == vk::Semaphore::null()
+        {
+            if after_gpu_work {
+                rec.wait_submission(self, last_submission)?;
+            }
+            // SAFETY: valid fence create info; destroyed immediately below.
+            let fence = unsafe {
+                self.device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            }?;
+            // SAFETY: queue access externally synchronized via `self.recorder`; every bound
+            // memory range is aligned and live.
+            let res = unsafe { self.device.queue_bind_sparse(self.queue, &[bind], fence) };
+            drop(rec);
+            let wait_res = if res.is_ok() {
+                // SAFETY: `fence` was submitted to `queue_bind_sparse` above.
+                unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
+            } else {
+                Ok(())
+            };
+            // SAFETY: fence wait completed (or submit failed); safe to destroy.
+            unsafe { self.device.destroy_fence(fence, None) };
+            res.and(wait_res)?;
+            return Ok(0);
+        }
+
+        // Binds can overtake each other if only some of them have to wait. The timeline
+        // would go backwards then, and a chunk that is in use again could be unbound last.
+        let wait_sems = [self.sparse_timeline_sem, self.timeline_sem];
+        let wait_vals = [self.last_sparse_unbind_val.load(Acquire), last_submission];
+        let waits =
+            usize::from(self.is_sparse_bind_done(wait_vals[0]))..1 + usize::from(after_gpu_work);
+        // Allocate strictly monotonic signal value while holding `recorder`
+        // so queue submission order matches timeline value order.
+        let sig_val = self.sparse_timeline_val.fetch_add(1, AcqRel) + 1;
+        let sig_sems = [self.sparse_timeline_sem];
+        let sig_vals = [sig_val];
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_vals[waits.clone()])
+            .signal_semaphore_values(&sig_vals);
+        let bind = bind
+            .wait_semaphores(&wait_sems[waits])
+            .signal_semaphores(&sig_sems)
+            .push_next(&mut timeline_info);
+        // SAFETY: queue access externally synchronized via `self.recorder`; every bound
+        // memory range is aligned and live; timeline signal values are strictly monotonic,
+        // and everything to wait for was submitted before.
+        unsafe {
+            self.device
+                .queue_bind_sparse(self.queue, &[bind], vk::Fence::null())
+        }
+        .inspect_err(|&err| self.note_device_lost(err, "queue_bind_sparse"))?;
+        self.pending_sparse_wait_val.fetch_max(sig_val, Release);
+        if after_gpu_work {
+            self.last_sparse_unbind_val.store(sig_val, Release);
+        }
+        drop(rec);
+        Ok(sig_val)
+    }
+
+    /// Whether the GPU has executed the bind that [`Self::bind_sparse_image_memory`] or
+    /// [`Self::unbind_sparse_image_memory`] returned `value` for.
+    pub(crate) fn is_sparse_bind_done(&self, value: u64) -> bool {
+        value == 0
+            // SAFETY: `sparse_timeline_sem` is live, and not null if there is a value.
+            || unsafe {
+                self.device
+                    .get_semaphore_counter_value(self.sparse_timeline_sem)
+            }
+            .is_ok_and(|reached| reached >= value)
+    }
+
+    /// Waits until [`Self::is_sparse_bind_done`]. That only takes long if the bind itself
+    /// waits for work that has not finished.
+    pub(crate) fn wait_for_sparse_bind(&self, value: u64) {
+        if self.is_sparse_bind_done(value) {
+            return;
+        }
+        let sems = [self.sparse_timeline_sem];
+        let vals = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&vals);
+        // SAFETY: `sparse_timeline_sem` is a valid timeline semaphore and the bind has
+        // already been submitted; `wait_semaphores` requires no external sync.
+        let waited = self.wait_for_gpu("sparse bind", |timeout| unsafe {
+            self.device.wait_semaphores(&info, timeout)
+        });
+        if let Err(err) = waited {
+            tracing::warn!(%err, "waiting for a sparse bind failed");
+        }
+    }
+
     /// Binds one or more sparse image blocks and/or opaque mip-tail ranges via
-    /// `vkQueueBindSparse`. When Vulkan 1.2 timeline semaphores are available,
-    /// signals `sparse_timeline_sem` asynchronously and attaches a GPU-side wait
-    /// to the next `vkQueueSubmit` (zero CPU fence stall!). Falls back to a
-    /// fence wait only when timeline semaphores are unavailable.
+    /// `vkQueueBindSparse`. The next submission waits for that on the GPU. Returns what
+    /// [`Self::is_sparse_bind_done`] takes.
     pub(crate) fn bind_sparse_image_memory(
         &self,
         image: vk::Image,
         image_binds: &[vk::SparseImageMemoryBind],
         opaque_binds: &[vk::SparseMemoryBind],
-    ) -> Result<(), VulkanError> {
+    ) -> Result<u64, VulkanError> {
+        self.queue_image_binds(image, image_binds, opaque_binds, false)
+    }
+
+    /// Like [`Self::bind_sparse_image_memory`], for binds of null memory. The GPU finishes
+    /// everything submitted so far before it unbinds what was there. That can be bound to
+    /// something else right away, and freed once [`Self::is_sparse_bind_done`].
+    pub(crate) fn unbind_sparse_image_memory(
+        &self,
+        image: vk::Image,
+        image_binds: &[vk::SparseImageMemoryBind],
+        opaque_binds: &[vk::SparseMemoryBind],
+    ) -> Result<u64, VulkanError> {
+        self.queue_image_binds(image, image_binds, opaque_binds, true)
+    }
+
+    fn queue_image_binds(
+        &self,
+        image: vk::Image,
+        image_binds: &[vk::SparseImageMemoryBind],
+        opaque_binds: &[vk::SparseMemoryBind],
+        after_gpu_work: bool,
+    ) -> Result<u64, VulkanError> {
         if image_binds.is_empty() && opaque_binds.is_empty() {
-            return Ok(());
+            return Ok(0);
+        }
+        #[cfg(test)]
+        if let Some(err) = SPARSE_BIND_FAILURE.take() {
+            return Err(err.into());
         }
         let img_bind_info = [vk::SparseImageMemoryBindInfo::default()
             .image(image)
@@ -15206,47 +15444,6 @@ impl VulkanDevice {
         let opaque_bind_info = [vk::SparseImageOpaqueMemoryBindInfo::default()
             .image(image)
             .binds(opaque_binds)];
-
-        if self.sparse_timeline_sem != vk::Semaphore::null() {
-            let sig_sems = [self.sparse_timeline_sem];
-            let res = {
-                let _rec = self.recorder.lock();
-                // Allocate strictly monotonic signal value while holding `recorder`
-                // so queue submission order matches timeline value order.
-                let sig_val = self
-                    .sparse_timeline_val
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                    + 1;
-                let sig_vals = [sig_val];
-                let mut timeline_info =
-                    vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
-                let mut bind = vk::BindSparseInfo::default()
-                    .signal_semaphores(&sig_sems)
-                    .push_next(&mut timeline_info);
-                if !image_binds.is_empty() {
-                    bind = bind.image_binds(&img_bind_info);
-                }
-                if !opaque_binds.is_empty() {
-                    bind = bind.image_opaque_binds(&opaque_bind_info);
-                }
-                let bind_infos = [bind];
-                // SAFETY: queue access externally synchronized via `self.recorder`;
-                // every bound slab range is alignment-aligned and live; timeline
-                // signal values are strictly monotonic.
-                let r = unsafe {
-                    self.device
-                        .queue_bind_sparse(self.queue, &bind_infos, vk::Fence::null())
-                };
-                if r.is_ok() {
-                    self.pending_sparse_wait_val
-                        .fetch_max(sig_val, std::sync::atomic::Ordering::Release);
-                }
-                r
-            };
-            res?;
-            return Ok(());
-        }
-
         let mut bind = vk::BindSparseInfo::default();
         if !image_binds.is_empty() {
             bind = bind.image_binds(&img_bind_info);
@@ -15254,32 +15451,29 @@ impl VulkanDevice {
         if !opaque_binds.is_empty() {
             bind = bind.image_opaque_binds(&opaque_bind_info);
         }
-        let bind_infos = [bind];
+        self.queue_bind_sparse(bind, after_gpu_work)
+    }
 
-        // SAFETY: valid fence create info; destroyed immediately below.
-        let fence = unsafe {
-            self.device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-        }?;
-        let res = {
-            let _rec = self.recorder.lock();
-            // SAFETY: queue access externally synchronized via `self.recorder`;
-            // every bound slab range is alignment-aligned and live.
-            unsafe {
-                self.device
-                    .queue_bind_sparse(self.queue, &bind_infos, fence)
-            }
-        };
-        let wait_res = if res.is_ok() {
-            // SAFETY: `fence` was submitted to `queue_bind_sparse` above.
-            unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
-        } else {
-            Ok(())
-        };
-        // SAFETY: fence wait completed (or submit failed); safe to destroy.
-        unsafe { self.device.destroy_fence(fence, None) };
-        res.and(wait_res)?;
-        Ok(())
+    /// Has [`Self::release_unused_sparse_memory`] take care of `image`.
+    pub(crate) fn queue_sparse_release(&self, image: &Arc<parking_lot::Mutex<SparseImageState>>) {
+        self.sparse_releases.lock().push(Arc::downgrade(image));
+    }
+
+    /// Unbinds and frees the sparse memory that is not needed anymore, as far as the GPU is
+    /// done with it. Does not wait for that. Called once per frame, without `self.recorder`.
+    pub(crate) fn release_unused_sparse_memory(&self) {
+        let mut images = std::mem::take(&mut *self.sparse_releases.lock());
+        if images.is_empty() {
+            return;
+        }
+        images.retain(|image| {
+            image.upgrade().is_some_and(|image| {
+                // If the image is in use right now, it has to wait for the next frame.
+                let state = image.try_lock();
+                state.is_none_or(|mut state| state.release_unused())
+            })
+        });
+        self.sparse_releases.lock().append(&mut images);
     }
 
     /// Imports an aligned, OS-committed host memory slice zero-copy as a
@@ -15543,7 +15737,8 @@ impl VulkanDevice {
     }
 
     /// Record a render pass that clears `image`, copy it into `buffer`, submit,
-    /// and wait for completion. Helper for [`clear_and_read_back`].
+    /// and wait for completion. Helper for [`clear_and_read_back`], which holds
+    /// the recorder lock.
     fn record_and_submit_clear(
         &self,
         image: vk::Image,
@@ -15725,8 +15920,8 @@ impl Drop for VulkanDevice {
             unsafe { self.device.destroy_semaphore(self.timeline_sem, None) };
         }
         if self.sparse_timeline_sem != vk::Semaphore::null() {
-            // SAFETY: all GPU work completed in `recorder.destroy`.
-            let _ = unsafe { self.device.device_wait_idle() };
+            let _ = self.wait_idle();
+            // SAFETY: the device is idle.
             unsafe {
                 self.device
                     .destroy_semaphore(self.sparse_timeline_sem, None);
@@ -15752,7 +15947,7 @@ impl Drop for VulkanDevice {
         if let Some(mut msaa_copy) = msaa_copy {
             msaa_copy.destroy(self);
         }
-        self.pso_cache.lock().destroy(self);
+        self.pso_cache().destroy(self);
         if prewarm_idle {
             self.layout_cache.lock().destroy(self);
         }
@@ -16131,7 +16326,7 @@ pub(crate) fn image_access_stages(aspect: vk::ImageAspectFlags) -> vk::PipelineS
 /// `cmd` must be a command buffer in the recording state on `device`.
 unsafe fn cmd_barrier(device: &Device, cmd: vk::CommandBuffer, barrier: &vk::ImageMemoryBarrier) {
     #[cfg(test)]
-    note_barrier_to(barrier.new_layout);
+    note_barrier(barrier.old_layout, barrier.new_layout);
     let stages_for = |layout: vk::ImageLayout| match layout {
         vk::ImageLayout::TRANSFER_SRC_OPTIMAL | vk::ImageLayout::TRANSFER_DST_OPTIMAL => {
             vk::PipelineStageFlags::TRANSFER
@@ -16156,14 +16351,26 @@ unsafe fn cmd_barrier(device: &Device, cmd: vk::CommandBuffer, barrier: &vk::Ima
 thread_local! {
     /// Number of barriers to `GENERAL` that image operations of this thread recorded.
     pub(crate) static BARRIERS_TO_GENERAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+
+    /// Old and new layout of the barriers that image operations of this thread recorded
+    /// since [`take_barrier_trace`]. Those of render passes and blits are not included.
+    static BARRIER_TRACE: std::cell::RefCell<Vec<(vk::ImageLayout, vk::ImageLayout)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Count a barrier to `new_layout` in [`BARRIERS_TO_GENERAL`].
+/// Take the contents of [`BARRIER_TRACE`].
 #[cfg(test)]
-pub(crate) fn note_barrier_to(new_layout: vk::ImageLayout) {
+pub(crate) fn take_barrier_trace() -> Vec<(vk::ImageLayout, vk::ImageLayout)> {
+    BARRIER_TRACE.take()
+}
+
+/// Note a barrier in [`BARRIERS_TO_GENERAL`] and [`BARRIER_TRACE`].
+#[cfg(test)]
+pub(crate) fn note_barrier(old_layout: vk::ImageLayout, new_layout: vk::ImageLayout) {
     if new_layout == vk::ImageLayout::GENERAL {
         BARRIERS_TO_GENERAL.set(BARRIERS_TO_GENERAL.get() + 1);
     }
+    BARRIER_TRACE.with_borrow_mut(|trace| trace.push((old_layout, new_layout)));
 }
 
 /// The range of the single subresource `(level, layer)`.
@@ -16180,6 +16387,18 @@ fn single_subresource(
         .layer_count(1)
 }
 
+/// The stages and accesses that can use an image of `aspect` once it is in `layout`.
+fn next_image_use(
+    layout: vk::ImageLayout,
+    aspect: vk::ImageAspectFlags,
+) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+    if layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+        (shader_stages(), vk::AccessFlags::SHADER_READ)
+    } else {
+        crate::texture::layout_stage_and_access(layout, aspect, false)
+    }
+}
+
 /// The barrier that ends a transfer on `range` of `image`, and the stages that can use
 /// the image next. It goes straight from `transfer_layout` to `final_layout`, since a
 /// detour through `GENERAL` makes some GPUs decompress the image.
@@ -16191,12 +16410,8 @@ fn final_barrier(
 ) -> (vk::ImageMemoryBarrier<'static>, vk::PipelineStageFlags) {
     debug_assert_ne!(final_layout, vk::ImageLayout::UNDEFINED);
     #[cfg(test)]
-    note_barrier_to(final_layout);
-    let (stages, dst_access) = if final_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-        (shader_stages(), vk::AccessFlags::SHADER_READ)
-    } else {
-        crate::texture::layout_stage_and_access(final_layout, range.aspect_mask, false)
-    };
+    note_barrier(transfer_layout, final_layout);
+    let (stages, dst_access) = next_image_use(final_layout, range.aspect_mask);
     let src_access = if transfer_layout == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
         vk::AccessFlags::TRANSFER_READ
     } else {
@@ -16240,6 +16455,208 @@ unsafe fn cmd_final_barriers<const N: usize>(
             &barriers.map(|(barrier, _)| barrier),
         );
     }
+}
+
+/// What [`VulkanDevice::alloc_upload_staging`] returns.
+type UploadStaging = (
+    vk::Buffer,
+    u64,
+    *mut u8,
+    Option<(vk::Buffer, crate::memory::Allocation)>,
+);
+
+/// The commands of an upload to `range` of an image.
+///
+/// The image leaves its old layout right before the first copy, by when the staging memory
+/// of that copy exists. An upload that runs out of memory thus leaves the image in the
+/// layout that its [`ImageLayoutCell`] still has.
+struct UploadTransition {
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    old_layout: vk::ImageLayout,
+    final_layout: vk::ImageLayout,
+    /// Whether the image was transitioned to `TRANSFER_DST_OPTIMAL`.
+    begun: bool,
+    /// Set if the upload executes ahead of the active command buffer.
+    hoisted: Option<HoistedImageUpload>,
+}
+
+impl UploadTransition {
+    /// Start an upload of `len` bytes of staging memory, including what aligning its parts
+    /// takes. An open render pass ends, unless the upload can execute before it.
+    fn start(
+        device: &VulkanDevice,
+        rec: &mut crate::cb_pool::CommandRecorder,
+        image: &UploadImage,
+        range: vk::ImageSubresourceRange,
+        (old_layout, final_layout): (vk::ImageLayout, vk::ImageLayout),
+        len: usize,
+    ) -> Self {
+        let aspect = range.aspect_mask;
+        let hoisted = rec.try_hoist_image_upload(device, image, aspect, old_layout, len);
+        if hoisted.is_none() {
+            rec.end_render_pass_keep_mirrors(device, 7);
+        }
+        Self {
+            image: image.image,
+            range,
+            old_layout,
+            final_layout,
+            begun: false,
+            hoisted,
+        }
+    }
+
+    /// The barrier that makes the image usable in `layout` after the last copy.
+    fn leave_transfer(
+        &self,
+        layout: vk::ImageLayout,
+    ) -> (vk::ImageMemoryBarrier<'static>, vk::PipelineStageFlags) {
+        let transfer_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        final_barrier(self.image, self.range, transfer_layout, layout)
+    }
+
+    /// The transition to `TRANSFER_DST_OPTIMAL`, before the first copy only.
+    fn enter_transfer(&mut self) -> Option<vk::ImageMemoryBarrier<'static>> {
+        if std::mem::replace(&mut self.begun, true) {
+            return None;
+        }
+        let src_access = self
+            .hoisted
+            .map_or(vk::AccessFlags::MEMORY_WRITE, |hoisted| hoisted.follows.1);
+        Some(
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(self.old_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(self.image)
+                .subresource_range(self.range),
+        )
+    }
+
+    /// [`Self::enter_transfer`] in the prologue.
+    fn enter_hoisted_transfer(
+        &mut self,
+        rec: &mut crate::cb_pool::CommandRecorder,
+        hoisted: HoistedImageUpload,
+    ) {
+        if let Some(to_dst) = self.enter_transfer() {
+            #[cfg(test)]
+            note_barrier(to_dst.old_layout, to_dst.new_layout);
+            let stages = (hoisted.follows.0, vk::PipelineStageFlags::TRANSFER);
+            rec.push_hoisted_barrier(hoisted, &to_dst, stages);
+        }
+    }
+
+    /// Copy `regions` of the image from the buffer `staging`, which has to stay alive until
+    /// the current submission retires.
+    fn copy(
+        &mut self,
+        device: &VulkanDevice,
+        rec: &mut crate::cb_pool::CommandRecorder,
+        staging: vk::Buffer,
+        regions: &[vk::BufferImageCopy],
+    ) -> Result<(), VulkanError> {
+        if let Some(hoisted) = self.hoisted {
+            self.enter_hoisted_transfer(rec, hoisted);
+            rec.push_hoisted_copy(hoisted, staging, regions);
+            return Ok(());
+        }
+        let (_, cmd) = rec.ensure_recording(device)?;
+        // SAFETY: `cmd` is recording outside a render pass, since no render pass was begun
+        // after `start`.
+        unsafe {
+            device.checkpoint(cmd, CheckpointKind::Copy, 0);
+            if let Some(to_dst) = self.enter_transfer() {
+                cmd_barrier(&device.device, cmd, &to_dst);
+            }
+            device.device.cmd_copy_buffer_to_image(
+                cmd,
+                staging,
+                self.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                regions,
+            );
+        }
+        Ok(())
+    }
+
+    /// Transition the image to its final layout, after the last copy.
+    fn finish(
+        mut self,
+        device: &VulkanDevice,
+        rec: &mut crate::cb_pool::CommandRecorder,
+    ) -> Result<(), VulkanError> {
+        if let Some(hoisted) = self.hoisted {
+            self.enter_hoisted_transfer(rec, hoisted);
+            let (to_final, dst_stages) = self.leave_transfer(self.final_layout);
+            let stages = (vk::PipelineStageFlags::TRANSFER, dst_stages);
+            rec.push_hoisted_barrier(hoisted, &to_final, stages);
+            if self.final_layout != self.old_layout {
+                rec.bump_layout_transition_gen();
+            }
+            return Ok(());
+        }
+        // The `defer_drop` of the last chunk may have submitted the command buffer.
+        let (_, cmd) = rec.ensure_recording(device)?;
+        // SAFETY: `cmd` is recording outside a render pass, since no render pass was begun
+        // after `start`.
+        unsafe {
+            // Nothing was copied if all regions were empty.
+            if let Some(to_dst) = self.enter_transfer() {
+                cmd_barrier(&device.device, cmd, &to_dst);
+            }
+            let to_final = self.leave_transfer(self.final_layout);
+            cmd_final_barriers(&device.device, cmd, [to_final]);
+        }
+        rec.note_command(device)
+    }
+
+    /// Return the image to its old layout, when the upload fails after its first copy.
+    fn roll_back(&self, device: &VulkanDevice, rec: &mut crate::cb_pool::CommandRecorder) {
+        if let Some(hoisted) = self.hoisted {
+            rec.cancel_hoisted_upload(hoisted);
+            return;
+        }
+        // Every layout can be treated as `UNDEFINED`, and nothing can be transitioned to it.
+        if !self.begun || self.old_layout == vk::ImageLayout::UNDEFINED {
+            return;
+        }
+        let Ok((_, cmd)) = rec.ensure_recording(device) else {
+            return;
+        };
+        let to_old = self.leave_transfer(self.old_layout);
+        // SAFETY: `cmd` is recording, and no render pass was begun since the first copy.
+        unsafe { cmd_final_barriers(&device.device, cmd, [to_old]) };
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the next present pass of this thread fails with.
+    pub(crate) static PRESENT_FAILURE: std::cell::Cell<Option<vk::Result>> =
+        const { std::cell::Cell::new(None) };
+    /// What the next sparse image bind of this thread fails with.
+    pub(crate) static SPARSE_BIND_FAILURE: std::cell::Cell<Option<vk::Result>> =
+        const { std::cell::Cell::new(None) };
+    /// Number of further staging allocations of chunked uploads of this thread that
+    /// succeed, before one fails as if memory had run out.
+    pub(crate) static UPLOAD_STAGING_BUDGET: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Take one allocation from [`UPLOAD_STAGING_BUDGET`]. The one that fails resets it.
+#[cfg(test)]
+fn spend_upload_staging_budget() -> Result<(), VulkanError> {
+    let budget = UPLOAD_STAGING_BUDGET.get();
+    UPLOAD_STAGING_BUDGET.set(budget.and_then(|left| left.checked_sub(1)));
+    if budget == Some(0) {
+        return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY.into());
+    }
+    Ok(())
 }
 
 /// Decode a Vulkan device-name byte array into a `String`.
@@ -16876,7 +17293,6 @@ mod tests {
         use crate::shaders::TRIANGLE_VERT_SPV;
         use ash::vk;
         use ryujinx_graphics_gal::ShaderStage;
-        use std::sync::Arc;
         use std::time::{Duration, Instant};
 
         let Ok(mut dev) = VulkanDevice::new() else {
@@ -16901,12 +17317,15 @@ mod tests {
             .expect("layout")
             .pipeline_layout;
         let vertex = TRIANGLE_VERT_SPV.iter().flat_map(|w| w.to_le_bytes());
-        let spirv = Arc::new(vec![(ShaderStage::Vertex, vertex.collect())]);
+        let spirv = crate::program::CompressedSpirv::from_stages(&[(
+            ShaderStage::Vertex,
+            vertex.collect(),
+        )]);
         let prewarm = |dev: &VulkanDevice, program_id| {
             dev.graphics_prewarm.compile_now(&GraphicsGplJob {
                 program_id,
                 pipeline_layout,
-                spirv: Arc::clone(&spirv),
+                spirv: spirv.clone(),
                 samples: vk::SampleCountFlags::TYPE_1,
                 has_tcs_tes: false,
                 has_fragment: false,
@@ -17972,6 +18391,138 @@ mod tests {
         dev.destroy_image_alloc(img, alloc);
     }
 
+    /// Uploads `data` to a 2048x1088 image in the layout of the last argument.
+    type LargeUpload = fn(
+        &VulkanDevice,
+        ash::vk::Image,
+        &[u8],
+        ash::vk::ImageLayout,
+    ) -> Result<ash::vk::ImageLayout, super::VulkanError>;
+
+    /// The upload functions that stage their data in chunks, and the number of chunks.
+    const LARGE_UPLOADS: [(&str, LargeUpload, u32); 3] = {
+        use ash::vk;
+        const COLOR: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        const SAMPLED: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        [
+            (
+                "strips",
+                |dev, image, data, layout| {
+                    let gal_format = ryujinx_graphics_gal::Format::R8G8B8A8Unorm;
+                    dev.upload_image_bytes(
+                        image, layout, SAMPLED, COLOR, gal_format, FORMAT, 2048, 1088, 1, 0, 0, 0,
+                        data,
+                    )
+                },
+                3,
+            ),
+            (
+                "subresources",
+                |dev, image, data, layout| {
+                    let (top, rest) = data.split_at(2048 * 1024 * 4);
+                    let slices = [(0, 0, 0, 2048, 1024, 1, top), (0, 0, 0, 2048, 64, 1, rest)];
+                    dev.upload_image_subresources_batch(
+                        image, layout, SAMPLED, COLOR, FORMAT, 0, 1, 0, 1, &slices,
+                    )
+                },
+                2,
+            ),
+            (
+                "regions",
+                |dev, image, data, layout| {
+                    let (top, rest) = data.split_at(2048 * 1024 * 4);
+                    let regions = [
+                        (0, 0, 0, 0, 0, 2048, 1024, top),
+                        (0, 0, 0, 1024, 0, 2048, 64, rest),
+                    ];
+                    dev.upload_pixels_regions_batch(
+                        image, layout, SAMPLED, COLOR, FORMAT, 1, 1, &regions,
+                    )
+                },
+                2,
+            ),
+        ]
+    };
+
+    #[test]
+    fn uploads_that_run_out_of_staging_memory_keep_the_old_layout() {
+        use ash::vk;
+
+        let Ok(dev) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let (undefined, general) = (vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+        let (transfer, sampled) = (
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        let (image, alloc) = dev
+            .create_image_2d(
+                2048,
+                1088,
+                1,
+                vk::ImageType::TYPE_2D,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
+                1,
+                1,
+                vk::SampleCountFlags::TYPE_1,
+                vk::ImageCreateFlags::empty(),
+            )
+            .expect("image");
+        let data = vec![0x5a_u8; 2048 * 1088 * 4];
+
+        for (name, upload, chunks) in LARGE_UPLOADS {
+            for failing_chunk in 0..chunks {
+                let fail = |old_layout| {
+                    super::take_barrier_trace();
+                    super::UPLOAD_STAGING_BUDGET.set(Some(failing_chunk));
+                    upload(&dev, image, &data, old_layout).expect_err(name);
+                    super::take_barrier_trace()
+                };
+                // Nothing can go back to `UNDEFINED`, and does not need to.
+                let from_undefined = fail(undefined);
+                let from_general = {
+                    dev.transition_image_to_general(
+                        image,
+                        undefined,
+                        vk::ImageAspectFlags::COLOR,
+                        1,
+                        1,
+                    )
+                    .expect("transition");
+                    fail(general)
+                };
+                if failing_chunk == 0 {
+                    assert_eq!(from_undefined, [], "{name}");
+                    assert_eq!(from_general, [], "{name}");
+                } else {
+                    assert_eq!(from_undefined, [(undefined, transfer)], "{name}");
+                    assert_eq!(
+                        from_general,
+                        [(general, transfer), (transfer, general)],
+                        "{name} {failing_chunk}"
+                    );
+                }
+            }
+            // The same upload works once there is memory again.
+            super::take_barrier_trace();
+            let layout = upload(&dev, image, &data, general).expect(name);
+            assert_eq!(layout, sampled, "{name}");
+            assert_eq!(
+                super::take_barrier_trace(),
+                [(general, transfer), (transfer, sampled)],
+                "{name}"
+            );
+        }
+        dev.flush_and_wait().expect("drain");
+        dev.destroy_image_alloc(image, alloc);
+    }
+
     #[test]
     fn download_image_subresources_reuses_staging_and_preserves_target_layout() {
         use ash::vk;
@@ -18102,6 +18653,109 @@ mod tests {
         assert_eq!(select_transfer_queue(&families[..3], 0), Some((0, 1)));
         assert_eq!(select_transfer_queue(&[family(all, 1)], 0), None);
         assert_eq!(select_transfer_queue(&[], 0), None);
+    }
+
+    #[test]
+    fn wait_idle_locks_the_recorder_before_the_transfer_queue() {
+        let Ok(mut dev) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        // Only its lock matters here, so that any queue will do on GPUs without one.
+        let stand_in = (
+            dev.queue,
+            dev.queue_family_index,
+            parking_lot::Mutex::new(()),
+        );
+        dev.transfer_queue.get_or_insert(stand_in);
+        let wait = || dev.wait_idle().expect("wait_idle");
+        // Long enough for a thread to get as far as it can.
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
+        let (_, _, transfer_queue) = dev.transfer_queue.as_ref().expect("transfer queue");
+
+        // Without the graphics queue, it does not hold up the transfer queue either.
+        std::thread::scope(|scope| {
+            let recorder = dev.recorder();
+            let waiter = scope.spawn(wait);
+            pause();
+            assert!(!waiter.is_finished());
+            assert!(!transfer_queue.is_locked());
+            drop(recorder);
+        });
+
+        // Waiting for the transfer queue, it already keeps the graphics queue unused.
+        std::thread::scope(|scope| {
+            let guard = transfer_queue.lock();
+            let waiter = scope.spawn(wait);
+            pause();
+            assert!(!waiter.is_finished());
+            assert!(dev.recorder.try_lock().is_none());
+            drop(guard);
+        });
+    }
+
+    #[test]
+    fn wait_idle_cannot_deadlock_with_other_queue_users() {
+        use ash::vk;
+
+        const LEN: usize = 64 * 1024;
+        const ROUNDS: usize = 64;
+        let Ok(dev) = VulkanDevice::new().map(std::sync::Arc::new) else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let new_buffer = || {
+            dev.create_host_buffer(LEN, usage, gpu_allocator::MemoryLocation::GpuOnly)
+                .expect("buffer")
+        };
+        let fill = |dev: &VulkanDevice, buffer, data| {
+            dev.record_batched(|cmd| {
+                // SAFETY: `cmd` is recording and `buffer` has `LEN` bytes.
+                unsafe {
+                    dev.device()
+                        .cmd_fill_buffer(cmd, buffer, 0, LEN as u64, data);
+                }
+            })
+            .expect("fill");
+        };
+        let (read, read_alloc) = new_buffer();
+        let (written, written_alloc) = new_buffer();
+        fill(&dev, read, 0x0101_0101);
+        dev.flush_and_wait().expect("idle");
+
+        // Not scoped, so that a deadlock fails the test instead of blocking it.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let spawn = |work: Box<dyn Fn(&VulkanDevice) + Send>| {
+            let dev = std::sync::Arc::clone(&dev);
+            let done_tx = done_tx.clone();
+            std::thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    work(&dev);
+                }
+                drop(dev);
+                let _ = done_tx.send(());
+            });
+        };
+        for _ in 0..2 {
+            spawn(Box::new(|dev| dev.wait_idle().expect("wait_idle")));
+        }
+        spawn(Box::new(move |dev| {
+            fill(dev, written, 7);
+            dev.flush().expect("flush");
+        }));
+        spawn(Box::new(move |dev| {
+            let bytes = dev.read_retired_buffer(read, 0, LEN).expect("read");
+            assert!(bytes.len() == LEN && bytes.iter().all(|&byte| byte == 1));
+        }));
+        for _ in 0..4 {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("a thread is stuck or failed");
+        }
+        dev.flush_and_wait().expect("idle");
+        dev.destroy_buffer_alloc(read, read_alloc);
+        dev.destroy_buffer_alloc(written, written_alloc);
     }
 
     #[test]

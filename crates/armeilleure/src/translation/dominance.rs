@@ -149,8 +149,8 @@ mod tests {
         // Add a return operation to the exit block.
         let operations = vec![OperationData {
             instruction: Instruction::Return,
-            sources: Vec::new(),
-            destinations: vec![OperandId::NONE],
+            sources: [].into(),
+            destinations: [OperandId::NONE].into(),
             ..OperationData::default()
         }];
         blocks[3].operations_first = OperationId::new(0);

@@ -142,8 +142,8 @@ mod tests {
                 _ = operands;
                 operations.push(OperationData {
                     instruction: Instruction::Return,
-                    sources: Vec::new(),
-                    destinations: vec![OperandId::NONE],
+                    sources: [].into(),
+                    destinations: [OperandId::NONE].into(),
                     ..OperationData::default()
                 });
             });
@@ -181,14 +181,14 @@ mod tests {
 
                 operations.push(OperationData {
                     instruction: Instruction::LoadArgument,
-                    destinations: vec![OperandId::new(1)],
-                    sources: vec![OperandId::new(0)],
+                    destinations: [OperandId::new(1)].into(),
+                    sources: [OperandId::new(0)].into(),
                     ..OperationData::default()
                 });
                 operations.push(OperationData {
                     instruction: Instruction::Return,
-                    destinations: vec![OperandId::NONE],
-                    sources: vec![OperandId::new(1)],
+                    destinations: [OperandId::NONE].into(),
+                    sources: [OperandId::new(1)].into(),
                     ..OperationData::default()
                 });
             },
@@ -224,26 +224,26 @@ mod tests {
 
                 operations.push(OperationData {
                     instruction: Instruction::LoadArgument,
-                    destinations: vec![OperandId::new(2)],
-                    sources: vec![OperandId::new(0)],
+                    destinations: [OperandId::new(2)].into(),
+                    sources: [OperandId::new(0)].into(),
                     ..OperationData::default()
                 });
                 operations.push(OperationData {
                     instruction: Instruction::LoadArgument,
-                    destinations: vec![OperandId::new(3)],
-                    sources: vec![OperandId::new(1)],
+                    destinations: [OperandId::new(3)].into(),
+                    sources: [OperandId::new(1)].into(),
                     ..OperationData::default()
                 });
                 operations.push(OperationData {
                     instruction: Instruction::Add,
-                    destinations: vec![OperandId::new(4)],
-                    sources: vec![OperandId::new(2), OperandId::new(3)],
+                    destinations: [OperandId::new(4)].into(),
+                    sources: [OperandId::new(2), OperandId::new(3)].into(),
                     ..OperationData::default()
                 });
                 operations.push(OperationData {
                     instruction: Instruction::Return,
-                    destinations: vec![OperandId::NONE],
-                    sources: vec![OperandId::new(4)],
+                    destinations: [OperandId::NONE].into(),
+                    sources: [OperandId::new(4)].into(),
                     ..OperationData::default()
                 });
             },

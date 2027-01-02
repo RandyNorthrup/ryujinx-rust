@@ -553,6 +553,28 @@ impl GlTexture {
     }
 }
 
+#[cfg(test)]
+impl GlTexture {
+    /// Non-owning fake texture handle for headless state-tracking unit tests.
+    pub(crate) const fn non_owning_for_test(id: u32, target: u32, internal_format: u32) -> Self {
+        Self {
+            id,
+            width: 1,
+            height: 1,
+            owns: false,
+            buffers: None,
+            attachment: gl::COLOR_ATTACHMENT0,
+            has_depth: false,
+            has_stencil: false,
+            target,
+            internal_format,
+            upload_format: gl::RGBA,
+            upload_type: gl::UNSIGNED_BYTE,
+            bytes_per_pixel: 4,
+        }
+    }
+}
+
 impl Drop for GlTexture {
     fn drop(&mut self) {
         // A non-owning view shares another texture's `id`; only the owner deletes.

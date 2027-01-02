@@ -40,6 +40,7 @@ pub mod renderer;
 pub mod resources;
 pub mod sampler;
 mod shaders;
+mod sparse_image;
 pub mod swapchain;
 pub mod texture;
 

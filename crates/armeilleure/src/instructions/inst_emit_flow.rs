@@ -9,7 +9,7 @@
 //! This mirrors the C# `ARMeilleure.Instructions.InstEmit` (flow portion).
 
 use crate::decoders::OpCode;
-use crate::intermediate_repr::BasicBlockFrequency;
+use crate::intermediate_repr::{BasicBlockFrequency, OperandId};
 use crate::state::RegisterAlias;
 use crate::translation::ArmEmitterContext;
 
@@ -123,6 +123,48 @@ pub fn emit_br(ctx: &mut ArmEmitterContext) {
     #[allow(clippy::cast_possible_wrap)]
     let n = get_int_or_zr(ctx, rn as i32);
     emit_virtual_jump(ctx, n, rn == RegisterAlias::LR as u32);
+}
+
+/// `BR` at the end of a `switch`.
+///
+/// Stays in the function if the register holds the address of the case that `cases`
+/// has for the `I64` value `index`, and is an ordinary [`emit_br`] otherwise. That
+/// includes the cases that `is_in_function` denies for their address. All others must
+/// be the start of a block.
+///
+/// # Panics
+///
+/// Panics if no current opcode is set or it is not `BReg`.
+pub fn emit_br_to_case(
+    ctx: &mut ArmEmitterContext,
+    index: OperandId,
+    cases: &[u64],
+    is_in_function: impl Fn(u64) -> bool,
+) {
+    let op = ctx.curr_op.as_ref().expect("no current opcode").as_a64();
+    let rn = match op {
+        OpCode::BReg(v) => v.rn,
+        _ => panic!("expected BReg opcode"),
+    };
+
+    #[allow(clippy::cast_possible_wrap)]
+    let n = get_int_or_zr(ctx, rn as i32);
+    let lbl_default = ctx.ctx.label();
+    let case_labels: Vec<(u64, OperandId)> = cases
+        .iter()
+        .map(|&address| {
+            let label = if is_in_function(address) {
+                ctx.get_label(address)
+            } else {
+                lbl_default
+            };
+            (address, label)
+        })
+        .collect();
+    ctx.ctx.branch_table(index, n, lbl_default, &case_labels);
+    ctx.ctx
+        .mark_label(lbl_default, BasicBlockFrequency::Default);
+    emit_br(ctx);
 }
 
 // ---------------------------------------------------------------------------

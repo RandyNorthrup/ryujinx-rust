@@ -16,6 +16,97 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+/// Whether `RYUJINX_DIAG_STATS` is enabled for `rpe[fls]` caller breakdown.
+#[inline]
+pub(crate) fn diag_rpe_fls_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RYUJINX_DIAG_STATS").is_some())
+}
+
+/// Caller category for `end_render_pass_reason(9)` (`fls`) render-pass breaks,
+/// counted only when `RYUJINX_DIAG_STATS` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum FlushRpCause {
+    /// Swapchain presentation (`present_shader_inner` / `submit_present_pass`).
+    Present = 0,
+    /// Synchronous `one_time_submit` or `flush_and_wait`.
+    OneTime = 1,
+    /// Unmapped VRAM buffer readback (`BufferRegistry::read_unmapped_vram`).
+    ReadUnmapped = 2,
+    /// `flush_strict_sync_before_draw` / `flush_strict_sync` (non-urgent).
+    StrictDraw = 3,
+    /// `flush_strict_sync_before_compute` (non-urgent).
+    StrictComp = 4,
+    /// Urgent guest sync (`urgent_sync_sub_fast >= current_submission_id`).
+    Urgent = 5,
+    /// `flush_heavy_prologue` (prologue staging bytes over in-pass limit).
+    HeavyPrologue = 6,
+    /// `prepare_wait_sync`, `wait_sync`, or `wait_or_flush_submission`.
+    WaitSync = 7,
+    /// Immediate strict `create_sync(strict = true)`.
+    CreateSync = 8,
+    /// Mid-pass `note_draw_command` / `note_command_inner` (cmd/UAB cap, overdue strict, early kick).
+    NoteCmd = 9,
+    /// Idle timeout (`flush_deferred_readback_or_strict`), UAB headroom, or other flushes.
+    Other = 10,
+    /// Synchronous buffer readback wait (`wait_or_flush_submission_tagged(..., reason != 6)`).
+    WaitBuf = 11,
+    /// Hardware counter/query readback or wrap wait (`wait_or_flush_submission_tagged(..., reason == 6)`).
+    WaitQuery = 12,
+    /// Synchronous image download (`copy_image_regions_and_wait`).
+    ImageDownload = 13,
+    /// Untagged `flush()` / `end_render_pass_reason(9)` caller.
+    Untagged = 14,
+}
+
+impl FlushRpCause {
+    const NAMES: [&str; 15] = [
+        "present",
+        "one_time",
+        "read_unmapped",
+        "strict_draw",
+        "strict_comp",
+        "urgent",
+        "heavy_prologue",
+        "wait_sync",
+        "create_sync",
+        "note_cmd",
+        "other",
+        "wait_buf",
+        "wait_query",
+        "img_dl",
+        "untagged",
+    ];
+}
+
+static RPE_FLS_CAUSES: [AtomicU64; FlushRpCause::NAMES.len()] =
+    [const { AtomicU64::new(0) }; FlushRpCause::NAMES.len()];
+
+/// Emit `[diag-rpe-fls]` breakdown of `end_render_pass_reason(9)` (`fls`)
+/// render-pass breaks when `RYUJINX_DIAG_STATS` is set.
+pub(crate) fn dump_fls_diag_stats() {
+    if !diag_rpe_fls_enabled() {
+        return;
+    }
+    let counts = RPE_FLS_CAUSES
+        .each_ref()
+        .map(|c| c.swap(0, AtomicOrdering::Relaxed));
+    let total: u64 = counts.iter().sum();
+    if total == 0 {
+        return;
+    }
+    let parts: Vec<String> = FlushRpCause::NAMES
+        .iter()
+        .zip(counts)
+        .filter(|&(_, count)| count > 0)
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect();
+    eprintln!("[diag-rpe-fls] total={total} {}", parts.join(" "));
+}
 
 /// Fast non-cryptographic hasher for pre-hashed descriptor-set cache keys
 /// `(vk::DescriptorSetLayout, u64, u64)`, raw Vulkan `u64` handles, and small
@@ -243,9 +334,9 @@ use crate::texture::{
     ImageLayoutCell, PERSISTENT_OPTIMAL_LAYOUTS_ACTIVE, VulkanTexture, layout_stage_and_access,
 };
 
-/// Maximum number of concurrent command buffer slots in the pool (sized at 32
+/// Maximum number of concurrent command buffer slots in the pool (sized at 64
 /// so deep GPU queues and readback-heavy frames never stall on ring exhaustion).
-pub const MAX_COMMAND_BUFFERS: usize = 32;
+pub const MAX_COMMAND_BUFFERS: usize = 64;
 
 /// Auto-flush threshold for commands recorded into one command buffer when no
 /// render pass is open (avoids excessive WDDM submissions and mid-render-pass
@@ -255,14 +346,31 @@ pub const MAX_COMMANDS_PER_CB: u32 = 4096;
 /// Hard upper bound on commands per command buffer even inside a single huge
 /// render pass.
 const MAX_COMMANDS_IN_RENDER_PASS: u32 = 4096;
+/// Frames without a host conditional rendering predicate after which occlusion results are
+/// no longer prepared for one.
+pub(crate) const CONDITIONAL_RENDER_RECENT_FRAMES: u32 = 60;
 
 /// Commands worth submitting early when a hardware GPU has run out of work,
 /// rather than leaving it idle until the frame is presented.
 const EARLY_KICK_MIN_CMDS: u32 = 256;
 
 /// Tighter [`EARLY_KICK_MIN_CMDS`] for discrete GPUs while a guest CPU thread
-/// recently stalled on a GPU sync/readback so pending readbacks flush sooner.
-const EARLY_KICK_STALL_MIN_CMDS: u32 = 128;
+/// recently stalled on a GPU sync/readback and fewer than half of
+/// [`EARLY_KICK_MAX_QUEUED`] submissions are in flight.
+const EARLY_KICK_STALL_MIN_CMDS: u32 = 64;
+
+/// Tighter [`EARLY_KICK_MIN_INTERVAL`] for discrete GPUs while a guest CPU
+/// thread recently stalled on a GPU sync/readback and fewer than half of
+/// [`EARLY_KICK_MAX_QUEUED`] submissions are in flight.
+const EARLY_KICK_STALL_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_micros(500);
+
+/// [`EARLY_KICK_STALL_MIN_CMDS`] fallback when at least half of
+/// [`EARLY_KICK_MAX_QUEUED`] submissions are already in flight.
+const EARLY_KICK_STALL_BUSY_MIN_CMDS: u32 = 128;
+
+/// [`EARLY_KICK_STALL_MIN_INTERVAL`] fallback when at least half of
+/// [`EARLY_KICK_MAX_QUEUED`] submissions are already in flight.
+const EARLY_KICK_STALL_BUSY_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Shortest time between a submission and an early kick, so that a frame is not
 /// chopped into many small command buffers.
@@ -339,8 +447,9 @@ pub enum DeferredResource {
     ImportedBuffer(vk::Buffer, vk::DeviceMemory),
     /// An image + its memory.
     Image(vk::Image, Option<Allocation>),
-    /// A sparse virtual image + all raw `VkDeviceMemory` slabs bound to it.
-    SparseImage(vk::Image, Vec<vk::DeviceMemory>),
+    /// A sparse virtual image + all raw `VkDeviceMemory` slabs bound to it, and what the
+    /// sparse timeline is at after the last bind.
+    SparseImage(vk::Image, Vec<vk::DeviceMemory>, u64),
     /// A `VkImageView` no longer owned by a live texture.
     ImageView(vk::ImageView),
     /// A `VkFramebuffer` invalidated when an attachment texture is destroyed.
@@ -385,7 +494,8 @@ impl DeferredResource {
                 // SAFETY: command buffer fence signaled; image not in use.
                 unsafe { dev.destroy_image(img, None) };
             }
-            Self::SparseImage(img, slabs) => {
+            Self::SparseImage(img, slabs, last_bind) => {
+                device.wait_for_sparse_bind(last_bind);
                 // SAFETY: command buffer fence signaled; sparse image and slabs not in use.
                 unsafe {
                     dev.destroy_image(img, None);
@@ -580,6 +690,164 @@ impl RenderPassTarget {
         let count = usize::from(self.base.rp_key.color_count).min(MAX_COLOR_ATTACHMENTS);
         self.color_views[..count].contains(&view)
     }
+
+    /// The image and layout of every attachment in `slots`, and whether it is the
+    /// depth/stencil one. Slots are numbered as in [`RenderPassKey::clear_mask`].
+    fn attachments(
+        &self,
+        slots: u16,
+    ) -> impl Iterator<Item = (vk::Image, vk::ImageLayout, bool)> + '_ {
+        let count = usize::from(self.base.rp_key.color_count).min(MAX_COLOR_ATTACHMENTS);
+        let has_ds = slots & (3u16 << 8) != 0 && self.ds_view != vk::ImageView::null();
+        (0..count)
+            .filter(move |&i| {
+                slots & (1u16 << i) != 0 && self.color_views[i] != vk::ImageView::null()
+            })
+            .map(|i| (self.color_images[i], self.color_layouts[i], false))
+            .chain(has_ds.then_some((self.ds_image, self.ds_layout, true)))
+    }
+}
+
+/// Slots of [`RenderPassTarget::attachments`] that name all of them.
+pub(crate) const ALL_ATTACHMENTS: u16 = u16::MAX;
+
+/// Attachments of earlier dynamic-rendering passes that are remembered one by one.
+const MAX_INTER_PASS_IMAGES: usize = 32;
+
+/// Passes that are fully ordered after a pass was split because one of its later draws
+/// turned out to write memory, and after a draw that reads memory nothing keeps track of.
+const FULL_BARRIER_HOLD_OFF_PASSES: u16 = 256;
+
+/// Passes for which render targets are made visible to all shader stages after one of them
+/// was sampled before rasterization.
+const PRE_RASTER_HOLD_OFF_PASSES: u16 = 1024;
+
+/// How many dynamic-rendering passes were ordered against earlier ones, by how much of
+/// them they waited for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterPassBarrierStats {
+    /// Passes that depend on nothing that earlier ones wrote.
+    pub omitted: u64,
+    /// Passes that only waited for attachment writes.
+    pub narrowed: u64,
+    /// Passes that waited for everything.
+    pub full: u64,
+}
+
+/// What the next dynamic-rendering pass has to wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterPassBarrier {
+    /// No such pass is about to begin, so the barrier stays pending.
+    Keep,
+    /// Attachment writes in these stages, or nothing if empty.
+    Attachments(vk::PipelineStageFlags),
+    /// Everything.
+    Full,
+}
+
+/// The widest barrier recorded since the last dynamic-rendering pass began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum InterPassEmitted {
+    Nothing,
+    Narrowed,
+    Full,
+}
+
+/// What dynamic-rendering passes did since the last barrier that ordered all of it.
+struct InterPassState {
+    /// Attachments they wrote in an attachment-only layout, and whether as depth/stencil.
+    /// Anything but another attachment access needs a layout transition first.
+    written: [(vk::Image, bool); MAX_INTER_PASS_IMAGES],
+    /// Number of entries in `written`.
+    written_len: usize,
+    /// Whether they did anything that `written` does not describe.
+    needs_full: bool,
+    /// Whether the next pass needs the full barrier no matter what `written` says. It may
+    /// write memory other than its attachments, which earlier passes may still be reading,
+    /// or read through descriptor arrays or addresses, so that `written` may not name what
+    /// it depends on.
+    next_pass_untracked: bool,
+    /// Whether render targets were made visible to fragment and compute shaders only.
+    fragment_only: bool,
+    /// Passes left of [`FULL_BARRIER_HOLD_OFF_PASSES`].
+    full_hold_off: u16,
+    /// Passes left of [`PRE_RASTER_HOLD_OFF_PASSES`].
+    pre_raster_hold_off: u16,
+    emitted: InterPassEmitted,
+    stats: InterPassBarrierStats,
+}
+
+impl InterPassState {
+    const fn new() -> Self {
+        Self {
+            written: [(vk::Image::null(), false); MAX_INTER_PASS_IMAGES],
+            written_len: 0,
+            needs_full: false,
+            next_pass_untracked: false,
+            fragment_only: false,
+            full_hold_off: 0,
+            pre_raster_hold_off: 0,
+            emitted: InterPassEmitted::Nothing,
+            stats: InterPassBarrierStats {
+                omitted: 0,
+                narrowed: 0,
+                full: 0,
+            },
+        }
+    }
+
+    /// Forget everything that a full barrier ordered.
+    const fn settle(&mut self) {
+        self.written_len = 0;
+        self.needs_full = false;
+        self.fragment_only = false;
+    }
+
+    fn find(&self, image: vk::Image) -> Option<usize> {
+        self.written[..self.written_len]
+            .iter()
+            .position(|&(written, _)| written == image)
+    }
+
+    /// Note that a pass wrote `image` as an attachment in `layout`.
+    fn add(&mut self, image: vk::Image, layout: vk::ImageLayout, is_ds: bool) {
+        if image == vk::Image::null() || layout != Self::attachment_layout(is_ds) {
+            self.needs_full = true;
+        } else if self.find(image).is_none() {
+            if self.written_len == MAX_INTER_PASS_IMAGES {
+                self.needs_full = true;
+                return;
+            }
+            self.written[self.written_len] = (image, is_ds);
+            self.written_len += 1;
+        }
+    }
+
+    /// Note that a barrier ordered all writes of `image` before its next use.
+    fn remove(&mut self, image: vk::Image) {
+        if let Some(i) = self.find(image) {
+            self.written_len -= 1;
+            self.written[i] = self.written[self.written_len];
+        }
+    }
+
+    /// The layout in which an image can be used as an attachment but not read by shaders.
+    const fn attachment_layout(is_ds: bool) -> vk::ImageLayout {
+        if is_ds {
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        }
+    }
+
+    fn attachment_stages(is_ds: bool) -> vk::PipelineStageFlags {
+        if is_ds {
+            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+        } else {
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+        }
+    }
 }
 
 /// The layout of an image, along with the stamp naming the last submission that uses the
@@ -639,6 +907,30 @@ impl PartialEq for ImageUseCell {
 }
 
 impl Eq for ImageUseCell {}
+
+/// The image an upload writes to.
+pub(crate) struct UploadImage {
+    pub(crate) image: vk::Image,
+    /// `None` if the command buffers that use the image are not known, as for images in
+    /// descriptor arrays.
+    usage: Option<ImageUseCell>,
+}
+
+impl UploadImage {
+    /// An image whose every use is stamped on `usage`.
+    pub(crate) const fn tracked(image: vk::Image, usage: ImageUseCell) -> Self {
+        Self {
+            image,
+            usage: Some(usage),
+        }
+    }
+}
+
+impl From<vk::Image> for UploadImage {
+    fn from(image: vk::Image) -> Self {
+        Self { image, usage: None }
+    }
+}
 
 /// An image currently residing in a non-sampled optimal attachment layout (or
 /// non-pinned `GENERAL`) that may need a layout transition before a bindless
@@ -732,6 +1024,15 @@ struct PendingRenderPassClear {
 }
 
 impl PendingRenderPassClear {
+    /// Whether the image behind `cell` is one of the attachments.
+    fn touches(&self, cell: &ImageLayoutCell) -> bool {
+        self.color_cells
+            .iter()
+            .chain([&self.ds_cell])
+            .flatten()
+            .any(|attachment| attachment.is_same(cell))
+    }
+
     /// Create an empty dynamic-rendering [`Self`] matching `target`'s extent,
     /// layer count, and sample count, ready to accept cleared attachments via
     /// [`Self::try_merge_dr`].
@@ -1087,8 +1388,8 @@ pub struct BoundDynamicGraphicsState {
     pub depth_bias: [u32; 3],
     /// Whether depth bias is enabled (EDS2).
     pub depth_bias_enable: bool,
-    /// Whether rasterizer discard is enabled.
-    pub discard: bool,
+    /// Whether rasterizer discard is enabled (`None` = unset).
+    pub discard: Option<bool>,
     /// True when the previous draw skipped fragment dynamic states due to
     /// static (non-dynamic) `rasterizer_discard`.
     pub static_discard: bool,
@@ -1159,7 +1460,7 @@ impl Default for BoundDynamicGraphicsState {
             scissors: [vk::Rect2D::default(); 16],
             depth_bias: [0; 3],
             depth_bias_enable: false,
-            discard: false,
+            discard: None,
             static_discard: false,
             cull_mode_raw: 0,
             front_face_raw: 0,
@@ -1828,13 +2129,69 @@ struct ReadbackCopy {
 const STAGING_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// Maximum single upload sub-allocated from the staging ring (8 MiB).
 const STAGING_MAX_SUBALLOC: usize = STAGING_CHUNK_SIZE / 2;
-/// Maximum number of idle staging chunks retained in the free pool (64 MiB cap).
-const STAGING_MAX_RETAINED_CHUNKS: usize = 4;
-/// Maximum number of idle staging chunks retained on >= 8 GiB UMA systems (96 MiB cap).
-const STAGING_MAX_RETAINED_CHUNKS_UMA: usize = 6;
+/// Number of idle staging chunks that the free pool always retains (64 MiB).
+const STAGING_RETAINED_CHUNKS: usize = 4;
+/// Same number on >= 8 GiB UMA systems (96 MiB).
+const STAGING_RETAINED_CHUNKS_UMA: usize = 6;
+/// Number of idle staging chunks retained after bursts of uploads on GPUs with >= 8 GiB
+/// of VRAM (128 MiB).
+const STAGING_BURST_RETAINED_CHUNKS: usize = 8;
+/// Frames after which one of the additional chunks that a burst took is released.
+const STAGING_RETENTION_DECAY_FRAMES: u32 = 120;
 /// Usable physical RAM threshold representing an >= 8 GiB host (accounts for
 /// BIOS/iGPU stolen memory reducing reported `ullTotalPhys` slightly below 8 GiB).
 const UMA_LARGE_RAM_THRESHOLD_BYTES: u64 = 7 * 1024 * 1024 * 1024;
+/// Size of the VRAM heap of a GPU with >= 8 GiB, of which drivers hide a part as well.
+const LARGE_VRAM_THRESHOLD_BYTES: u64 = 7 * 1024 * 1024 * 1024;
+
+/// How many idle staging chunks to retain: as many as were recently needed at once, so that
+/// streaming does not keep allocating and freeing them, within the limits of the device.
+#[derive(Clone, Copy, Debug)]
+struct StagingRetention {
+    min: usize,
+    max: usize,
+    /// Most chunks in use at once, as of `peak_frame`.
+    peak: usize,
+    peak_frame: u32,
+}
+
+impl StagingRetention {
+    const fn new(vram_bytes: u64, is_large_uma: bool) -> Self {
+        let (min, max) = if is_large_uma {
+            (STAGING_RETAINED_CHUNKS_UMA, STAGING_RETAINED_CHUNKS_UMA)
+        } else if vram_bytes >= LARGE_VRAM_THRESHOLD_BYTES {
+            (STAGING_RETAINED_CHUNKS, STAGING_BURST_RETAINED_CHUNKS)
+        } else {
+            (STAGING_RETAINED_CHUNKS, STAGING_RETAINED_CHUNKS)
+        };
+        Self {
+            min,
+            max,
+            peak: min,
+            peak_frame: 0,
+        }
+    }
+
+    /// Number of idle chunks to retain in `frame`.
+    fn limit(&self, frame: u32) -> usize {
+        let decay = frame.saturating_sub(self.peak_frame) / STAGING_RETENTION_DECAY_FRAMES;
+        self.peak.saturating_sub(decay as usize).max(self.min)
+    }
+
+    /// Note that `in_use` chunks are in use at once in `frame`.
+    fn note_demand(&mut self, in_use: usize, frame: u32) {
+        let in_use = in_use.min(self.max);
+        if in_use >= self.limit(frame) {
+            self.peak = in_use;
+            self.peak_frame = frame;
+        }
+    }
+
+    /// Forget earlier bursts.
+    const fn reset(&mut self) {
+        self.peak = self.min;
+    }
+}
 
 /// Staging bytes queued for prologue uploads that trigger a submission, so scene
 /// loads recycle staging chunks instead of piling up host memory.
@@ -1951,6 +2308,59 @@ struct PrologueCopy {
     src_offset: u64,
     dst_offset: u64,
     size: u64,
+}
+
+/// One command of the image uploads executed before the command buffer they were queued in.
+enum PrologueImageCommand {
+    /// A layout transition.
+    Barrier {
+        image: vk::Image,
+        range: vk::ImageSubresourceRange,
+        layouts: (vk::ImageLayout, vk::ImageLayout),
+        access: (vk::AccessFlags, vk::AccessFlags),
+        stages: (vk::PipelineStageFlags, vk::PipelineStageFlags),
+    },
+    /// A copy of the `regions` of [`PrologueImages`] from `src`, a staging buffer.
+    Copy {
+        src: vk::Buffer,
+        dst: vk::Image,
+        regions: Range<usize>,
+    },
+}
+
+/// What is queued for an image with [`PrologueImages`].
+struct PrologueImage {
+    /// Phase of the next barrier. Copies go right before it.
+    next_phase: u32,
+    usage: ImageUseCell,
+    /// Layout of the image if the submission gets lost.
+    old_layout: vk::ImageLayout,
+}
+
+/// Image uploads executed before the command buffer they were queued in.
+///
+/// Each command belongs to a phase, and the barriers of a phase are recorded as one, no
+/// matter how many images they are for. Barriers have even phases and copies odd ones.
+#[derive(Default)]
+struct PrologueImages {
+    commands: Vec<(u32, PrologueImageCommand)>,
+    regions: Vec<vk::BufferImageCopy>,
+    /// The images with commands in the active command buffer's prologue.
+    images: HashMap<vk::Image, PrologueImage, BuildHasherDefault<FastDescKeyHasher>>,
+}
+
+/// An image upload that [`CommandRecorder::try_hoist_image_upload`] accepted.
+#[derive(Clone, Copy)]
+pub(crate) struct HoistedImageUpload {
+    image: vk::Image,
+    /// What the first barrier has to wait for.
+    pub(crate) follows: (vk::PipelineStageFlags, vk::AccessFlags),
+    /// Staging bytes that the upload takes.
+    bytes: usize,
+    /// Number of commands and regions queued before the upload.
+    queued: (usize, usize),
+    /// `next_phase` of the image before the upload, if it had commands already.
+    phase: Option<u32>,
 }
 
 /// Memory reachable by compute dispatches, used to tell whether consecutive
@@ -4369,6 +4779,22 @@ thread_local! {
     /// Query and end of pass commands recorded on the current thread, in order.
     static RP_COMMANDS: std::cell::RefCell<Vec<RpCommand>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Source and destination stages of the coalesced barriers recorded on the current
+    /// thread, in order.
+    static POST_BARRIER_STAGES: std::cell::RefCell<
+        Vec<(vk::PipelineStageFlags, vk::PipelineStageFlags)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn note_post_barrier_stages(src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags) {
+    POST_BARRIER_STAGES.with(|c| c.borrow_mut().push((src, dst)));
+}
+
+/// The stages of the coalesced barriers recorded on the current thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_post_barrier_stages() -> Vec<(vk::PipelineStageFlags, vk::PipelineStageFlags)> {
+    POST_BARRIER_STAGES.with(std::cell::RefCell::take)
 }
 
 /// Commands that unit tests check the order of.
@@ -4379,10 +4805,38 @@ pub(crate) enum RpCommand {
     EndQuery(CounterType),
     ResetQueries,
     EndPass,
+    CopyQueryResults,
+    ReduceQueryResults,
+}
+
+/// Steps of a submission that unit tests can make fail.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmitStep {
+    RecordPrologue,
+    EndCommandBuffer,
+    QueueSubmit,
 }
 
 #[cfg(test)]
-fn note_rp_command(command: RpCommand) {
+thread_local! {
+    /// The step that the next submission of the current thread fails at.
+    pub(crate) static SUBMIT_FAILURE: std::cell::Cell<Option<SubmitStep>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Fail if [`SUBMIT_FAILURE`] says so, and reset it.
+#[cfg(test)]
+fn check_submit_failure(step: SubmitStep) -> Result<(), vk::Result> {
+    if SUBMIT_FAILURE.get() != Some(step) {
+        return Ok(());
+    }
+    SUBMIT_FAILURE.set(None);
+    Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+}
+
+#[cfg(test)]
+pub(crate) fn note_rp_command(command: RpCommand) {
     RP_COMMANDS.with(|c| c.borrow_mut().push(command));
 }
 
@@ -4684,8 +5138,8 @@ pub struct CommandRecorder {
     in_flight_staging: VecDeque<StagingChunk>,
     /// Retired staging chunks ready for immediate zero-cost reuse.
     free_staging: Vec<StagingChunk>,
-    /// Cached per-device staging retention limit (`6` on >= 8 GiB UMA, `4` otherwise).
-    staging_max_retained_chunks: Option<usize>,
+    /// How many chunks `free_staging` may have, once the device has been looked at.
+    staging_retention: Option<StagingRetention>,
     /// Uploads into buffer ranges nothing unretired references, executed ahead of
     /// the active command buffer (see [`Self::queue_prologue_upload`]).
     prologue_uploads: Vec<PrologueCopy>,
@@ -4696,13 +5150,16 @@ pub struct CommandRecorder {
     /// `prologue_dsts` targets `dst` at or past `end_offset`, enabling fast
     /// overlap bypass and adjacent sequential copy coalescing.
     prologue_tail: Option<(vk::Buffer, u64, usize)>,
-    /// Staging bytes held by `prologue_uploads`.
+    /// Staging bytes held by `prologue_uploads` and `prologue_images`.
     prologue_bytes: usize,
     /// Copies into staging composites that run after `prologue_uploads`, see
     /// [`Self::queue_prologue_copy`].
     prologue_copies: Vec<PrologueCopy>,
     /// Whether the prologue touches memory that earlier submissions may still use.
     prologue_follows_use: bool,
+    /// Uploads to images that the active command buffer does not use yet, see
+    /// [`Self::try_hoist_image_upload`].
+    prologue_images: PrologueImages,
     /// Accesses of the compute dispatches recorded since the last barrier that
     /// orders compute work.
     compute_accesses: ComputeAccesses,
@@ -4729,9 +5186,15 @@ pub struct CommandRecorder {
     /// buffer, eliminating thousands of redundant WAW barriers across disjoint
     /// UBO/SSBO ring-buffer slices).
     pending_upload_ranges: Vec<(vk::Buffer, u64, u64)>,
+    /// Source `(buffer, start, end)` ranges read by GPU `vkCmdCopyBuffer`
+    /// commands during the active upload batch (detects WAR hazards within
+    /// the batch).
+    pending_copy_src_ranges: Vec<(vk::Buffer, u64, u64)>,
     /// Active hardware conditional rendering predicate `(buffer, byte_offset, inverted)`
     /// applied to subsequent draws/clears until `end_host_conditional_rendering`.
     pending_conditional_render: Option<(vk::Buffer, u64, bool)>,
+    /// The frame that last armed a hardware conditional rendering predicate.
+    conditional_render_frame: Option<u32>,
     /// Occlusion `VkQueryPool` tracked for batched 1:1 shadow-predicate copies.
     occ_pool: vk::QueryPool,
     /// Persistent `QUERY_POOL_SLOTS + 1` `u32` shadow predicate buffer owned by
@@ -4744,9 +5207,10 @@ pub struct CommandRecorder {
     /// active render pass that will be batch-copied into `occ_shadow_buf` when
     /// the render pass naturally closes.
     occ_pending_ranges: Vec<(u32, u32)>,
-    /// 65,536-bit bitset (`1024 * 64`) marking occlusion query slots whose
-    /// result has already been copied into `occ_shadow_buf` with barrier.
-    occ_slot_copied: Box<[u64; 1024]>,
+    /// `QUERY_POOL_SLOTS`-bit bitset (`QUERY_POOL_SLOTS / 64` words) marking
+    /// occlusion query slots whose result has already been copied into
+    /// `occ_shadow_buf` with barrier.
+    occ_slot_copied: Box<[u64]>,
     /// Optional compute reducer `(pipeline, pipeline_layout, desc_set)` bound to
     /// `occ_shadow_buf` for batch-reducing multi-draw occlusion spans at render-pass end.
     occ_reducer: Option<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSet)>,
@@ -4877,13 +5341,18 @@ pub struct CommandRecorder {
     /// Set when a dynamic rendering pass (`vkCmdEndRendering`) closes so the next
     /// dynamic rendering pass emits one coalesced inter-pass `vk::MemoryBarrier`
     /// (replacing legacy `VkRenderPass` `dep_in` / `dep_out` subpass dependencies).
+    /// Stays set if that pass turns out not to need all of it, see [`Self::inter_pass`].
     pending_dr_post_barrier: bool,
+    /// What `pending_dr_post_barrier` has to order.
+    inter_pass: InterPassState,
     /// Lazily allocated 16 MiB persistently-mapped host-cached ring buffer for
     /// immutable GPU buffer readback snapshots (`snapshot_buffer_for_readback`), shared
     /// with the device so that they retire without locking the recorder.
     readback_ring: std::sync::Arc<parking_lot::Mutex<ReadbackRing>>,
     /// Tells the `vk-readback-watch` thread which submissions carry snapshots.
     readback_watch: std::sync::Arc<ReadbackWatchSignal>,
+    /// Optional diagnostic cause tag for the next `end_render_pass_reason(9)` (`fls`).
+    pending_fls_cause: Option<FlushRpCause>,
     /// Timeline semaphores, values and stages the next submission also waits for.
     #[cfg(test)]
     test_waits: Vec<(vk::Semaphore, u64, vk::PipelineStageFlags)>,
@@ -4965,7 +5434,7 @@ impl CommandRecorder {
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(u32::try_from(MAX_COMMAND_BUFFERS * 2).unwrap_or(64));
+            .command_buffer_count(u32::try_from(MAX_COMMAND_BUFFERS * 2).unwrap_or(128));
         // SAFETY: pool was created above on this device.
         let cmds = match unsafe { device.allocate_command_buffers(&alloc_info) } {
             Ok(cmds) => cmds,
@@ -5019,7 +5488,7 @@ impl CommandRecorder {
         let ts_query_pool = if ryujinx_common::performance_counter::perf_prof::enabled() {
             let qp_info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(u32::try_from(MAX_COMMAND_BUFFERS * 2).unwrap_or(64));
+                .query_count(u32::try_from(MAX_COMMAND_BUFFERS * 2).unwrap_or(128));
             // SAFETY: valid query pool create info; destroyed in `destroy`.
             unsafe { device.create_query_pool(&qp_info, None) }.unwrap_or(vk::QueryPool::null())
         } else {
@@ -5072,13 +5541,14 @@ impl CommandRecorder {
             active_staging: None,
             in_flight_staging: VecDeque::new(),
             free_staging: Vec::new(),
-            staging_max_retained_chunks: None,
+            staging_retention: None,
             prologue_uploads: Vec::new(),
             prologue_dsts: HashMap::default(),
             prologue_tail: None,
             prologue_bytes: 0,
             prologue_copies: Vec::new(),
             prologue_follows_use: false,
+            prologue_images: PrologueImages::default(),
             compute_accesses: ComputeAccesses::default(),
             independent_compute_batch: false,
             independent_batch_synced: false,
@@ -5086,12 +5556,15 @@ impl CommandRecorder {
             in_buffer_upload_batch: false,
             buffer_upload_stages: vk::PipelineStageFlags::empty(),
             pending_upload_ranges: Vec::new(),
+            pending_copy_src_ranges: Vec::new(),
             pending_conditional_render: None,
+            conditional_render_frame: None,
             occ_pool: vk::QueryPool::null(),
             occ_shadow_buf: vk::Buffer::null(),
             occ_shadow_const_zero_init: false,
             occ_pending_ranges: Vec::new(),
-            occ_slot_copied: Box::new([0u64; 1024]),
+            occ_slot_copied: vec![0u64; (crate::queries::QUERY_POOL_SLOTS as usize).div_ceil(64)]
+                .into_boxed_slice(),
             occ_reducer: None,
             occ_pending_reductions: Vec::new(),
             deferred_mirror_copies: Vec::new(),
@@ -5136,8 +5609,10 @@ impl CommandRecorder {
             dirty_optimal_rts: Vec::with_capacity(16),
             layout_transition_gen: 1,
             pending_dr_post_barrier: false,
+            inter_pass: InterPassState::new(),
             readback_ring: std::sync::Arc::default(),
             readback_watch: std::sync::Arc::new(ReadbackWatchSignal::new()),
+            pending_fls_cause: None,
             #[cfg(test)]
             test_waits: Vec::new(),
         })
@@ -5207,6 +5682,24 @@ impl CommandRecorder {
         predicate: Option<(vk::Buffer, u64, bool)>,
     ) {
         self.pending_conditional_render = predicate;
+        if predicate.is_some() {
+            self.conditional_render_frame = Some(self.current_frame);
+        }
+    }
+
+    /// Whether the game predicates draws on the GPU, now or in recent frames. If so,
+    /// occlusion results are copied and reduced as soon as the render pass that counts
+    /// them ends, which saves the later predicate from interrupting another one. All
+    /// other games are spared that work; their first predicate does it on demand.
+    #[must_use]
+    pub(crate) const fn conditional_render_in_use(&self) -> bool {
+        match self.conditional_render_frame {
+            Some(frame) => {
+                self.pending_conditional_render.is_some()
+                    || self.current_frame.saturating_sub(frame) <= CONDITIONAL_RENDER_RECENT_FRAMES
+            }
+            None => false,
+        }
     }
 
     /// Register the 1:1 occlusion query shadow predicate buffer owned by `VulkanPipeline`.
@@ -5228,7 +5721,8 @@ impl CommandRecorder {
         self.occ_reducer = reducer;
     }
 
-    /// Queue a multi-slot occlusion span for batched GPU OR-reduction into
+    /// Queue a multi-slot occlusion span, whose queries have been copied or are about to
+    /// be (see [`Self::conditional_render_in_use`]), for batched GPU OR-reduction into
     /// `dst_slot` when the active render pass closes (or immediately if no
     /// render pass is open).
     pub(crate) fn queue_occ_reduction(
@@ -5263,14 +5757,20 @@ impl CommandRecorder {
         if pool != self.occ_pool || pool == vk::QueryPool::null() {
             return;
         }
-        let end = first.saturating_add(count).min(65_536);
+        let max_slots = crate::queries::QUERY_POOL_SLOTS;
+        if first >= max_slots || count == 0 {
+            return;
+        }
+        let end = first.saturating_add(count).min(max_slots);
         let first_word = (first as usize) / 64;
         let end_word = (end as usize).div_ceil(64).min(self.occ_slot_copied.len());
-        if first % 64 == 0 && end % 64 == 0 {
-            self.occ_slot_copied[first_word..end_word].fill(0);
-        } else {
-            for s in first..end {
-                self.occ_slot_copied[(s as usize) >> 6] &= !(1u64 << (s & 63));
+        if first_word < end_word {
+            if first % 64 == 0 && end % 64 == 0 {
+                self.occ_slot_copied[first_word..end_word].fill(0);
+            } else {
+                for s in first..end {
+                    self.occ_slot_copied[(s as usize) >> 6] &= !(1u64 << (s & 63));
+                }
             }
         }
         self.occ_pending_ranges
@@ -5278,17 +5778,21 @@ impl CommandRecorder {
     }
 
     /// Record that occlusion query `slot` was ended inside the active render pass
-    /// so it will be batch-copied to `occ_shadow_buf` at render-pass end.
+    /// so it will be batch-copied to `occ_shadow_buf` at render-pass end, if
+    /// conditional rendering is in use.
     #[inline]
     pub fn note_occ_query_ended(&mut self, pool: vk::QueryPool, slot: u32) {
         if pool != self.occ_pool
             || pool == vk::QueryPool::null()
             || self.occ_shadow_buf == vk::Buffer::null()
-            || slot >= 65_536
+            || slot >= crate::queries::QUERY_POOL_SLOTS
         {
             return;
         }
         self.occ_slot_copied[(slot as usize) >> 6] &= !(1u64 << (slot & 63));
+        if !self.conditional_render_in_use() {
+            return;
+        }
         if let Some((last_first, last_cnt)) = self.occ_pending_ranges.last_mut() {
             if last_first.saturating_add(*last_cnt) == slot {
                 *last_cnt += 1;
@@ -5306,14 +5810,17 @@ impl CommandRecorder {
         pool == self.occ_pool
             && pool != vk::QueryPool::null()
             && self.occ_shadow_buf != vk::Buffer::null()
-            && slot < 65_536
+            && slot < crate::queries::QUERY_POOL_SLOTS
             && (self.occ_slot_copied[(slot as usize) >> 6] & (1u64 << (slot & 63))) != 0
     }
 
     /// Mark `(pool, slot)` as copied into `occ_shadow_buf`.
     #[inline]
     pub fn mark_occ_slot_copied(&mut self, pool: vk::QueryPool, slot: u32) {
-        if pool == self.occ_pool && pool != vk::QueryPool::null() && slot < 65_536 {
+        if pool == self.occ_pool
+            && pool != vk::QueryPool::null()
+            && slot < crate::queries::QUERY_POOL_SLOTS
+        {
             self.occ_slot_copied[(slot as usize) >> 6] |= 1u64 << (slot & 63);
         }
     }
@@ -5381,6 +5888,7 @@ impl CommandRecorder {
             return;
         };
         self.last_cmd_was_readback_copy = false;
+        self.inter_pass.needs_full = true;
         let cmd = self.slots[idx].cmd;
         let dev = device.device();
         let pool = self.occ_pool;
@@ -5404,6 +5912,8 @@ impl CommandRecorder {
                         vk::QueryResultFlags::WAIT,
                     );
                 }
+                #[cfg(test)]
+                note_rp_command(RpCommand::CopyQueryResults);
                 for s in first..first.saturating_add(count).min(65_536) {
                     self.occ_slot_copied[(s as usize) >> 6] |= 1u64 << (s & 63);
                 }
@@ -5484,6 +5994,8 @@ impl CommandRecorder {
                         device.checkpoint(cmd, CheckpointKind::Dispatch, 0);
                         dev.cmd_dispatch(cmd, 1, 1, 1);
                     }
+                    #[cfg(test)]
+                    note_rp_command(RpCommand::ReduceQueryResults);
                     span.set_reduced_pred_slot(dst_slot);
                 }
                 if dispatched {
@@ -5664,8 +6176,152 @@ impl CommandRecorder {
     /// Consume the pending dynamic-rendering inter-pass post-barrier flag.
     pub const fn take_pending_dr_post_barrier(&mut self) -> bool {
         let was = self.pending_dr_post_barrier;
-        self.pending_dr_post_barrier = false;
+        self.settle_inter_pass();
         was
+    }
+
+    /// Note a barrier that orders everything recorded so far.
+    const fn settle_inter_pass(&mut self) {
+        if self.pending_dr_post_barrier {
+            self.inter_pass.emitted = InterPassEmitted::Full;
+        }
+        self.pending_dr_post_barrier = false;
+        self.inter_pass.settle();
+    }
+
+    /// How dynamic-rendering passes were ordered against earlier ones so far.
+    #[must_use]
+    pub const fn inter_pass_barrier_stats(&self) -> InterPassBarrierStats {
+        self.inter_pass.stats
+    }
+
+    /// What a dynamic-rendering pass that accesses the attachments `slots` of `target` has
+    /// to wait for.
+    ///
+    /// Earlier passes wrote nothing but attachments unless that is noted in some way, and
+    /// whatever is sampled from those through an inline binding goes through a layout
+    /// transition. Draws that read in other ways call [`Self::sync_pass_before_untracked_reads`].
+    fn inter_pass_barrier(&self, target: &RenderPassTarget, slots: u16) -> InterPassBarrier {
+        let state = &self.inter_pass;
+        if state.needs_full
+            || state.next_pass_untracked
+            || state.full_hold_off > 0
+            || self.gfx_shader_writes_unsynced
+        {
+            return InterPassBarrier::Full;
+        }
+        let mut stages = vk::PipelineStageFlags::empty();
+        for (image, layout, is_ds) in target.attachments(slots) {
+            if image == vk::Image::null() || layout != InterPassState::attachment_layout(is_ds) {
+                return InterPassBarrier::Full;
+            }
+            if let Some(i) = state.find(image) {
+                stages |= InterPassState::attachment_stages(is_ds)
+                    | InterPassState::attachment_stages(state.written[i].1);
+            }
+        }
+        InterPassBarrier::Attachments(stages)
+    }
+
+    /// Whether the open dynamic-rendering pass may overlap with earlier ones.
+    #[must_use]
+    pub(crate) fn open_pass_overlaps_earlier(&self) -> bool {
+        self.pending_dr_post_barrier
+            && self
+                .active_render_pass
+                .is_some_and(|rp| rp.base.render_pass == vk::RenderPass::null())
+    }
+
+    /// Prepare for a draw to `target` that may write memory other than its attachments,
+    /// which passes that the open one overlaps with may still be reading.
+    pub(crate) fn sync_pass_before_writes(
+        &mut self,
+        device: &VulkanDevice,
+        target: &RenderPassTarget,
+    ) {
+        self.inter_pass.next_pass_untracked = true;
+        if self.open_pass_overlaps_earlier() && self.can_continue_active_render_pass(target) {
+            self.inter_pass.full_hold_off = FULL_BARRIER_HOLD_OFF_PASSES;
+            self.end_render_pass_keep_mirrors(device, 0);
+        }
+    }
+
+    /// Prepare for a draw to `target` that reads through descriptor arrays or buffer device
+    /// addresses. Which of the earlier writes it depends on is unknown, so its pass must
+    /// not overlap with any earlier one.
+    ///
+    /// Passes to come most likely have such draws too, and wait up front for a while.
+    pub(crate) fn sync_pass_before_untracked_reads(
+        &mut self,
+        device: &VulkanDevice,
+        target: &RenderPassTarget,
+    ) {
+        self.sync_pass_before_writes(device, target);
+        self.inter_pass.full_hold_off = FULL_BARRIER_HOLD_OFF_PASSES;
+    }
+
+    /// Act as if no draw of the last passes called [`Self::sync_pass_before_untracked_reads`].
+    #[cfg(test)]
+    pub(crate) const fn forget_untracked_reads(&mut self) {
+        self.inter_pass.full_hold_off = 0;
+    }
+
+    /// Whether some render target cannot be sampled before rasterization yet.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_fragment_only_targets(&self) -> bool {
+        self.inter_pass.fragment_only
+    }
+
+    /// Whether render targets about to be sampled only need to be visible to fragment and
+    /// compute shaders, unless [`Self::sync_pre_raster_sampling`] is called.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn samples_targets_in_fragment_only(&self) -> bool {
+        self.inter_pass.pre_raster_hold_off == 0
+    }
+
+    /// Prepare for a draw that samples images before rasterization.
+    pub(crate) fn sync_pre_raster_sampling(&mut self, device: &VulkanDevice) {
+        self.inter_pass.pre_raster_hold_off = PRE_RASTER_HOLD_OFF_PASSES;
+        if self.inter_pass.fragment_only {
+            if self.active_render_pass.is_some() {
+                self.end_render_pass_keep_mirrors(device, 0);
+            }
+            self.pending_dr_post_barrier = true;
+            self.inter_pass.needs_full = true;
+        }
+    }
+
+    /// Note the end of a dynamic-rendering pass that accessed the attachments `slots` of
+    /// `target`, and possibly wrote other memory.
+    fn note_dr_pass_ended(&mut self, target: &RenderPassTarget, slots: u16, wrote_memory: bool) {
+        self.pending_dr_post_barrier = true;
+        self.inter_pass.needs_full |= wrote_memory;
+        for (image, layout, is_ds) in target.attachments(slots) {
+            self.inter_pass.add(image, layout, is_ds);
+        }
+    }
+
+    /// Note that a dynamic-rendering pass is about to begin, with all barriers it needs
+    /// recorded.
+    const fn note_dr_pass_begun(&mut self) {
+        let state = &mut self.inter_pass;
+        state.full_hold_off = state.full_hold_off.saturating_sub(1);
+        state.pre_raster_hold_off = state.pre_raster_hold_off.saturating_sub(1);
+        match std::mem::replace(&mut state.emitted, InterPassEmitted::Nothing) {
+            InterPassEmitted::Full => state.stats.full += 1,
+            InterPassEmitted::Narrowed => state.stats.narrowed += 1,
+            InterPassEmitted::Nothing if self.pending_dr_post_barrier => state.stats.omitted += 1,
+            InterPassEmitted::Nothing => {}
+        }
+    }
+
+    /// Whether a dynamic-rendering inter-pass post-barrier is already pending.
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_dr_post_barrier(&self) -> bool {
+        self.pending_dr_post_barrier
     }
 
     /// Record an image currently in an optimal attachment layout (or non-pinned
@@ -5726,6 +6382,18 @@ impl CommandRecorder {
     #[must_use]
     pub const fn has_pending_clear(&self) -> bool {
         self.pending_clear.is_some()
+    }
+
+    /// Record `self.pending_clear` if it clears the image behind `cell`, whose layout it
+    /// changes. Any other clear stays queued and may still fuse with its render pass.
+    pub(crate) fn flush_pending_clear_of(&mut self, device: &VulkanDevice, cell: &ImageLayoutCell) {
+        if self
+            .pending_clear
+            .as_ref()
+            .is_some_and(|pc| pc.touches(cell))
+        {
+            self.flush_pending_clear(device);
+        }
     }
 
     /// Whether `self.pending_clear` matches `target` and can fuse with it.
@@ -6442,11 +7110,16 @@ impl CommandRecorder {
                 finished_sub,
             );
         }
+        // The submission counts as retired already, so what it kept alive is destroyed
+        // below even if one of these fails.
         // SAFETY: fence is signaled and not referenced by any submit.
-        unsafe { dev.reset_fences(&[slot.fence]) }?;
+        let mut reset = unsafe { dev.reset_fences(&[slot.fence]) };
         if let Some(&first_dp) = slot.descriptor_pools.first() {
             // SAFETY: all command buffers referencing sets from `first_dp` have completed.
-            unsafe { dev.reset_descriptor_pool(first_dp, vk::DescriptorPoolResetFlags::empty()) }?;
+            let pool_reset = unsafe {
+                dev.reset_descriptor_pool(first_dp, vk::DescriptorPoolResetFlags::empty())
+            };
+            reset = reset.and(pool_reset);
         }
         // Destroy any overflow standard pools beyond the primary reusable pool
         // so transient spikes do not retain excess descriptor pools across slots.
@@ -6481,7 +7154,7 @@ impl CommandRecorder {
         }
         self.prune_retired_syncs(device);
         self.reclaim_retired_persistent_pools(device);
-        Ok(())
+        Ok(reset?)
     }
 
     /// Destroy or reset-for-reuse any retired persistent descriptor pools whose
@@ -6551,6 +7224,7 @@ impl CommandRecorder {
         let flushed_buf_batch = if self.in_buffer_upload_batch {
             self.in_buffer_upload_batch = false;
             self.pending_upload_ranges.clear();
+            self.pending_copy_src_ranges.clear();
             let stages = self.buffer_upload_stages;
             self.buffer_upload_stages = vk::PipelineStageFlags::empty();
             src_stages |= vk::PipelineStageFlags::TRANSFER;
@@ -6584,7 +7258,7 @@ impl CommandRecorder {
         }
         let flushed_full_gfx = if self.pending_full_gfx_barrier {
             self.pending_full_gfx_barrier = false;
-            self.pending_dr_post_barrier = false;
+            self.settle_inter_pass();
             src_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
                 | vk::PipelineStageFlags::COMPUTE_SHADER
                 | vk::PipelineStageFlags::TRANSFER;
@@ -6602,7 +7276,7 @@ impl CommandRecorder {
             false
         };
         if include_dr_inter_pass && self.pending_dr_post_barrier {
-            self.pending_dr_post_barrier = false;
+            self.settle_inter_pass();
             // The DR inter-pass barrier covers ALL_GRAPHICS | COMPUTE | TRANSFER
             // writes -> ALL_GRAPHICS | COMPUTE | TRANSFER | DRAW_INDIRECT
             // reads+writes, ordering every prior graphics shader write.
@@ -6633,6 +7307,55 @@ impl CommandRecorder {
         )
     }
 
+    /// [`Self::take_pending_post_barriers`] with as much of the dynamic-rendering
+    /// inter-pass barrier as the attachments `slots` of `next_pass` depend on, or none of
+    /// it without a `next_pass`.
+    fn take_post_barriers_before_pass(
+        &mut self,
+        next_pass: Option<(&RenderPassTarget, u16)>,
+        transform_feedback_supported: bool,
+    ) -> (
+        vk::PipelineStageFlags,
+        vk::PipelineStageFlags,
+        vk::AccessFlags,
+        vk::AccessFlags,
+        bool,
+        bool,
+    ) {
+        let inter_pass = next_pass.map_or(InterPassBarrier::Keep, |(target, slots)| {
+            self.inter_pass_barrier(target, slots)
+        });
+        let mut taken = self.take_pending_post_barriers(
+            inter_pass == InterPassBarrier::Full,
+            transform_feedback_supported,
+        );
+        let (Some((target, slots)), InterPassBarrier::Attachments(stages)) =
+            (next_pass, inter_pass)
+        else {
+            return taken;
+        };
+        if stages.is_empty() || !self.pending_dr_post_barrier {
+            return taken;
+        }
+        taken.0 |= stages;
+        taken.1 |= stages;
+        if stages.contains(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT) {
+            taken.2 |= vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+            taken.3 |=
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+        }
+        if stages.contains(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS) {
+            taken.2 |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            taken.3 |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        }
+        for (image, ..) in target.attachments(slots) {
+            self.inter_pass.remove(image);
+        }
+        self.inter_pass.emitted = self.inter_pass.emitted.max(InterPassEmitted::Narrowed);
+        taken
+    }
+
     /// Flush all active deferred post-barriers (buffer upload batch, compute
     /// post-barrier, deferred full graphics barrier, and optionally
     /// dynamic-rendering inter-pass barrier) in ONE single `vkCmdPipelineBarrier`.
@@ -6641,14 +7364,47 @@ impl CommandRecorder {
         device: &VulkanDevice,
         include_dr_inter_pass: bool,
     ) {
-        let Some(idx) = self.active_slot else {
-            return;
-        };
-        let (src_stages, dst_stages, src_access, dst_access, flushed_buf, flushed_full_gfx) = self
-            .take_pending_post_barriers(
+        if self.active_slot.is_some() {
+            let taken = self.take_pending_post_barriers(
                 include_dr_inter_pass,
                 device.transform_feedback_supported(),
             );
+            self.record_post_barriers(device, taken);
+        }
+    }
+
+    /// Flush all active deferred post-barriers ahead of a dynamic-rendering pass to
+    /// `target`, which waits for no more of the earlier ones than it depends on.
+    fn flush_post_barriers_before_pass(
+        &mut self,
+        device: &VulkanDevice,
+        target: &RenderPassTarget,
+    ) {
+        let taken = self.take_post_barriers_before_pass(
+            Some((target, ALL_ATTACHMENTS)),
+            device.transform_feedback_supported(),
+        );
+        self.record_post_barriers(device, taken);
+        self.note_dr_pass_begun();
+        self.inter_pass.next_pass_untracked = false;
+    }
+
+    /// Record what [`Self::take_pending_post_barriers`] returned.
+    fn record_post_barriers(
+        &self,
+        device: &VulkanDevice,
+        (src_stages, dst_stages, src_access, dst_access, flushed_buf, flushed_full_gfx): (
+            vk::PipelineStageFlags,
+            vk::PipelineStageFlags,
+            vk::AccessFlags,
+            vk::AccessFlags,
+            bool,
+            bool,
+        ),
+    ) {
+        let Some(idx) = self.active_slot else {
+            return;
+        };
         if src_stages.is_empty() {
             return;
         }
@@ -6671,7 +7427,10 @@ impl CommandRecorder {
             );
         }
         #[cfg(test)]
-        note_recorded_barrier();
+        {
+            note_recorded_barrier();
+            note_post_barrier_stages(src_stages, dst_stages);
+        }
         if ryujinx_common::performance_counter::perf_prof::enabled() {
             if flushed_buf {
                 ryujinx_common::performance_counter::perf_prof::record_vk_barrier_buf();
@@ -6682,8 +7441,9 @@ impl CommandRecorder {
     }
 
     /// Emit `image_barriers` coalesced with any pending buffer-upload, compute
-    /// post, and (when `include_dr_inter_pass`) dynamic-rendering inter-pass
-    /// memory barriers into ONE single `vkCmdPipelineBarrier`.
+    /// post, and (ahead of a dynamic-rendering `next_pass`, given with the attachment
+    /// slots it accesses) inter-pass memory barriers into ONE single
+    /// `vkCmdPipelineBarrier`. Each image barrier must cover the whole image.
     ///
     /// # Errors
     ///
@@ -6695,15 +7455,28 @@ impl CommandRecorder {
         image_src_stages: vk::PipelineStageFlags,
         image_dst_stages: vk::PipelineStageFlags,
         image_barriers: &[vk::ImageMemoryBarrier<'_>],
-        include_dr_inter_pass: bool,
+        next_pass: Option<(&RenderPassTarget, u16)>,
     ) -> Result<(usize, vk::CommandBuffer), VulkanError> {
         let (idx, cmd) = self.ensure_recording_raw(device)?;
-        let (p_src, p_dst, p_src_acc, p_dst_acc, flushed_buf, _) = self.take_pending_post_barriers(
-            include_dr_inter_pass,
-            device.transform_feedback_supported(),
-        );
+        let mut orders_attachments = false;
+        let mut samples = false;
+        for barrier in image_barriers {
+            self.inter_pass.remove(barrier.image);
+            orders_attachments |= barrier.src_access_mask.intersects(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+            samples |= barrier.new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
+        let (p_src, p_dst, p_src_acc, p_dst_acc, flushed_buf, _) =
+            self.take_post_barriers_before_pass(next_pass, device.transform_feedback_supported());
         let src_stages = p_src | image_src_stages;
         let dst_stages = p_dst | image_dst_stages;
+        self.inter_pass.fragment_only |=
+            samples && !dst_stages.contains(vk::PipelineStageFlags::ALL_GRAPHICS);
+        if orders_attachments && self.pending_dr_post_barrier {
+            self.inter_pass.emitted = self.inter_pass.emitted.max(InterPassEmitted::Narrowed);
+        }
         if !src_stages.is_empty() || !image_barriers.is_empty() {
             let mem_barrier = [vk::MemoryBarrier::default()
                 .src_access_mask(p_src_acc)
@@ -6725,7 +7498,10 @@ impl CommandRecorder {
                 );
             }
             #[cfg(test)]
-            note_recorded_barrier();
+            {
+                note_recorded_barrier();
+                note_post_barrier_stages(src_stages, dst_stages);
+            }
             if flushed_buf && ryujinx_common::performance_counter::perf_prof::enabled() {
                 ryujinx_common::performance_counter::perf_prof::record_vk_barrier_buf();
             }
@@ -6766,6 +7542,7 @@ impl CommandRecorder {
         let flushed_buf = if had_buf_batch {
             self.in_buffer_upload_batch = false;
             self.pending_upload_ranges.clear();
+            self.pending_copy_src_ranges.clear();
             let stages = self.buffer_upload_stages;
             self.buffer_upload_stages = vk::PipelineStageFlags::empty();
             src_stages |= vk::PipelineStageFlags::TRANSFER;
@@ -6779,7 +7556,7 @@ impl CommandRecorder {
         };
         if self.pending_full_gfx_barrier {
             self.pending_full_gfx_barrier = false;
-            self.pending_dr_post_barrier = false;
+            self.settle_inter_pass();
             has_mem = true;
             src_stages |= vk::PipelineStageFlags::ALL_GRAPHICS
                 | vk::PipelineStageFlags::COMPUTE_SHADER
@@ -7360,7 +8137,10 @@ impl CommandRecorder {
         dst_offset: u64,
         size: u64,
     ) -> Option<u64> {
-        if self.active_render_pass.is_none() || src == dst {
+        let same_buf_overlap = src == dst
+            && src_offset < dst_offset.saturating_add(size)
+            && dst_offset < src_offset.saturating_add(size);
+        if self.active_render_pass.is_none() || same_buf_overlap {
             return None;
         }
         self.ensure_recording_raw(device)
@@ -7375,6 +8155,140 @@ impl CommandRecorder {
         });
         self.prologue_follows_use = true;
         Some(self.current_submission_id)
+    }
+
+    /// Start an upload to `image`, which is in `old_layout`, that executes before everything
+    /// else in the active command buffer, so that the open render pass can stay open. The
+    /// staging memory of `len` bytes has to come from [`Self::alloc_staging`].
+    ///
+    /// Returns `None` outside a render pass, if the active command buffer may already use the
+    /// image, and if the upload would force an early submission.
+    pub(crate) fn try_hoist_image_upload(
+        &mut self,
+        device: &VulkanDevice,
+        image: &UploadImage,
+        aspect: vk::ImageAspectFlags,
+        old_layout: vk::ImageLayout,
+        len: usize,
+    ) -> Option<HoistedImageUpload> {
+        // A queued clear is the start of the next render pass.
+        let pass = self
+            .active_render_pass
+            .as_ref()
+            .or_else(|| self.pending_clear.as_ref().map(|clear| &clear.target))?;
+        let usage = image.usage.as_ref()?;
+        let last_used = usage
+            .last_used
+            .as_ref()?
+            .load(std::sync::atomic::Ordering::Acquire);
+        let UploadImage { image, .. } = *image;
+        if last_used >= self.current_submission_id
+            || pass.references_image(image)
+            || len > STAGING_MAX_SUBALLOC
+            || self.prologue_bytes.saturating_add(len) >= PROLOGUE_FLUSH_BYTES
+        {
+            return None;
+        }
+        self.ensure_recording_raw(device)
+            .inspect_err(|err| tracing::error!(%err, len, "image upload failed"))
+            .ok()?;
+        let images = &mut self.prologue_images;
+        let phase = images.images.get(&image).map(|queued| queued.next_phase);
+        // Presentation reads images in submissions of its own, which the stamp does not
+        // name, so only an image that nothing ever used is idle for certain. Newly bound
+        // sparse memory is waited for in all stages.
+        let idle = phase.is_none() && last_used == 0 && !device.has_pending_sparse_wait();
+        let follows = if idle {
+            (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty(),
+            )
+        } else {
+            (
+                crate::device::image_access_stages(aspect),
+                vk::AccessFlags::MEMORY_WRITE,
+            )
+        };
+        images.images.entry(image).or_insert_with(|| PrologueImage {
+            next_phase: 0,
+            usage: usage.clone(),
+            old_layout,
+        });
+        self.prologue_bytes += len;
+        Some(HoistedImageUpload {
+            image,
+            follows,
+            bytes: len,
+            queued: (images.commands.len(), images.regions.len()),
+            phase,
+        })
+    }
+
+    /// Queue `barrier`, between the scopes `stages`, after the other commands of `upload`.
+    pub(crate) fn push_hoisted_barrier(
+        &mut self,
+        upload: HoistedImageUpload,
+        barrier: &vk::ImageMemoryBarrier<'_>,
+        stages: (vk::PipelineStageFlags, vk::PipelineStageFlags),
+    ) {
+        let images = &mut self.prologue_images;
+        let Some(queued) = images.images.get_mut(&upload.image) else {
+            return;
+        };
+        images.commands.push((
+            queued.next_phase,
+            PrologueImageCommand::Barrier {
+                image: upload.image,
+                range: barrier.subresource_range,
+                layouts: (barrier.old_layout, barrier.new_layout),
+                access: (barrier.src_access_mask, barrier.dst_access_mask),
+                stages,
+            },
+        ));
+        queued.next_phase += 2;
+    }
+
+    /// Queue a copy of `regions` from the staging buffer `src`, after the other commands of
+    /// `upload`. The image must be in `TRANSFER_DST_OPTIMAL` by then.
+    pub(crate) fn push_hoisted_copy(
+        &mut self,
+        upload: HoistedImageUpload,
+        src: vk::Buffer,
+        regions: &[vk::BufferImageCopy],
+    ) {
+        let images = &mut self.prologue_images;
+        let Some(queued) = images.images.get(&upload.image) else {
+            return;
+        };
+        let start = images.regions.len();
+        images.regions.extend_from_slice(regions);
+        images.commands.push((
+            queued.next_phase.saturating_sub(1),
+            PrologueImageCommand::Copy {
+                src,
+                dst: upload.image,
+                regions: start..images.regions.len(),
+            },
+        ));
+    }
+
+    /// Take back everything that was queued for `upload`, the last one that was started.
+    pub(crate) fn cancel_hoisted_upload(&mut self, upload: HoistedImageUpload) {
+        let images = &mut self.prologue_images;
+        let (commands, regions) = upload.queued;
+        images.commands.truncate(commands);
+        images.regions.truncate(regions);
+        match upload.phase {
+            None => {
+                images.images.remove(&upload.image);
+            }
+            Some(phase) => {
+                if let Some(queued) = images.images.get_mut(&upload.image) {
+                    queued.next_phase = phase;
+                }
+            }
+        }
+        self.prologue_bytes = self.prologue_bytes.saturating_sub(upload.bytes);
     }
 
     /// Host address of `len` bytes at `offset` in the staging chunk `buffer`, if that is
@@ -7410,7 +8324,7 @@ impl CommandRecorder {
     /// staging memory.
     pub fn flush_heavy_prologue(&mut self, device: &VulkanDevice) {
         if self.needs_heavy_prologue_flush() {
-            let _ = self.flush(device);
+            let _ = self.flush_tagged(device, FlushRpCause::HeavyPrologue);
         }
     }
 
@@ -7463,13 +8377,20 @@ impl CommandRecorder {
         let mut regions: Vec<vk::BufferCopy> = Vec::new();
         for group in copies.chunk_by(|a, b| a.dst == b.dst && a.src == b.src) {
             regions.clear();
+            let same_buf = group[0].src == group[0].dst;
             for u in group.iter().filter(|u| u.size > 0) {
                 if let Some(last) = regions.last_mut() {
                     if last.src_offset + last.size == u.src_offset
                         && last.dst_offset + last.size == u.dst_offset
                     {
-                        last.size += u.size;
-                        continue;
+                        let merged_size = last.size + u.size;
+                        let merged_overlaps = same_buf
+                            && last.src_offset < last.dst_offset.saturating_add(merged_size)
+                            && last.dst_offset < last.src_offset.saturating_add(merged_size);
+                        if !merged_overlaps {
+                            last.size = merged_size;
+                            continue;
+                        }
                     }
                 }
                 regions.push(vk::BufferCopy {
@@ -7490,6 +8411,83 @@ impl CommandRecorder {
         }
     }
 
+    /// Record the queued image uploads into `cmd`.
+    ///
+    /// # Safety
+    ///
+    /// `cmd` must be recording outside a render pass, the regions must be in bounds, and the
+    /// staging buffers and images must stay alive until the submission retires.
+    unsafe fn record_prologue_images(&mut self, device: &VulkanDevice, cmd: vk::CommandBuffer) {
+        let images = &mut self.prologue_images;
+        images.commands.sort_by_key(|&(phase, _)| phase);
+        let mut barriers = Vec::new();
+        for commands in images.commands.chunk_by(|a, b| a.0 == b.0) {
+            barriers.clear();
+            let mut src_stages = vk::PipelineStageFlags::empty();
+            let mut dst_stages = vk::PipelineStageFlags::empty();
+            for (_, command) in commands {
+                match command {
+                    PrologueImageCommand::Barrier {
+                        image,
+                        range,
+                        layouts,
+                        access,
+                        stages,
+                    } => {
+                        src_stages |= stages.0;
+                        dst_stages |= stages.1;
+                        barriers.push(
+                            vk::ImageMemoryBarrier::default()
+                                .src_access_mask(access.0)
+                                .dst_access_mask(access.1)
+                                .old_layout(layouts.0)
+                                .new_layout(layouts.1)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .image(*image)
+                                .subresource_range(*range),
+                        );
+                    }
+                    PrologueImageCommand::Copy { src, dst, regions } => {
+                        // SAFETY: guaranteed by the caller. The barrier of the phase before
+                        // this one left the image in this layout.
+                        unsafe {
+                            device.device().cmd_copy_buffer_to_image(
+                                cmd,
+                                *src,
+                                *dst,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &images.regions[regions.clone()],
+                            );
+                        }
+                    }
+                }
+            }
+            if barriers.is_empty() {
+                continue;
+            }
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                device.device().cmd_pipeline_barrier(
+                    cmd,
+                    src_stages,
+                    dst_stages,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+            }
+            #[cfg(test)]
+            note_recorded_barrier();
+            if ryujinx_common::performance_counter::perf_prof::enabled() {
+                ryujinx_common::performance_counter::perf_prof::record_vk_barrier_tex();
+            }
+        }
+        images.commands.clear();
+        images.regions.clear();
+    }
+
     /// Record all queued prologue uploads and copies into the prologue command buffer of
     /// slot `idx`, or return `None` if there are none.
     fn record_prologue(
@@ -7507,9 +8505,13 @@ impl CommandRecorder {
         }
         self.prologue_tail = None;
         let follows_use = std::mem::take(&mut self.prologue_follows_use);
-        if self.prologue_uploads.is_empty() && self.prologue_copies.is_empty() {
+        let has_buffer_copies =
+            !self.prologue_uploads.is_empty() || !self.prologue_copies.is_empty();
+        if !has_buffer_copies && self.prologue_images.commands.is_empty() {
             return Ok(None);
         }
+        #[cfg(test)]
+        check_submit_failure(SubmitStep::RecordPrologue)?;
         let mut uploads = std::mem::take(&mut self.prologue_uploads);
         let mut copies = std::mem::take(&mut self.prologue_copies);
 
@@ -7533,6 +8535,7 @@ impl CommandRecorder {
         // are no GPU-source `copies`, every prior submission has already retired on its fence
         // and host writes to staging are ordered by Vulkan §6.9 without a pre-barrier.
         unsafe {
+            self.record_prologue_images(device, cmd);
             if follows_use && (!self.queued.is_empty() || !copies.is_empty()) {
                 Self::buffer_memory_barrier(
                     device,
@@ -7556,12 +8559,14 @@ impl CommandRecorder {
                 }
                 Self::record_prologue_copies(device, cmd, &mut copies);
             }
-            Self::buffer_memory_barrier(
-                device,
-                cmd,
-                transfer(vk::AccessFlags::TRANSFER_WRITE),
-                (stages, any_access),
-            );
+            if has_buffer_copies {
+                Self::buffer_memory_barrier(
+                    device,
+                    cmd,
+                    transfer(vk::AccessFlags::TRANSFER_WRITE),
+                    (stages, any_access),
+                );
+            }
             dev.end_command_buffer(cmd)?;
         }
         uploads.clear();
@@ -7605,6 +8610,7 @@ impl CommandRecorder {
         }
         self.in_buffer_upload_batch = false;
         self.pending_upload_ranges.clear();
+        self.pending_copy_src_ranges.clear();
         let stages = self.buffer_upload_stages;
         self.buffer_upload_stages = vk::PipelineStageFlags::empty();
         if let Some(idx) = self.active_slot {
@@ -7660,14 +8666,23 @@ impl CommandRecorder {
             }
             self.buffer_upload_stages |= stages;
             let overlaps = self.pending_upload_ranges.len() >= 256
+                || self.pending_copy_src_ranges.len() >= 256
                 || self
                     .pending_upload_ranges
                     .iter()
+                    .any(|&(b, s, e)| b == dst && offset < e && s < end)
+                || self
+                    .pending_copy_src_ranges
+                    .iter()
                     .any(|&(b, s, e)| b == dst && offset < e && s < end);
             if overlaps {
-                let waw_barrier = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                let hazard_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    );
                 // SAFETY: `cmd` is recording outside a render pass.
                 unsafe {
                     device.checkpoint(cmd, CheckpointKind::Barrier, 0);
@@ -7676,7 +8691,7 @@ impl CommandRecorder {
                         vk::PipelineStageFlags::TRANSFER,
                         vk::PipelineStageFlags::TRANSFER,
                         vk::DependencyFlags::empty(),
-                        &[waw_barrier],
+                        &[hazard_barrier],
                         &[],
                         &[],
                     );
@@ -7684,6 +8699,7 @@ impl CommandRecorder {
                 #[cfg(test)]
                 note_recorded_barrier();
                 self.pending_upload_ranges.clear();
+                self.pending_copy_src_ranges.clear();
             }
         } else {
             // Coalesce any pending compute post-barrier (and dynamic-rendering
@@ -7692,7 +8708,7 @@ impl CommandRecorder {
             let (pre_src, pre_dst, pre_dst_access) = if self.pending_full_gfx_barrier {
                 self.pending_full_gfx_barrier = false;
                 self.pending_compute_post_barrier = false;
-                self.pending_dr_post_barrier = false;
+                self.settle_inter_pass();
                 (
                     stages
                         | vk::PipelineStageFlags::ALL_GRAPHICS
@@ -7708,7 +8724,7 @@ impl CommandRecorder {
                 self.pending_compute_post_barrier = false;
                 let mut src = stages | vk::PipelineStageFlags::COMPUTE_SHADER;
                 if self.pending_dr_post_barrier {
-                    self.pending_dr_post_barrier = false;
+                    self.settle_inter_pass();
                     self.clear_unsynced_graphics_writes();
                     src |= vk::PipelineStageFlags::ALL_GRAPHICS;
                 }
@@ -7724,7 +8740,7 @@ impl CommandRecorder {
                 (
                     stages,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
                 )
             };
             let pre_barrier = vk::MemoryBarrier::default()
@@ -7748,8 +8764,147 @@ impl CommandRecorder {
             self.in_buffer_upload_batch = true;
             self.buffer_upload_stages = stages;
             self.pending_upload_ranges.clear();
+            self.pending_copy_src_ranges.clear();
         }
         self.pending_upload_ranges.push((dst, offset, end));
+        self.barrier_dirty.mark_dirty();
+        Ok((idx, cmd))
+    }
+
+    /// Enter (or continue) a batched GPU buffer copy on the active command
+    /// buffer, sharing the upload-batch `stages -> TRANSFER` pre-barrier and
+    /// deferred `TRANSFER -> stages` post-barrier across back-to-back copies
+    /// and uploads. Emits a lightweight `TRANSFER -> TRANSFER` barrier only
+    /// when `src` overlaps a prior pending destination (RAW) or `dst` overlaps
+    /// a prior pending destination/source (WAW/WAR).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if renting/resetting/beginning the command buffer fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_buffer_copy_in_batch(
+        &mut self,
+        device: &VulkanDevice,
+        src: vk::Buffer,
+        src_offset: u64,
+        dst: vk::Buffer,
+        dst_offset: u64,
+        len: u64,
+        stages: vk::PipelineStageFlags,
+        rp_end_reason: u8,
+    ) -> Result<(usize, vk::CommandBuffer), VulkanError> {
+        self.end_render_pass_reason(device, rp_end_reason);
+        let (idx, cmd) = self.ensure_recording_raw(device)?;
+        let src_end = src_offset.saturating_add(len);
+        let dst_end = dst_offset.saturating_add(len);
+        if self.in_buffer_upload_batch {
+            if self.pending_full_gfx_barrier {
+                self.flush_pending_post_barriers(device, false);
+            } else {
+                self.flush_compute_post_barrier(device);
+            }
+            self.buffer_upload_stages |= stages;
+            let overlaps = self.pending_upload_ranges.len() >= 256
+                || self.pending_copy_src_ranges.len() >= 256
+                || self.pending_upload_ranges.iter().any(|&(b, s, e)| {
+                    (b == src && src_offset < e && s < src_end)
+                        || (b == dst && dst_offset < e && s < dst_end)
+                })
+                || self
+                    .pending_copy_src_ranges
+                    .iter()
+                    .any(|&(b, s, e)| b == dst && dst_offset < e && s < dst_end);
+            if overlaps {
+                let hazard_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                // SAFETY: `cmd` is recording outside a render pass.
+                unsafe {
+                    device.checkpoint(cmd, CheckpointKind::Barrier, 0);
+                    device.device().cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[hazard_barrier],
+                        &[],
+                        &[],
+                    );
+                }
+                #[cfg(test)]
+                note_recorded_barrier();
+                self.pending_upload_ranges.clear();
+                self.pending_copy_src_ranges.clear();
+            }
+        } else {
+            let (pre_src, pre_dst, pre_dst_access) = if self.pending_full_gfx_barrier {
+                self.pending_full_gfx_barrier = false;
+                self.pending_compute_post_barrier = false;
+                self.settle_inter_pass();
+                (
+                    stages
+                        | vk::PipelineStageFlags::ALL_GRAPHICS
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::ALL_GRAPHICS
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::DRAW_INDIRECT,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            } else if self.pending_compute_post_barrier {
+                self.pending_compute_post_barrier = false;
+                let mut src_st = stages | vk::PipelineStageFlags::COMPUTE_SHADER;
+                if self.pending_dr_post_barrier {
+                    self.settle_inter_pass();
+                    self.clear_unsynced_graphics_writes();
+                    src_st |= vk::PipelineStageFlags::ALL_GRAPHICS;
+                }
+                (
+                    src_st,
+                    vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::ALL_GRAPHICS
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::DRAW_INDIRECT,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            } else {
+                (
+                    stages,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                )
+            };
+            let pre_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(pre_dst_access);
+            // SAFETY: `cmd` is recording outside a render pass.
+            unsafe {
+                device.checkpoint(cmd, CheckpointKind::Barrier, 0);
+                device.device().cmd_pipeline_barrier(
+                    cmd,
+                    pre_src,
+                    pre_dst,
+                    vk::DependencyFlags::empty(),
+                    &[pre_barrier],
+                    &[],
+                    &[],
+                );
+            }
+            #[cfg(test)]
+            note_recorded_barrier();
+            self.in_buffer_upload_batch = true;
+            self.buffer_upload_stages = stages;
+            self.pending_upload_ranges.clear();
+            self.pending_copy_src_ranges.clear();
+        }
+        self.pending_upload_ranges.push((dst, dst_offset, dst_end));
+        self.pending_copy_src_ranges
+            .push((src, src_offset, src_end));
         self.barrier_dirty.mark_dirty();
         Ok((idx, cmd))
     }
@@ -7770,6 +8925,8 @@ impl CommandRecorder {
         let pair = self.ensure_recording_raw(device)?;
         self.flush_pending_post_barriers(device, false);
         self.barrier_dirty.mark_dirty();
+        // The next render pass cannot tell what is about to be recorded.
+        self.inter_pass.needs_full |= self.pending_dr_post_barrier;
         Ok(pair)
     }
 
@@ -7804,9 +8961,10 @@ impl CommandRecorder {
         let pair = self.ensure_recording_raw(device)?;
         self.in_buffer_upload_batch = false;
         self.pending_upload_ranges.clear();
+        self.pending_copy_src_ranges.clear();
         self.buffer_upload_stages = vk::PipelineStageFlags::empty();
         self.pending_compute_post_barrier = false;
-        self.pending_dr_post_barrier = false;
+        self.settle_inter_pass();
         self.pending_full_gfx_barrier = false;
         Ok(pair)
     }
@@ -7895,7 +9053,8 @@ impl CommandRecorder {
         self.last_vk_compute_sets = [vk::DescriptorSet::null(); 8];
         self.bound_compute_push0.forget();
         self.barrier_dirty.clear_all();
-        self.pending_dr_post_barrier = false;
+        self.settle_inter_pass();
+        self.inter_pass.emitted = InterPassEmitted::Nothing;
         if self.mirror_carry_backoff > 0 {
             self.mirror_carry_backoff -= 1;
             self.mirror_carry = false;
@@ -8043,7 +9202,7 @@ impl CommandRecorder {
     /// transition, compute, upload, inter-pass, or submit barrier.
     pub const fn defer_full_gfx_barrier(&mut self) {
         self.clear_unsynced_graphics_writes();
-        self.pending_dr_post_barrier = false;
+        self.settle_inter_pass();
         self.pending_full_gfx_barrier = true;
     }
 
@@ -8186,46 +9345,77 @@ impl CommandRecorder {
         if active.base.render_pass == vk::RenderPass::null() {
             self.end_all_active_rp_queries(device);
             self.bound_graphics_push0.forget();
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             #[cfg(test)]
             note_rp_command(RpCommand::EndPass);
             // SAFETY: `cmd` is inside an active dynamic rendering pass started
             // by `begin_render_pass_target`; ending moves recording outside any
             // render pass so pending readbacks, occlusion query copies, and the
-            // full barrier execute legally before reopening.
+            // scoped barrier execute legally before reopening.
             unsafe {
                 device.cmd_end_rendering(cmd);
             }
             // Clear `active_render_pass` while outside dynamic rendering so
             // `flush_pending_occ_copies` executes instead of deferring.
             self.active_render_pass = None;
-            if !self.pending_readback_copies.is_empty() {
+            let had_occ = (!self.occ_pending_ranges.is_empty()
+                || !self.occ_pending_reductions.is_empty())
+                && self.occ_shadow_buf != vk::Buffer::null()
+                && self.occ_pool != vk::QueryPool::null();
+            let had_readback = !self.pending_readback_copies.is_empty();
+            let had_readback_or_occ = had_readback || had_occ;
+            if had_readback {
                 self.record_readback_copies(device, true);
                 self.barrier_dirty.mark_dirty();
             }
             self.flush_pending_occ_copies(device);
             self.last_cmd_was_readback_copy = false;
-            let mut src_stages = vk::PipelineStageFlags::ALL_GRAPHICS
-                | vk::PipelineStageFlags::COMPUTE_SHADER
-                | vk::PipelineStageFlags::TRANSFER;
-            if device.transform_feedback_supported() {
+            let tf = device.transform_feedback_supported();
+            let mut src_stages = vk::PipelineStageFlags::ALL_GRAPHICS;
+            let mut dst_stages =
+                vk::PipelineStageFlags::ALL_GRAPHICS | vk::PipelineStageFlags::DRAW_INDIRECT;
+            let mut src_access = vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            let mut dst_access = vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::UNIFORM_READ
+                | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                | vk::AccessFlags::INDEX_READ
+                | vk::AccessFlags::INDIRECT_COMMAND_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            if tf {
                 src_stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+                dst_stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+                src_access |= vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT
+                    | vk::AccessFlags::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT;
+                dst_access |= vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT
+                    | vk::AccessFlags::TRANSFORM_FEEDBACK_COUNTER_READ_EXT
+                    | vk::AccessFlags::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT;
             }
-            // SAFETY: `cmd` is recording outside any render pass; this full
-            // barrier orders prior graphics/attachment/shader/XFB writes as
-            // well as drained readback/occlusion transfers before reopening
-            // with `STORE_OP_STORE` + `LOAD_OP_LOAD`.
+            if had_readback_or_occ {
+                src_stages |=
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+                dst_stages |=
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+                src_access |= vk::AccessFlags::TRANSFER_WRITE;
+                dst_access |= vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+            }
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access);
+            // SAFETY: `cmd` is recording outside any render pass; this scoped
+            // barrier orders prior graphics/attachment/shader/XFB writes (and
+            // drained readback/occlusion transfers when present) before
+            // reopening with `STORE_OP_STORE` + `LOAD_OP_LOAD`.
             unsafe {
                 device.checkpoint(cmd, CheckpointKind::Barrier, 0);
                 device.device().cmd_pipeline_barrier(
                     cmd,
                     src_stages,
-                    vk::PipelineStageFlags::ALL_GRAPHICS
-                        | vk::PipelineStageFlags::COMPUTE_SHADER
-                        | vk::PipelineStageFlags::TRANSFER
-                        | vk::PipelineStageFlags::DRAW_INDIRECT,
+                    dst_stages,
                     vk::DependencyFlags::empty(),
                     &[barrier],
                     &[],
@@ -8237,6 +9427,8 @@ impl CommandRecorder {
             self.rp_shader_writes = false;
             self.rp_transform_feedback = false;
             self.clear_unsynced_graphics_writes();
+            // That did not order the writes before later transfers and dispatches.
+            self.inter_pass.needs_full = true;
             if ryujinx_common::performance_counter::perf_prof::enabled() {
                 ryujinx_common::performance_counter::perf_prof::record_vk_barrier_all();
             }
@@ -8263,7 +9455,7 @@ impl CommandRecorder {
         let Some(cmd) = self.active_cmd_in_render_pass() else {
             return;
         };
-        let barrier = vk::MemoryBarrier::default()
+        let mut barrier = vk::MemoryBarrier::default()
             .src_access_mask(
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
@@ -8311,12 +9503,20 @@ impl CommandRecorder {
                 device.cmd_end_rendering(cmd);
             }
             self.active_render_pass = None;
+            let had_transfers = !self.pending_readback_copies.is_empty()
+                || !self.occ_pending_ranges.is_empty()
+                || !self.occ_pending_reductions.is_empty();
             if !self.pending_readback_copies.is_empty() {
                 self.record_readback_copies(device, true);
                 self.barrier_dirty.mark_dirty();
             }
             self.flush_pending_occ_copies(device);
             self.last_cmd_was_readback_copy = false;
+            if had_transfers {
+                src_stages |= vk::PipelineStageFlags::TRANSFER;
+                barrier.src_access_mask |=
+                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+            }
             // SAFETY: `cmd` is recording outside any render pass; this barrier
             // orders prior graphics/attachment writes as well as drained
             // readback/occlusion transfers before reopening with `LOAD_OP_LOAD`.
@@ -8522,11 +9722,16 @@ impl CommandRecorder {
                 }
             }
 
-            let Ok((_, cmd)) =
-                self.flush_barriers_with_images(device, src_stages, dst_stages, &barriers, true)
-            else {
+            let Ok((_, cmd)) = self.flush_barriers_with_images(
+                device,
+                src_stages,
+                dst_stages,
+                &barriers,
+                Some((&pc.target, clear_mask)),
+            ) else {
                 return;
             };
+            self.note_dr_pass_begun();
             if !barriers.is_empty() {
                 for (_, layout, cell, _) in &touched {
                     cell.set(*layout);
@@ -8547,7 +9752,7 @@ impl CommandRecorder {
                 );
                 device.cmd_end_rendering(cmd);
             }
-            self.pending_dr_post_barrier = true;
+            self.note_dr_pass_ended(&pc.target, clear_mask, self.gfx_shader_writes_unsynced);
             self.barrier_dirty.mark_dirty();
             if ryujinx_common::performance_counter::perf_prof::enabled() {
                 ryujinx_common::performance_counter::perf_prof::record_vk_rp_begin();
@@ -8815,10 +10020,28 @@ impl CommandRecorder {
         true
     }
 
+    /// Record a diagnostic cause for the next `end_render_pass_reason(9)` (`fls`).
+    #[inline]
+    pub(crate) const fn set_pending_fls_cause(&mut self, cause: FlushRpCause) {
+        self.pending_fls_cause = Some(cause);
+    }
+
+    /// End the open render pass with reason `9` (`fls`) attributed to `cause`.
+    #[inline]
+    pub(crate) fn end_render_pass_flush(&mut self, device: &VulkanDevice, cause: FlushRpCause) {
+        self.pending_fls_cause = Some(cause);
+        self.end_render_pass_reason(device, 9);
+    }
+
     /// Reason-tagged variant of [`Self::end_render_pass`]
     /// (`0=rt, 1=buf, 2=cond, 3=comp, 4=batched, 5=mirror, 6=query, 7=tex_up, 8=buf_cp, 9=flush, 10=other`).
     pub fn end_render_pass_reason(&mut self, device: &VulkanDevice, reason: u8) {
         let had_open_rp = self.active_render_pass.is_some();
+        let fls_cause = self.pending_fls_cause.take();
+        if had_open_rp && reason == 9 && diag_rpe_fls_enabled() {
+            let cause = fls_cause.unwrap_or(FlushRpCause::Untagged);
+            RPE_FLS_CAUSES[cause as usize].fetch_add(1, AtomicOrdering::Relaxed);
+        }
         self.close_render_pass(device, reason);
         let is_bda_drain = self.raw_mirrors_queued
             || device.has_bda_deferred_mirrors_fast()
@@ -8864,9 +10087,15 @@ impl CommandRecorder {
         if self.pending_clear.is_some() {
             self.flush_pending_clear(device);
         }
-        // Inter-pass synchronization orders everything a requested texture barrier would have.
+        // Inter-pass synchronization orders everything a requested texture barrier would
+        // have. That includes reads through descriptor arrays and addresses, whose passes
+        // always wait for everything.
         self.pending_tex_barrier = PendingTexBarrier::None;
         self.pending_full_barrier_in_pass = false;
+        let wrote_memory = self.rp_shader_writes
+            || self.rp_transform_feedback
+            || self.gfx_shader_writes_unsynced
+            || self.full_barrier_after_pass;
         self.rp_shader_writes = false;
         self.rp_transform_feedback = false;
         self.last_continued_rp = None;
@@ -8890,7 +10119,7 @@ impl CommandRecorder {
                     // SAFETY: `cmd` has an active dynamic rendering pass started
                     // by `begin_render_pass`.
                     unsafe { device.cmd_end_rendering(cmd) };
-                    self.pending_dr_post_barrier = true;
+                    self.note_dr_pass_ended(&active, ALL_ATTACHMENTS, wrote_memory);
                 } else {
                     if active.base.rp_key.general_subpass_mask != 0 {
                         // Order prior fragment shader reads of feedback-loop attachments
@@ -8920,7 +10149,13 @@ impl CommandRecorder {
                     ryujinx_common::performance_counter::perf_prof::record_vk_rpe_reason(reason);
                 }
                 if self.full_barrier_after_pass {
-                    self.defer_full_gfx_barrier();
+                    if active.base.render_pass == vk::RenderPass::null() {
+                        // `pending_dr_post_barrier` was just set above and already covers
+                        // all graphics/attachment/shader/transform-feedback writes cleanly.
+                        self.full_barrier_after_pass = false;
+                    } else {
+                        self.defer_full_gfx_barrier();
+                    }
                 }
             }
         }
@@ -9035,6 +10270,66 @@ impl CommandRecorder {
             MirrorSlice {
                 offset,
                 len: data.len(),
+                stg_buf,
+                stg_off,
+            },
+        ));
+        self.note_mirrors_queued(device, exposure, no_carry);
+        Some((
+            self.current_submission_id,
+            stg_buf,
+            stg_off,
+            dst_ptr.cast_const(),
+            device.mirror_epoch_fast(),
+        ))
+    }
+
+    /// Fill a staging mirror slice with repeated little-endian `value` WITHOUT
+    /// closing the open render pass (or recording any barrier), queueing a
+    /// deferred `vkCmdCopyBuffer` back to `dst` at `dst_offset`.
+    ///
+    /// Returns `Some((sub_id, staging_buf, staging_off, staging_ptr, mirror_epoch))` on success.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_alloc_mirror_fill(
+        &mut self,
+        device: &VulkanDevice,
+        dst: vk::Buffer,
+        dst_offset: u64,
+        len: usize,
+        value: u32,
+        exposure: MirrorExposure,
+        no_carry: bool,
+    ) -> Option<(u64, vk::Buffer, u64, *const u8, u64)> {
+        if self.active_slot.is_none() || len == 0 || len > self.max_mirror_len() {
+            return None;
+        }
+        let offset = usize::try_from(dst_offset).ok()?;
+        let pad = offset & 255;
+        let (stg_buf, stg_base, base_ptr) = self.alloc_staging(device, len + pad, 256).ok()??;
+        let stg_off = stg_base + pad as u64;
+        let bytes = value.to_le_bytes();
+        // SAFETY: `alloc_staging` guarantees `base_ptr` is valid and writable
+        // for `pad + len` bytes.
+        let dst_ptr = unsafe {
+            let ptr = base_ptr.add(pad);
+            let words = len / 4;
+            #[allow(clippy::cast_ptr_alignment)]
+            let wptr = ptr.cast::<u32>();
+            let le_word = value.to_le();
+            for i in 0..words {
+                wptr.add(i).write_unaligned(le_word);
+            }
+            let rem_off = words * 4;
+            for (i, &byte) in bytes.iter().take(len - rem_off).enumerate() {
+                ptr.add(rem_off + i).write(byte);
+            }
+            ptr
+        };
+        self.deferred_mirror_copies.push((
+            dst,
+            MirrorSlice {
+                offset,
+                len,
                 stg_buf,
                 stg_off,
             },
@@ -9247,7 +10542,11 @@ impl CommandRecorder {
             combined_key.clear_mask |= plan.clear_mask;
             let (idx, cmd) = self.ensure_recording_raw(device)?;
             pc.note_used(self.current_submission_id);
-            self.flush_pending_post_barriers(device, use_dr);
+            if use_dr {
+                self.flush_post_barriers_before_pass(device, target);
+            } else {
+                self.flush_pending_post_barriers(device, false);
+            }
             self.barrier_dirty.mark_dirty();
             let combined_rp = if use_dr {
                 // SAFETY: `cmd` is recording outside any render pass; all target
@@ -9315,7 +10614,11 @@ impl CommandRecorder {
 
         self.end_render_pass_keep_mirrors(device, 0);
         let (idx, cmd) = self.ensure_recording_raw(device)?;
-        self.flush_pending_post_barriers(device, use_dr);
+        if use_dr {
+            self.flush_post_barriers_before_pass(device, target);
+        } else {
+            self.flush_pending_post_barriers(device, false);
+        }
         self.barrier_dirty.mark_dirty();
         if use_dr {
             // SAFETY: `cmd` is recording outside any render pass; all target
@@ -9404,17 +10707,25 @@ impl CommandRecorder {
         {
             let _ = self.reclaim(device, false);
         }
-        let should_flush = device.urgent_sync_sub_fast() >= self.current_submission_id
+        let is_urgent = device.urgent_sync_sub_fast() >= self.current_submission_id;
+        let should_flush = is_urgent
             || self.strict_flush_pending.is_some_and(|sync| {
                 sync.allow_mid_pass_split
                     && (count.saturating_sub(sync.cmd_count) >= sync.max_cmds
-                        || (count.trailing_zeros() >= 3 && sync.since.elapsed() >= sync.max_time))
+                        || (count.trailing_zeros() >= 3
+                            && !self.has_ring_pressure_micro_cb(device, count)
+                            && sync.since.elapsed() >= sync.max_time))
             })
             || count >= MAX_COMMANDS_IN_RENDER_PASS
             || uab_over_cap
             || self.early_kick(device, count);
         if should_flush {
-            self.flush(device)?;
+            let cause = if is_urgent {
+                FlushRpCause::Urgent
+            } else {
+                FlushRpCause::NoteCmd
+            };
+            self.flush_tagged(device, cause)?;
         } else if count == self.guest_stall_kick_min_cmds() {
             self.update_idle_kick_eligible(device);
         }
@@ -9448,6 +10759,7 @@ impl CommandRecorder {
         }
         let in_rp = self.active_render_pass.is_some();
         let mut new_count = 0u32;
+        let is_urgent = device.urgent_sync_sub_fast() >= self.current_submission_id;
         let should_flush = if let Some(idx) = self.active_slot {
             self.slots[idx].cmd_count += 1;
             if compute_weight > 0 {
@@ -9473,12 +10785,13 @@ impl CommandRecorder {
                 let _ = self.reclaim(device, false);
             }
             (!in_rp && cap_outside)
-                || device.urgent_sync_sub_fast() >= self.current_submission_id
+                || is_urgent
                 || self.strict_flush_pending.is_some_and(|sync| {
                     (sync.allow_mid_pass_split
                         || (!in_rp && (sync.is_readback_trailing || sync.is_strict_sync)))
                         && (count.saturating_sub(sync.cmd_count) >= sync.max_cmds
                             || (count.trailing_zeros() >= 3
+                                && !self.has_ring_pressure_micro_cb(device, count)
                                 && sync.since.elapsed() >= sync.max_time))
                 })
                 || count >= MAX_COMMANDS_IN_RENDER_PASS
@@ -9497,7 +10810,12 @@ impl CommandRecorder {
             false
         };
         if should_flush {
-            self.flush(device)?;
+            let cause = if is_urgent {
+                FlushRpCause::Urgent
+            } else {
+                FlushRpCause::NoteCmd
+            };
+            self.flush_tagged(device, cause)?;
         } else if !in_rp || new_count == self.guest_stall_kick_min_cmds() {
             self.update_idle_kick_eligible(device);
         }
@@ -9684,7 +11002,7 @@ impl CommandRecorder {
             if self.active_slot.is_some()
                 && self.total_uab_reserved_descriptors().saturating_add(needed) > safe_cap
             {
-                self.flush(device)?;
+                self.flush_tagged(device, FlushRpCause::Other)?;
             }
             while self.total_uab_reserved_descriptors().saturating_add(needed) > safe_cap
                 && !self.queued.is_empty()
@@ -10918,7 +12236,7 @@ impl CommandRecorder {
                 DeferredResource::Framebuffer(fb) => {
                     *fb != vk::Framebuffer::null() && pc.target.base.framebuffer == *fb
                 }
-                DeferredResource::Image(img, _) | DeferredResource::SparseImage(img, _) => {
+                DeferredResource::Image(img, _) | DeferredResource::SparseImage(img, ..) => {
                     pc.target.references_image(*img) || self.active_slot.is_none()
                 }
                 DeferredResource::ImageView(v) => {
@@ -10929,7 +12247,8 @@ impl CommandRecorder {
         if clear_uses_resource {
             self.flush_pending_clear(device);
         }
-        if let DeferredResource::Image(img, _) | DeferredResource::SparseImage(img, _) = &resource {
+        if let DeferredResource::Image(img, _) | DeferredResource::SparseImage(img, ..) = &resource
+        {
             self.untrack_optimal_rt(*img);
         }
         self.invalidate_resource_handles(device, &resource);
@@ -10956,6 +12275,13 @@ impl CommandRecorder {
         }
     }
 
+    /// Bytes that the open command buffer frees once it has finished.
+    #[cfg(test)]
+    pub(crate) fn deferred_byte_weight(&self) -> u64 {
+        self.active_slot
+            .map_or(0, |idx| self.slots[idx].deferred_byte_weight)
+    }
+
     /// Submit the currently recording command buffer asynchronously (no CPU
     /// stall) and return its submission id, or `None` if nothing was recorded.
     ///
@@ -10966,31 +12292,27 @@ impl CommandRecorder {
         self.flush_with_semaphores(device, &[], &[], &[])
     }
 
-    /// Submit the currently recording command buffer asynchronously with
-    /// optional Vulkan wait/signal semaphores (used by pipelined swapchain
-    /// presentation), returning its submission id.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VulkanError`] if ending or submitting fails.
-    #[allow(clippy::too_many_lines)]
-    pub fn flush_with_semaphores(
+    /// Tagged variant of [`Self::flush`] attributing any open render-pass break
+    /// to `cause` when `RYUJINX_DIAG_STATS` is enabled.
+    pub(crate) fn flush_tagged(
         &mut self,
         device: &VulkanDevice,
+        cause: FlushRpCause,
+    ) -> Result<Option<u64>, VulkanError> {
+        self.pending_fls_cause = Some(cause);
+        self.flush_with_semaphores(device, &[], &[], &[])
+    }
+
+    /// Finish the command buffer of slot `idx` and its prologue, and submit both.
+    #[allow(clippy::too_many_lines)]
+    fn submit_slot(
+        &mut self,
+        device: &VulkanDevice,
+        idx: usize,
         wait_sems: &[vk::Semaphore],
         wait_stages: &[vk::PipelineStageFlags],
         signal_sems: &[vk::Semaphore],
-    ) -> Result<Option<u64>, VulkanError> {
-        if self.pending_clear.is_some() {
-            self.flush_pending_clear(device);
-        }
-        let Some(idx) = self.active_slot else {
-            self.reclaim(device, false)?;
-            return Ok(None);
-        };
-        self.end_render_pass_reason(device, 9);
-        self.flush_pending_post_barriers(device, true);
-
+    ) -> Result<(), VulkanError> {
         let dev = device.device();
         let cmd = self.slots[idx].cmd;
         let fence = self.slots[idx].fence;
@@ -11023,6 +12345,8 @@ impl CommandRecorder {
             }
         }
         let prologue = self.record_prologue(device, idx)?;
+        #[cfg(test)]
+        check_submit_failure(SubmitStep::EndCommandBuffer)?;
         // SAFETY: `cmd` is recording and outside any render pass.
         unsafe { dev.end_command_buffer(cmd) }?;
 
@@ -11033,25 +12357,27 @@ impl CommandRecorder {
             &both[1..]
         };
         let timeline_sem = device.timeline_semaphore();
-        let sparse_wait = device.take_pending_sparse_wait();
         let mut wait_sems_buf = [vk::Semaphore::null(); 6];
         let mut wait_stages_buf = [vk::PipelineStageFlags::empty(); 6];
         let mut wait_vals_buf = [0u64; 6];
         let mut sig_sems_buf = [vk::Semaphore::null(); 4];
         let mut sig_vals_buf = [0u64; 4];
         let mut n_wait = wait_sems.len();
-        let can_attach_sparse = sparse_wait.is_some() && n_wait < wait_sems_buf.len();
+        // Without room for it, the next submission waits instead.
+        let sparse_wait = if n_wait < wait_sems_buf.len() {
+            device.take_pending_sparse_wait()
+        } else {
+            None
+        };
         if n_wait <= wait_sems_buf.len() {
             wait_sems_buf[..n_wait].copy_from_slice(wait_sems);
             wait_stages_buf[..n_wait].copy_from_slice(wait_stages);
         }
-        if can_attach_sparse {
-            if let Some((s_sem, s_val)) = sparse_wait {
-                wait_sems_buf[n_wait] = s_sem;
-                wait_stages_buf[n_wait] = vk::PipelineStageFlags::ALL_COMMANDS;
-                wait_vals_buf[n_wait] = s_val;
-                n_wait += 1;
-            }
+        if let Some((s_sem, s_val)) = sparse_wait {
+            wait_sems_buf[n_wait] = s_sem;
+            wait_stages_buf[n_wait] = vk::PipelineStageFlags::ALL_COMMANDS;
+            wait_vals_buf[n_wait] = s_val;
+            n_wait += 1;
         }
         #[cfg(test)]
         for (sem, val, stages) in self.test_waits.drain(..) {
@@ -11060,7 +12386,7 @@ impl CommandRecorder {
             wait_vals_buf[n_wait] = val;
             n_wait += 1;
         }
-        let use_timeline = (timeline_sem != vk::Semaphore::null() || can_attach_sparse)
+        let use_timeline = (timeline_sem != vk::Semaphore::null() || sparse_wait.is_some())
             && signal_sems.len() < sig_sems_buf.len()
             && n_wait <= wait_vals_buf.len();
         let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default();
@@ -11096,31 +12422,107 @@ impl CommandRecorder {
         if device.last_bda_submission_fast() >= sub_id {
             device.note_submitted_bda_sub(sub_id);
         }
+        #[cfg(test)]
+        let ready = check_submit_failure(SubmitStep::QueueSubmit);
+        #[cfg(not(test))]
+        let ready = Ok(());
         // SAFETY: `cmd` is executable and `fence` is unsignaled.
-        if let Err(err) = unsafe { dev.queue_submit(device.queue(), &[submit_info], fence) } {
+        let submitted =
+            ready.and_then(|()| unsafe { dev.queue_submit(device.queue(), &[submit_info], fence) });
+        if let Err(err) = submitted {
             static LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
                 tracing::warn!(?err, sub_id, "Vulkan queue_submit failed");
             }
             device.note_device_lost(err, "queue_submit");
-            // `end_command_buffer(cmd)` already succeeded above, so detach the
-            // ended slot to prevent cascading invalid-CB-state errors on any
-            // follow-up calls.
-            self.clear_strict_deferral(device);
-            device.set_active_slot_has_readbacks(false);
-            self.direct_readback_pending = false;
-            self.readback_recorded_at = None;
-            self.slots[idx].in_use = false;
-            self.active_slot = None;
-            self.last_cmd_was_readback_copy = false;
-            self.cb_gfx_buffer_writes = false;
-            self.update_idle_kick_eligible(device);
+            if let Some((_, value)) = sparse_wait {
+                device.restore_pending_sparse_wait(value);
+            }
             return Err(err.into());
         }
         if let Some(t0) = submit_t0 {
             ryujinx_common::performance_counter::perf_prof::record_vk_submit(
                 u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
+        }
+        Ok(())
+    }
+
+    /// Detach the active slot `idx` after its submission failed, so that nothing else is
+    /// recorded into its command buffer. The commands are lost, and so are the uploads
+    /// queued for its prologue.
+    fn abandon_active_slot(&mut self, device: &VulkanDevice, idx: usize) {
+        for image in std::mem::take(&mut self.prologue_images)
+            .images
+            .into_values()
+        {
+            image.usage.set(image.old_layout);
+        }
+        self.bump_layout_transition_gen();
+        self.prologue_uploads.clear();
+        self.prologue_copies.clear();
+        self.prologue_dsts.clear();
+        self.prologue_tail = None;
+        self.prologue_bytes = 0;
+        self.prologue_follows_use = false;
+
+        self.clear_strict_deferral(device);
+        device.set_active_slot_has_readbacks(false);
+        self.direct_readback_pending = false;
+        self.readback_recorded_at = None;
+        self.slots[idx].in_use = false;
+        self.active_slot = None;
+        self.last_cmd_was_readback_copy = false;
+        self.cb_gfx_buffer_writes = false;
+        self.update_idle_kick_eligible(device);
+
+        // Only the submissions before that can still use what was deleted in the meantime.
+        // The slot could keep it for long after the syncs that follow.
+        let deferred = std::mem::take(&mut self.slots[idx].deferred);
+        let byte_weight = std::mem::take(&mut self.slots[idx].deferred_byte_weight);
+        if let Some(&last) = self.queued.back() {
+            let last = &mut self.slots[last];
+            last.deferred.extend(deferred);
+            last.deferred_byte_weight = last.deferred_byte_weight.saturating_add(byte_weight);
+        } else {
+            for resource in deferred {
+                resource.destroy(device);
+            }
+        }
+    }
+
+    /// Submit the currently recording command buffer asynchronously with
+    /// optional Vulkan wait/signal semaphores (used by pipelined swapchain
+    /// presentation), returning its submission id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] if ending or submitting fails.
+    pub fn flush_with_semaphores(
+        &mut self,
+        device: &VulkanDevice,
+        wait_sems: &[vk::Semaphore],
+        wait_stages: &[vk::PipelineStageFlags],
+        signal_sems: &[vk::Semaphore],
+    ) -> Result<Option<u64>, VulkanError> {
+        if self.pending_clear.is_some() {
+            self.flush_pending_clear(device);
+        }
+        let Some(idx) = self.active_slot else {
+            self.pending_fls_cause = None;
+            self.reclaim(device, false)?;
+            self.reclaim_staging_chunks(device);
+            return Ok(None);
+        };
+        self.end_render_pass_reason(device, 9);
+        // Later submissions may sample render targets in any stage.
+        self.pending_dr_post_barrier |= self.inter_pass.fragment_only;
+        self.flush_pending_post_barriers(device, true);
+
+        let sub_id = self.slots[idx].submission_id;
+        if let Err(err) = self.submit_slot(device, idx, wait_sems, wait_stages, signal_sems) {
+            self.abandon_active_slot(device, idx);
+            return Err(err);
         }
 
         self.clear_strict_deferral(device);
@@ -11135,6 +12537,7 @@ impl CommandRecorder {
                 &mut self.slots[idx].retire_readbacks,
             );
         }
+        self.prologue_images.images.clear();
         self.slots[idx].in_use = false;
         self.slots[idx].in_flight = true;
         self.active_slot = None;
@@ -11167,7 +12570,7 @@ impl CommandRecorder {
         self.last_vk_compute_sets = [vk::DescriptorSet::null(); 8];
         self.bound_compute_push0.forget();
         self.barrier_dirty.clear_all();
-        self.pending_dr_post_barrier = false;
+        self.settle_inter_pass();
         self.queued.push_back(idx);
         self.current_submission_id += 1;
         device.set_current_submission_id_fast(self.current_submission_id);
@@ -11175,6 +12578,7 @@ impl CommandRecorder {
         self.cb_generation += 1;
 
         self.reclaim(device, false)?;
+        self.reclaim_staging_chunks(device);
         Ok(Some(sub_id))
     }
 
@@ -11214,7 +12618,7 @@ impl CommandRecorder {
             return Ok(());
         }
         if self.active_slot.is_some() && sub_id >= self.current_submission_id {
-            let _ = self.flush(device)?;
+            let _ = self.flush_tagged(device, FlushRpCause::WaitSync)?;
         }
         self.wait_submission(device, sub_id)
     }
@@ -11226,7 +12630,7 @@ impl CommandRecorder {
     ///
     /// Returns [`VulkanError`] if submitting or waiting fails.
     pub fn flush_and_wait(&mut self, device: &VulkanDevice) -> Result<(), VulkanError> {
-        let _ = self.flush(device)?;
+        let _ = self.flush_tagged(device, FlushRpCause::OneTime)?;
         while !self.queued.is_empty() {
             self.reclaim_tagged(device, true, 3)?;
         }
@@ -11319,11 +12723,18 @@ impl CommandRecorder {
         if !stall_recent && count < EARLY_KICK_IDLE_MIN_CMDS {
             return false;
         }
-        let (base_min_cmds, min_interval) = early_kick_limits(self.early_kick_integrated);
-        let min_cmds = if stall_recent {
-            EARLY_KICK_STALL_MIN_CMDS
+        let (base_min_cmds, base_min_interval) = early_kick_limits(self.early_kick_integrated);
+        let (min_cmds, min_interval) = if stall_recent {
+            if self.queued.len() < EARLY_KICK_MAX_QUEUED / 2 {
+                (EARLY_KICK_STALL_MIN_CMDS, EARLY_KICK_STALL_MIN_INTERVAL)
+            } else {
+                (
+                    EARLY_KICK_STALL_BUSY_MIN_CMDS,
+                    EARLY_KICK_STALL_BUSY_MIN_INTERVAL,
+                )
+            }
         } else {
-            base_min_cmds
+            (base_min_cmds, base_min_interval)
         };
         let elapsed = self.last_flush_instant.elapsed();
         if count < min_cmds || elapsed < min_interval {
@@ -11369,6 +12780,18 @@ impl CommandRecorder {
         std::sync::Arc::clone(&self.readback_watch)
     }
 
+    /// Whether the command-buffer ring is at least half full with no live guest
+    /// waiter and the active slot still holds a small micro-batch
+    /// (`< READBACK_DEFER_MAX_COMMANDS`), so coalescing avoids exhausting
+    /// [`MAX_COMMAND_BUFFERS`] (`wait[ring]`).
+    #[inline]
+    fn has_ring_pressure_micro_cb(&self, device: &VulkanDevice, cmd_count: u32) -> bool {
+        self.queued.len() >= self.slots.len() / 2
+            && device.waiting_sync_threads_fast() == 0
+            && device.urgent_sync_sub_fast() < self.current_submission_id
+            && cmd_count < READBACK_DEFER_MAX_COMMANDS
+    }
+
     /// Try to defer a strict sync while the GPU still has queued work, up to
     /// [`STRICT_DEFER_MAX_COMMANDS`] commands or [`STRICT_DEFER_MAX_TIME`] so
     /// the GPU does not go idle because of the delay. Allowed both inside open
@@ -11380,10 +12803,14 @@ impl CommandRecorder {
     /// Strict syncs carrying pending readbacks always submit immediately when
     /// outside a render pass, on an idle GPU, when any guest thread is waiting
     /// on a sync, when fewer than [`STRICT_DEFER_MIN_IN_FLIGHT`] submissions are
-    /// in flight, or when `cmd_count >= READBACK_SUBMIT_MIN_COMMANDS`. Only inside
-    /// an open render pass on a busy GPU (`in_flight >= 2`) with a small command
-    /// buffer (`cmd_count < 16`) and zero waiting guest threads may they coalesce
-    /// under tight bounds ([`READBACK_DEFER_MAX_COMMANDS`] /
+    /// in flight, or when `cmd_count >= READBACK_SUBMIT_MIN_COMMANDS` — unless
+    /// the command-buffer ring is already at least half full (`in_flight >=
+    /// slots.len() / 2`) with no live waiter and `cmd_count <
+    /// READBACK_DEFER_MAX_COMMANDS`, in which case micro-CBs coalesce to avoid
+    /// exhausting [`MAX_COMMAND_BUFFERS`] (`wait[ring]`). Only inside an open
+    /// render pass on a busy GPU (`in_flight >= 2`) with a small command buffer
+    /// (`cmd_count < 16`) and zero waiting guest threads do they otherwise
+    /// coalesce under tight bounds ([`READBACK_DEFER_MAX_COMMANDS`] /
     /// [`READBACK_DEFER_MAX_TIME`]). Non-readback strict syncs flush immediately
     /// outside a render pass when a guest thread waits, and use tighter bounds on
     /// discrete GPUs (`128` cmds / `2ms`) than on integrated GPUs (`192` cmds /
@@ -11404,12 +12831,16 @@ impl CommandRecorder {
         let cmd_count = self.slots[idx].cmd_count;
         let in_pass = self.active_render_pass.is_some();
         let waiting = device.waiting_sync_threads_fast() > 0;
+        let ring_pressure = in_flight >= self.slots.len() / 2
+            && !waiting
+            && cmd_count < READBACK_DEFER_MAX_COMMANDS;
         if self.active_slot_awaits_readback() {
-            if gpu_idle
-                || !in_pass
-                || waiting
-                || in_flight < STRICT_DEFER_MIN_IN_FLIGHT
-                || cmd_count >= READBACK_SUBMIT_MIN_COMMANDS
+            if !ring_pressure
+                && (gpu_idle
+                    || !in_pass
+                    || waiting
+                    || in_flight < STRICT_DEFER_MIN_IN_FLIGHT
+                    || cmd_count >= READBACK_SUBMIT_MIN_COMMANDS)
             {
                 return false;
             }
@@ -11421,7 +12852,7 @@ impl CommandRecorder {
                 let elapsed = sync.since.elapsed();
                 sync.allow_mid_pass_split = true;
                 sync.tighten_for_readback(cmd_count, elapsed);
-                return !sync.is_overdue(cmd_count, elapsed);
+                return ring_pressure || !sync.is_overdue(cmd_count, elapsed);
             }
             self.strict_flush_pending = Some(StrictDeferral {
                 since: std::time::Instant::now(),
@@ -11443,7 +12874,7 @@ impl CommandRecorder {
         // within 250 us of the last submit) coalesce under a tight 150 us / 16-cmd
         // window; GPFIFO idle (`flush_deferred_readback_or_strict`) and `wait_sync`
         // still flush immediately so polled results never stall.
-        if gpu_idle || in_flight < 1 {
+        if !ring_pressure && (gpu_idle || in_flight < 1) {
             if !in_pass
                 && cmd_count < READBACK_SUBMIT_MIN_COMMANDS
                 && self.last_flush_instant.elapsed() < READBACK_TRAILING_DEFER_MAX_TIME
@@ -11476,7 +12907,8 @@ impl CommandRecorder {
             // for natural pass end / idle / `urgent_sync_sub_fast` / pass cap
             // instead of splitting the pass mid-pass; outside a pass, later
             // syncs in the same deferral window do not extend the first.
-            return (in_pass && !sync.allow_mid_pass_split)
+            return ring_pressure
+                || (in_pass && !sync.allow_mid_pass_split)
                 || !sync.is_overdue(cmd_count, sync.since.elapsed());
         }
         // An armed early kick has no deadline, so the sync takes its place.
@@ -11553,7 +12985,13 @@ impl CommandRecorder {
     ) {
         if self.active_slot.is_some() && device.urgent_sync_sub_fast() >= self.current_submission_id
         {
-            let _ = self.flush(device);
+            let _ = self.flush_tagged(device, FlushRpCause::Urgent);
+            return;
+        }
+        if self
+            .active_slot
+            .is_some_and(|idx| self.has_ring_pressure_micro_cb(device, self.slots[idx].cmd_count))
+        {
             return;
         }
         let waiting_readback_outside_pass = self.active_render_pass.is_none()
@@ -11597,7 +13035,7 @@ impl CommandRecorder {
         let keep = self
             .pending_clear
             .take_if(|pc| cond_free && pc.plan_fusion(target).is_some());
-        let _ = self.flush(device);
+        let _ = self.flush_tagged(device, FlushRpCause::StrictDraw);
         if let Some(pc) = &keep {
             pc.note_used(self.current_submission_id);
         }
@@ -11612,14 +13050,20 @@ impl CommandRecorder {
     pub fn flush_strict_sync_before_compute(&mut self, device: &VulkanDevice) {
         if self.active_slot.is_some() && device.urgent_sync_sub_fast() >= self.current_submission_id
         {
-            let _ = self.flush(device);
+            let _ = self.flush_tagged(device, FlushRpCause::Urgent);
+            return;
+        }
+        if self
+            .active_slot
+            .is_some_and(|idx| self.has_ring_pressure_micro_cb(device, self.slots[idx].cmd_count))
+        {
             return;
         }
         if self.active_render_pass.is_none()
             && self.active_slot_awaits_readback()
             && (device.waiting_sync_threads_fast() > 0 || self.readback_trailing_due_outside_pass())
         {
-            let _ = self.flush(device);
+            let _ = self.flush_tagged(device, FlushRpCause::StrictComp);
             return;
         }
         let Some(sync) = self.strict_flush_pending else {
@@ -11662,7 +13106,7 @@ impl CommandRecorder {
             self.pending_clear.is_none() && self.gpu_is_idle(device)
         };
         if submit {
-            let _ = self.flush(device);
+            let _ = self.flush_tagged(device, FlushRpCause::StrictComp);
         } else if !sync.allow_mid_pass_split && !sync.is_strict_sync && !sync.is_readback_trailing {
             self.clear_strict_deferral(device);
         }
@@ -11672,7 +13116,7 @@ impl CommandRecorder {
     /// submission id.
     pub fn flush_strict_sync(&mut self, device: &VulkanDevice) {
         if self.strict_flush_pending.is_some() {
-            let _ = self.flush(device);
+            let _ = self.flush_tagged(device, FlushRpCause::StrictDraw);
         }
     }
 
@@ -11771,7 +13215,12 @@ impl CommandRecorder {
             || has_deferred_strict
             || self.should_kick_for_blocked_guest(device, true)
         {
-            let _ = self.flush(device);
+            let cause = if has_urgent_sync {
+                FlushRpCause::Urgent
+            } else {
+                FlushRpCause::Other
+            };
+            let _ = self.flush_tagged(device, cause);
             return;
         }
         let has_idle_work = !in_pass
@@ -11792,12 +13241,13 @@ impl CommandRecorder {
             gpu_idle
                 || (!in_pass && waiting)
                 || overdue_readback_trailing_waiter
-                || self.last_flush_instant.elapsed() >= readback_idle_interval
+                || ((!in_pass || waiting)
+                    && self.last_flush_instant.elapsed() >= readback_idle_interval)
         } else {
             gpu_idle && has_idle_work
         };
         if submit {
-            let _ = self.flush(device);
+            let _ = self.flush_tagged(device, FlushRpCause::Other);
         } else if !gpu_idle
             && !self.strict_flush_pending.is_some_and(|sync| {
                 sync.is_readback_trailing || sync.allow_mid_pass_split || sync.is_strict_sync
@@ -11826,7 +13276,7 @@ impl CommandRecorder {
     /// or (while the GPU is still busy) when the open render pass ends.
     pub fn create_sync(&mut self, device: &VulkanDevice, id: u64, strict: bool) {
         let sub_id = if strict && !self.try_defer_strict_flush(device) {
-            let _ = self.flush(device);
+            let _ = self.flush_tagged(device, FlushRpCause::CreateSync);
             self.current_submission_id.saturating_sub(1)
         } else if let Some(idx) = self.active_slot {
             if !strict && self.active_slot_awaits_readback() {
@@ -11868,6 +13318,7 @@ impl CommandRecorder {
             &mut self.highest_retired_sync,
         );
         device.set_highest_retired_sync_fast(self.highest_retired_sync);
+        device.set_cleanup_sync_fast(self.highest_retired_sync);
         device.prune_sync_sub_map(self.retired_submission_id);
     }
 
@@ -11885,7 +13336,7 @@ impl CommandRecorder {
         }
         if self.active_slot.is_some() {
             if target_sub >= self.current_submission_id {
-                let _ = self.flush(device);
+                let _ = self.flush_tagged(device, FlushRpCause::WaitSync);
             } else {
                 self.flush_deferred_if_outside_render_pass(device);
             }
@@ -11910,7 +13361,7 @@ impl CommandRecorder {
         }
         if self.active_slot.is_some() {
             if target_sub >= self.current_submission_id {
-                let _ = self.flush(device);
+                let _ = self.flush_tagged(device, FlushRpCause::WaitSync);
             } else {
                 self.flush_deferred_if_outside_render_pass(device);
             }
@@ -11974,6 +13425,9 @@ impl CommandRecorder {
             let _ = self.reclaim_nonblocking(device);
             self.reclaim_staging_chunks(device);
         }
+        let in_use = self.in_flight_staging.len() + 1;
+        let frame = self.current_frame;
+        self.staging_retention(device).note_demand(in_use, frame);
 
         let mut chunk = if let Some(mut recycled) = self.free_staging.pop() {
             recycled.offset = 0;
@@ -11988,29 +13442,21 @@ impl CommandRecorder {
         Ok(Some(res))
     }
 
-    /// Compute (and cache) the maximum number of idle staging chunks retained in
-    /// `free_staging`: `6` (96 MiB) on >= 8 GiB UMA systems, `4` (64 MiB) otherwise.
-    fn staging_max_retained_chunks(&mut self, device: &VulkanDevice) -> usize {
-        if let Some(cap) = self.staging_max_retained_chunks {
-            return cap;
-        }
-        // SAFETY: `physical_device` belongs to `instance`.
-        let props = unsafe {
-            device
-                .instance()
-                .get_physical_device_properties(device.physical_device())
-        };
-        let is_uma_large = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
-            && device.host_buffers_are_cached()
-            && ryujinx_common::system_interop::total_physical_memory_bytes()
-                >= UMA_LARGE_RAM_THRESHOLD_BYTES;
-        let cap = if is_uma_large {
-            STAGING_MAX_RETAINED_CHUNKS_UMA
-        } else {
-            STAGING_MAX_RETAINED_CHUNKS
-        };
-        self.staging_max_retained_chunks = Some(cap);
-        cap
+    /// How many idle staging chunks `free_staging` retains on `device`.
+    fn staging_retention(&mut self, device: &VulkanDevice) -> &mut StagingRetention {
+        self.staging_retention.get_or_insert_with(|| {
+            // SAFETY: `physical_device` belongs to `instance`.
+            let props = unsafe {
+                device
+                    .instance()
+                    .get_physical_device_properties(device.physical_device())
+            };
+            let is_large_uma = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+                && device.host_buffers_are_cached()
+                && ryujinx_common::system_interop::total_physical_memory_bytes()
+                    >= UMA_LARGE_RAM_THRESHOLD_BYTES;
+            StagingRetention::new(device.primary_vram_bytes(), is_large_uma)
+        })
     }
 
     /// Look up or create a dedicated staging-mirror `VkBufferView` cached on
@@ -12070,9 +13516,8 @@ impl CommandRecorder {
     }
 
     /// Move any in-flight staging chunks whose referencing submission has
-    /// retired into `free_staging`, destroying excess chunks beyond the cap.
+    /// retired into `free_staging`, and destroy those that it does not retain.
     fn reclaim_staging_chunks(&mut self, device: &VulkanDevice) {
-        let max_retained = self.staging_max_retained_chunks(device);
         let retired = self.known_retired_submission(device);
         while let Some(front) = self.in_flight_staging.front() {
             if front.last_used_sub_id <= retired {
@@ -12082,13 +13527,18 @@ impl CommandRecorder {
                 // in `live_handles`, canonical `BufferViewCache`, or persistent
                 // descriptor sets) without touching `live_handles_gen`.
                 chunk.destroy_mirror_views(device);
-                if self.free_staging.len() < max_retained {
-                    self.free_staging.push(chunk);
-                } else {
-                    chunk.destroy(device);
-                }
+                self.free_staging.push(chunk);
             } else {
                 break;
+            }
+        }
+        if self.free_staging.len() > STAGING_RETAINED_CHUNKS {
+            let frame = self.current_frame;
+            let limit = self.staging_retention(device).limit(frame);
+            let excess = self.free_staging.len().saturating_sub(limit);
+            // Those that were not used for the longest time.
+            for chunk in self.free_staging.drain(..excess) {
+                chunk.destroy(device);
             }
         }
     }
@@ -12328,6 +13778,7 @@ impl CommandRecorder {
         for chunk in self.free_staging.drain(..) {
             chunk.destroy(device);
         }
+        self.staging_retention(device).reset();
     }
 
     /// Forget everything that was recorded or submitted, because the device is lost. Its
@@ -12959,13 +14410,13 @@ mod tests {
     use super::{
         BarrierDirtyFlags, BindlessDescriptor, BindlessElement, BindlessRing, BindlessRingKey,
         BindlessRings, BindlessSlot, BindlessSource, BindlessVersion, CommandRecorder,
-        EARLY_KICK_IDLE_MIN_CMDS, EARLY_KICK_IDLE_MIN_INTERVAL, EARLY_KICK_MIN_CMDS,
-        EARLY_KICK_MIN_INTERVAL, FastU64KeyMap, GUEST_STALL_KICK_MIN_CMDS,
+        DeferredResource, EARLY_KICK_IDLE_MIN_CMDS, EARLY_KICK_IDLE_MIN_INTERVAL,
+        EARLY_KICK_MIN_CMDS, EARLY_KICK_MIN_INTERVAL, FastU64KeyMap, GUEST_STALL_KICK_MIN_CMDS,
         GUEST_STALL_KICK_MIN_CMDS_DISCRETE, IDLE_KICK_MIN_CMDS, PendingRenderPassClear,
         READBACK_DEFER_MAX_COMMANDS, READBACK_DEFER_MAX_TIME, READBACK_IDLE_FLUSH_INTERVAL,
         READBACK_MAX_SNAPSHOT_BYTES, READBACK_RING_CAPACITY, ReadbackWatchSignal,
-        STRICT_DEFER_MAX_COMMANDS, STRICT_DEFER_MAX_TIME, StrictDeferral, compact_desc_refs,
-        compute_descriptor_pool_sizes, prune_retired_syncs_map,
+        STRICT_DEFER_MAX_COMMANDS, STRICT_DEFER_MAX_TIME, SUBMIT_FAILURE, StrictDeferral,
+        SubmitStep, compact_desc_refs, compute_descriptor_pool_sizes, prune_retired_syncs_map,
     };
     use crate::render_pass::{MAX_COLOR_ATTACHMENTS, RenderPassKey};
     use crate::{VulkanDevice, VulkanPipeline, VulkanProgram, VulkanTexture};
@@ -13077,6 +14528,56 @@ mod tests {
         let pipeline = VulkanPipeline::new(Arc::clone(device), Arc::new(BufferRegistry::default()));
         pipeline.set_program(&program);
         (pipeline, program)
+    }
+
+    #[test]
+    fn hoisted_uploads_wait_for_uses_that_were_never_stamped() {
+        use super::{ImageUseCell, UploadImage};
+        use ryujinx_graphics_gal::Pipeline as _;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let (pipeline, _program) = triangle_pipeline(&device);
+        let rt = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt");
+        let used = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("used");
+        let fresh = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("fresh");
+        used.upload(&[1; 8 * 8 * 4]).expect("upload");
+        pipeline.set_render_targets(&[Some(&rt)], None);
+        pipeline.draw(3, 1, 0, 0);
+        device.flush_and_wait().expect("drain setup");
+
+        pipeline.draw(3, 1, 0, 0);
+        let mut rec = device.recorder();
+        let mut follows = |texture: &VulkanTexture| {
+            let image = UploadImage::tracked(texture.image(), ImageUseCell::of(texture));
+            let aspect = vk::ImageAspectFlags::COLOR;
+            let upload = rec
+                .try_hoist_image_upload(&device, &image, aspect, texture.current_layout(), 16)
+                .expect("the open pass does not use it");
+            rec.cancel_hoisted_upload(upload);
+            upload.follows
+        };
+        // All submissions that are known to use the image have retired, but the one that
+        // shows it on the screen may not have.
+        assert_eq!(
+            follows(&used),
+            (
+                crate::device::image_access_stages(vk::ImageAspectFlags::COLOR),
+                vk::AccessFlags::MEMORY_WRITE
+            )
+        );
+        assert_eq!(
+            follows(&fresh),
+            (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty()
+            )
+        );
+        drop(rec);
+        device.flush_and_wait().expect("drain");
     }
 
     /// A queued clear of the attachments in `rp_key.clear_mask`.
@@ -13711,6 +15212,101 @@ mod tests {
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("snapshot");
         assert_eq!(got, contents[0..64]);
         renderer.delete_buffer(buf);
+    }
+
+    /// Resources that wait for a submission to finish.
+    fn deferred_count(device: &VulkanDevice) -> usize {
+        let rec = device.recorder();
+        rec.slots.iter().map(|slot| slot.deferred.len()).sum()
+    }
+
+    fn delete_new_buffer(device: &VulkanDevice) {
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+        let location = device.host_buffer_location();
+        let (buffer, allocation) = device
+            .create_host_buffer(16, usage, location)
+            .expect("buffer");
+        device.defer_drop(DeferredResource::Buffer(buffer, Some(allocation)), 16);
+    }
+
+    #[test]
+    fn cleanup_sync_waits_until_deleted_resources_are_destroyed() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let Some(gate) = GpuGate::new(&device) else {
+            eprintln!("skipping: no timeline semaphores");
+            return;
+        };
+        gate.hold(&mut device.recorder());
+        delete_new_buffer(&device);
+        let submission = device.recorder().flush(&device).expect("submit");
+        device.recorder().create_sync(&device, 3, true);
+        let syncs = || {
+            (
+                device.highest_retired_sync_fast(),
+                device.cleanup_sync_fast(),
+            )
+        };
+        assert_eq!(syncs(), (0, 0));
+
+        // The GPU is done then, but the buffer is still there.
+        gate.release();
+        device
+            .wait_submission(submission.expect("submission"))
+            .expect("wait");
+        assert_eq!(syncs(), (3, 0));
+        assert_eq!(deferred_count(&device), 1);
+
+        device.recorder().reclaim(&device, false).expect("reclaim");
+        assert_eq!(deferred_count(&device), 0);
+        assert_eq!(syncs(), (3, 3));
+    }
+
+    #[test]
+    fn resources_of_failed_submissions_wait_for_the_one_before() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let Some(gate) = GpuGate::submit(&device) else {
+            eprintln!("skipping: no timeline semaphores");
+            return;
+        };
+        let delete_and_fail = || {
+            device
+                .recorder()
+                .ensure_recording(&device)
+                .expect("command buffer");
+            delete_new_buffer(&device);
+            SUBMIT_FAILURE.set(Some(SubmitStep::QueueSubmit));
+            let result = device.recorder().flush(&device);
+            result.expect_err("out of memory");
+        };
+        delete_and_fail();
+        {
+            let mut rec = device.recorder();
+            let held = *rec.queued.back().expect("held submission");
+            assert_eq!(rec.slots[held].deferred.len(), 1);
+            rec.create_sync(&device, 5, true);
+        }
+        assert_eq!(
+            (deferred_count(&device), device.cleanup_sync_fast()),
+            (1, 0)
+        );
+        gate.release();
+        device.flush_and_wait().expect("drain");
+        assert_eq!(
+            (deferred_count(&device), device.cleanup_sync_fast()),
+            (0, 5)
+        );
+
+        // There is nothing to wait for now.
+        delete_and_fail();
+        assert_eq!(deferred_count(&device), 0);
     }
 
     #[test]
@@ -15851,13 +17447,22 @@ mod tests {
             READBACK_TRAILING_DEFER_MAX_CMDS, READBACK_TRAILING_DEFER_MAX_TIME,
             READBACK_TRAILING_FLUSH_CMDS, STRICT_DEFER_MAX_COMMANDS, STRICT_DEFER_MAX_TIME,
         };
-        assert_eq!(super::MAX_COMMAND_BUFFERS, 32);
+        assert_eq!(super::MAX_COMMAND_BUFFERS, 64);
         assert_eq!(PERSISTENT_MAX_POOLS, 64);
         assert_eq!(super::PERSISTENT_MAX_POOLS_MID_VRAM, 16);
         assert_eq!(PERSISTENT_MAX_POOLS_LOW_VRAM, 8);
         assert_eq!(super::PERSISTENT_COLD_SWEEP_LIMIT, 128);
         assert_eq!(EARLY_KICK_MIN_CMDS, 256);
-        assert_eq!(super::EARLY_KICK_STALL_MIN_CMDS, 128);
+        assert_eq!(super::EARLY_KICK_STALL_MIN_CMDS, 64);
+        assert_eq!(
+            super::EARLY_KICK_STALL_MIN_INTERVAL,
+            std::time::Duration::from_micros(500)
+        );
+        assert_eq!(super::EARLY_KICK_STALL_BUSY_MIN_CMDS, 128);
+        assert_eq!(
+            super::EARLY_KICK_STALL_BUSY_MIN_INTERVAL,
+            std::time::Duration::from_millis(1)
+        );
         assert_eq!(EARLY_KICK_IDLE_MIN_CMDS, 192);
         assert_eq!(super::EARLY_KICK_MAX_QUEUED, 6);
         assert_eq!(super::EARLY_KICK_MAX_QUEUED_INTEGRATED, 3);
@@ -18011,14 +19616,16 @@ mod tests {
             let magenta = [255, 0, 255, 255];
             assert_eq!(t.columns(4), [RED, WHITE, magenta, RED], "{size} bytes");
 
-            // Bytes written in the middle of the open command buffer exist nowhere else yet.
+            // Bytes written in the middle of the open command buffer exist nowhere else yet
+            // once `fill` exceeds the 64 KiB in-pass staging mirror cap; smaller fills
+            // mirror in-pass so subsequent partial `set_data` stays unbroken too.
             t.uniform(4, data, 0);
             t.buffers.fill(data, 0, size, 1.0f32.to_bits());
             t.uniform(5, data, 0);
             t.start_counting();
             t.buffers.set_data(data, 0, &0.0f32.to_le_bytes());
             t.uniform(6, data, 0);
-            assert_eq!(ended_passes(), 1);
+            assert_eq!(ended_passes(), u64::from(size > 64 * 1024), "{size} bytes");
             let cyan = [0, 255, 255, 255];
             assert_eq!(t.columns(7)[4..], [RED, WHITE, cyan], "{size} bytes");
         }
@@ -18191,31 +19798,38 @@ mod tests {
         t.uniform(0, dst, 2048);
         t.device.flush().expect("submit");
 
-        let copy_ends_pass = |src, dst_offset| {
+        let copy_passes_ended = |src, dst_offset| {
             t.start_counting();
             t.buffers.copy(src, dst, 0, dst_offset, 16);
             assert!(t.device.recorder().prologue_copies.is_empty());
-            ended_passes() == 1
+            ended_passes()
         };
-        // Written by a shader in the open pass.
+        // Written by a shader in the open pass: neither hoistable nor CPU-readable,
+        // so the copy must end the pass.
         t.storage_write(1, stored, 0);
-        assert!(copy_ends_pass(stored, 0));
+        assert_eq!(copy_passes_ended(stored, 0), 1);
         t.uniform(2, dst, 0);
 
         // The newest bytes are only in a mirror, for a draw in the open pass still needs
-        // the old ones.
+        // the old ones. On host-cached buffers `shadow_pages` serves the copy through an
+        // in-pass staging mirror without hoisting or breaking the pass; otherwise it
+        // ends the pass for a GPU copy.
         t.uniform(3, mirrored, 0);
         t.buffers.set_data(mirrored, 0, &vec4(WHITE));
         assert!(t.device.has_deferred_mirrors_fast());
-        assert!(copy_ends_pass(mirrored, 1024));
+        let expected_cpu_copy_ends = u64::from(!t.device.host_buffers_are_cached());
+        assert_eq!(copy_passes_ended(mirrored, 1024), expected_cpu_copy_ends);
         t.uniform(4, dst, 1024);
 
-        // Nor can anything go ahead of a draw that reads the old bytes of `dst`.
+        // Nor can anything go ahead of a draw that reads the old bytes of `dst`:
+        // host-cached `clean` mirrors in-pass (never hoisting) so draw 5 still reads
+        // `RED` and draw 6 reads `GREEN`.
         t.uniform(5, dst, 2048);
         if t.device.host_buffers_are_cached() {
-            assert!(copy_ends_pass(clean, 2048));
+            assert_eq!(copy_passes_ended(clean, 2048), 0);
         } else {
             t.buffers.copy(clean, dst, 0, 2048, 16);
+            assert!(t.device.recorder().prologue_copies.is_empty());
         }
         t.uniform(6, dst, 2048);
         t.uniform(7, other, 0);
@@ -18225,6 +19839,8 @@ mod tests {
             t.columns(8),
             [RED, [0, 0, 0, 255], BLUE, RED, WHITE, RED, GREEN, RED]
         );
+        assert_eq!(t.buffers.get_data(dst, 1024, 16), vec4(WHITE));
+        assert_eq!(t.buffers.get_data(dst, 2048, 16), vec4(GREEN));
         t.buffers.clear(&t.device);
     }
 
@@ -18654,6 +20270,87 @@ mod tests {
                 all_views_empty,
                 "reclaimed staging chunks must destroy all mirror views"
             );
+        }
+    }
+
+    #[test]
+    fn staging_retention_follows_bursts_only_with_enough_memory() {
+        use super::{STAGING_RETENTION_DECAY_FRAMES as DECAY, StagingRetention};
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        for (vram_bytes, is_large_uma, min, max) in [
+            (0, false, 4, 4),
+            (4 * GIB, false, 4, 4),
+            (6 * GIB, false, 4, 4),
+            // Reported by 8 GiB cards.
+            (8 * GIB - 200 * 1024 * 1024, false, 4, 8),
+            (11 * GIB, false, 4, 8),
+            (16 * GIB, true, 6, 6),
+        ] {
+            let case = format!("{vram_bytes} bytes, UMA {is_large_uma}");
+            let mut retention = StagingRetention::new(vram_bytes, is_large_uma);
+            assert_eq!(retention.limit(0), min, "{case}");
+            retention.note_demand(3, 10);
+            assert_eq!(retention.limit(10), min, "{case}: little demand");
+            retention.note_demand(20, 10);
+            assert_eq!(retention.limit(10), max, "{case}: burst");
+            retention.reset();
+            assert_eq!(retention.limit(10), min, "{case}: reset");
+        }
+
+        let mut retention = StagingRetention::new(11 * GIB, false);
+        retention.note_demand(7, 1000);
+        assert_eq!(retention.limit(1000), 7);
+        // Less demand neither lowers it at once nor holds it up.
+        retention.note_demand(5, 1001);
+        assert_eq!(retention.limit(1000 + DECAY - 1), 7);
+        assert_eq!(retention.limit(1000 + DECAY), 6);
+        // The same demand as is retained does.
+        retention.note_demand(6, 1000 + DECAY);
+        assert_eq!(retention.limit(1000 + 2 * DECAY - 1), 6);
+        assert_eq!(retention.limit(1000 + 2 * DECAY), 5);
+        assert_eq!(retention.limit(1000 + 3 * DECAY), 4);
+        assert_eq!(retention.limit(1000 + 100 * DECAY), 4);
+        assert_eq!(retention.limit(999), 6, "frames noted out of order");
+    }
+
+    #[test]
+    fn staging_chunks_of_a_burst_are_released_step_by_step() {
+        use super::{STAGING_MAX_SUBALLOC, STAGING_RETENTION_DECAY_FRAMES, StagingRetention};
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        for (vram_bytes, expected) in [(11 * GIB, [8, 8, 7, 6, 5, 4, 4]), (4 * GIB, [4; 7])] {
+            let mut rec = device.recorder();
+            rec.release_free_staging(&device);
+            rec.staging_retention = Some(StagingRetention::new(vram_bytes, false));
+            rec.ensure_recording(&device).expect("record");
+            // Two of them fill a chunk.
+            for _ in 0..2 * 10 {
+                let slice = rec.alloc_staging(&device, STAGING_MAX_SUBALLOC, 256);
+                assert!(slice.expect("staging chunk").is_some());
+            }
+            assert!(rec.in_flight_staging.len() >= 9);
+            rec.flush_and_wait(&device).expect("drain");
+
+            let burst_frame = rec.current_frame;
+            let mut retained = Vec::new();
+            for step in 0..7 {
+                // Nothing is recorded anymore.
+                rec.set_frame_number(burst_frame + step * (STAGING_RETENTION_DECAY_FRAMES - 1));
+                rec.flush(&device).expect("flush");
+                assert!(rec.in_flight_staging.is_empty());
+                retained.push(rec.free_staging.len());
+            }
+            assert_eq!(retained, expected, "{vram_bytes} bytes");
+
+            // Running out of memory releases all of them.
+            rec.release_free_staging(&device);
+            assert!(rec.free_staging.is_empty());
+            drop(rec);
         }
     }
 
@@ -20361,6 +22058,161 @@ mod tests {
             pipeline.draw(3, 1, 0, 0);
             assert_eq!(device.current_submission_id_fast(), sub_in_pass + 1);
             assert!(!device.strict_flush_pending_fast());
+        }
+        device.flush_and_wait().expect("drain");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ring_pressure_defers_micro_cbs_and_early_kick_stall_gates_on_queue_depth() {
+        use super::{
+            EARLY_KICK_MAX_QUEUED, EARLY_KICK_STALL_BUSY_MIN_CMDS, EARLY_KICK_STALL_MIN_CMDS,
+            MAX_COMMAND_BUFFERS,
+        };
+        use ryujinx_graphics_gal::Pipeline;
+        use std::time::Duration;
+
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        assert_eq!(device.recorder().slots.len(), MAX_COMMAND_BUFFERS);
+        assert_eq!(MAX_COMMAND_BUFFERS, 64);
+
+        let (pipeline, _program) = triangle_pipeline(&device);
+        let rt = VulkanTexture::new(Arc::clone(&device), 8, 8).expect("rt");
+        pipeline.set_render_targets(&[Some(&rt)], None);
+        device.flush_and_wait().expect("drain setup");
+
+        // Record a recent guest readback stall with zero live waiters.
+        device.note_guest_sync_waiter(1);
+        device.note_guest_sync_waiter(-1);
+        assert_eq!(device.waiting_sync_threads_fast(), 0);
+        assert!(device.had_recent_guest_readback_stall());
+
+        {
+            let Some(_gate) = GpuGate::submit(&device) else {
+                eprintln!("skipping: no timeline semaphores");
+                device.flush_and_wait().expect("drain");
+                return;
+            };
+
+            // Bring in-flight queue depth to 2 (< EARLY_KICK_MAX_QUEUED / 2 == 3).
+            {
+                let mut rec = device.recorder();
+                rec.ensure_recording(&device).expect("slot");
+                rec.flush(&device).expect("flush");
+                assert_eq!(rec.queued.len(), 2);
+            }
+
+            // 1. With queued < EARLY_KICK_MAX_QUEUED / 2 and recent stall, discrete
+            //    early_kick fires at EARLY_KICK_STALL_MIN_CMDS (64).
+            std::thread::sleep(Duration::from_millis(2));
+            {
+                let mut rec = device.recorder();
+                rec.early_kick_enabled = Some(true);
+                rec.early_kick_integrated = false;
+                let has_rp = rec.has_active_render_pass();
+                let queued_len = rec.queued.len();
+                let kicked = rec.early_kick(&device, EARLY_KICK_STALL_MIN_CMDS);
+                drop(rec);
+                assert!(!has_rp);
+                assert!(queued_len < EARLY_KICK_MAX_QUEUED / 2);
+                assert!(kicked);
+            }
+
+            // 2. Sticky `had_recent_guest_readback_stall()` must NOT disable mid-pass
+            //    readback strict deferral when no live guest thread is waiting.
+            pipeline.draw(3, 1, 0, 0);
+            {
+                let mut rec = device.recorder();
+                assert!(rec.has_active_render_pass());
+                assert_eq!(rec.queued.len(), 2);
+                rec.note_direct_readback(&device, 901);
+                assert!(
+                    rec.try_defer_strict_flush(&device),
+                    "sticky recent readback stall without a live waiter must not block mid-pass deferral"
+                );
+                rec.clear_strict_deferral(&device);
+                rec.flush(&device).expect("flush to depth 3");
+                assert_eq!(rec.queued.len(), EARLY_KICK_MAX_QUEUED / 2);
+            }
+
+            // 3. Once queued >= EARLY_KICK_MAX_QUEUED / 2, discrete stall early_kick
+            //    gates up from 64 to EARLY_KICK_STALL_BUSY_MIN_CMDS (128).
+            std::thread::sleep(Duration::from_millis(2));
+            {
+                let mut rec = device.recorder();
+                rec.early_kick_enabled = Some(true);
+                rec.early_kick_integrated = false;
+                let has_rp = rec.has_active_render_pass();
+                let kicked_low = rec.early_kick(&device, EARLY_KICK_STALL_MIN_CMDS);
+                let kicked_busy = rec.early_kick(&device, EARLY_KICK_STALL_BUSY_MIN_CMDS);
+                drop(rec);
+                assert!(!has_rp);
+                assert!(!kicked_low);
+                assert!(kicked_busy);
+            }
+
+            // 4. Fill queue to half the 64-slot ring (`in_flight == 32`, zero wait[ring])
+            //    and verify the ring-pressure deferral guard coalesces outside-pass
+            //    readback micro-CBs while still yielding to cmd cap, live waiters,
+            //    and urgent syncs.
+            {
+                let mut rec = device.recorder();
+                while rec.queued.len() < rec.slots.len() / 2 {
+                    rec.ensure_recording(&device).expect("slot");
+                    rec.flush(&device).expect("flush");
+                }
+                assert_eq!(rec.queued.len(), MAX_COMMAND_BUFFERS / 2);
+
+                rec.ensure_recording(&device).expect("active slot");
+                let idx = rec.active_slot.expect("active");
+                rec.slots[idx].cmd_count = 1;
+                rec.note_direct_readback(&device, 902);
+                assert!(!rec.has_active_render_pass());
+                assert!(rec.active_slot_awaits_readback());
+
+                assert!(
+                    rec.try_defer_strict_flush(&device),
+                    "ring-pressure guard must coalesce micro-CBs when in_flight >= slots/2"
+                );
+                let sub_before = rec.current_submission_id();
+                rec.flush_strict_sync_before_compute(&device);
+                assert_eq!(
+                    rec.current_submission_id(),
+                    sub_before,
+                    "flush_strict_sync_before_compute must keep coalescing micro-CBs under ring pressure"
+                );
+
+                // Once cmd_count reaches READBACK_DEFER_MAX_COMMANDS, deferral stops.
+                rec.slots[idx].cmd_count = READBACK_DEFER_MAX_COMMANDS;
+                assert!(
+                    !rec.try_defer_strict_flush(&device),
+                    "reaching READBACK_DEFER_MAX_COMMANDS must stop ring-pressure deferral"
+                );
+
+                // Live guest waiter overrides ring-pressure deferral immediately.
+                rec.slots[idx].cmd_count = 1;
+                rec.clear_strict_deferral(&device);
+                device.note_guest_sync_waiter(1);
+                assert!(
+                    !rec.try_defer_strict_flush(&device),
+                    "live guest waiter must override ring-pressure deferral"
+                );
+                device.note_guest_sync_waiter(-1);
+
+                // Urgent sync overrides ring-pressure deferral immediately.
+                let cur_sub = rec.current_submission_id();
+                device.request_urgent_sync_flush(cur_sub);
+                assert!(
+                    !rec.try_defer_strict_flush(&device),
+                    "urgent sync must override ring-pressure deferral"
+                );
+                device.clear_urgent_sync_sub_up_to(cur_sub);
+                rec.clear_strict_deferral(&device);
+            }
         }
         device.flush_and_wait().expect("drain");
     }

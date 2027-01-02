@@ -14,9 +14,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use ryujinx_audio::integration::AudioMemoryManager;
 use ryujinx_common::performance_counter::PerformanceCounter;
 
@@ -153,7 +153,11 @@ struct SyncptShmState {
 /// Maximum number of unique Switch 2 syncpoint shared-memory value tables
 /// served via the lock-free seqlock fast path before falling back to
 /// [`GsvBridge::syncpt_shms`].
-const FAST_SYNCPT_SHM_CAP: usize = 32;
+const FAST_SYNCPT_SHM_CAP: usize = 64;
+/// Byte offset of the 64-bit syncpoint counter table inside a Switch 2 SHM `ro_va`.
+const SYNCPT_VALUE_TABLE_OFFSET: u64 = 0x40;
+/// Byte length of the Switch 2 syncpoint counter table (`MAX_SYNCPOINTS * 8`).
+const SYNCPT_VALUE_TABLE_BYTES: usize = MAX_SYNCPOINTS * 8;
 /// Sentinel stored in [`SyncptShmFastTable::fast_ro_count`] when more than
 /// [`FAST_SYNCPT_SHM_CAP`] unique SHM `ro_va`s are registered or a binding has
 /// an invalid VA.
@@ -165,11 +169,18 @@ const FAST_SYNCPT_SHM_OVERFLOW: u8 = u8::MAX;
 /// Holds no reference back to [`GsvBridge`] or `syncpoints` (zero reference
 /// cycles), eliminates per-increment `Weak::upgrade()` / `Arc::drop` atomics,
 /// and serves up to [`FAST_SYNCPT_SHM_CAP`] unique registered SHMs lock-free
-/// under the `sync_gen` seqlock.
+/// under the `sync_gen` seqlock (publishing via cached direct host-backing
+/// pointers whenever `guest_memory.remap_generation()` matches `fast_remap_gen`).
 struct SyncptShmFastTable {
     guest_memory: Arc<dyn AudioMemoryManager>,
     /// Lock-free mirror of up to [`FAST_SYNCPT_SHM_CAP`] unique registered `ro_va` addresses.
     fast_ro_vas: [AtomicU64; FAST_SYNCPT_SHM_CAP],
+    /// Cached direct host-backing base pointers for `ro_va + 0x40` (8-byte aligned),
+    /// valid when `guest_memory.remap_generation() == fast_remap_gen` (`0` = fallback).
+    fast_host_ptrs: [AtomicUsize; FAST_SYNCPT_SHM_CAP],
+    /// `AudioMemoryManager::remap_generation()` under which `fast_host_ptrs`
+    /// were resolved (`0` = no cached direct pointers active).
+    fast_remap_gen: AtomicU64,
     /// Count of active entries in `fast_ro_vas` (`0..=FAST_SYNCPT_SHM_CAP`), or
     /// [`FAST_SYNCPT_SHM_OVERFLOW`] to fall back to `GsvBridge::syncpt_shms`.
     fast_ro_count: AtomicU8,
@@ -182,8 +193,52 @@ impl SyncptShmFastTable {
         Self {
             guest_memory,
             fast_ro_vas: [const { AtomicU64::new(0) }; FAST_SYNCPT_SHM_CAP],
+            fast_host_ptrs: [const { AtomicUsize::new(0) }; FAST_SYNCPT_SHM_CAP],
+            fast_remap_gen: AtomicU64::new(0),
             fast_ro_count: AtomicU8::new(0),
             sync_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Re-resolves direct host-backing base pointers for up to
+    /// [`FAST_SYNCPT_SHM_CAP`] unique `ro_va` entries. Caller must hold
+    /// `GsvBridge::syncpt_shms` AND hold a [`SyncGenGuard`] (keeping `sync_gen`
+    /// odd while `fast_host_ptrs` and `fast_remap_gen` are updated).
+    fn refresh_host_ptrs_under_guard(&self, unique_ro_vas: &[u64]) {
+        let resolved_gen = self.guest_memory.remap_generation();
+        if resolved_gen == 0 {
+            self.fast_remap_gen.store(0, Ordering::Release);
+            return;
+        }
+        let n = unique_ro_vas.len().min(FAST_SYNCPT_SHM_CAP);
+        let mut consistent = true;
+        for (idx, &ro_va) in unique_ro_vas[..n].iter().enumerate() {
+            let ptr = ro_va
+                .checked_add(SYNCPT_VALUE_TABLE_OFFSET)
+                .and_then(|va| {
+                    self.guest_memory
+                        .resolve_direct_write_ptr(va, SYNCPT_VALUE_TABLE_BYTES)
+                })
+                .and_then(|(host_ptr, g)| {
+                    if g != resolved_gen {
+                        consistent = false;
+                        None
+                    } else if host_ptr != 0 && host_ptr.trailing_zeros() >= 3 {
+                        Some(host_ptr)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            self.fast_host_ptrs[idx].store(ptr, Ordering::Relaxed);
+        }
+        if consistent && self.guest_memory.remap_generation() == resolved_gen {
+            self.fast_remap_gen.store(resolved_gen, Ordering::Release);
+        } else {
+            for slot in &self.fast_host_ptrs[..n] {
+                slot.store(0, Ordering::Relaxed);
+            }
+            self.fast_remap_gen.store(0, Ordering::Release);
         }
     }
 
@@ -193,7 +248,8 @@ impl SyncptShmFastTable {
     /// Returns `true` when fully handled (including out-of-range `id` or zero
     /// registered SHMs) or `false` when the caller must fall back to the
     /// bridge's locked path (concurrent full SHM sync, concurrent registration,
-    /// or `> FAST_SYNCPT_SHM_CAP` unique SHMs).
+    /// guest memory remap needing pointer refresh, or `> FAST_SYNCPT_SHM_CAP`
+    /// unique SHMs).
     #[inline]
     fn try_publish_fast(&self, id: usize, value: u32) -> bool {
         if id >= MAX_SYNCPOINTS {
@@ -210,9 +266,56 @@ impl SyncptShmFastTable {
         if gen_before & 1 != 0 {
             return false;
         }
+        let cur_remap_gen = self.guest_memory.remap_generation();
+        let use_direct = cur_remap_gen != 0;
+        if use_direct && cur_remap_gen != self.fast_remap_gen.load(Ordering::Acquire) {
+            return false;
+        }
         let n = usize::from(count).min(FAST_SYNCPT_SHM_CAP);
-        let bytes = u64::from(value).to_le_bytes();
-        let offset = 0x40 + id as u64 * 8;
+        let val_u64 = u64::from(value);
+        let slot_byte_off = id * 8;
+        let offset = SYNCPT_VALUE_TABLE_OFFSET + id as u64 * 8;
+        if use_direct {
+            if n == 1 {
+                let host_ptr = self.fast_host_ptrs[0].load(Ordering::Relaxed);
+                let direct_ok = host_ptr != 0
+                    && host_ptr.trailing_zeros() >= 3
+                    && host_ptr
+                        .checked_add(slot_byte_off)
+                        .is_some_and(|addr| self.guest_memory.write_direct_u64_le(addr, val_u64));
+                if !direct_ok {
+                    let ro_va = self.fast_ro_vas[0].load(Ordering::Relaxed);
+                    if ro_va == 0 {
+                        return false;
+                    }
+                    let bytes = val_u64.to_le_bytes();
+                    self.guest_memory.write(ro_va + offset, &bytes);
+                }
+            } else {
+                for (ptr_slot, va_slot) in
+                    self.fast_host_ptrs[..n].iter().zip(&self.fast_ro_vas[..n])
+                {
+                    let host_ptr = ptr_slot.load(Ordering::Relaxed);
+                    let direct_ok = host_ptr != 0
+                        && host_ptr.trailing_zeros() >= 3
+                        && host_ptr.checked_add(slot_byte_off).is_some_and(|addr| {
+                            self.guest_memory.write_direct_u64_le(addr, val_u64)
+                        });
+                    if !direct_ok {
+                        let ro_va = va_slot.load(Ordering::Relaxed);
+                        if ro_va == 0 {
+                            return false;
+                        }
+                        let bytes = val_u64.to_le_bytes();
+                        self.guest_memory.write(ro_va + offset, &bytes);
+                    }
+                }
+            }
+            std::sync::atomic::fence(Ordering::Release);
+            return self.sync_gen.load(Ordering::Acquire) == gen_before
+                && self.guest_memory.remap_generation() == cur_remap_gen;
+        }
+        let bytes = val_u64.to_le_bytes();
         if n == 1 {
             // `fast_ro_count.load(Acquire)` already synchronizes with the
             // `fast_ro_vas[idx].store(..., Release)` in `register_syncpt_shm`.
@@ -318,6 +421,7 @@ impl GsvBridge {
                     && read_only_va != u64::MAX
                 {
                     let idx = unique_count - 1;
+                    self.fast_table.fast_host_ptrs[idx].store(0, Ordering::Release);
                     self.fast_table.fast_ro_vas[idx].store(read_only_va, Ordering::Release);
                     let count_u8 = u8::try_from(unique_count).unwrap_or(FAST_SYNCPT_SHM_OVERFLOW);
                     self.fast_table
@@ -358,22 +462,42 @@ impl GsvBridge {
     }
 
     /// Locked fallback for [`Self::publish_syncpoint_value`] when a full SHM
-    /// sync or registration raced with the seqlock or more than
+    /// sync or registration raced with the seqlock, a guest memory remap
+    /// invalidated cached direct host pointers, or more than
     /// [`FAST_SYNCPT_SHM_CAP`] unique SHMs are registered.
     fn publish_syncpoint_value_slow(&self, id: usize, value: u32) {
         if id >= MAX_SYNCPOINTS {
             return;
         }
-        if self.fast_table.fast_ro_count.load(Ordering::Acquire) != FAST_SYNCPT_SHM_OVERFLOW {
-            // A full SHM sync ran concurrently or a new binding was added;
-            // re-read the latest counter under the lock so the table stays
-            // monotonic and every binding receives the update.
-            self.publish_syncpoint(id);
+        let shms = self.syncpt_shms.lock();
+        if shms.unique_ro_vas.is_empty() {
+            return;
+        }
+        let is_overflow =
+            self.fast_table.fast_ro_count.load(Ordering::Acquire) == FAST_SYNCPT_SHM_OVERFLOW;
+        if !is_overflow {
+            let cur_gen = self.fast_table.guest_memory.remap_generation();
+            if cur_gen != 0 && cur_gen != self.fast_table.fast_remap_gen.load(Ordering::Acquire) {
+                let _sync_guard = SyncGenGuard::enter(&self.fast_table.sync_gen);
+                self.fast_table
+                    .refresh_host_ptrs_under_guard(&shms.unique_ro_vas);
+            }
+            // Re-read the latest counter under the lock so concurrent publishes
+            // stay monotonic and every binding receives the update.
+            let publish_val = self
+                .syncpoints
+                .as_ref()
+                .and_then(|s| s.read(id))
+                .unwrap_or(value);
+            let bytes = u64::from(publish_val).to_le_bytes();
+            let offset = SYNCPT_VALUE_TABLE_OFFSET + id as u64 * 8;
+            for &ro_va in &shms.unique_ro_vas {
+                self.fast_table.guest_memory.write(ro_va + offset, &bytes);
+            }
             return;
         }
         let bytes = u64::from(value).to_le_bytes();
-        let offset = 0x40 + id as u64 * 8;
-        let shms = self.syncpt_shms.lock();
+        let offset = SYNCPT_VALUE_TABLE_OFFSET + id as u64 * 8;
         for &ro_va in &shms.unique_ro_vas {
             self.fast_table.guest_memory.write(ro_va + offset, &bytes);
         }
@@ -415,6 +539,8 @@ impl GsvBridge {
             return;
         }
         let _sync_guard = SyncGenGuard::enter(&self.fast_table.sync_gen);
+        self.fast_table
+            .refresh_host_ptrs_under_guard(&shms.unique_ro_vas);
         // Snapshot all hardware syncpoint counters once for all registered SHMs.
         let mut values_bytes = [0u8; MAX_SYNCPOINTS * 8];
         if let Some(ref syncpoints) = self.syncpoints {
@@ -615,6 +741,34 @@ struct GsvNativeImage {
     color_format: u64,
 }
 
+/// One `User::426` (`MapNativeImage`) mapping of a native image.
+#[derive(Debug, Clone, Copy)]
+struct NativeImageMapping {
+    gpu_va: u64,
+    size: u64,
+    /// The backend address space holding the mapping, `None` if the image has no
+    /// backing to map.
+    backend_as: Option<u64>,
+}
+
+/// A `Display::228`/`229` submission that has not been presented yet.
+struct PendingLayerFrame {
+    id: u64,
+    image_handle: u32,
+}
+
+/// The frames of one display layer that the host still reads.
+#[derive(Default)]
+struct LayerFrames {
+    /// Swapchain slot -> its latest submission.
+    pending: HashMap<u32, PendingLayerFrame>,
+    /// The image presented last (`0` = none), which stays on screen.
+    shown: u32,
+}
+
+/// [`LayerFrames`] by layer handle. Shared with the presentation callbacks.
+type LayerFrameMap = Arc<Mutex<HashMap<u64, LayerFrames>>>;
+
 /// Shared TIPC `GSV` state for one application session.
 struct GsvSharedState {
     next_mem_handle: AtomicU32,
@@ -628,8 +782,18 @@ struct GsvSharedState {
     last_native_mem: AtomicU32,
     /// `User::429` native image handle -> backing surface descriptor.
     native_images: Mutex<HashMap<u32, GsvNativeImage>>,
-    /// Mapped `(native_image_handle, gsv_as_id)` -> GSV-partition GPU VA.
-    native_image_gpu_vas: Mutex<HashMap<(u32, u32), u64>>,
+    /// Held shared while writing to an image's guest memory, and exclusively to
+    /// destroy images. This way `native_images` is not locked during the write,
+    /// which would stall `Display::228`/`229`.
+    native_image_writes: RwLock<()>,
+    /// Image pool base handle -> image count (`User::911` / `1011` / `1211`).
+    native_image_pools: Mutex<HashMap<u32, u32>>,
+    /// Mapped `(native_image_handle, gsv_as_id)` -> GSV-partition mapping.
+    native_image_gpu_vas: Mutex<HashMap<(u32, u32), NativeImageMapping>>,
+    /// Unmapped GSV-partition ranges `(gpu_va, size)`, reused for images of the
+    /// same size so that remapping does not exhaust the partition.
+    free_gsv_gpu_vas: Mutex<Vec<(u64, u64)>>,
+    layer_frames: LayerFrameMap,
     /// Bump allocator inside [`GsvGpuSession::GSV_PARTITION_GPU_VA`] for
     /// `User::426` (`MapNativeImage`) GPU VA allocations.
     next_gsv_gpu_va: AtomicU64,
@@ -653,7 +817,11 @@ impl GsvSharedState {
             native_mems: Mutex::new(HashMap::new()),
             last_native_mem: AtomicU32::new(0),
             native_images: Mutex::new(HashMap::new()),
+            native_image_writes: RwLock::new(()),
+            native_image_pools: Mutex::new(HashMap::new()),
             native_image_gpu_vas: Mutex::new(HashMap::new()),
+            free_gsv_gpu_vas: Mutex::new(Vec::new()),
+            layer_frames: LayerFrameMap::default(),
             next_gsv_gpu_va: AtomicU64::new(GsvGpuSession::GSV_PARTITION_GPU_VA),
             next_vdec_syncpt: AtomicU32::new(0),
             bridge,
@@ -661,8 +829,80 @@ impl GsvSharedState {
     }
 
     fn alloc_gsv_gpu_va(&self, size: u64) -> u64 {
-        let aligned = ((size.max(0x1000) + 0xFFFF) & !0xFFFF).max(0x10000);
-        self.next_gsv_gpu_va.fetch_add(aligned, Ordering::Relaxed)
+        let span = Self::gsv_gpu_va_span(size);
+        let mut free = self.free_gsv_gpu_vas.lock();
+        if let Some(idx) = free.iter().position(|&(_, free_span)| free_span == span) {
+            return free.swap_remove(idx).0;
+        }
+        drop(free);
+        self.next_gsv_gpu_va.fetch_add(span, Ordering::Relaxed)
+    }
+
+    /// Bytes of the GSV partition reserved for a mapping of `size` bytes.
+    fn gsv_gpu_va_span(size: u64) -> u64 {
+        ((size.max(0x1000) + 0xFFFF) & !0xFFFF).max(0x10000)
+    }
+
+    /// Remove the image mappings selected by `unmap(image_handle, mapping)` and
+    /// free their GPU VA ranges.
+    fn unmap_native_images(&self, unmap: impl Fn(u32, &NativeImageMapping) -> bool) {
+        let mut removed = Vec::new();
+        self.native_image_gpu_vas
+            .lock()
+            .retain(|&(handle, _), mapping| {
+                let unmapped = unmap(handle, mapping);
+                if unmapped {
+                    removed.push(*mapping);
+                }
+                !unmapped
+            });
+        for mapping in removed {
+            if let (Some(gpu), Some(backend_as)) = (
+                self.bridge.as_ref().and_then(|b| b.gpu.as_ref()),
+                mapping.backend_as,
+            ) {
+                gpu.as_unmap(backend_as, mapping.gpu_va, mapping.size);
+            }
+            self.free_gsv_gpu_vas
+                .lock()
+                .push((mapping.gpu_va, Self::gsv_gpu_va_span(mapping.size)));
+        }
+    }
+
+    /// Destroy the native images `handles` along with their GPU mappings.
+    fn destroy_native_images(&self, handles: &std::ops::Range<u32>) {
+        {
+            let _writes = self.native_image_writes.write();
+            self.native_images
+                .lock()
+                .retain(|handle, _| !handles.contains(handle));
+        }
+        self.unmap_native_images(|handle, _| handles.contains(&handle));
+    }
+
+    /// Whether a display layer shows image `handle` (or another image of the same
+    /// memory), or is about to.
+    fn is_on_screen(&self, handle: u32) -> bool {
+        let visible: Vec<u32> = self
+            .layer_frames
+            .lock()
+            .values()
+            .flat_map(|layer| {
+                let pending = layer.pending.values().map(|frame| frame.image_handle);
+                pending.chain(std::iter::once(layer.shown))
+            })
+            .collect();
+        let images = self.native_images.lock();
+        let backing = |handle: &u32| {
+            images
+                .get(handle)
+                .map(|img| img.cpu_va)
+                .filter(|&cpu_va| cpu_va != 0)
+        };
+        let memory = backing(&handle);
+        visible
+            .iter()
+            .any(|visible| *visible == handle || (memory.is_some() && backing(visible) == memory))
     }
 
     fn alloc_gpu_mem_handles(&self, count: u32) -> u32 {
@@ -765,7 +1005,7 @@ impl IpcService for GsvUserSession {
             //   211 CreateDebugSyncDevice / 212 DestroyDebugSyncDevice / 214..215 DebugSyncCounter
             //   301 CreateDisplayContext() / 303 DestroyDisplayContext() / 312..315 Display image misc
             //   401 CreateGpuContext() / 402 InitializeGpuContext() / 403 DestroyGpuContext()
-            //   423..427 / 430 / 434 ExistsAddressSpace / 436 / 463 / 466
+            //   423..427 / 434 ExistsAddressSpace / 436 / 463 / 466
             //   601 CreateCameraContext() / 602 InitializeCameraContext() / 603 DestroyCameraContext()
             //   901 CreateVideoDecoderContext() / 903 DestroyVideoDecoderContext()
             //   1001 CreateVideoEncoderContext() / 1003 DestroyVideoEncoderContext()
@@ -793,7 +1033,6 @@ impl IpcService for GsvUserSession {
             | 314
             | 315
             | 401..=403
-            | 430
             | 434
             | 436
             | 463
@@ -802,18 +1041,15 @@ impl IpcService for GsvUserSession {
             | 603
             | 901
             | 903
-            | 912
             | 921
             | 922
             | 1001
             | 1003
-            | 1012
             | 1101
             | 1102
             | 1111..=1113
             | 1201
             | 1203
-            | 1212
             | 1301
             | 1302
             | 1501
@@ -825,6 +1061,34 @@ impl IpcService for GsvUserSession {
                         .map(|i| format!("{:#x}", read_u32(ctx.input, i * 4).unwrap_or(0)))
                         .collect();
                     eprintln!("[gsv-vdec] UnmapNativeImage(427) in=[{}]", in_w.join(","));
+                }
+                // Look for the GPU VA instead of trusting one offset: 426 takes its
+                // `as_id` at +8, not at +4, and a mapped VA is unique anyway.
+                let image_handle = read_u32(ctx.input, 0).unwrap_or(0);
+                self.state.unmap_native_images(|handle, mapping| {
+                    handle == image_handle
+                        && (4..ctx.input.len())
+                            .step_by(4)
+                            .any(|offset| read_u64(ctx.input, offset) == Some(mapping.gpu_va))
+                });
+                ServiceReply::ok(vec![])
+            }
+            // 430 DestroyNativeImage(u32 image_handle).
+            430 => {
+                if let Some(handle) = read_u32(ctx.input, 0) {
+                    self.state
+                        .destroy_native_images(&(handle..handle.saturating_add(1)));
+                }
+                ServiceReply::ok(vec![])
+            }
+            // 912 FinalizeDecoderImagePool / 1012 FinalizeEncoderImagePool /
+            // 1212 Chat::DestroyImagePool(u32 base_handle).
+            912 | 1012 | 1212 => {
+                let base = read_u32(ctx.input, 0).unwrap_or(0);
+                let count = self.state.native_image_pools.lock().remove(&base);
+                if let Some(count) = count {
+                    self.state
+                        .destroy_native_images(&(base..base.saturating_add(count)));
                 }
                 ServiceReply::ok(vec![])
             }
@@ -952,6 +1216,10 @@ impl IpcService for GsvUserSession {
             615 | 911 | 1011 | 1211 => {
                 let count = read_u32(ctx.input, 64).unwrap_or(1).clamp(1, 64);
                 let base_handle = self.state.alloc_gpu_mem_handles(count);
+                self.state
+                    .native_image_pools
+                    .lock()
+                    .insert(base_handle, count);
                 if ctx.input.len() >= 68 {
                     let dims = read_u32(ctx.input, 8).unwrap_or(0);
                     let width = ((dims & 0xFFFF) + 1) as i32;
@@ -1133,18 +1401,28 @@ impl IpcService for GsvUserSession {
                 let gpu_va = if ctx.command_id == 426 {
                     let as_id = read_u32(ctx.input, 8).unwrap_or(0);
                     let mut map_cache = self.state.native_image_gpu_vas.lock();
-                    *map_cache.entry((handle, as_id)).or_insert_with(|| {
-                        let va = self.state.alloc_gsv_gpu_va(size);
-                        if img.cpu_va != 0 {
-                            if let Some(ref bridge) = self.state.bridge {
-                                let backend_as = bridge.as_registry.lock().get(&as_id).copied();
-                                if let (Some(gpu), Some(backend_as)) = (&bridge.gpu, backend_as) {
-                                    gpu.as_map(backend_as, img.cpu_va, va, size, 0);
+                    map_cache
+                        .entry((handle, as_id))
+                        .or_insert_with(|| {
+                            let gpu_va = self.state.alloc_gsv_gpu_va(size);
+                            let mut mapping = NativeImageMapping {
+                                gpu_va,
+                                size,
+                                backend_as: None,
+                            };
+                            if img.cpu_va != 0 {
+                                if let Some(ref bridge) = self.state.bridge {
+                                    let backend_as = bridge.as_registry.lock().get(&as_id).copied();
+                                    if let (Some(gpu), Some(backend_as)) = (&bridge.gpu, backend_as)
+                                    {
+                                        gpu.as_map(backend_as, img.cpu_va, gpu_va, size, 0);
+                                        mapping.backend_as = Some(backend_as);
+                                    }
                                 }
                             }
-                        }
-                        va
-                    })
+                            mapping
+                        })
+                        .gpu_va
                 } else {
                     0u64
                 };
@@ -1358,10 +1636,10 @@ impl IpcService for GsvGraphicsFrameSession {
 /// shader-compile bursts and overwriting live in-flight GPU ring buffers.
 const SYNCPT_FAILING_THRESHOLD: u32 = 2;
 
-/// Safety cap (30 s) on an off-core failing-fence wait so a genuinely broken
-/// guest fence can never deadlock the thread indefinitely while large cold
-/// shader-compile bursts finish cleanly.
-const SYNCPT_FAILING_WAIT_CAP_NS: u64 = 30_000_000_000;
+/// Safety cap (2 s) on an off-core failing-fence wait so a genuinely broken
+/// or abandoned guest fence never stalls a cutscene/transition for 30 s while
+/// still allowing brief cold shader compiles to finish cleanly.
+const SYNCPT_FAILING_WAIT_CAP_NS: u64 = 2_000_000_000;
 
 /// Active syncpoint callback registration for one `GsvSyncptSession` wait slot.
 struct SyncptWaiterSlot {
@@ -1608,6 +1886,8 @@ pub struct GsvDisplaySession {
     /// Monotonic generation counter preventing stale GPU present callbacks from
     /// overwriting a recycled timestamp recorder slot.
     timestamp_gen: u64,
+    /// Id of the last frame tracked in `GsvSharedState::layer_frames`.
+    last_frame_id: u64,
     pending_events: Vec<ServiceEvent>,
     pending_move_events: Vec<ServiceEvent>,
 }
@@ -1624,6 +1904,7 @@ impl GsvDisplaySession {
             layer_last_tick: HashMap::new(),
             timestamps: Arc::new(Mutex::new(HashMap::new())),
             timestamp_gen: 0,
+            last_frame_id: 0,
             pending_events: Vec::new(),
             pending_move_events: Vec::new(),
         }
@@ -1637,6 +1918,42 @@ impl GsvDisplaySession {
             .unwrap_or(3)
             .clamp(1, 63);
         (1u64 << slots) - 1
+    }
+
+    /// The slots of `layer_handle` that the title may render to: all but those
+    /// whose frame is still waiting to be presented.
+    fn released_slots(&self, layer_handle: u64) -> u64 {
+        let busy = self
+            .state
+            .layer_frames
+            .lock()
+            .get(&layer_handle)
+            .map_or(0, |layer| {
+                layer
+                    .pending
+                    .keys()
+                    .filter_map(|&slot| 1u64.checked_shl(slot))
+                    .fold(0, |mask, bit| mask | bit)
+            });
+        self.slot_mask_for(layer_handle) & !busy
+    }
+
+    /// Record that frame `id` on `slot` of `layer_handle` reached the screen.
+    fn complete_layer_frame(
+        layer_frames: &Mutex<HashMap<u64, LayerFrames>>,
+        layer_handle: u64,
+        slot: u32,
+        id: u64,
+        image_handle: u32,
+    ) {
+        let mut layers = layer_frames.lock();
+        // An unregistered layer shows nothing anymore.
+        if let Some(layer) = layers.get_mut(&layer_handle) {
+            layer.shown = image_handle;
+            if layer.pending.get(&slot).is_some_and(|frame| frame.id == id) {
+                layer.pending.remove(&slot);
+            }
+        }
     }
 
     /// Rebuilds the cached snapshot of display/layer release events (all events
@@ -1720,6 +2037,10 @@ impl IpcService for GsvDisplaySession {
                 if let Some(layer_handle) = read_u64(ctx.input, 0) {
                     let num_slots = read_u32(ctx.input, 12).unwrap_or(3).clamp(1, 63);
                     self.layer_slots.insert(layer_handle, num_slots);
+                    // Frames of the previous swapchain do not occupy the new one.
+                    if let Some(layer) = self.state.layer_frames.lock().get_mut(&layer_handle) {
+                        layer.pending.clear();
+                    }
                 }
                 self.signal_release_events();
                 ServiceReply::ok(vec![])
@@ -1729,6 +2050,7 @@ impl IpcService for GsvDisplaySession {
                 if let Some(layer_handle) = read_u64(ctx.input, 0) {
                     self.layer_slots.remove(&layer_handle);
                     self.layer_last_tick.remove(&layer_handle);
+                    self.state.layer_frames.lock().remove(&layer_handle);
                 }
                 ServiceReply::ok(vec![])
             }
@@ -1839,7 +2161,7 @@ impl IpcService for GsvDisplaySession {
             // 212 QueryReleasedLayerSlots(u64 layer_handle) -> u64 released_slot_bitmask.
             212 => {
                 let layer_handle = read_u64(ctx.input, 0).unwrap_or(0);
-                let mask = self.slot_mask_for(layer_handle);
+                let mask = self.released_slots(layer_handle);
                 ServiceReply::ok(mask.to_le_bytes().to_vec())
             }
             // 106 QueryDisplayResolutionTier(display_name) -> u64 enum in {1, 2, 4, 8}:
@@ -1865,6 +2187,7 @@ impl IpcService for GsvDisplaySession {
             //     -> (u64 updated_released_slot_mask, u64 release_fence_lo, u64 release_fence_hi).
             228 | 229 => {
                 let layer_handle = read_u64(ctx.input, 0).unwrap_or(0);
+                let layer_slot = read_u32(ctx.input, 8).unwrap_or(0);
                 let image_handle = read_u32(ctx.input, 12).unwrap_or(0);
                 let crop_dims = read_u32(ctx.input, 20).unwrap_or(0);
                 let submit_tick = read_u64(ctx.input, 32).unwrap_or(0);
@@ -1902,12 +2225,27 @@ impl IpcService for GsvDisplaySession {
                 } else {
                     0
                 };
-                let mask = self.slot_mask_for(layer_handle);
+                self.last_frame_id += 1;
+                let frame_id = self.last_frame_id;
+                self.state
+                    .layer_frames
+                    .lock()
+                    .entry(layer_handle)
+                    .or_default()
+                    .pending
+                    .insert(
+                        layer_slot,
+                        PendingLayerFrame {
+                            id: frame_id,
+                            image_handle,
+                        },
+                    );
                 let img = self.state.native_images.lock().get(&image_handle).copied();
                 // Runs once the frame has been presented, or right away if it cannot be.
                 let complete_frame: Arc<dyn Fn() + Send + Sync> = {
                     let timestamps = Arc::clone(&self.timestamps);
                     let release_events = Arc::clone(&self.cached_release_events);
+                    let layer_frames = Arc::clone(&self.state.layer_frames);
                     // Weak: the display manager owns the GPU backend, which holds
                     // this callback until it presents the frame.
                     let displays = Arc::downgrade(&self.displays);
@@ -1915,6 +2253,14 @@ impl IpcService for GsvDisplaySession {
                         if let Some((slot, generation)) = recorder_slot {
                             Self::complete_timestamp_slot(&timestamps, slot, generation);
                         }
+                        // Before the events, whose waiters query the released slots.
+                        Self::complete_layer_frame(
+                            &layer_frames,
+                            layer_handle,
+                            layer_slot,
+                            frame_id,
+                            image_handle,
+                        );
                         for ev in &*release_events {
                             ev.signal();
                         }
@@ -2025,7 +2371,7 @@ impl IpcService for GsvDisplaySession {
                     complete_frame();
                 }
                 let mut out = [0u8; 24];
-                out[0..8].copy_from_slice(&mask.to_le_bytes());
+                out[0..8].copy_from_slice(&self.released_slots(layer_handle).to_le_bytes());
                 let mut reply = ServiceReply::ok_inline(&out);
                 // The compositor never sees this frame, so hold the guest thread back
                 // here (off-core) if it is ahead of the refresh rate.
@@ -2289,7 +2635,19 @@ impl IpcService for GsvKUserWorkerSession {
                 ServiceReply::ok(0u32.to_le_bytes().to_vec())
             }
             // 212 NormalModifyMemoryKind4K (len=36, event_id@0x20) -> u32 (rep_w=2), signals event_id.
+            // It is not known where the input has the new kind, and a wrong one would
+            // corrupt DMA copies, so the request is only reported.
             212 => {
+                static REPORTED: AtomicBool = AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    let words: Vec<String> = (0..ctx.input.len() / 4)
+                        .map(|i| format!("{:#x}", read_u32(ctx.input, i * 4).unwrap_or(0)))
+                        .collect();
+                    tracing::warn!(
+                        input = %words.join(","),
+                        "GSV NormalModifyMemoryKind4K is not applied (reported once)"
+                    );
+                }
                 if ctx.input.len() >= 4 {
                     if let Some(event_id) = read_u32(ctx.input, ctx.input.len() - 4) {
                         self.state.signal_event(event_id);
@@ -2691,6 +3049,13 @@ struct CompletedVDecFrame {
     is_eos: bool,
 }
 
+/// The output slot whose picture the decode worker is writing.
+struct InFlightSlot {
+    handle: u32,
+    /// `VDec::212` unbound the slot in the meantime, so it must not be completed.
+    unbound: bool,
+}
+
 /// Shared state between `GsvVideoDecoderSession` IPC methods and its
 /// background decode worker thread.
 #[allow(clippy::struct_excessive_bools)]
@@ -2714,6 +3079,9 @@ struct VDecWorkerState {
     pending_packets: std::collections::VecDeque<PendingVideoPacket>,
     decoded_frames: std::collections::VecDeque<GsvDecodedFrame>,
     completed_frames: std::collections::VecDeque<CompletedVDecFrame>,
+    /// Packets and pictures taken off the queues whose outcome is still open.
+    in_flight_decodes: usize,
+    in_flight_slot: Option<InFlightSlot>,
     last_pts_us: u64,
     frames_output: u64,
     movie_frames: u64,
@@ -2723,6 +3091,39 @@ struct VDecWorkerState {
 }
 
 impl VDecWorkerState {
+    /// Take the oldest output slot to write a picture (or EOS) to.
+    fn take_slot(&mut self) -> Option<(u32, u32)> {
+        let slot = self.queued_slots.pop_front()?;
+        self.in_flight_slot = Some(InFlightSlot {
+            handle: slot.0,
+            unbound: false,
+        });
+        Some(slot)
+    }
+
+    /// End the use of the slot taken last. Returns `false` if it was unbound since.
+    fn finish_slot(&mut self) -> bool {
+        self.in_flight_slot.take().is_none_or(|slot| !slot.unbound)
+    }
+
+    /// Finish the slot taken last without completing it, because Flush/Stop
+    /// discarded its picture. It is queued again, so that no bound slot is lost.
+    fn return_slot(&mut self, handle: u32, thresh: u32) {
+        if self.finish_slot() && !self.shutdown {
+            self.queued_slots.push_front((handle, thresh));
+        }
+    }
+
+    /// Whether the worker is about to complete an output frame (or may be).
+    fn output_expected(&self) -> bool {
+        self.in_flight_decodes > 0
+            || (self.started
+                && !self.queued_slots.is_empty()
+                && (!self.pending_packets.is_empty()
+                    || !self.decoded_frames.is_empty()
+                    || (self.eos_reached && !self.eos_signaled)))
+    }
+
     fn update_input_event(&self) {
         if self.pending_packets.len() < MAX_PENDING_VIDEO_PACKETS {
             self.input_event.signal();
@@ -2753,6 +3154,8 @@ fn advance_vdec_syncpt(state: &GsvSharedState, syncpt_id: usize, threshold: u32)
     }
 }
 
+/// Convert `frame` and write it to the surface of `handle`. `native_images` is not
+/// locked meanwhile, as that would stall `Display::228`/`229` for a whole frame.
 fn write_decoded_frame_to_guest(
     gsv_state: &GsvSharedState,
     handle: u32,
@@ -2760,39 +3163,124 @@ fn write_decoded_frame_to_guest(
     frame: &GsvDecodedFrame,
     rgba_scratch: &mut Vec<u8>,
 ) {
-    if let Some(bridge) = gsv_state.bridge.as_ref() {
-        let mut imgs = gsv_state.native_images.lock();
-        if let Some(img) = imgs.get_mut(&handle) {
-            let fw = frame.width.max(1);
-            let fh = frame.height.max(1);
-            img.width = i32::try_from(fw).unwrap_or(img.width);
-            img.height = i32::try_from(fh).unwrap_or(img.height);
-            if img.cpu_va != 0 && img.size > 0 {
-                if matches!(output_format, 1 | 2) {
-                    let bh = u32::try_from(img.gob_blocks_in_y.max(1))
-                        .unwrap_or(16)
-                        .max(1);
-                    nv12_to_ampere_block_linear_rgba8(
-                        &frame.nv12,
-                        fw,
-                        fh,
-                        bh,
-                        output_format == 2,
-                        rgba_scratch,
-                    );
-                    let write_len = rgba_scratch
-                        .len()
-                        .min(usize::try_from(img.size).unwrap_or(usize::MAX));
-                    write_gsv_guest_memory(bridge, img.cpu_va, &rgba_scratch[..write_len]);
-                } else {
-                    let write_len = frame
-                        .nv12
-                        .len()
-                        .min(usize::try_from(img.size).unwrap_or(usize::MAX));
-                    write_gsv_guest_memory(bridge, img.cpu_va, &frame.nv12[..write_len]);
-                }
+    let Some(bridge) = gsv_state.bridge.as_ref() else {
+        return;
+    };
+    let Some(surface) = gsv_state.native_images.lock().get(&handle).copied() else {
+        return;
+    };
+    let fw = frame.width.max(1);
+    let fh = frame.height.max(1);
+    let pixels = if surface.cpu_va == 0 {
+        &[]
+    } else if matches!(output_format, 1 | 2) {
+        let bh = u32::try_from(surface.gob_blocks_in_y.max(1))
+            .unwrap_or(16)
+            .max(1);
+        nv12_to_ampere_block_linear_rgba8(
+            &frame.nv12,
+            fw,
+            fh,
+            bh,
+            output_format == 2,
+            rgba_scratch,
+        );
+        rgba_scratch.as_slice()
+    } else {
+        frame.nv12.as_slice()
+    };
+    let write_len = pixels
+        .len()
+        .min(usize::try_from(surface.size).unwrap_or(usize::MAX));
+
+    // The title may have destroyed the image during the conversion.
+    let _writes = gsv_state.native_image_writes.read();
+    {
+        let mut images = gsv_state.native_images.lock();
+        let Some(img) = images
+            .get_mut(&handle)
+            .filter(|img| (img.cpu_va, img.size) == (surface.cpu_va, surface.size))
+        else {
+            return;
+        };
+        img.width = i32::try_from(fw).unwrap_or(img.width);
+        img.height = i32::try_from(fh).unwrap_or(img.height);
+        drop(images);
+    }
+    if write_len > 0 {
+        write_gsv_guest_memory(bridge, surface.cpu_va, &pixels[..write_len]);
+    }
+}
+
+/// A studio black (`Y = 16, UV = 128`) NV12 picture, shown in place of a movie that
+/// cannot be decoded.
+fn black_video_frame(width: u32, height: u32, pts_us: u64) -> GsvDecodedFrame {
+    // The size comes from the title.
+    let (width, height) = (width.clamp(1, 8192), height.clamp(1, 8192));
+    let (w, h) = (width as usize, height as usize);
+    let y_stride = (w + 63) & !63;
+    let uv_offset = (y_stride * h + 0xfff) & !0xfff;
+    let mut nv12 = vec![16u8; uv_offset];
+    nv12.resize(uv_offset + y_stride * h.div_ceil(2), 128);
+    GsvDecodedFrame {
+        width,
+        height,
+        nv12,
+        pts_us,
+        is_keyframe: true,
+    }
+}
+
+/// Decode `pkt`, and drain the decoder if it ends the stream. Without a decoder each
+/// packet yields a black picture, so that the title still gets to the end of the movie
+/// instead of waiting forever. Returns the pictures and whether the stream ended.
+fn decode_video_packet(
+    decoder: Option<&mut (dyn GsvVideoDecoderBackend + 'static)>,
+    pkt: &PendingVideoPacket,
+    width: u32,
+    height: u32,
+) -> (Vec<GsvDecodedFrame>, bool) {
+    let is_last = (pkt.flags & 1) != 0 || pkt.data.is_empty();
+    let mut frames = Vec::new();
+    match decoder {
+        Some(dec) => {
+            if !pkt.data.is_empty() {
+                frames = dec.decode(&pkt.data, pkt.pts_us);
+            }
+            if is_last {
+                frames.extend(dec.flush());
             }
         }
+        None if !pkt.data.is_empty() => frames.push(black_video_frame(width, height, pkt.pts_us)),
+        None => {}
+    }
+    (frames, is_last)
+}
+
+/// Paces black pictures by their timestamps. A real decoder takes its time, but without
+/// one the title would rush through the movie.
+#[derive(Default)]
+struct BlackFrameClock {
+    /// When the picture with this timestamp was due.
+    start: Option<(std::time::Instant, u64)>,
+}
+
+impl BlackFrameClock {
+    /// Longest time between two pictures, in case the timestamps jump.
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+    /// When to output the picture at `pts_us`, if it is ready at `now`.
+    fn due(&mut self, pts_us: u64, now: std::time::Instant) -> std::time::Instant {
+        let due = self.start.and_then(|(start, start_pts_us)| {
+            let elapsed = pts_us.checked_sub(start_pts_us)?;
+            start.checked_add(std::time::Duration::from_micros(elapsed))
+        });
+        let out = due.map_or(now, |due| due.clamp(now, now + Self::MAX_WAIT));
+        // Start over at the first picture, when the timestamps jump, and after a pause.
+        if due.is_none_or(|due| due > out || out.duration_since(due) > Self::MAX_WAIT) {
+            self.start = Some((out, pts_us));
+        }
+        out
     }
 }
 
@@ -2835,7 +3323,8 @@ fn log_vdec_decoded(
 /// Commit an in-flight `WorkerAction::EmitEos` if `epoch` still matches
 /// `st.flush_gen` and the worker is not shutting down; otherwise return the
 /// unsignaled `(handle, thresh)` slot back to `queued_slots` without pushing
-/// a stale EOS frame or advancing the hardware syncpoint.
+/// a stale EOS frame or advancing the hardware syncpoint. If the slot was unbound
+/// in the meantime, the next one gets the EOS.
 fn commit_vdec_eos(
     shared: &VDecWorkerShared,
     handle: u32,
@@ -2845,10 +3334,14 @@ fn commit_vdec_eos(
     last_pts_us: u64,
     epoch: u64,
 ) -> bool {
-    let mut should_signal = false;
-    {
+    let committed = {
         let mut st = shared.inner.lock();
-        if st.flush_gen == epoch && !st.shutdown {
+        if st.flush_gen != epoch || st.shutdown {
+            st.return_slot(handle, thresh);
+            return false;
+        }
+        let bound = st.finish_slot();
+        if bound {
             st.completed_frames.push_back(CompletedVDecFrame {
                 handle,
                 width,
@@ -2856,23 +3349,104 @@ fn commit_vdec_eos(
                 pts_us: last_pts_us,
                 is_eos: true,
             });
-            shared.cvar.notify_all();
-            should_signal = true;
-        } else if !st.shutdown {
-            // Flush/Stop occurred before EOS was signaled: return the
-            // unsignaled output slot so Flush/Stop never loses a bound slot.
-            st.queued_slots.push_front((handle, thresh));
+        } else {
+            st.eos_signaled = false;
+        }
+        bound
+    };
+    shared.cvar.notify_all();
+    if committed && vdec_trace_enabled() {
+        eprintln!(
+            "[gsv-vdec] EOS signaled on handle={handle:#x} thresh={thresh} last_pts_us={last_pts_us}"
+        );
+    }
+    // The oldest fence, so releasing that of an unbound slot completes no other.
+    advance_vdec_syncpt(&shared.gsv_state, shared.syncpt_id, thresh);
+    committed
+}
+
+/// Write `frame` to the slot `(handle, thresh)` and complete it, unless Flush/Stop
+/// discards the picture (see [`commit_vdec_eos`]).
+fn emit_vdec_frame(
+    shared: &VDecWorkerShared,
+    frame: GsvDecodedFrame,
+    (handle, thresh): (u32, u32),
+    output_format: u32,
+    epoch: u64,
+    decode_us: u128,
+    rgba_scratch: &mut Vec<u8>,
+) {
+    write_decoded_frame_to_guest(
+        &shared.gsv_state,
+        handle,
+        output_format,
+        &frame,
+        rgba_scratch,
+    );
+    let mut st = shared.inner.lock();
+    if st.movie_frames == 0 {
+        // Give the guest player thread time to finish filling the decoder input
+        // queue and park in its event wait loop before the very first frame's
+        // format-change and output-available events fire back-to-back. Using
+        // `wait_for` wakes immediately on Flush/Stop/Shutdown so a flushed frame
+        // can never signal a stale syncpoint.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+        while st.flush_gen == epoch
+            && !st.shutdown
+            && st.in_flight_slot.as_ref().is_none_or(|slot| !slot.unbound)
+        {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let _ = shared.cvar.wait_for(&mut st, deadline - now);
         }
     }
-    if should_signal {
-        if vdec_trace_enabled() {
-            eprintln!(
-                "[gsv-vdec] EOS signaled on handle={handle:#x} thresh={thresh} last_pts_us={last_pts_us}"
-            );
-        }
+    if st.flush_gen != epoch || st.shutdown {
+        st.return_slot(handle, thresh);
+        return;
+    }
+    if !st.finish_slot() {
+        // The next slot gets the picture.
+        st.decoded_frames.push_front(frame);
+        drop(st);
+        shared.cvar.notify_all();
         advance_vdec_syncpt(&shared.gsv_state, shared.syncpt_id, thresh);
+        return;
     }
-    should_signal
+    st.frames_output = st.frames_output.saturating_add(1);
+    st.movie_frames = st.movie_frames.saturating_add(1);
+    if let Some(max_f) = std::env::var("RYUJINX_VDEC_MAX_FRAMES")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if max_f > 0 && st.movie_frames >= max_f {
+            st.pending_packets.clear();
+            st.decoded_frames.clear();
+            st.eos_reached = true;
+        }
+    }
+    st.last_pts_us = frame.pts_us;
+    let frames_out = st.frames_output;
+    let pending_pkts = st.pending_packets.len();
+    st.completed_frames.push_back(CompletedVDecFrame {
+        handle,
+        width: frame.width,
+        height: frame.height,
+        pts_us: frame.pts_us,
+        is_eos: false,
+    });
+    drop(st);
+    shared.cvar.notify_all();
+    log_vdec_decoded(
+        &shared.gsv_state,
+        frames_out,
+        handle,
+        &frame,
+        decode_us,
+        pending_pkts,
+    );
+    advance_vdec_syncpt(&shared.gsv_state, shared.syncpt_id, thresh);
 }
 
 /// Dedicated background decode worker emulating Switch 2 NVDEC hardware:
@@ -2882,11 +3456,13 @@ fn commit_vdec_eos(
 #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
 fn vdec_worker_loop(shared: &VDecWorkerShared) {
     let mut decoder: Option<Box<dyn GsvVideoDecoderBackend>> = None;
+    let mut black_clock = BlackFrameClock::default();
     let mut rgba_scratch = Vec::new();
+    let mut decode_us = 0;
     loop {
         enum WorkerAction {
-            DecodePacket(PendingVideoPacket, u64),
-            EmitFrame(GsvDecodedFrame, u32, u32, u32, u64, u128),
+            DecodePacket(PendingVideoPacket, u32, u32, u64),
+            EmitFrame(GsvDecodedFrame, (u32, u32), u32, u64),
             EmitEos(u32, u32, u32, u32, u64, u64),
         }
 
@@ -2895,10 +3471,12 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
             loop {
                 if let Some(new_dec) = st.pending_decoder.take() {
                     decoder = new_dec;
+                    black_clock = BlackFrameClock::default();
                     st.reset_decoder = false;
                 }
                 if st.reset_decoder {
                     st.reset_decoder = false;
+                    black_clock = BlackFrameClock::default();
                     if let Some(ref mut dec) = decoder {
                         dec.reset();
                     }
@@ -2911,24 +3489,16 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
                     return;
                 }
                 if st.started && !st.queued_slots.is_empty() {
+                    let epoch = st.flush_gen;
                     if let Some(frame) = st.decoded_frames.pop_front() {
-                        if let Some((handle, thresh)) = st.queued_slots.pop_front() {
-                            break WorkerAction::EmitFrame(
-                                frame,
-                                handle,
-                                thresh,
-                                st.output_format,
-                                st.flush_gen,
-                                0,
-                            );
-                        }
-                    } else if decoder.is_some() && !st.pending_packets.is_empty() {
-                        if let Some(pkt) = st.pending_packets.pop_front() {
-                            st.update_input_event();
-                            break WorkerAction::DecodePacket(pkt, st.flush_gen);
+                        if let Some(slot) = st.take_slot() {
+                            st.in_flight_decodes += 1;
+                            break WorkerAction::EmitFrame(frame, slot, st.output_format, epoch);
                         }
                     } else if st.eos_reached && !st.eos_signaled {
-                        if let Some((handle, thresh)) = st.queued_slots.pop_front() {
+                        // Before the packets of the next loop of the movie.
+                        if let Some((handle, thresh)) = st.take_slot() {
+                            st.in_flight_decodes += 1;
                             st.eos_signaled = true;
                             break WorkerAction::EmitEos(
                                 handle,
@@ -2936,9 +3506,18 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
                                 st.width,
                                 st.height,
                                 st.last_pts_us,
-                                st.flush_gen,
+                                epoch,
                             );
                         }
+                    } else if let Some(pkt) = st.pending_packets.pop_front() {
+                        st.in_flight_decodes += 1;
+                        if !pkt.data.is_empty() {
+                            // A title that loops a movie just keeps sending packets after EOS.
+                            st.eos_reached = false;
+                            st.eos_signaled = false;
+                        }
+                        st.update_input_event();
+                        break WorkerAction::DecodePacket(pkt, st.width, st.height, epoch);
                     }
                 }
                 shared.cvar.wait(&mut st);
@@ -2946,167 +3525,49 @@ fn vdec_worker_loop(shared: &VDecWorkerShared) {
         };
 
         match action {
-            WorkerAction::DecodePacket(pkt, epoch) => {
+            WorkerAction::DecodePacket(pkt, width, height, epoch) => {
                 let t0 = std::time::Instant::now();
-                let mut produced = Vec::new();
-                let mut hit_eos = false;
-                if let Some(ref mut dec) = decoder {
-                    if !pkt.data.is_empty() {
-                        produced.extend(dec.decode(&pkt.data, pkt.pts_us));
-                    }
-                    if (pkt.flags & 1) != 0 || pkt.data.is_empty() {
-                        produced.extend(dec.flush());
-                        hit_eos = true;
+                let (frames, is_last) =
+                    decode_video_packet(decoder.as_deref_mut(), &pkt, width, height);
+                decode_us = t0.elapsed().as_micros();
+                let mut st = shared.inner.lock();
+                if decoder.is_none() && !frames.is_empty() {
+                    let due = black_clock.due(pkt.pts_us, t0);
+                    while st.flush_gen == epoch && !st.shutdown {
+                        let now = std::time::Instant::now();
+                        if now >= due {
+                            break;
+                        }
+                        let _ = shared.cvar.wait_for(&mut st, due - now);
                     }
                 }
-                let decode_us = t0.elapsed().as_micros();
-
-                let emit_now = {
-                    let mut st = shared.inner.lock();
-                    if st.flush_gen != epoch || st.shutdown {
-                        None
-                    } else {
-                        if hit_eos {
-                            st.eos_reached = true;
-                        }
-                        let mut iter = produced.into_iter();
-                        let first = iter.next();
-                        st.decoded_frames.extend(iter);
-                        first.and_then(|frame| {
-                            if st.started && !st.queued_slots.is_empty() {
-                                if let Some((handle, thresh)) = st.queued_slots.pop_front() {
-                                    return Some((frame, handle, thresh, st.output_format));
-                                }
-                            }
-                            st.decoded_frames.push_front(frame);
-                            None
-                        })
-                    }
-                };
-                if let Some((frame, handle, thresh, out_fmt)) = emit_now {
-                    write_decoded_frame_to_guest(
-                        &shared.gsv_state,
-                        handle,
-                        out_fmt,
-                        &frame,
-                        &mut rgba_scratch,
-                    );
-                    let mut should_signal = false;
-                    {
-                        let mut st = shared.inner.lock();
-                        if st.flush_gen == epoch && !st.shutdown && st.movie_frames == 0 {
-                            // Give the guest player thread time to finish filling
-                            // the decoder input queue and park in its event wait
-                            // loop before the very first frame's format-change and
-                            // output-available events fire back-to-back. Using
-                            // `wait_timeout` wakes immediately on Flush/Stop/Shutdown
-                            // so a flushed frame can never signal a stale syncpoint.
-                            let deadline =
-                                std::time::Instant::now() + std::time::Duration::from_millis(25);
-                            while st.flush_gen == epoch && !st.shutdown {
-                                let now = std::time::Instant::now();
-                                if now >= deadline {
-                                    break;
-                                }
-                                let _ = shared.cvar.wait_for(&mut st, deadline - now);
-                            }
-                        }
-                        if st.flush_gen == epoch && !st.shutdown {
-                            st.frames_output = st.frames_output.saturating_add(1);
-                            st.movie_frames = st.movie_frames.saturating_add(1);
-                            if let Some(max_f) = std::env::var("RYUJINX_VDEC_MAX_FRAMES")
-                                .ok()
-                                .and_then(|s| s.parse::<u64>().ok())
-                            {
-                                if max_f > 0 && st.movie_frames >= max_f {
-                                    st.pending_packets.clear();
-                                    st.decoded_frames.clear();
-                                    st.eos_reached = true;
-                                }
-                            }
-                            st.last_pts_us = frame.pts_us;
-                            let frames_out = st.frames_output;
-                            let pending_pkts = st.pending_packets.len();
-                            st.completed_frames.push_back(CompletedVDecFrame {
-                                handle,
-                                width: frame.width,
-                                height: frame.height,
-                                pts_us: frame.pts_us,
-                                is_eos: false,
-                            });
-                            shared.cvar.notify_all();
-                            should_signal = true;
-                            drop(st);
-                            log_vdec_decoded(
-                                &shared.gsv_state,
-                                frames_out,
-                                handle,
-                                &frame,
-                                decode_us,
-                                pending_pkts,
-                            );
-                        } else if !st.shutdown {
-                            // Flush/Stop occurred before this frame was signaled: return
-                            // the unsignaled output slot so Flush never loses a bound slot.
-                            st.queued_slots.push_front((handle, thresh));
-                        }
-                    }
-                    if should_signal {
-                        advance_vdec_syncpt(&shared.gsv_state, shared.syncpt_id, thresh);
-                    }
+                if st.flush_gen == epoch && !st.shutdown {
+                    st.decoded_frames.extend(frames);
+                    st.eos_reached |= is_last;
                 }
             }
-            WorkerAction::EmitFrame(frame, handle, thresh, out_fmt, epoch, decode_us) => {
-                write_decoded_frame_to_guest(
-                    &shared.gsv_state,
-                    handle,
+            WorkerAction::EmitFrame(frame, slot, out_fmt, epoch) => {
+                emit_vdec_frame(
+                    shared,
+                    frame,
+                    slot,
                     out_fmt,
-                    &frame,
+                    epoch,
+                    decode_us,
                     &mut rgba_scratch,
                 );
-                let mut should_signal = false;
-                {
-                    let mut st = shared.inner.lock();
-                    if st.flush_gen == epoch && !st.shutdown {
-                        st.frames_output = st.frames_output.saturating_add(1);
-                        st.movie_frames = st.movie_frames.saturating_add(1);
-                        st.last_pts_us = frame.pts_us;
-                        let frames_out = st.frames_output;
-                        let pending_pkts = st.pending_packets.len();
-                        st.completed_frames.push_back(CompletedVDecFrame {
-                            handle,
-                            width: frame.width,
-                            height: frame.height,
-                            pts_us: frame.pts_us,
-                            is_eos: false,
-                        });
-                        shared.cvar.notify_all();
-                        should_signal = true;
-                        drop(st);
-                        log_vdec_decoded(
-                            &shared.gsv_state,
-                            frames_out,
-                            handle,
-                            &frame,
-                            decode_us,
-                            pending_pkts,
-                        );
-                    } else if !st.shutdown {
-                        st.queued_slots.push_front((handle, thresh));
-                    }
-                }
-                if should_signal {
-                    advance_vdec_syncpt(&shared.gsv_state, shared.syncpt_id, thresh);
-                }
             }
             WorkerAction::EmitEos(handle, thresh, width, height, last_pts_us, epoch) => {
                 commit_vdec_eos(shared, handle, thresh, width, height, last_pts_us, epoch);
             }
         }
+        shared.inner.lock().in_flight_decodes -= 1;
+        shared.cvar.notify_all();
     }
 }
 
 /// TIPC `VideoDecoderSession` vended by `GsvVideoDecoderCreatorSession::CreateVideoDecoderSession`.
+#[allow(clippy::struct_excessive_bools)]
 pub struct GsvVideoDecoderSession {
     state: Arc<GsvSharedState>,
     codec: Option<GsvVideoCodec>,
@@ -3128,13 +3589,14 @@ pub struct GsvVideoDecoderSession {
     pending_packets: std::collections::VecDeque<PendingVideoPacket>,
     decoded_frames: std::collections::VecDeque<GsvDecodedFrame>,
     completed_frames: std::collections::VecDeque<CompletedVDecFrame>,
-    next_bound_cursor: usize,
     last_pts_us: u64,
     packets_received: u64,
     frames_output: u64,
     movie_frames: u64,
     eos_reached: bool,
     eos_signaled: bool,
+    /// The missing decoder has been reported.
+    warned_no_decoder: bool,
     input_event: ServiceEvent,
     pending_move_events: Vec<ServiceEvent>,
 }
@@ -3150,6 +3612,11 @@ impl Drop for GsvVideoDecoderSession {
             shared.cvar.notify_all();
             let _ = handle.join();
         }
+        // Release any waiters parked on previously vended output fences so
+        // tearing down a video session never strands guest or GPU syncpoint waits.
+        if self.fence_tail != 0 {
+            self.advance_syncpt_to(self.fence_tail);
+        }
     }
 }
 
@@ -3158,12 +3625,16 @@ impl Drop for GsvVideoDecoderSession {
 /// threads finish filling input slots and park in their event loop).
 const MAX_PENDING_VIDEO_PACKETS: usize = 4;
 
-/// Horizon result returned by `VDec::213 GetFrame` when neither a completed
-/// frame nor any bound output frame exists (`vi` module 114, `IllegalOperation`
-/// / no frame available). Returning `Result = 0` with `handle = 0` causes guest
-/// `yoshi_sdk` / `multimedia_compat_nx` to look up handle `0` (`NULL`) and
-/// crash in `memcpy(dst, NULL, 1)`.
+/// Horizon result returned by `VDec::213 GetFrame` when no completed frame
+/// exists (`vi` module 114, `IllegalOperation` / no frame available). Returning
+/// `Result = 0` with `handle = 0` causes guest `yoshi_sdk` /
+/// `multimedia_compat_nx` to look up handle `0` (`NULL`) and crash in
+/// `memcpy(dst, NULL, 1)`, and any other handle would be a surface whose
+/// content does not belong to the reported timestamp.
 const VDEC_NO_FRAME_AVAILABLE: u32 = result(114, 1);
+
+/// How long `VDec::213 GetFrame` waits for a frame that is being decoded.
+const VDEC_GET_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
 
 impl GsvVideoDecoderSession {
     fn new(state: Arc<GsvSharedState>) -> Self {
@@ -3198,6 +3669,8 @@ impl GsvVideoDecoderSession {
                     pending_packets: std::collections::VecDeque::new(),
                     decoded_frames: std::collections::VecDeque::new(),
                     completed_frames: std::collections::VecDeque::new(),
+                    in_flight_decodes: 0,
+                    in_flight_slot: None,
                     last_pts_us: 0,
                     frames_output: 0,
                     movie_frames: 0,
@@ -3233,13 +3706,13 @@ impl GsvVideoDecoderSession {
             pending_packets: std::collections::VecDeque::new(),
             decoded_frames: std::collections::VecDeque::new(),
             completed_frames: std::collections::VecDeque::new(),
-            next_bound_cursor: 0,
             last_pts_us: 0,
             packets_received: 0,
             frames_output: 0,
             movie_frames: 0,
             eos_reached: false,
             eos_signaled: false,
+            warned_no_decoder: false,
             input_event,
             pending_move_events: Vec::new(),
         }
@@ -3262,13 +3735,20 @@ impl GsvVideoDecoderSession {
             .is_some_and(|b| b.syncpoints.is_some())
     }
 
-    /// Synchronously flush and drain any in-flight decode on the worker thread.
+    /// Synchronously flush and drain any in-flight decode on the worker thread
+    /// with a bounded timeout so a crashed worker can never deadlock teardown.
     #[allow(clippy::unused_self)]
     fn sync_worker_barrier(&self, shared: &VDecWorkerShared, target_gen: u64) {
         shared.cvar.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         let mut st = shared.inner.lock();
         while st.flushed_gen != target_gen && !st.shutdown {
-            shared.cvar.wait(&mut st);
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!("gsv vdec sync_worker_barrier timed out waiting for decode worker");
+                break;
+            }
+            let _ = shared.cvar.wait_for(&mut st, deadline - now);
         }
     }
 
@@ -3315,6 +3795,14 @@ impl GsvVideoDecoderSession {
                 .and_then(|factory| factory(c))
         });
         let backend_ready = new_decoder.is_some();
+        if !backend_ready && !self.warned_no_decoder {
+            self.warned_no_decoder = true;
+            tracing::warn!(
+                codec_id = raw_codec_id,
+                codec = ?codec,
+                "no video decoder for this GSV stream, it plays as black frames"
+            );
+        }
         if let Some((ref shared, _)) = self.worker {
             let epoch = {
                 let mut st = shared.inner.lock();
@@ -3348,21 +3836,64 @@ impl GsvVideoDecoderSession {
     }
 
     fn pump_until_frame(&mut self) {
-        let Some(ref mut dec) = self.sync_decoder else {
-            return;
-        };
-        while self.decoded_frames.is_empty() {
+        // EOS goes out before the packets of the next loop of the movie.
+        while self.decoded_frames.is_empty() && (!self.eos_reached || self.eos_signaled) {
             let Some(pkt) = self.pending_packets.pop_front() else {
                 break;
             };
+            let (frames, is_last) = decode_video_packet(
+                self.sync_decoder.as_deref_mut(),
+                &pkt,
+                self.width,
+                self.height,
+            );
+            self.decoded_frames.extend(frames);
             if !pkt.data.is_empty() {
-                let frames = dec.decode(&pkt.data, pkt.pts_us);
-                self.decoded_frames.extend(frames);
+                self.eos_reached = false;
+                self.eos_signaled = false;
             }
-            if (pkt.flags & 1) != 0 || pkt.data.is_empty() {
-                let flushed = dec.flush();
-                self.decoded_frames.extend(flushed);
-                self.eos_reached = true;
+            self.eos_reached |= is_last;
+        }
+    }
+
+    /// Paint `handle`'s surface black.
+    fn blacken_surface(&self, handle: u32) {
+        let Some(bridge) = self.state.bridge.as_ref() else {
+            return;
+        };
+        let _writes = self.state.native_image_writes.read();
+        let img = self.state.native_images.lock().get(&handle).copied();
+        if let Some(img) = img {
+            write_black_video_surface(
+                bridge,
+                img,
+                self.width,
+                self.height,
+                matches!(self.output_format, 1 | 2),
+            );
+        }
+    }
+
+    /// Paint the surfaces the decoder is going to write to next black, when
+    /// Flush/Stop discarded the pictures for them. Those with a completed frame, those
+    /// the title has not released yet, and those on screen keep their picture.
+    fn blacken_queued_surfaces(&self) {
+        let handles: Vec<u32> = {
+            let worker_state = self.worker.as_ref().map(|(shared, _)| shared.inner.lock());
+            let (queued, completed) = worker_state
+                .as_ref()
+                .map_or((&self.queued_slots, &self.completed_frames), |st| {
+                    (&st.queued_slots, &st.completed_frames)
+                });
+            queued
+                .iter()
+                .map(|&(handle, _)| handle)
+                .filter(|&handle| completed.iter().all(|frame| frame.handle != handle))
+                .collect()
+        };
+        for handle in handles {
+            if !self.state.is_on_screen(handle) {
+                self.blacken_surface(handle);
             }
         }
     }
@@ -3422,38 +3953,46 @@ impl GsvVideoDecoderSession {
         if !self.started || !self.has_syncpoints() {
             return;
         }
-        while !self.queued_slots.is_empty() {
-            let t0 = std::time::Instant::now();
-            self.pump_until_frame();
-            let decode_us = t0.elapsed().as_micros();
-            if let Some(frame) = self.decoded_frames.pop_front() {
-                if let Some((handle, thresh)) = self.queued_slots.pop_front() {
-                    let completed = self.write_decoded_frame(handle, &frame, decode_us);
-                    self.completed_frames.push_back(completed);
-                    self.advance_syncpt_to(thresh);
-                }
-            } else if self.eos_reached && !self.eos_signaled {
-                if let Some((handle, thresh)) = self.queued_slots.pop_front() {
-                    self.eos_signaled = true;
-                    if vdec_trace_enabled() {
-                        eprintln!(
-                            "[gsv-vdec] EOS signaled on handle={handle:#x} thresh={thresh} last_pts_us={}",
-                            self.last_pts_us
-                        );
-                    }
-                    self.completed_frames.push_back(CompletedVDecFrame {
-                        handle,
-                        width: self.width,
-                        height: self.height,
-                        pts_us: self.last_pts_us,
-                        is_eos: true,
-                    });
-                    self.advance_syncpt_to(thresh);
-                }
-            } else {
-                break;
-            }
+        while self.fill_next_slot() {}
+    }
+
+    /// Complete the oldest queued output slot with the next picture, or with EOS after
+    /// the last one. Returns `false` if there is neither (synchronous fallback path).
+    fn fill_next_slot(&mut self) -> bool {
+        if self.queued_slots.is_empty() {
+            return false;
         }
+        let t0 = std::time::Instant::now();
+        self.pump_until_frame();
+        let decode_us = t0.elapsed().as_micros();
+        let frame = self.decoded_frames.pop_front();
+        if frame.is_none() && (!self.eos_reached || self.eos_signaled) {
+            return false;
+        }
+        let Some((handle, thresh)) = self.queued_slots.pop_front() else {
+            return false;
+        };
+        let completed = if let Some(frame) = frame {
+            self.write_decoded_frame(handle, &frame, decode_us)
+        } else {
+            self.eos_signaled = true;
+            if vdec_trace_enabled() {
+                eprintln!(
+                    "[gsv-vdec] EOS signaled on handle={handle:#x} thresh={thresh} last_pts_us={}",
+                    self.last_pts_us
+                );
+            }
+            CompletedVDecFrame {
+                handle,
+                width: self.width,
+                height: self.height,
+                pts_us: self.last_pts_us,
+                is_eos: true,
+            }
+        };
+        self.completed_frames.push_back(completed);
+        self.advance_syncpt_to(thresh);
+        true
     }
 }
 
@@ -3512,16 +4051,7 @@ impl IpcService for GsvVideoDecoderSession {
                     if !self.bound_frames.contains(&h) {
                         self.bound_frames.push(h);
                     }
-                    let img = self.state.native_images.lock().get(&h).copied();
-                    if let (Some(bridge), Some(img)) = (self.state.bridge.as_ref(), img) {
-                        write_black_video_surface(
-                            bridge,
-                            img,
-                            self.width,
-                            self.height,
-                            matches!(self.output_format, 1 | 2),
-                        );
-                    }
+                    self.blacken_surface(h);
                     let fence = self.alloc_output_fence(h);
                     if vdec_trace_enabled() {
                         eprintln!(
@@ -3544,6 +4074,20 @@ impl IpcService for GsvVideoDecoderSession {
                         let mut st = shared.inner.lock();
                         st.queued_slots.retain(|&(x, _)| x != h);
                         st.completed_frames.retain(|f| f.handle != h);
+                        // The title may free the surface next, so let a write to it end.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(250);
+                        while let Some(slot) =
+                            st.in_flight_slot.as_mut().filter(|slot| slot.handle == h)
+                        {
+                            slot.unbound = true;
+                            shared.cvar.notify_all();
+                            let now = std::time::Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let _ = shared.cvar.wait_for(&mut st, deadline - now);
+                        }
                     } else {
                         self.queued_slots.retain(|&(x, _)| x != h);
                         self.completed_frames.retain(|f| f.handle != h);
@@ -3555,19 +4099,25 @@ impl IpcService for GsvVideoDecoderSession {
             //     -> 32 bytes (rep_w=9: Result + 16B syncpt fence).
             314 => {
                 let out = if let Some(h) = read_u32(ctx.input, 0).filter(|&v| v != 0) {
-                    // Honor incoming GPU `pre_fence` (`ctx.input[4..12]` = `(syncpt_id, threshold)`)
+                    // Honor incoming GPU `pre_fence` (`nn::gs::NativeSyncHandle` at
+                    // `ctx.input[4..20]`: `!syncpt_id` at +4, reserved at +8, u64
+                    // threshold at +12; falls back to legacy u32 threshold at +8 if +12 is 0)
                     // so the video decoder never overwrites a display/compositor surface
                     // while the GPU is still sampling it.
-                    let pre_sp = read_u32(ctx.input, 4).unwrap_or(u32::MAX);
-                    let pre_thresh = read_u32(ctx.input, 8).unwrap_or(0);
-                    if pre_sp < 512 && pre_thresh != 0 {
+                    let raw_sp = read_u32(ctx.input, 4).unwrap_or(u32::MAX);
+                    let pre_thresh64 = read_u64(ctx.input, 12)
+                        .filter(|&v| v != 0)
+                        .or_else(|| read_u32(ctx.input, 8).map(u64::from))
+                        .unwrap_or(0);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let pre_thresh = pre_thresh64 as u32;
+                    if let Some(sp_idx) = decode_gsv_syncpt_id(raw_sp).filter(|_| pre_thresh != 0) {
                         if let Some(sp) = self
                             .state
                             .bridge
                             .as_ref()
                             .and_then(|b| b.syncpoints.as_ref())
                         {
-                            let sp_idx = pre_sp as usize;
                             if sp.wait(sp_idx, pre_thresh)
                                 == crate::services::syncpoints::WaitResult::Pending
                             {
@@ -3703,102 +4253,30 @@ impl IpcService for GsvVideoDecoderSession {
             //   +0x18: u64 timestamp_us (microseconds), +0x20: u8 flag.
             213 => {
                 let completed = if let Some((ref shared, _)) = self.worker {
-                    let (popped, width, height, last_pts_us, eos_reached) = {
-                        let mut st = shared.inner.lock();
-                        if st.completed_frames.is_empty()
-                            && st.started
-                            && !st.pending_packets.is_empty()
-                            && !st.eos_reached
-                        {
-                            // Wait briefly for the background FFmpeg decode thread
-                            // to produce the real decoded frame instead of returning
-                            // a stale fabricated PTS/surface pair.
-                            let _ = shared
-                                .cvar
-                                .wait_for(&mut st, std::time::Duration::from_millis(40));
+                    let deadline = std::time::Instant::now() + VDEC_GET_FRAME_WAIT;
+                    let mut st = shared.inner.lock();
+                    while st.completed_frames.is_empty() && st.output_expected() {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
                         }
-                        (
-                            st.completed_frames.pop_front(),
-                            st.width,
-                            st.height,
-                            st.last_pts_us,
-                            st.eos_reached,
-                        )
-                    };
-                    if let Some(done) = popped {
-                        Some(done)
-                    } else if self.bound_frames.is_empty() {
-                        if vdec_trace_enabled() {
-                            eprintln!(
-                                "[gsv-vdec] GetFrame (empty-async, no bound frames) last_pts_us={last_pts_us} pkts_rx={} eos={eos_reached}",
-                                self.packets_received
-                            );
-                        }
-                        None
-                    } else {
-                        let handle =
-                            self.bound_frames[self.next_bound_cursor % self.bound_frames.len()];
-                        self.next_bound_cursor = self.next_bound_cursor.wrapping_add(1);
-                        if vdec_trace_enabled() {
-                            eprintln!(
-                                "[gsv-vdec] GetFrame (empty-async) handle={handle:#x} last_pts_us={last_pts_us} pkts_rx={} eos={eos_reached}",
-                                self.packets_received
-                            );
-                        }
-                        Some(CompletedVDecFrame {
-                            handle,
-                            width,
-                            height,
-                            pts_us: last_pts_us,
-                            is_eos: eos_reached,
-                        })
+                        let _ = shared.cvar.wait_for(&mut st, deadline - now);
                     }
-                } else if let Some(done) = self.completed_frames.pop_front() {
-                    Some(done)
+                    st.completed_frames.pop_front()
                 } else {
-                    // Fallback for non-syncpoint (unit test) environments.
-                    let handle = self.queued_slots.pop_front().map(|(h, _)| h).or_else(|| {
-                        if self.bound_frames.is_empty() {
-                            None
-                        } else {
-                            let h =
-                                self.bound_frames[self.next_bound_cursor % self.bound_frames.len()];
-                            self.next_bound_cursor = self.next_bound_cursor.wrapping_add(1);
-                            Some(h)
-                        }
-                    });
-                    if let Some(handle) = handle {
-                        let t0 = std::time::Instant::now();
-                        self.pump_until_frame();
-                        let decode_us = t0.elapsed().as_micros();
-                        if let Some(frame) = self.decoded_frames.pop_front() {
-                            Some(self.write_decoded_frame(handle, &frame, decode_us))
-                        } else {
-                            if vdec_trace_enabled() {
-                                eprintln!(
-                                    "[gsv-vdec] GetFrame (empty) handle={handle:#x} last_pts_us={} pkts_rx={} eos={}",
-                                    self.last_pts_us, self.packets_received, self.eos_reached
-                                );
-                            }
-                            Some(CompletedVDecFrame {
-                                handle,
-                                width: self.width,
-                                height: self.height,
-                                pts_us: self.last_pts_us,
-                                is_eos: self.eos_reached,
-                            })
-                        }
-                    } else {
-                        if vdec_trace_enabled() {
-                            eprintln!(
-                                "[gsv-vdec] GetFrame (empty, no bound frames) last_pts_us={} pkts_rx={} eos={}",
-                                self.last_pts_us, self.packets_received, self.eos_reached
-                            );
-                        }
-                        None
+                    // Without syncpoints nothing waits for a frame, so decode on demand.
+                    if self.completed_frames.is_empty() {
+                        self.fill_next_slot();
                     }
+                    self.completed_frames.pop_front()
                 };
                 let Some(completed) = completed.filter(|c| c.handle != 0) else {
+                    if vdec_trace_enabled() {
+                        eprintln!(
+                            "[gsv-vdec] GetFrame (empty) pkts_rx={} bound={:?}",
+                            self.packets_received, self.bound_frames
+                        );
+                    }
                     self.update_input_event();
                     return ServiceReply::err(VDEC_NO_FRAME_AVAILABLE);
                 };
@@ -3877,20 +4355,7 @@ impl IpcService for GsvVideoDecoderSession {
                     }
                     self.input_event.signal();
                 }
-                if let Some(bridge) = self.state.bridge.as_ref() {
-                    let imgs = self.state.native_images.lock();
-                    for &h in &self.bound_frames {
-                        if let Some(img) = imgs.get(&h).copied() {
-                            write_black_video_surface(
-                                bridge,
-                                img,
-                                self.width,
-                                self.height,
-                                matches!(self.output_format, 1 | 2),
-                            );
-                        }
-                    }
-                }
+                self.blacken_queued_surfaces();
                 ServiceReply::ok(vec![])
             }
             // 115 Finalize / 207 Stop -> halt playback and reset decoder state.
@@ -3911,7 +4376,6 @@ impl IpcService for GsvVideoDecoderSession {
                         // falling through to an empty fallback.
                         if ctx.command_id == 115 {
                             st.completed_frames.clear();
-                            st.queued_slots.clear();
                         }
                         st.eos_reached = false;
                         st.eos_signaled = false;
@@ -3926,8 +4390,12 @@ impl IpcService for GsvVideoDecoderSession {
                         );
                     }
                     self.sync_worker_barrier(shared, epoch);
+                    self.blacken_queued_surfaces();
                     if ctx.command_id == 115 {
                         shared.inner.lock().queued_slots.clear();
+                        if self.fence_tail != 0 {
+                            self.advance_syncpt_to(self.fence_tail);
+                        }
                     }
                 } else {
                     if vdec_trace_enabled() {
@@ -3940,7 +4408,13 @@ impl IpcService for GsvVideoDecoderSession {
                     self.decoded_frames.clear();
                     if ctx.command_id == 115 {
                         self.completed_frames.clear();
+                    }
+                    self.blacken_queued_surfaces();
+                    if ctx.command_id == 115 {
                         self.queued_slots.clear();
+                        if self.fence_tail != 0 {
+                            self.advance_syncpt_to(self.fence_tail);
+                        }
                     }
                     self.eos_reached = false;
                     self.eos_signaled = false;
@@ -3949,20 +4423,6 @@ impl IpcService for GsvVideoDecoderSession {
                         dec.reset();
                     }
                     self.input_event.signal();
-                }
-                if let Some(bridge) = self.state.bridge.as_ref() {
-                    let imgs = self.state.native_images.lock();
-                    for &h in &self.bound_frames {
-                        if let Some(img) = imgs.get(&h).copied() {
-                            write_black_video_surface(
-                                bridge,
-                                img,
-                                self.width,
-                                self.height,
-                                matches!(self.output_format, 1 | 2),
-                            );
-                        }
-                    }
                 }
                 if ctx.command_id == 115 {
                     self.bound_frames.clear();
@@ -4721,8 +5181,8 @@ mod tests {
             assert_eq!(reply.output_bytes().len(), 24);
             assert_eq!(
                 reply.output_bytes()[..8],
-                7u64.to_le_bytes(),
-                "released slots"
+                6u64.to_le_bytes(),
+                "all slots but the presented one are released"
             );
             presented += 1;
             assert_eq!(gpu.presents.lock().len(), presented, "enqueued first");
@@ -5054,14 +5514,833 @@ mod tests {
             let after_finalize = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
             assert_eq!(after_finalize.result, VDEC_NO_FRAME_AVAILABLE);
 
-            // When a valid bound frame exists, fallback still returns a non-zero bound handle.
+            // A bound frame that nothing was decoded to is not returned, and keeps its slot.
             let _ = bind_vdec_frame(session, 0x33);
-            let bound_reply = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
-            assert_eq!(bound_reply.result, 0);
-            assert_eq!(
-                u32::from_le_bytes(bound_reply.output_bytes()[0..4].try_into().unwrap()),
-                0x33
+            assert_eq!(session.dispatch(&syncpt_ctx(6, &[], &empty_req)).result, 0);
+            for _ in 0..2 {
+                let bound_reply = session.dispatch(&syncpt_ctx(213, &[], &empty_req));
+                assert_eq!(bound_reply.result, VDEC_NO_FRAME_AVAILABLE);
+            }
+            let (pts_us, handle, is_eos) = {
+                vdec_decode(session, 40_000, 0);
+                vdec_wait_frame(session)
+            };
+            assert_eq!((pts_us, handle, is_eos), (40_000, 0x33, false));
+        }
+    }
+
+    /// Guest memory in which the writes stay visible.
+    struct RecordingMemory(Mutex<Vec<u8>>);
+
+    impl RecordingMemory {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(Mutex::new(vec![0xAA; 0x10_0000])))
+        }
+
+        fn byte(&self, address: u64) -> u8 {
+            self.0.lock()[usize::try_from(address).unwrap()]
+        }
+    }
+
+    impl AudioMemoryManager for RecordingMemory {
+        fn read(&self, address: u64, dst: &mut [u8]) {
+            let start = usize::try_from(address).unwrap();
+            dst.copy_from_slice(&self.0.lock()[start..start + dst.len()]);
+        }
+        fn write(&self, address: u64, src: &[u8]) {
+            let start = usize::try_from(address).unwrap();
+            self.0.lock()[start..start + src.len()].copy_from_slice(src);
+        }
+    }
+
+    /// Yields a picture per packet with luma 200, but only once the test lets it.
+    struct GatedVideoDecoder(Arc<(Mutex<u32>, Condvar)>);
+
+    impl GsvVideoDecoderBackend for GatedVideoDecoder {
+        fn decode(&mut self, _data: &[u8], pts_us: u64) -> Vec<GsvDecodedFrame> {
+            let mut permits = self.0.0.lock();
+            while *permits == 0 {
+                self.0.1.wait(&mut permits);
+            }
+            *permits -= 1;
+            drop(permits);
+            vec![GsvDecodedFrame {
+                width: 64,
+                height: 32,
+                nv12: vec![200; 0x1000 + 64 * 16],
+                pts_us,
+                is_keyframe: true,
+            }]
+        }
+
+        fn flush(&mut self) -> Vec<GsvDecodedFrame> {
+            Vec::new()
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    /// Lets a [`GatedVideoDecoder`] decode `count` more packets.
+    fn permit_decodes(gate: &(Mutex<u32>, Condvar), count: u32) {
+        *gate.0.lock() += count;
+        gate.1.notify_all();
+    }
+
+    /// A started 64x32 NV12 decoder session with a worker thread.
+    fn vdec_session(
+        memory: Arc<dyn AudioMemoryManager>,
+        factory: Option<GsvVideoDecoderFactory>,
+        codec_id: u32,
+    ) -> (GsvVideoDecoderSession, Arc<LocalSyncpoints>) {
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            memory,
+            factory,
+        );
+        let mut session = GsvVideoDecoderSession::new(GsvSharedState::new(Some(bridge)));
+        let req = HipcMessage::default();
+        for (command_id, words) in [
+            (210, &[codec_id, 0, 0, 0] as &[u32]),
+            (101, &[64, 32]),
+            (6, &[]),
+        ] {
+            let input: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let reply = session.dispatch(&syncpt_ctx(command_id, &input, &req));
+            assert_eq!(reply.result, 0);
+        }
+        (session, syncpoints)
+    }
+
+    fn stub_factory() -> GsvVideoDecoderFactory {
+        Arc::new(|_| Some(Box::new(StubVideoDecoder) as Box<dyn GsvVideoDecoderBackend>))
+    }
+
+    fn gated_factory(gate: &Arc<(Mutex<u32>, Condvar)>) -> GsvVideoDecoderFactory {
+        let gate = Arc::clone(gate);
+        Arc::new(move |_| {
+            Some(Box::new(GatedVideoDecoder(Arc::clone(&gate))) as Box<dyn GsvVideoDecoderBackend>)
+        })
+    }
+
+    fn add_video_surface(session: &GsvVideoDecoderSession, handle: u32, cpu_va: u64) {
+        session.state.native_images.lock().insert(
+            handle,
+            GsvNativeImage {
+                cpu_va,
+                size: 0x2000,
+                width: 64,
+                height: 32,
+                gob_blocks_in_y: 1,
+                color_format: 1,
+            },
+        );
+    }
+
+    /// `VDec::109` with `flags` (bit 0 = last packet).
+    fn vdec_decode(session: &mut GsvVideoDecoderSession, pts_us: u64, flags: u8) {
+        let mut input = pts_us.to_le_bytes().to_vec();
+        input.push(flags);
+        let request = HipcMessage {
+            send_data: vec![vec![0, 0, 0, 1, 0x65]],
+            ..HipcMessage::default()
+        };
+        let reply = session.dispatch(&syncpt_ctx(109, &input, &request));
+        assert_eq!(reply.result, 0);
+    }
+
+    /// `VDec::213` -> `(pts_us, handle, is_eos)`, `None` if no frame is available.
+    fn vdec_get_frame(session: &mut GsvVideoDecoderSession) -> Option<(u64, u32, bool)> {
+        let reply = session.dispatch(&syncpt_ctx(213, &[], &HipcMessage::default()));
+        if reply.result != 0 {
+            assert_eq!(reply.result, VDEC_NO_FRAME_AVAILABLE);
+            return None;
+        }
+        let out = reply.output_bytes();
+        Some((
+            read_u64(out, 24).unwrap() / 1_000,
+            read_u32(out, 0).unwrap(),
+            out[32] != 0,
+        ))
+    }
+
+    /// Polls `VDec::213` until there is a frame.
+    fn vdec_wait_frame(session: &mut GsvVideoDecoderSession) -> (u64, u32, bool) {
+        for _ in 0..200 {
+            if let Some(frame) = vdec_get_frame(session) {
+                return frame;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("no frame was decoded");
+    }
+
+    /// `VDec::8`, `207`, `212` etc. with an optional image handle.
+    fn vdec_command(session: &mut GsvVideoDecoderSession, command_id: u32, handle: u32) {
+        let reply = session.dispatch(&syncpt_ctx(
+            command_id,
+            &handle.to_le_bytes(),
+            &HipcMessage::default(),
+        ));
+        assert_eq!(reply.result, 0);
+    }
+
+    #[test]
+    fn vdec_get_frame_waits_for_in_flight_decodes_and_never_reports_early_eos() {
+        let gate = Arc::new((Mutex::new(0), Condvar::new()));
+        let (mut session, _) = vdec_session(Arc::new(DummyMemory), Some(gated_factory(&gate)), 0);
+        for handle in 0x41..=0x43 {
+            bind_vdec_frame(&mut session, handle);
+        }
+        vdec_decode(&mut session, 1_000, 0);
+        vdec_decode(&mut session, 2_000, 1);
+
+        // Both packets are stuck in the decoder or behind it: no made-up frame, no EOS.
+        let start = std::time::Instant::now();
+        assert_eq!(vdec_get_frame(&mut session), None);
+        assert!(start.elapsed() >= VDEC_GET_FRAME_WAIT);
+        {
+            let st = session.worker.as_ref().unwrap().0.inner.lock();
+            assert_eq!((st.in_flight_decodes, st.pending_packets.len()), (1, 1));
+            assert_eq!(st.queued_slots.len(), 3, "no slot is lost");
+        }
+
+        permit_decodes(&gate, 2);
+        assert_eq!(vdec_wait_frame(&mut session), (1_000, 0x41, false));
+        assert_eq!(vdec_wait_frame(&mut session), (2_000, 0x42, false));
+        assert_eq!(vdec_wait_frame(&mut session), (2_000, 0x43, true));
+
+        // Nothing is left to wait for.
+        let start = std::time::Instant::now();
+        assert_eq!(vdec_get_frame(&mut session), None);
+        assert!(start.elapsed() < VDEC_GET_FRAME_WAIT);
+    }
+
+    #[test]
+    fn vdec_without_a_decoder_plays_black_frames_up_to_eos() {
+        let no_decoder: GsvVideoDecoderFactory = Arc::new(|_| None);
+        // An unknown codec, a decoder that fails to open, and no decoder support at all.
+        for (factory, codec_id) in [
+            (Some(stub_factory()), 0xFF),
+            (Some(no_decoder), 0),
+            (None, 0),
+        ] {
+            let memory = RecordingMemory::new();
+            let (mut session, syncpoints) = vdec_session(
+                Arc::clone(&memory) as Arc<dyn AudioMemoryManager>,
+                factory,
+                codec_id,
+            );
+            assert!(session.warned_no_decoder);
+            let mut thresh = 0;
+            for handle in 1..=7 {
+                add_video_surface(&session, handle, u64::from(handle) * 0x2000);
+                thresh = bind_vdec_frame(&mut session, handle);
+            }
+            memory.0.lock().fill(0xAA);
+
+            // More packets than the decoder queues.
+            for index in 0..6 {
+                vdec_decode(&mut session, index * 2_000, u8::from(index == 5));
+            }
+            for index in 0..6u32 {
+                let frame = vdec_wait_frame(&mut session);
+                assert_eq!(frame, (u64::from(index) * 2_000, index + 1, false));
+                let surface = u64::from(index + 1) * 0x2000;
+                assert_eq!(memory.byte(surface), 16, "luma");
+                assert_eq!(memory.byte(surface + 0x1000), 128, "chroma");
+            }
+            assert_eq!(vdec_wait_frame(&mut session), (10_000, 7, true));
+            assert_eq!(syncpoints.read(session.syncpt_id), Some(thresh));
+            assert!(session.input_event.is_signaled());
+        }
+    }
+
+    #[test]
+    fn black_frame_clock_follows_the_timestamps() {
+        use std::time::{Duration, Instant};
+
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut clock = BlackFrameClock::default();
+        assert_eq!(clock.due(5_000_000, start), start, "first picture");
+        assert_eq!(clock.due(5_033_000, start), start + ms(33));
+        assert_eq!(clock.due(5_066_000, start + ms(40)), start + ms(66));
+        assert_eq!(clock.due(5_050_000, start + ms(66)), start + ms(66), "late");
+
+        // A jump ahead waits only so long, and the next pictures count from there.
+        assert_eq!(clock.due(u64::MAX, start + ms(70)), start + ms(170));
+        assert_eq!(clock.due(0, start + ms(171)), start + ms(171), "new loop");
+        assert_eq!(clock.due(20_000, start + ms(171)), start + ms(191));
+
+        // The pictures after a pause are not rushed.
+        assert_eq!(clock.due(40_000, start + ms(900)), start + ms(900));
+        assert_eq!(clock.due(60_000, start + ms(900)), start + ms(920));
+    }
+
+    #[test]
+    fn vdec_black_frames_are_paced_and_flush_interrupts_the_wait() {
+        use std::time::{Duration, Instant};
+
+        let (mut session, _) = vdec_session(Arc::new(DummyMemory), None, 0);
+        for handle in 1..=4 {
+            bind_vdec_frame(&mut session, handle);
+        }
+        vdec_decode(&mut session, 0, 0);
+        vdec_wait_frame(&mut session);
+        let start = Instant::now();
+        vdec_decode(&mut session, 90_000, 0);
+        vdec_wait_frame(&mut session);
+        assert!(start.elapsed() >= Duration::from_millis(30), "not paced");
+
+        vdec_decode(&mut session, 180_000, 0);
+        vdec_command(&mut session, 8, 0);
+        let st = session.worker.as_ref().unwrap().0.inner.lock();
+        assert_eq!(st.flushed_gen, st.flush_gen, "the worker is stuck");
+        assert!(st.completed_frames.is_empty());
+        assert_eq!(st.queued_slots.len(), 2);
+    }
+
+    #[test]
+    fn vdec_signals_eos_on_every_loop_of_a_movie() {
+        let (with_worker, _) = vdec_session(Arc::new(DummyMemory), Some(stub_factory()), 0);
+        let without_worker = {
+            let mut session = GsvVideoDecoderSession::new(GsvSharedState::new(None));
+            vdec_command(&mut session, 6, 0);
+            session
+        };
+        for mut session in [with_worker, without_worker] {
+            for handle in 1..=3 {
+                bind_vdec_frame(&mut session, handle);
+            }
+            // The second loop is queued before the EOS of the first one.
+            for pts_us in [1_000, 2_000, 1_000, 2_000] {
+                vdec_decode(&mut session, pts_us, u8::from(pts_us == 2_000));
+            }
+            for _ in 0..2 {
+                for expected in [(1_000, false), (2_000, false), (2_000, true)] {
+                    let (pts_us, handle, is_eos) = vdec_wait_frame(&mut session);
+                    assert_eq!((pts_us, is_eos), expected);
+                    vdec_command(&mut session, 314, handle);
+                }
+            }
+
+            // Another EOS without any picture in between is not reported again.
+            let empty = HipcMessage::default();
+            session.dispatch(&syncpt_ctx(109, &[0; 9], &empty));
+            assert_eq!(vdec_get_frame(&mut session), None);
+        }
+    }
+
+    #[test]
+    fn vdec_frame_unbound_during_decode_is_not_returned() {
+        let gate = Arc::new((Mutex::new(0), Condvar::new()));
+        let (mut session, syncpoints) =
+            vdec_session(Arc::new(DummyMemory), Some(gated_factory(&gate)), 0);
+        bind_vdec_frame(&mut session, 0x51);
+        let thresh = bind_vdec_frame(&mut session, 0x52);
+        vdec_decode(&mut session, 7_000, 0);
+        let shared = Arc::clone(&session.worker.as_ref().unwrap().0);
+        while shared.inner.lock().in_flight_decodes == 0 {
+            std::thread::yield_now();
+        }
+        vdec_command(&mut session, 212, 0x51);
+        permit_decodes(&gate, 1);
+        assert_eq!(vdec_wait_frame(&mut session), (7_000, 0x52, false));
+        assert_eq!(vdec_get_frame(&mut session), None);
+        assert_eq!(syncpoints.read(session.syncpt_id), Some(thresh));
+    }
+
+    #[test]
+    fn vdec_slot_unbound_while_it_is_written_passes_its_output_on() {
+        let (mut session, syncpoints) = vdec_session(Arc::new(DummyMemory), None, 0);
+        vdec_command(&mut session, 207, 0);
+        let thresh1 = bind_vdec_frame(&mut session, 0x61);
+        let thresh2 = bind_vdec_frame(&mut session, 0x62);
+        let shared = Arc::clone(&session.worker.as_ref().unwrap().0);
+        let take_unbound_slot = || {
+            let mut st = shared.inner.lock();
+            let slot = st.take_slot().unwrap();
+            st.in_flight_slot.as_mut().unwrap().unbound = true;
+            st.eos_reached = true;
+            st.eos_signaled = true;
+            (slot, st.flush_gen)
+        };
+
+        // Flush does not queue an unbound slot again.
+        let ((handle, thresh), epoch) = take_unbound_slot();
+        assert_eq!((handle, thresh), (0x61, thresh1));
+        assert!(!commit_vdec_eos(
+            &shared,
+            handle,
+            thresh,
+            64,
+            32,
+            0,
+            epoch + 1
+        ));
+        assert_eq!(shared.inner.lock().queued_slots, [(0x62, thresh2)]);
+
+        // The EOS stays pending for the next slot, and no waiter is left behind.
+        let ((handle, thresh), epoch) = take_unbound_slot();
+        assert!(!commit_vdec_eos(&shared, handle, thresh, 64, 32, 0, epoch));
+        {
+            let st = shared.inner.lock();
+            assert!(st.completed_frames.is_empty());
+            assert!(st.eos_reached && !st.eos_signaled);
+            drop(st);
+        }
+        assert_eq!(syncpoints.read(session.syncpt_id), Some(thresh2));
+
+        // So does a picture.
+        let thresh3 = bind_vdec_frame(&mut session, 0x63);
+        let (slot, epoch) = take_unbound_slot();
+        emit_vdec_frame(
+            &shared,
+            black_video_frame(64, 32, 5_000),
+            slot,
+            0,
+            epoch,
+            0,
+            &mut Vec::new(),
+        );
+        {
+            let st = shared.inner.lock();
+            assert!(st.completed_frames.is_empty());
+            assert_eq!(st.decoded_frames.front().unwrap().pts_us, 5_000);
+        }
+        assert_eq!(syncpoints.read(session.syncpt_id), Some(thresh3));
+    }
+
+    #[test]
+    fn vdec_flush_and_stop_blacken_only_surfaces_the_decoder_owns() {
+        const COMPLETED: u32 = 1;
+        const HELD: u32 = 2;
+        const PRESENTED: u32 = 3;
+        const ALIAS_PRESENTED: u32 = 4;
+        const QUEUED: u32 = 5;
+
+        for command_id in [8, 207] {
+            let memory = RecordingMemory::new();
+            let (mut session, _) =
+                vdec_session(Arc::clone(&memory) as Arc<dyn AudioMemoryManager>, None, 0);
+            let surface = |handle: u32| u64::from(handle) * 0x2000;
+            for handle in [COMPLETED, HELD, PRESENTED, ALIAS_PRESENTED, QUEUED] {
+                add_video_surface(&session, handle, surface(handle));
+            }
+            bind_vdec_frame(&mut session, HELD);
+            bind_vdec_frame(&mut session, COMPLETED);
+            vdec_decode(&mut session, 1_000, 0);
+            vdec_decode(&mut session, 2_000, 0);
+            assert_eq!(vdec_wait_frame(&mut session).1, HELD);
+            let shared = Arc::clone(&session.worker.as_ref().unwrap().0);
+            while shared.inner.lock().completed_frames.is_empty() {
+                std::thread::yield_now();
+            }
+            for handle in [PRESENTED, ALIAS_PRESENTED, QUEUED] {
+                bind_vdec_frame(&mut session, handle);
+            }
+
+            // One surface is on screen, and another waits to be, as a second image.
+            add_video_surface(&session, 9, surface(ALIAS_PRESENTED));
+            session.state.layer_frames.lock().insert(
+                1,
+                LayerFrames {
+                    pending: HashMap::from([(
+                        0,
+                        PendingLayerFrame {
+                            id: 1,
+                            image_handle: 9,
+                        },
+                    )]),
+                    shown: PRESENTED,
+                },
+            );
+            memory.0.lock().fill(0xAA);
+            vdec_command(&mut session, command_id, 0);
+            for handle in [COMPLETED, HELD, PRESENTED, ALIAS_PRESENTED] {
+                assert_eq!(memory.byte(surface(handle)), 0xAA, "surface {handle}");
+            }
+            assert_eq!(memory.byte(surface(QUEUED)), 16);
+            assert_eq!(vdec_wait_frame(&mut session), (2_000, COMPLETED, false));
+        }
+    }
+
+    #[test]
+    fn decoded_frame_is_written_without_locking_the_images() {
+        /// Checks the locks when a picture is written.
+        struct LockProbe {
+            state: Mutex<std::sync::Weak<GsvSharedState>>,
+            writes: AtomicU32,
+        }
+
+        impl AudioMemoryManager for LockProbe {
+            fn read(&self, _address: u64, dst: &mut [u8]) {
+                dst.fill(0);
+            }
+            fn write(&self, _address: u64, _src: &[u8]) {
+                let state = self.state.lock().upgrade().unwrap();
+                assert!(state.native_images.try_lock().is_some(), "images locked");
+                assert!(
+                    state.native_image_writes.try_write().is_none(),
+                    "the image could be destroyed"
+                );
+                self.writes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let probe = Arc::new(LockProbe {
+            state: Mutex::new(std::sync::Weak::new()),
+            writes: AtomicU32::new(0),
+        });
+        let (session, _) = vdec_session(
+            Arc::clone(&probe) as Arc<dyn AudioMemoryManager>,
+            Some(stub_factory()),
+            0,
+        );
+        *probe.state.lock() = Arc::downgrade(&session.state);
+        add_video_surface(&session, 1, 0x2000);
+        let frame = black_video_frame(32, 16, 0);
+        for output_format in [0, 2] {
+            write_decoded_frame_to_guest(&session.state, 1, output_format, &frame, &mut Vec::new());
+        }
+        assert_eq!(probe.writes.load(Ordering::Relaxed), 2);
+        let image = session.state.native_images.lock()[&1];
+        assert_eq!((image.width, image.height), (32, 16));
+
+        // Destroyed images are not written to.
+        session.state.destroy_native_images(&(1..2));
+        write_decoded_frame_to_guest(&session.state, 1, 0, &frame, &mut Vec::new());
+        assert_eq!(probe.writes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn display_reports_slots_as_released_once_they_are_presented() {
+        use crate::services::display::DisplayManager;
+
+        let gpu = Arc::new(PresentingGpu::default());
+        let bridge = GsvBridge::new(
+            Some(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>),
+            None,
+            Arc::new(DummyMemory),
+            None,
+        );
+        let state = GsvSharedState::new(Some(bridge));
+        for handle in [7, 8] {
+            state.native_images.lock().insert(
+                handle,
+                GsvNativeImage {
+                    cpu_va: u64::from(handle) * 0x1000,
+                    size: 0x1000,
+                    width: 64,
+                    height: 32,
+                    gob_blocks_in_y: 1,
+                    color_format: 1,
+                },
             );
         }
+        let displays: SharedDisplay = Arc::new(Mutex::new(DisplayManager::new()));
+        let mut session = GsvDisplaySession::new(displays, Arc::clone(&state));
+        let empty_req = HipcMessage::default();
+        let mut call = |command_id, slot: u32, image_handle| {
+            let mut input = present_input(image_handle);
+            input[..8].copy_from_slice(&1u64.to_le_bytes());
+            input[8..12].copy_from_slice(&slot.to_le_bytes());
+            let reply = session.dispatch(&syncpt_ctx(command_id, &input, &empty_req));
+            assert_eq!(reply.result, 0);
+            read_u64(reply.output_bytes(), 0)
+        };
+        let present_next = || {
+            let done = gpu.presents.lock().remove(0);
+            done();
+        };
+
+        assert_eq!(call(212, 0, 0), Some(0b111));
+        assert_eq!(call(229, 0, 7), Some(0b110));
+        assert_eq!(call(228, 1, 8), Some(0b100));
+        assert_eq!(call(212, 0, 0), Some(0b100));
+        assert!(state.is_on_screen(7) && state.is_on_screen(8));
+        present_next();
+        assert_eq!(call(212, 0, 0), Some(0b101));
+        assert!(state.is_on_screen(7), "shown");
+        present_next();
+        assert_eq!(call(212, 0, 0), Some(0b111));
+        assert!(!state.is_on_screen(7) && state.is_on_screen(8));
+
+        // Presenting an image that does not exist completes at once.
+        assert_eq!(call(229, 2, 99), Some(0b111));
+
+        // A late completion does not release the slot of a newer frame.
+        assert_eq!(call(229, 0, 7), Some(0b110));
+        assert_eq!(call(229, 0, 8), Some(0b110));
+        present_next();
+        assert_eq!(call(212, 0, 0), Some(0b110));
+        present_next();
+        assert_eq!(call(212, 0, 0), Some(0b111));
+
+        // Nor does one come back after the layer is gone.
+        assert_eq!(call(229, 1, 7), Some(0b101));
+        call(202, 0, 0);
+        present_next();
+        assert!(state.layer_frames.lock().is_empty());
+        assert_eq!(call(212, 0, 0), Some(0b111));
+    }
+
+    #[test]
+    fn native_images_are_unmapped_and_freed() {
+        /// Records `(as_id, gpu_va, size)` of every unmapped range.
+        #[derive(Debug, Default)]
+        struct MappingGpu {
+            mapped: Mutex<Vec<(u64, u64, u64)>>,
+        }
+
+        impl GpuChannelBackend for MappingGpu {
+            fn create_channel(&self) -> u64 {
+                0
+            }
+            fn destroy_channel(&self, _channel: u64) {}
+            fn create_address_space(&self) -> u64 {
+                0
+            }
+            fn as_map(&self, as_id: u64, _cpu_va: u64, gpu_va: u64, size: u64, _kind: u8) {
+                self.mapped.lock().push((as_id, gpu_va, size));
+            }
+            fn as_unmap(&self, as_id: u64, gpu_va: u64, size: u64) {
+                self.mapped
+                    .lock()
+                    .retain(|range| *range != (as_id, gpu_va, size));
+            }
+            fn bind_channel(&self, _channel: u64, _as_id: u64) {}
+            fn push_entries(&self, _channel: u64, _entries: &[u64]) {}
+            fn push_host_command_buffer(&self, _channel: u64, _words: &[u32]) {}
+            fn signal_new_entries(&self) {}
+            fn interrupt(&self) {}
+        }
+
+        const AS_ID: u32 = 3;
+        let gpu = Arc::new(MappingGpu::default());
+        let bridge = GsvBridge::new(
+            Some(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>),
+            None,
+            Arc::new(DummyMemory),
+            None,
+        );
+        bridge.as_registry.lock().insert(AS_ID, 30);
+        let displays: SharedDisplay =
+            Arc::new(Mutex::new(crate::services::display::DisplayManager::new()));
+        let mut user = GsvUserSession::new(displays).with_bridge(bridge);
+        let state = Arc::clone(&user.state);
+        let empty_req = HipcMessage::default();
+        let mut call = |command_id, input: &[u8]| {
+            let reply = user.dispatch(&syncpt_ctx(command_id, input, &empty_req));
+            assert_eq!(reply.result, 0);
+            reply.output_bytes().to_vec()
+        };
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+
+        // An image pool of two 64x32 images, next to an unrelated image.
+        let mut memory = words(&[5]);
+        memory.extend_from_slice(&0x10_0000u64.to_le_bytes());
+        memory.extend_from_slice(&0x10_0000u64.to_le_bytes());
+        call(114, &memory);
+        let mut desc = vec![0u8; 72];
+        desc[8..12].copy_from_slice(&(63u32 | (31 << 16)).to_le_bytes());
+        desc[64..68].copy_from_slice(&2u32.to_le_bytes());
+        let pool = read_u32(&call(911, &desc), 0).unwrap();
+        desc[64..68].fill(0);
+        let image = read_u32(&call(429, &desc), 0).unwrap();
+        assert_eq!(state.native_images.lock().len(), 3);
+
+        let mut map = |handle: u32| {
+            let reply = call(426, &words(&[handle, 0, AS_ID]));
+            read_u64(&reply, 0).unwrap()
+        };
+        let image_va = map(image);
+        assert_eq!(map(image), image_va, "mapped once");
+        let pool_vas = [map(pool), map(pool + 1)];
+        assert_eq!(gpu.mapped.lock().len(), 3);
+
+        // 427 unmaps the range it names, which the next image of that size gets.
+        let unmap = |handle: u32, gpu_va: u64| {
+            let mut input = words(&[handle, AS_ID]);
+            input.extend_from_slice(&gpu_va.to_le_bytes());
+            input
+        };
+        call(427, &unmap(pool, 0xDEAD_0000));
+        assert_eq!(gpu.mapped.lock().len(), 3, "not its address");
+        call(427, &unmap(pool, pool_vas[0]));
+        assert_eq!(gpu.mapped.lock().len(), 2);
+        assert!(gpu.mapped.lock().iter().all(|range| range.1 != pool_vas[0]));
+        let remapped = read_u64(&call(426, &words(&[pool, 0, AS_ID])), 0);
+        assert_eq!(remapped, Some(pool_vas[0]));
+
+        // 912 destroys the whole pool along with its mappings, 430 a single image.
+        call(912, &words(&[pool]));
+        assert_eq!(
+            state
+                .native_images
+                .lock()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [image]
+        );
+        assert_eq!(gpu.mapped.lock().len(), 1);
+        call(430, &words(&[image]));
+        assert!(state.native_images.lock().is_empty());
+        assert!(state.native_image_gpu_vas.lock().is_empty());
+        assert!(gpu.mapped.lock().is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn syncpt_shm_fast_table_direct_host_ptr_publishes_and_invalidates_on_remap() {
+        /// Safe mock backing two 4 KiB pages (page 0 at `BASE_A`, page 1 at `BASE_B`)
+        /// with a switchable `remap_gen` so we can verify direct-pointer caching,
+        /// invalidation on remap, re-resolution, and fallback without `unsafe`.
+        const MOCK_BASE: usize = 0x1000_0000;
+        const PAGE_BYTES: usize = 0x1000;
+        const RO_VA: u64 = 0x2000;
+
+        struct RemappableDirectMemory {
+            pages: Mutex<Vec<u8>>,
+            remap_gen: AtomicU64,
+            /// Byte offset inside `pages` currently mapped to `RO_VA` (`None` = unmapped/fallback).
+            active_page_off: AtomicUsize,
+            direct_writes: AtomicU64,
+            fallback_writes: AtomicU64,
+        }
+
+        impl AudioMemoryManager for RemappableDirectMemory {
+            fn read(&self, address: u64, dst: &mut [u8]) {
+                let Some(rel) = address
+                    .checked_sub(RO_VA)
+                    .and_then(|r| usize::try_from(r).ok())
+                else {
+                    dst.fill(0);
+                    return;
+                };
+                if rel.saturating_add(dst.len()) > PAGE_BYTES {
+                    dst.fill(0);
+                    return;
+                }
+                let page_off = self.active_page_off.load(Ordering::Acquire);
+                dst.copy_from_slice(&self.pages.lock()[page_off + rel..page_off + rel + dst.len()]);
+            }
+
+            fn write(&self, address: u64, src: &[u8]) {
+                self.fallback_writes.fetch_add(1, Ordering::Relaxed);
+                let Some(rel) = address
+                    .checked_sub(RO_VA)
+                    .and_then(|r| usize::try_from(r).ok())
+                else {
+                    return;
+                };
+                if rel.saturating_add(src.len()) > PAGE_BYTES {
+                    return;
+                }
+                let page_off = self.active_page_off.load(Ordering::Acquire);
+                self.pages.lock()[page_off + rel..page_off + rel + src.len()].copy_from_slice(src);
+            }
+
+            fn resolve_direct_write_ptr(&self, va: u64, len: usize) -> Option<(usize, u64)> {
+                let rel = usize::try_from(va.checked_sub(RO_VA)?).ok()?;
+                if rel.checked_add(len)? > PAGE_BYTES {
+                    return None;
+                }
+                let page_off = self.active_page_off.load(Ordering::Acquire);
+                let remap_gen = self.remap_gen.load(Ordering::Acquire);
+                Some((MOCK_BASE + page_off + rel, remap_gen))
+            }
+
+            fn remap_generation(&self) -> u64 {
+                self.remap_gen.load(Ordering::Acquire)
+            }
+
+            fn write_direct_u64_le(&self, host_ptr: usize, value: u64) -> bool {
+                if (host_ptr & 7) != 0 {
+                    return false;
+                }
+                let Some(off) = host_ptr.checked_sub(MOCK_BASE) else {
+                    return false;
+                };
+                {
+                    let mut pages = self.pages.lock();
+                    if off + 8 > pages.len() {
+                        return false;
+                    }
+                    pages[off..off + 8].copy_from_slice(&value.to_le_bytes());
+                }
+                self.direct_writes.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+
+        let syncpoints = Arc::new(LocalSyncpoints::new());
+        let mem = Arc::new(RemappableDirectMemory {
+            pages: Mutex::new(vec![0u8; PAGE_BYTES * 2]),
+            remap_gen: AtomicU64::new(1),
+            active_page_off: AtomicUsize::new(0),
+            direct_writes: AtomicU64::new(0),
+            fallback_writes: AtomicU64::new(0),
+        });
+        let bridge = GsvBridge::new(
+            None,
+            Some(Arc::clone(&syncpoints) as Arc<dyn GpuSyncpoints>),
+            Arc::clone(&mem) as Arc<dyn AudioMemoryManager>,
+            None,
+        );
+        bridge.register_syncpt_shm(0, RO_VA, ServiceEvent::new(), ServiceEvent::new());
+        assert_eq!(bridge.fast_table.fast_remap_gen.load(Ordering::Acquire), 1);
+        assert_eq!(
+            bridge.fast_table.fast_host_ptrs[0].load(Ordering::Acquire),
+            MOCK_BASE + usize::try_from(SYNCPT_VALUE_TABLE_OFFSET).unwrap()
+        );
+
+        // Publish via direct host pointer: zero fallback `write()` calls.
+        mem.fallback_writes.store(0, Ordering::Relaxed);
+        mem.direct_writes.store(0, Ordering::Relaxed);
+        assert_eq!(syncpoints.increment(4), Some(1));
+        bridge.publish_syncpoint_value(4, 1);
+        assert_eq!(mem.direct_writes.load(Ordering::Relaxed), 1);
+        assert_eq!(mem.fallback_writes.load(Ordering::Relaxed), 0);
+        let mut out = [0u8; 8];
+        mem.read(RO_VA + SYNCPT_VALUE_TABLE_OFFSET + 4 * 8, &mut out);
+        assert_eq!(u64::from_le_bytes(out), 1);
+
+        // Remap `RO_VA` to page 1 and bump `remap_gen`: cached direct pointer is
+        // immediately invalidated so `try_publish_fast` rejects stale writes.
+        mem.active_page_off.store(PAGE_BYTES, Ordering::Release);
+        mem.remap_gen.store(2, Ordering::Release);
+        assert!(
+            !bridge.fast_table.try_publish_fast(4, 2),
+            "stale remap_gen must invalidate direct fast publish"
+        );
+        assert_eq!(
+            mem.direct_writes.load(Ordering::Relaxed),
+            1,
+            "stale direct pointer must not be written after remap"
+        );
+
+        // Next increment goes through slow path once, refreshes `fast_host_ptrs`
+        // to page 1 at gen 2, and subsequent increments resume direct writes to page 1.
+        assert_eq!(syncpoints.increment(4), Some(2));
+        bridge.publish_syncpoint_value(4, 2);
+        assert_eq!(bridge.fast_table.fast_remap_gen.load(Ordering::Acquire), 2);
+        assert_eq!(
+            bridge.fast_table.fast_host_ptrs[0].load(Ordering::Acquire),
+            MOCK_BASE + PAGE_BYTES + usize::try_from(SYNCPT_VALUE_TABLE_OFFSET).unwrap()
+        );
+        mem.fallback_writes.store(0, Ordering::Relaxed);
+        mem.direct_writes.store(0, Ordering::Relaxed);
+        assert_eq!(syncpoints.increment(4), Some(3));
+        bridge.publish_syncpoint_value(4, 3);
+        assert_eq!(mem.direct_writes.load(Ordering::Relaxed), 1);
+        assert_eq!(mem.fallback_writes.load(Ordering::Relaxed), 0);
+        mem.read(RO_VA + SYNCPT_VALUE_TABLE_OFFSET + 4 * 8, &mut out);
+        assert_eq!(u64::from_le_bytes(out), 3);
     }
 }

@@ -22,6 +22,10 @@ use crate::cb_pool::DeferredResource;
 use crate::compute_prewarm::ComputeJob;
 use crate::device::VulkanDevice;
 use crate::graphics_prewarm::GraphicsGplJob;
+use crate::pipeline::{
+    STAGE_BIT_COMPUTE, STAGE_BIT_FRAGMENT, STAGE_BIT_GEOMETRY, STAGE_BIT_TCS, STAGE_BIT_TES,
+    STAGE_BIT_VERTEX,
+};
 use crate::pipeline_cache::{
     ComputePipelineKey, PipelineLayoutEntry, PipelineLayoutKey, compute_require_full_subgroups,
     parse_spirv_compute_local_size,
@@ -33,6 +37,82 @@ static NEXT_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum set-0 UBO binding index tracked for tight static-access clamping.
 pub(crate) const MAX_TRACKED_UBO_BINDINGS: usize = 128;
+
+/// LZ4-compressed per-stage SPIR-V bundle (`serialize_program_binary` payload).
+///
+/// Cuts steady-state host RAM for warm shader caches by ~3-4x while answering
+/// stage-presence queries via `stage_mask` without decompressing.
+#[derive(Clone, Default)]
+pub(crate) struct CompressedSpirv {
+    lz4: Arc<[u8]>,
+    stage_mask: u8,
+}
+
+impl CompressedSpirv {
+    /// Compress `stages` into an immutable shared LZ4 payload.
+    #[must_use]
+    pub(crate) fn from_stages(stages: &[(ShaderStage, Vec<u8>)]) -> Self {
+        if stages.is_empty() {
+            return Self::default();
+        }
+        let mut stage_mask = 0u8;
+        for (stage, _) in stages {
+            stage_mask |= 1u8 << stage_to_u8(*stage);
+        }
+        let raw = serialize_program_binary(stages);
+        let compressed = lz4_flex::compress_prepend_size(&raw);
+        Self {
+            lz4: Arc::from(compressed.into_boxed_slice()),
+            stage_mask,
+        }
+    }
+
+    /// Empty compressed SPIR-V bundle.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Whether `stage` is present in this bundle (O(1), no decompression).
+    #[must_use]
+    pub(crate) const fn has_stage(&self, stage: ShaderStage) -> bool {
+        (self.stage_mask & (1u8 << stage_to_u8(stage))) != 0
+    }
+
+    /// Number of distinct stages encoded in `stage_mask`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn stage_count(&self) -> usize {
+        self.stage_mask.count_ones() as usize
+    }
+
+    /// Compressed payload length in bytes (for diagnostics and tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn compressed_len(&self) -> usize {
+        self.lz4.len()
+    }
+
+    /// Decompress back into the serialized `serialize_program_binary` wire blob.
+    #[must_use]
+    pub(crate) fn decompress_binary(&self) -> Vec<u8> {
+        if self.lz4.is_empty() {
+            return Vec::new();
+        }
+        lz4_flex::decompress_size_prepended(&self.lz4).unwrap_or_default()
+    }
+
+    /// Decompress back into per-stage `(ShaderStage, Vec<u8>)` SPIR-V blobs.
+    #[must_use]
+    pub(crate) fn decompress_stages(&self) -> Vec<(ShaderStage, Vec<u8>)> {
+        let blob = self.decompress_binary();
+        deserialize_program_binary(&blob)
+            .into_iter()
+            .filter_map(|s| s.binary_code.map(|b| (s.stage, b)))
+            .collect()
+    }
+}
 
 /// A compiled shader program containing one `vk::ShaderModule` per stage.
 ///
@@ -84,9 +164,14 @@ pub struct VulkanProgram {
     default_rasterizer_discard: bool,
     /// True if any stage declares `OpCapability TransformFeedback`.
     uses_transform_feedback: bool,
-    /// The SPIR-V each stage was built from, retained for lazy module creation
-    /// and disk shader caching.
-    spirv: Arc<Vec<(ShaderStage, Vec<u8>)>>,
+    /// True if at least one valid SPIR-V stage was provided at creation.
+    has_stages: bool,
+    /// Precomputed bitmask of stages present in this program (`STAGE_BIT_*`).
+    stage_mask: u8,
+    /// LZ4-compressed per-stage SPIR-V retained until `modules()` materializes
+    /// the driver `VkShaderModule`s (dropped on first `modules()` call unless
+    /// `pre_compile_dump_enabled()`).
+    spirv: parking_lot::Mutex<Option<CompressedSpirv>>,
 }
 
 /// Whether draws with the pipeline state in `info` use a clip-space depth range of -1 to 1,
@@ -854,6 +939,7 @@ impl VulkanProgram {
         let mut uses_transform_feedback = false;
         let mut vertex_input_mask = u64::MAX;
         let mut compute_local_size = None;
+        let mut stage_mask = 0u8;
         for shader in shaders {
             let Some(bytes) = shader.binary_code.as_ref() else {
                 continue;
@@ -886,6 +972,14 @@ impl VulkanProgram {
             }
             extract_spirv_image_view_types(&words, &mut image_view_types);
             extract_spirv_ubo_used_sizes(&words, &mut ubo_used_sizes);
+            stage_mask |= match shader.stage {
+                ShaderStage::Vertex => STAGE_BIT_VERTEX,
+                ShaderStage::Fragment => STAGE_BIT_FRAGMENT,
+                ShaderStage::Geometry => STAGE_BIT_GEOMETRY,
+                ShaderStage::TessellationControl => STAGE_BIT_TCS,
+                ShaderStage::TessellationEvaluation => STAGE_BIT_TES,
+                ShaderStage::Compute => STAGE_BIT_COMPUTE,
+            };
             spirv.push((shader.stage, bytes.clone()));
         }
 
@@ -922,6 +1016,8 @@ impl VulkanProgram {
 
         let id = NEXT_PROGRAM_ID.fetch_add(1, Ordering::Relaxed);
         device.driver_cache().add_program(id, &spirv);
+        let has_stages = !spirv.is_empty();
+        let compressed = CompressedSpirv::from_stages(&spirv);
         Ok(Self {
             id,
             device,
@@ -939,7 +1035,9 @@ impl VulkanProgram {
             default_negative_one_to_one: default_negative_one_to_one(info),
             default_rasterizer_discard: default_rasterizer_discard(info),
             uses_transform_feedback,
-            spirv: Arc::new(spirv),
+            has_stages,
+            stage_mask,
+            spirv: parking_lot::Mutex::new(has_stages.then_some(compressed)),
         })
     }
 
@@ -979,18 +1077,36 @@ impl VulkanProgram {
         self.vertex_input_mask
     }
 
+    /// Parsed static compute `OpExecutionMode LocalSize (x, y, z)`, if present.
+    #[must_use]
+    pub(crate) const fn compute_local_size(&self) -> Option<(u32, u32, u32)> {
+        self.compute_local_size
+    }
+
     /// The compiled shader modules, keyed by stage (created lazily on first use).
     #[must_use]
     pub fn modules(&self) -> &[(ShaderStage, vk::ShaderModule)] {
         self.modules.get_or_init(|| {
-            let mut built = Vec::with_capacity(self.spirv.len());
-            for (stage, bytes) in self.spirv.iter() {
+            let compressed = {
+                let mut guard = self.spirv.lock();
+                if crate::pipeline_cache::pre_compile_dump_enabled() {
+                    guard.clone()
+                } else {
+                    guard.take()
+                }
+            };
+            let Some(compressed) = compressed else {
+                return Vec::new();
+            };
+            let stages = compressed.decompress_stages();
+            let mut built = Vec::with_capacity(stages.len());
+            for (stage, bytes) in stages {
                 let words: Vec<u32> = bytes
                     .chunks_exact(4)
                     .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
                 match self.device.create_shader_module(&words) {
-                    Ok(module) => built.push((*stage, module)),
+                    Ok(module) => built.push((stage, module)),
                     Err(err) => {
                         tracing::error!(
                             target: "vulkan",
@@ -1014,10 +1130,18 @@ impl VulkanProgram {
             .map(|(_, m)| *m)
     }
 
-    /// Pre-built multi-set pipeline layout entry from `ShaderInfo`, if provided.
+    /// Precomputed bitmask of stages present in this program (`STAGE_BIT_*`).
+    #[inline]
     #[must_use]
-    pub(crate) fn layout_entry(&self) -> Option<Arc<PipelineLayoutEntry>> {
-        self.layout_entry.clone()
+    pub(crate) const fn stage_mask(&self) -> u8 {
+        self.stage_mask
+    }
+
+    /// Pre-built multi-set pipeline layout entry from `ShaderInfo`, if provided.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn layout_entry(&self) -> Option<&Arc<PipelineLayoutEntry>> {
+        self.layout_entry.as_ref()
     }
 
     /// Tight static per-binding set-0 UBO byte limits (`0` or `>= 65536` = unbounded).
@@ -1035,15 +1159,16 @@ impl VulkanProgram {
 
 impl Program for VulkanProgram {
     fn check_program_link(&self, _blocking: bool) -> ProgramLinkStatus {
-        if self.spirv.is_empty() {
-            ProgramLinkStatus::Failure
-        } else {
+        if self.has_stages {
             ProgramLinkStatus::Success
+        } else {
+            ProgramLinkStatus::Failure
         }
     }
 
     fn get_binary(&self) -> Vec<u8> {
-        serialize_program_binary(&self.spirv)
+        let compressed = self.spirv.lock().clone();
+        compressed.map_or_else(Vec::new, |c| c.decompress_binary())
     }
 
     fn ubo_used_sizes(&self) -> Option<&[u32]> {
@@ -1079,9 +1204,10 @@ impl VulkanProgram {
     /// What it takes to compile the compute pipeline, if this is a compute program.
     fn compute_job(&self) -> Option<ComputeJob> {
         let layout_entry = self.layout_entry.as_ref()?;
-        self.spirv
-            .iter()
-            .find(|(s, _)| *s == ShaderStage::Compute)?;
+        let spirv = self.spirv.lock().clone()?;
+        if !spirv.has_stage(ShaderStage::Compute) {
+            return None;
+        }
         let subgroup_size = self
             .device
             .compute_required_subgroup_size()
@@ -1095,7 +1221,7 @@ impl VulkanProgram {
                 program_id: self.id,
                 pipeline_layout: layout_entry.pipeline_layout,
             },
-            spirv: Arc::clone(&self.spirv),
+            spirv,
             subgroup_size,
             require_full_subgroups,
         })
@@ -1155,20 +1281,14 @@ impl VulkanProgram {
             return None;
         }
         let layout_entry = self.layout_entry.as_ref()?;
-        let mut has_vertex = false;
-        let mut has_fragment = false;
-        let mut has_tess_ctrl = false;
-        let mut has_tess_eval = false;
-        for &(stage, _) in self.spirv.iter() {
-            match stage {
-                ShaderStage::Compute => return None,
-                ShaderStage::Vertex => has_vertex = true,
-                ShaderStage::Fragment => has_fragment = true,
-                ShaderStage::TessellationControl => has_tess_ctrl = true,
-                ShaderStage::TessellationEvaluation => has_tess_eval = true,
-                ShaderStage::Geometry => {}
-            }
+        let spirv = self.spirv.lock().clone()?;
+        if spirv.has_stage(ShaderStage::Compute) {
+            return None;
         }
+        let has_vertex = spirv.has_stage(ShaderStage::Vertex);
+        let has_fragment = spirv.has_stage(ShaderStage::Fragment);
+        let has_tess_ctrl = spirv.has_stage(ShaderStage::TessellationControl);
+        let has_tess_eval = spirv.has_stage(ShaderStage::TessellationEvaluation);
         let allow_depth_only = prewarms_depth_only(self.device.driver_cache().serializes_gpl());
         if !has_vertex || (!has_fragment && !allow_depth_only) {
             return None;
@@ -1176,7 +1296,7 @@ impl VulkanProgram {
         Some(GraphicsGplJob {
             program_id: self.id,
             pipeline_layout: layout_entry.pipeline_layout,
-            spirv: Arc::clone(&self.spirv),
+            spirv,
             // Only the fragment library depends on it.
             samples: if has_fragment {
                 self.device.clamp_sample_count(samples.max(1))
@@ -1940,5 +2060,59 @@ mod tests {
                 "{has_fragment} {depth_mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn compressed_spirv_roundtrips_and_shrinks_host_ram() {
+        use super::CompressedSpirv;
+
+        let empty = CompressedSpirv::empty();
+        assert_eq!(empty.stage_count(), 0);
+        assert!(!empty.has_stage(ShaderStage::Vertex));
+        assert_eq!(empty.decompress_stages().len(), 0);
+
+        // Repeat realistic SPIR-V payloads so LZ4 compression ratio is measurable.
+        let mut vert = spirv_bytes(crate::shaders::TRIANGLE_VERT_SPV);
+        let mut frag = spirv_bytes(crate::shaders::TRIANGLE_FRAG_SPV);
+        vert.extend_from_slice(&spirv_bytes(crate::shaders::TRIANGLE_VERT_SPV));
+        frag.extend_from_slice(&spirv_bytes(crate::shaders::TRIANGLE_FRAG_SPV));
+        let stages = vec![
+            (ShaderStage::Vertex, vert.clone()),
+            (ShaderStage::Fragment, frag.clone()),
+        ];
+        let raw_len = vert.len() + frag.len();
+        let compressed = CompressedSpirv::from_stages(&stages);
+        assert_eq!(compressed.stage_count(), 2);
+        assert!(compressed.has_stage(ShaderStage::Vertex));
+        assert!(compressed.has_stage(ShaderStage::Fragment));
+        assert!(!compressed.has_stage(ShaderStage::Compute));
+        assert!(
+            compressed.compressed_len() < raw_len,
+            "expected LZ4 payload ({}) < raw ({raw_len})",
+            compressed.compressed_len()
+        );
+        assert_eq!(compressed.decompress_stages(), stages);
+    }
+
+    #[test]
+    fn modules_releases_compressed_spirv_while_preserving_link_status() {
+        let Ok(device) = VulkanDevice::new() else {
+            eprintln!("skipping: Vulkan unavailable");
+            return;
+        };
+        let device = Arc::new(device);
+        let program = triangle_program(&device, true, None);
+        assert!(program.spirv.lock().is_some());
+        assert_eq!(program.check_program_link(true), ProgramLinkStatus::Success);
+        assert_eq!(program.modules().len(), 2);
+        if !crate::pipeline_cache::pre_compile_dump_enabled() {
+            assert!(
+                program.spirv.lock().is_none(),
+                "compressed SPIR-V should be released after shader modules are materialized"
+            );
+        }
+        // Repeated `modules()` and `check_program_link()` still succeed cleanly.
+        assert_eq!(program.modules().len(), 2);
+        assert_eq!(program.check_program_link(true), ProgramLinkStatus::Success);
     }
 }

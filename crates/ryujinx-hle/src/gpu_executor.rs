@@ -38,7 +38,11 @@ use ryujinx_cpu::GuestMemoryView;
 use ryujinx_graphics_gal::multithreading::ThreadedRenderer;
 use ryujinx_graphics_gal::{BackendRenderer, Format, ImageCrop, Renderer};
 use ryujinx_graphics_gpu::engine::channel_context::ChannelProcessorContext;
-use ryujinx_graphics_gpu::engine::gpfifo::gpfifo_device::{FifoProcessor, GPFifoDevice};
+use ryujinx_graphics_gpu::engine::gpfifo::gpfifo_class::GPFifoClass;
+use ryujinx_graphics_gpu::engine::gpfifo::gpfifo_device::{
+    FifoProcessor, FifoSession, GPFifoDevice, contain_panic,
+};
+use ryujinx_graphics_gpu::engine::gpfifo::gpfifo_processor::GPFifoProcessor;
 use ryujinx_graphics_gpu::gpu_channel::GpuChannel;
 use ryujinx_graphics_gpu::gpu_context::GpuContext;
 use ryujinx_graphics_gpu::memory::{MemoryManager, PteKind};
@@ -418,14 +422,70 @@ pub fn start(view: GuestMemoryView) -> Arc<dyn GpuExecutorHandle> {
     start_with_backend(&choice, view).0
 }
 
+/// The [`ChannelProcessorContext`] of a channel, as the [`GPFifoDevice`] gets to see it.
+struct ChannelFifo<R: Renderer + 'static>(Arc<ChannelProcessorContext<R>>);
+
+impl<R: Renderer + 'static> FifoProcessor for ChannelFifo<R> {
+    fn memory_manager(&self) -> &MemoryManager {
+        self.0.memory_manager()
+    }
+
+    fn force_all_dirty(&self) {
+        FifoProcessor::force_all_dirty(&*self.0);
+    }
+
+    fn process(&self, base_gpu_va: u64, command_buffer: &[i32]) {
+        self.0.process(base_gpu_va, command_buffer);
+    }
+
+    fn process_yieldable(
+        &self,
+        base_gpu_va: u64,
+        command_buffer: &[i32],
+        force_first_sem: bool,
+    ) -> Option<usize> {
+        self.0
+            .process_yieldable(base_gpu_va, command_buffer, force_first_sem)
+    }
+
+    fn with_session(&self, run: &mut dyn FnMut(&dyn FifoSession)) {
+        self.0.with_session(run);
+    }
+
+    fn is_waiting_on_syncpoint(&self) -> bool {
+        self.0.is_waiting_on_syncpoint()
+    }
+
+    /// Forgets the method that the channel was in the middle of, but none of the
+    /// registers and macros that the guest set up.
+    fn recover(&self) {
+        let channel = self.0.channel();
+        let mut processor = channel.processor_mut();
+        let class = std::mem::replace(processor.fifo_class_mut(), GPFifoClass::new());
+        *processor = GPFifoProcessor::new();
+        *processor.fifo_class_mut() = class;
+        drop(processor);
+        channel.device().set_flush_skips(0);
+    }
+}
+
 /// Direct per-channel GPFIFO submitter holding the pre-interned
 /// [`GPFifoDevice`] `processor_id` and bound [`MemoryManager`] so hot-path
 /// `SubmitGpfifoEx` submits with zero `RwLock`, `HashMap`, or `Arc::clone`
 /// overhead per call.
+///
+/// The `processor_id` is valid for as long as this exists, so anything that is pushed to
+/// the channel has to hold on to it meanwhile.
 struct DirectChannelSubmitter {
     device: Arc<GPFifoDevice>,
     processor_id: u16,
     memory_manager: Arc<MemoryManager>,
+}
+
+impl Drop for DirectChannelSubmitter {
+    fn drop(&mut self) {
+        self.device.retire_processor(self.processor_id);
+    }
 }
 
 impl std::fmt::Debug for DirectChannelSubmitter {
@@ -466,8 +526,12 @@ impl GpuChannelSubmitter for DirectChannelSubmitter {
 /// Bound channel processor state cached on [`ChannelSlot`] after
 /// `bind_channel`, including the direct [`DirectChannelSubmitter`] holding the
 /// pre-interned [`GPFifoDevice`] `processor_id` and GPU [`MemoryManager`].
-struct BoundChannel<R: Renderer + 'static> {
-    processor: Arc<ChannelProcessorContext<R>>,
+///
+/// The order of the fields matters: the device lets go of the processor after the
+/// submitter did, so that it is the GPU thread which drops the host resources.
+#[derive(Clone)]
+struct BoundChannel {
+    processor: Arc<dyn FifoProcessor>,
     submitter: Arc<DirectChannelSubmitter>,
 }
 
@@ -475,9 +539,39 @@ struct BoundChannel<R: Renderer + 'static> {
 /// (the engine set) materializes when `BindChannel` attaches an address space
 /// -- the C# split between `GpuContext.CreateChannel()` (constructor) and
 /// `Channel.BindMemory` (as-gpu `BindChannel`).
-struct ChannelSlot<R: Renderer + 'static> {
+struct ChannelSlot {
     channel: Arc<GpuChannel>,
-    bound: Option<BoundChannel<R>>,
+    bound: Option<BoundChannel>,
+}
+
+/// Gives the buffer of a display frame back to the guest, which stops to render once it
+/// has none left. Therefore also does so if the frame is lost to a panic.
+struct FrameRelease {
+    release: Arc<dyn Fn() + Send + Sync>,
+    is_released: AtomicBool,
+}
+
+impl FrameRelease {
+    fn new(release: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            release,
+            is_released: AtomicBool::new(false),
+        }
+    }
+
+    fn release(&self) {
+        if !self.is_released.swap(true, Ordering::AcqRel) {
+            (self.release)();
+        }
+    }
+}
+
+impl Drop for FrameRelease {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.release();
+        }
+    }
 }
 
 /// The live GPU executor (see module docs). Generic over the backend
@@ -486,7 +580,7 @@ pub struct GpuExecutor<R: Renderer + 'static> {
     context: Arc<GpuContext<R>>,
     device: Arc<GPFifoDevice>,
     host1x: Host1xExecutor,
-    channels: RwLock<HashMap<u64, ChannelSlot<R>>>,
+    channels: RwLock<HashMap<u64, ChannelSlot>>,
     address_spaces: RwLock<HashMap<u64, Arc<MemoryManager>>>,
     next_id: AtomicU64,
     presented_frames: Arc<AtomicU64>,
@@ -671,10 +765,12 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                             // Polling a blocked channel issues no commands, other
                             // than those that `on_blocked` flushes by itself.
                             if progressed {
-                                if context.has_pending_readback_sync() {
-                                    context.create_host_sync_if_needed(HostSyncFlags::NONE);
-                                }
-                                context.renderer().flush_commands();
+                                contain_panic("flush", || {
+                                    if context.has_pending_readback_sync() {
+                                        context.create_host_sync_if_needed(HostSyncFlags::NONE);
+                                    }
+                                    context.renderer().flush_commands();
+                                });
                             }
                             if let Some(t0) = t_disp {
                                 ryujinx_common::performance_counter::perf_prof::record_gpu_dispatch(
@@ -694,9 +790,11 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                             // Clear any interrupt raised to wake for display present
                             // when no FIFO command buffers were queued.
                             device.clear_interrupt();
-                            if context.run_deferred_actions() {
-                                context.renderer().flush_commands();
-                            }
+                            contain_panic("deferred action", || {
+                                if context.run_deferred_actions() {
+                                    context.renderer().flush_commands();
+                                }
+                            });
                         }
 
                         if prof {
@@ -704,7 +802,8 @@ impl<R: Renderer + 'static> GpuExecutor<R> {
                         }
                         while context.window().consume_frame_available() {
                             let t_pres = prof.then(std::time::Instant::now);
-                            let ok = context.present(Box::new(|| {}));
+                            let ok = contain_panic("present", || context.present(Box::new(|| {})))
+                                .unwrap_or(false);
                             if let Some(t0) = t_pres {
                                 ryujinx_common::performance_counter::perf_prof::record_gpu_present(
                                     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -901,7 +1000,9 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
     }
 
     fn destroy_channel(&self, channel: u64) {
-        self.channels.write().remove(&channel);
+        // Dropped once the table is not locked anymore. The channel itself lives on until
+        // the GPU thread is through with what was pushed to it.
+        let _slot = self.channels.write().remove(&channel);
     }
 
     fn create_address_space(&self) -> u64 {
@@ -909,6 +1010,10 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
         let manager = Arc::new(self.context.create_memory_manager(GUEST_PID, 0));
         self.address_spaces.write().insert(id, manager);
         id
+    }
+
+    fn destroy_address_space(&self, as_id: u64) {
+        let _manager = self.address_spaces.write().remove(&as_id);
     }
 
     fn as_map(&self, as_id: u64, cpu_va: u64, gpu_va: u64, size: u64, kind: u8) {
@@ -955,19 +1060,21 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             physical,
         );
         processor.initialize_state();
-        let processor_dyn: Arc<dyn FifoProcessor> =
-            Arc::clone(&processor) as Arc<dyn FifoProcessor>;
-        let processor_id = self.device.intern_processor(&processor_dyn);
+        let processor: Arc<dyn FifoProcessor> = Arc::new(ChannelFifo(processor));
+        let processor_id = self.device.intern_processor(&processor);
         let submitter = Arc::new(DirectChannelSubmitter {
             device: Arc::clone(&self.device),
             processor_id,
             memory_manager: manager,
         });
+        let mut bound = Some(BoundChannel {
+            processor,
+            submitter,
+        });
+        // What it was bound to before is dropped once the table is not locked anymore, or
+        // all of this, if the channel was closed in the meantime.
         if let Some(slot) = self.channels.write().get_mut(&channel) {
-            slot.bound = Some(BoundChannel {
-                processor,
-                submitter,
-            });
+            std::mem::swap(&mut slot.bound, &mut bound);
         }
     }
 
@@ -981,17 +1088,17 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
 
     fn push_entries(&self, channel: u64, entries: &[u64]) {
         static GPU_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let processor = self
+        let bound = self
             .channels
             .read()
             .get(&channel)
-            .and_then(|s| s.bound.as_ref().map(|b| Arc::clone(&b.processor)));
-        let Some(processor) = processor else {
+            .and_then(|s| s.bound.clone());
+        let Some(bound) = bound else {
             eprintln!("[gpu-exec] push_entries on unbound channel {channel}; entries dropped");
             return;
         };
         if *GPU_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GPU_TRACE").is_some()) {
-            let mm = processor.memory_manager();
+            let mm = bound.processor.memory_manager();
             for &raw in entries {
                 // GpEntry: word0 bits 2..32 = va low (4-byte units), word1
                 // bits 0..8 = va high, bits 10..31 = word count (the
@@ -1002,22 +1109,21 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
                 eprintln!("[gpu-trace] entry va={va:#x} words={words} mapped={mapped}");
             }
         }
-        self.device
-            .push_entries(processor as Arc<dyn FifoProcessor>, entries);
+        self.device.push_entries(bound.processor, entries);
     }
 
     fn push_host_command_buffer(&self, channel: u64, words: &[u32]) {
-        let processor = self
+        let bound = self
             .channels
             .read()
             .get(&channel)
-            .and_then(|s| s.bound.as_ref().map(|b| Arc::clone(&b.processor)));
-        let Some(processor) = processor else {
+            .and_then(|s| s.bound.clone());
+        let Some(bound) = bound else {
             eprintln!("[gpu-exec] host command buffer on unbound channel {channel}; dropped");
             return;
         };
         self.device
-            .push_host_command_buffer_u32(processor as Arc<dyn FifoProcessor>, words);
+            .push_host_command_buffer_u32(bound.processor, words);
     }
 
     fn signal_new_entries(&self) {
@@ -1081,6 +1187,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             aspect_ratio_x: aspect_x,
             aspect_ratio_y: aspect_y,
         };
+        let release = FrameRelease::new(release);
         self.context.window().enqueue_frame_thread_safe(
             GUEST_PID,
             frame.cpu_address,
@@ -1093,7 +1200,7 @@ impl<R: Renderer + 'static> GpuChannelBackend for GpuExecutor<R> {
             bpp,
             crop,
             Box::new(|_| {}),
-            Box::new(move |_| release()),
+            Box::new(move |_| release.release()),
             Box::new(()),
         )
     }
@@ -1482,13 +1589,25 @@ fn log_gpu_perf_window(
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuChannelBackend, GpuExecutor, GpuExecutorHandle};
+    use super::{FrameRelease, GpuChannelBackend, GpuExecutor, GpuExecutorHandle, contain_panic};
     use ryujinx_cpu::HostMappedAddressSpace;
     use ryujinx_graphics_gal::BackendRenderer;
     use ryujinx_horizon::services::gpu_backend::DisplayFrameRequest;
     use ryujinx_kernel::memory::KMemoryPermission;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    /// Words of a command buffer that increments syncpoint 9.
+    const INCREMENT: [u32; 4] = [0x2001_001C, 0, 0x2001_001D, (9 << 8) | 1];
+
+    /// Waits for the GPU thread to get something `done`.
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timeout: {what}");
+            std::thread::yield_now();
+        }
+    }
 
     // The limits depend on the RAM of the host, so nothing here lies in between.
     const SMALL_SHARD_BYTES: u64 = 12 * 1024 * 1024;
@@ -1687,6 +1806,159 @@ mod tests {
         gpu.push_host_command_buffer(channel, &[0x2001_001C, 0]);
         gpu.signal_new_entries();
         gpu.stop();
+    }
+
+    /// Closing either end frees all of it, even if the GPU thread did not get to what
+    /// was submitted yet.
+    #[test]
+    fn closed_channels_and_address_spaces_are_freed() {
+        const CYCLES: u32 = 20;
+
+        let mut space = HostMappedAddressSpace::new(8);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 4, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+
+        let gpu = GpuExecutor::start_with(super::NullRenderer, space.memory_view());
+        let syncpoints = gpu.syncpoints();
+        let before = syncpoints.read(9).expect("syncpoint 9 readable");
+
+        let mut memory = Vec::new();
+        for cycle in 0..CYCLES {
+            let channel = gpu.create_channel();
+            let spaces = [gpu.create_address_space(), gpu.create_address_space()];
+            for as_id in spaces {
+                gpu.as_map(as_id, base, 0x10_0000, 0x1000, 0);
+                memory.push(Arc::downgrade(&gpu.address_spaces.read()[&as_id]));
+                gpu.bind_channel(channel, as_id);
+                gpu.push_host_command_buffer(channel, &INCREMENT);
+            }
+            // The guest may close the channel while another thread submits to it.
+            let submitter = gpu.channel_submitter(channel).expect("channel is bound");
+            if cycle % 2 == 0 {
+                gpu.destroy_channel(channel);
+            }
+            for as_id in spaces {
+                gpu.destroy_address_space(as_id);
+            }
+            submitter.submit_gpfifo_batch(None, &[], Some(&INCREMENT));
+            gpu.destroy_channel(channel);
+            gpu.destroy_address_space(spaces[0]);
+        }
+        assert!(gpu.channels.read().is_empty());
+        assert!(gpu.address_spaces.read().is_empty());
+
+        wait_until("processors", || gpu.device.processor_count() == 0);
+        wait_until("memory managers", || {
+            memory.iter().all(|memory| memory.strong_count() == 0)
+        });
+        assert_eq!(syncpoints.read(9), Some(before + 3 * CYCLES));
+        gpu.stop();
+    }
+
+    /// The rest of the arguments would otherwise be taken from the next command buffer.
+    #[test]
+    fn a_recovered_channel_forgets_an_unfinished_method() {
+        let space = HostMappedAddressSpace::new(8);
+        let gpu = GpuExecutor::start_with(super::NullRenderer, space.memory_view());
+        let syncpoints = gpu.syncpoints();
+        let before = syncpoints.read(9).expect("syncpoint 9 readable");
+        let channel = gpu.create_channel();
+        let as_id = gpu.create_address_space();
+        gpu.bind_channel(channel, as_id);
+
+        let bound = gpu.channels.read()[&channel].bound.clone();
+        let processor = bound.expect("channel is bound").processor;
+        let increment = INCREMENT.map(|word| i32::from_ne_bytes(word.to_ne_bytes()));
+        // SyncpointValue = 5, then one of 4 arguments to a method of the compute class.
+        processor.process(0, &[0x2001_001C, 5, 0x2004_2040, 0]);
+        processor.process(0, &increment);
+        assert_eq!(syncpoints.read(9), Some(before), "taken for the arguments");
+
+        processor.process(0, &[0x2004_2040, 0]);
+        processor.recover();
+        let value = gpu.channels.read()[&channel]
+            .channel
+            .processor()
+            .fifo_class()
+            .read(0x1C * 4);
+        assert_eq!(value, 5, "the registers are kept");
+        processor.process(0, &increment);
+        assert_eq!(syncpoints.read(9), Some(before + 1));
+        gpu.stop();
+    }
+
+    #[test]
+    fn gpu_thread_survives_a_panic() {
+        /// Panics the first time, like it may happen with malformed commands.
+        struct FaultySync {
+            panicked: Arc<AtomicBool>,
+        }
+
+        impl ryujinx_graphics_gpu::synchronization::SyncActionHandler for FaultySync {
+            fn sync_pre_action(&mut self, _syncpoint: bool) -> bool {
+                false
+            }
+            fn sync_action(&mut self, _syncpoint: bool) -> bool {
+                assert!(self.panicked.swap(true, Ordering::SeqCst), "faulty sync");
+                true
+            }
+        }
+
+        let space = HostMappedAddressSpace::new(8);
+        let gpu = GpuExecutor::start_with(super::NullRenderer, space.memory_view());
+        let syncpoints = gpu.syncpoints();
+        let before = syncpoints.read(9).expect("syncpoint 9 readable");
+        let channel = gpu.create_channel();
+        let as_id = gpu.create_address_space();
+        gpu.bind_channel(channel, as_id);
+
+        let panicked = Arc::new(AtomicBool::new(false));
+        let faulty = FaultySync {
+            panicked: Arc::clone(&panicked),
+        };
+        gpu.context().register_sync_action(Box::new(faulty), false);
+        gpu.push_host_command_buffer(channel, &INCREMENT);
+        gpu.signal_new_entries();
+        wait_until("panic", || panicked.load(Ordering::SeqCst));
+
+        let lost = syncpoints.read(9).expect("syncpoint 9 readable");
+        gpu.push_host_command_buffer(channel, &INCREMENT);
+        gpu.signal_new_entries();
+        wait_until("increment", || syncpoints.read(9) > Some(lost));
+        assert!(syncpoints.read(9) > Some(before));
+        gpu.stop();
+    }
+
+    #[test]
+    fn a_frame_lost_to_a_panic_is_released() {
+        let releases = Arc::new(AtomicU32::new(0));
+        let frame = || {
+            let releases = Arc::clone(&releases);
+            FrameRelease::new(Arc::new(move || {
+                releases.fetch_add(1, Ordering::SeqCst);
+            }))
+        };
+
+        let lost = frame();
+        contain_panic("lost frame", || {
+            let _lost = lost;
+            panic!("lost device");
+        });
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+
+        let presented = frame();
+        presented.release();
+        contain_panic("presented frame", || {
+            let _presented = presented;
+            panic!("lost device");
+        });
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
+
+        // Nobody is there to make use of it at the end of the run.
+        drop(frame());
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
     }
 
     /// End-to-end display presentation: enqueueing a `DisplayFrameRequest` and

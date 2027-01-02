@@ -53,6 +53,50 @@ pub enum ErrorInfo {
     Unsupported(u8),
 }
 
+impl ErrorInfo {
+    /// The error code the applet displays, e.g. `2168-0002`.
+    fn code(&self) -> String {
+        match self {
+            Self::Common {
+                module,
+                description,
+            } => format!("{module:04}-{description:04}"),
+            Self::Application { error_number, .. } => error_number.to_string(),
+            Self::Unsupported(_) => "unknown".to_owned(),
+        }
+    }
+
+    /// Log the error, so a crash log names what the guest showed the user.
+    fn log(&self) {
+        let error_code = self.code();
+        match self {
+            Self::Common {
+                module,
+                description,
+            } => tracing::error!(
+                %error_code,
+                module,
+                description,
+                "the guest displayed an error"
+            ),
+            Self::Application {
+                error_number,
+                message,
+            } => tracing::error!(
+                %error_code,
+                error_number,
+                %message,
+                "the guest displayed an application error"
+            ),
+            Self::Unsupported(error_type) => tracing::error!(
+                %error_code,
+                error_type,
+                "the guest displayed an error of an unsupported type"
+            ),
+        }
+    }
+}
+
 /// The error-display applet.
 pub struct ErrorApplet {
     state_changed: AppletStateChangedEvent,
@@ -132,7 +176,7 @@ impl IApplet for ErrorApplet {
         let error = normal
             .pop()
             .map_or(ErrorInfo::Unsupported(0), |storage| Self::parse(&storage));
-        tracing::info!(?error, "ErrorApplet");
+        error.log();
         self.last_error = Some(error);
         self.state_changed.signal();
         RESULT_SUCCESS
@@ -219,6 +263,21 @@ mod tests {
                 message: "Something failed".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn error_codes_match_what_the_console_shows() {
+        let common = ErrorInfo::Common {
+            module: 2168,
+            description: 2,
+        };
+        assert_eq!(common.code(), "2168-0002");
+        let application = ErrorInfo::Application {
+            error_number: 42,
+            message: "Something failed".to_owned(),
+        };
+        assert_eq!(application.code(), "42");
+        assert_eq!(ErrorInfo::Unsupported(7).code(), "unknown");
     }
 
     #[test]

@@ -201,6 +201,15 @@ impl UserChannelPersistence {
 /// and the host emulator relaunch loop.
 pub type SharedUserChannelPersistence = Arc<Mutex<UserChannelPersistence>>;
 
+/// Shared slot for the loaded title's NACP account-save `(data, journal)` sizes,
+/// which [`bind_application`] fills once the title is known.
+///
+/// [`bind_application`]: crate::boot::ServiceHost::bind_application
+pub type AccountSaveSizeSlot = Arc<parking_lot::Mutex<(i64, i64)>>;
+
+/// The account-save `(data, journal)` sizes used when the title's NACP declares none.
+pub const DEFAULT_ACCOUNT_SAVE_SIZES: (i64, i64) = (0x4000, 0x4000);
+
 /// Applet lifecycle messages delivered via `ReceiveMessage` (Horizon values).
 pub mod message {
     /// The applet was brought into the foreground.
@@ -262,6 +271,9 @@ pub struct AppletStateMachine {
     /// `ICommonStateGetter::GetEventHandle` and waits on it to know when to
     /// `ReceiveMessage`. Mirrors C# `AppletStateMgr.MessageEvent`.
     message_event: ServiceEvent,
+    /// Signalled when the default display resolution changes. Created when the
+    /// guest first asks for it, so mode changes before that leave nothing pending.
+    display_resolution_changed_event: Option<ServiceEvent>,
 }
 
 impl Default for AppletStateMachine {
@@ -280,6 +292,7 @@ impl Default for AppletStateMachine {
             performance_mode: PerformanceMode::Boost,
             switch2: false,
             message_event: ServiceEvent::new(),
+            display_resolution_changed_event: None,
         }
     }
 }
@@ -317,6 +330,14 @@ impl AppletStateMachine {
     #[must_use]
     pub fn message_event(&self) -> ServiceEvent {
         self.message_event.clone()
+    }
+
+    /// The default-display-resolution-change event, shared by every
+    /// `ICommonStateGetter` session.
+    pub fn display_resolution_changed_event(&mut self) -> ServiceEvent {
+        self.display_resolution_changed_event
+            .get_or_insert_with(ServiceEvent::new)
+            .clone()
     }
 
     /// `true` if a lifecycle message is pending.
@@ -358,7 +379,8 @@ impl AppletStateMachine {
     }
 
     /// Change operation mode (and matching performance mode), enqueuing the
-    /// `OperationModeChanged`/`PerformanceModeChanged` messages on change.
+    /// `OperationModeChanged`/`PerformanceModeChanged` messages on change. The
+    /// default display resolution follows the mode, so its event is signalled too.
     pub fn set_operation_mode(&mut self, mode: OperationMode) {
         if self.operation_mode != mode {
             self.operation_mode = mode;
@@ -368,6 +390,9 @@ impl AppletStateMachine {
             };
             self.push_message(message::OPERATION_MODE_CHANGED);
             self.push_message(message::PERFORMANCE_MODE_CHANGED);
+            if let Some(event) = &self.display_resolution_changed_event {
+                event.signal();
+            }
         }
     }
 
@@ -470,9 +495,6 @@ pub struct CommonStateGetter {
     /// The acquired-sleep-lock event (C# `_acquiredSleepLockEvent`) handed back by
     /// `GetAcquiredSleepLockEvent`; never signalled (we hold no real lock).
     acquired_sleep_lock_event: ServiceEvent,
-    /// The default-display-resolution-change event handed back by
-    /// `GetDefaultDisplayResolutionChangeEvent`; never signalled here.
-    display_resolution_changed_event: ServiceEvent,
     /// HDCP authentication state change event (`cmd 63`); never signalled here.
     hdcp_auth_state_changed_event: ServiceEvent,
     /// Events staged to be handed back as copy handles by the server.
@@ -487,7 +509,6 @@ impl CommonStateGetter {
             applet,
             vr_mode_enabled: false,
             acquired_sleep_lock_event: ServiceEvent::new(),
-            display_resolution_changed_event: ServiceEvent::new(),
             hdcp_auth_state_changed_event: ServiceEvent::new(),
             pending_events: Vec::new(),
         }
@@ -599,10 +620,15 @@ impl IpcService for CommonStateGetter {
                 out.extend_from_slice(&height.to_le_bytes());
                 ServiceReply::ok(out)
             }
-            // GetDefaultDisplayResolutionChangeEvent() -> handle<copy>: unsignalled.
+            // GetDefaultDisplayResolutionChangeEvent() -> handle<copy>: signalled when
+            // docking or undocking changes the resolution above.
             csg_command::GET_DEFAULT_DISPLAY_RESOLUTION_CHANGE_EVENT => {
-                self.pending_events
-                    .push(self.display_resolution_changed_event.clone());
+                let event = self
+                    .applet
+                    .lock()
+                    .expect("applet state")
+                    .display_resolution_changed_event();
+                self.pending_events.push(event);
                 ServiceReply::ok(vec![])
             }
             // GetHdcpAuthenticationState() -> s32: C# always reports `0`.
@@ -767,6 +793,8 @@ pub struct ApplicationFunctions {
     save_data: crate::services::save_data::SharedSaveData,
     /// The running application's program id (the save attribute's owner).
     program_id: crate::services::fs_proxy::ProgramIdSlot,
+    /// Loaded title's NACP account-save sizes, used by `EnsureSaveData`.
+    account_save_sizes: AccountSaveSizeSlot,
     /// Persistent user-channel stack + sub-program relaunch state shared across
     /// `ExecuteProgram` restarts (C# `AmService.UserChannelPersistence`).
     user_channel: SharedUserChannelPersistence,
@@ -792,6 +820,7 @@ impl ApplicationFunctions {
             display_version,
             save_data,
             program_id,
+            account_save_sizes: Arc::new(parking_lot::Mutex::new(DEFAULT_ACCOUNT_SAVE_SIZES)),
             user_channel: Arc::new(Mutex::new(UserChannelPersistence::new())),
             running: false,
             gpu_error_detected_event: ServiceEvent::new(),
@@ -818,6 +847,13 @@ impl ApplicationFunctions {
         self
     }
 
+    /// Share the loaded title's NACP account-save sizes used by `EnsureSaveData`.
+    #[must_use]
+    pub fn with_account_save_sizes(mut self, sizes: AccountSaveSizeSlot) -> Self {
+        self.account_save_sizes = sizes;
+        self
+    }
+
     /// Sets the loaded title's NACP `CacheStorageIndexMax` and
     /// `CacheStorageDataAndJournalSizeMax` returned by `GetCacheStorageMax` (cmd 29).
     #[must_use]
@@ -832,8 +868,9 @@ impl ApplicationFunctions {
     }
 
     /// `EnsureSaveData(nn::account::Uid) -> u64 requiredSize`: create the
-    /// user-account save if missing (C# `LibHac` `EnsureApplicationSaveData`; the
-    /// application id is the program id with its low nibble masked).
+    /// user-account save if missing, with the sizes the title's NACP declares (C#
+    /// `LibHac` `EnsureApplicationSaveData`; the application id is the program id
+    /// with its low nibble masked).
     fn ensure_save_data(&self, ctx: &ServiceContext) -> ServiceReply {
         let Some(uid) = ctx.input.get(0..16) else {
             return ServiceReply::err(rc::OBJECT_INVALID);
@@ -843,9 +880,10 @@ impl ApplicationFunctions {
             u64::from_le_bytes(uid[8..16].try_into().expect("8 bytes")),
         );
         let application_id = *self.program_id.lock() & !0xF;
+        let (size, journal_size) = *self.account_save_sizes.lock();
         match self
             .save_data
-            .ensure_application_save_data(application_id, uid, 0x4000, 0x4000)
+            .ensure_application_save_data(application_id, uid, size, journal_size)
         {
             Ok(required) => ServiceReply::ok(required.to_le_bytes().to_vec()),
             Err(e) => ServiceReply::err(e),
@@ -1252,6 +1290,83 @@ mod tests {
             store,
             Arc::new(parking_lot::Mutex::new(0)),
         )
+    }
+
+    #[test]
+    fn resolution_change_event_fires_on_dock_changes() {
+        let applet = Arc::new(Mutex::new(AppletStateMachine::new()));
+        let set_mode = |mode| applet.lock().unwrap().set_operation_mode(mode);
+        let request_event = || {
+            let mut csg = CommonStateGetter::new(Arc::clone(&applet));
+            let request = HipcMessage::default();
+            let reply = csg.dispatch(&ServiceContext {
+                command_id: csg_command::GET_DEFAULT_DISPLAY_RESOLUTION_CHANGE_EVENT,
+                input: &[],
+                request: &request,
+            });
+            assert_eq!(reply.result, 0);
+            csg.take_pending_events().pop().expect("the change event")
+        };
+
+        // The mode chosen at boot is not a change the guest missed.
+        set_mode(OperationMode::Handheld);
+        let event = request_event();
+        assert!(!event.is_signaled());
+
+        // Setting the same mode again changes nothing.
+        set_mode(OperationMode::Handheld);
+        assert!(!event.is_signaled());
+
+        // Every session shares the event.
+        let other_session = request_event();
+        set_mode(OperationMode::Console);
+        assert!(event.is_signaled());
+        assert!(other_session.is_signaled());
+    }
+
+    #[test]
+    fn ensure_save_data_uses_the_nacp_sizes() {
+        let root =
+            std::env::temp_dir().join(format!("switchemu-am-save-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(crate::services::save_data::SaveDataStore::new(root.clone()));
+        let sizes = Arc::new(parking_lot::Mutex::new(super::DEFAULT_ACCOUNT_SAVE_SIZES));
+        let program_id = Arc::new(parking_lot::Mutex::new(0x0100_0000_0001_0000));
+        let mut functions = ApplicationFunctions::new(
+            None,
+            0,
+            String::new(),
+            Arc::clone(&store),
+            Arc::clone(&program_id),
+        )
+        .with_account_save_sizes(Arc::clone(&sizes));
+        let mut ensured_sizes = |program: u64| {
+            *program_id.lock() = program;
+            let request = HipcMessage::default();
+            let reply = functions.dispatch(&ServiceContext {
+                command_id: af_command::ENSURE_SAVE_DATA,
+                input: &[1u8; 16],
+                request: &request,
+            });
+            assert_eq!(reply.result, 0);
+            let space = crate::services::save_data::space_id::USER;
+            let info = store
+                .list(Some(space))
+                .into_iter()
+                .find(|i| i.attribute.program_id == program)
+                .expect("the account save");
+            let extra = store
+                .read_extra_data(Some(space), info.save_data_id)
+                .expect("its extra data");
+            (extra.data_size, extra.journal_size)
+        };
+
+        // No NACP: the defaults.
+        assert_eq!(ensured_sizes(0x0100_0000_0001_0000), (0x4000, 0x4000));
+        // The sizes arrive after the session's `am` objects are built.
+        *sizes.lock() = (0x40_0000, 0x10_0000);
+        assert_eq!(ensured_sizes(0x0100_0000_0002_0000), (0x40_0000, 0x10_0000));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

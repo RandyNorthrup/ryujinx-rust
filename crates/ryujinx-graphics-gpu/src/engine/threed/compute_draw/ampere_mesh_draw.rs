@@ -5,12 +5,12 @@
 //!
 //! Uses persistent device buffers bound to the reserved `VtgAsCompute` slots:
 //! - `CB 1` (`VertexInfoBuffer`): draw parameters (`first_task`, `task_count`,
-//!   `max_out_verts`, `payload_stride_words`, `max_mesh_wgs_cap`) and the words at
-//!   which the tables of `SB 1` and `SB 2` start.
+//!   `max_out_verts`, `payload_stride_words`, `max_mesh_wgs_cap`), the words at
+//!   which the tables of `SB 1` and `SB 2` start, and `max_out_indices`.
 //! - `SB 0`: emitted vertex records (`u32[]`) read by the passthrough VS, followed by
 //!   the index buffer.
-//! - `SB 1`: `VkDrawIndexedIndirectCommand` (20 B) + vertex cursor (4 B), and
-//!   `task_work_table` (`[task_wg, local_mesh_wg]`).
+//! - `SB 1`: `VkDrawIndexedIndirectCommand` (20 B) + vertex cursor (4 B) + overflow
+//!   count (4 B), and `task_work_table` (`[task_wg, local_mesh_wg]`).
 //! - `SB 2`: `VkDispatchIndirectCommand` (16 B), and `task_payload_buf`.
 //!
 //! `SB 1` and `SB 2` start with [`MAX_BATCH_DRAWS`] headers. Each draw takes the next
@@ -23,6 +23,11 @@
 //! part of the scratch buffers for itself, so that their dispatches need no barriers
 //! between them, and all of them are rasterized in the same render pass.
 //!
+//! Draws that are too large for the scratch buffers or for a dispatch are split into ones
+//! with fewer tasks ([`split_draw`]). Without a task shader, all output has its place then.
+//! With one, nobody knows on the CPU how much there is, and shaders count the workgroups
+//! whose output didn't fit.
+//!
 //! Indirect draws take their parameters from GPU buffers. A compute prelude
 //! ([`build_prelude_spirv`]) with a workgroup for each draw turns the commands into
 //! `VertexInfoBuffer`s and the first `VkDispatchIndirectCommand`s, both in a control
@@ -33,6 +38,7 @@
 
 use core::array;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ryujinx_graphics_gal::enums::{BufferAccess, IndexType, SystemMemoryType};
 use ryujinx_graphics_gal::{
@@ -42,7 +48,9 @@ use ryujinx_graphics_gal::{
     TargetLanguage,
 };
 use ryujinx_graphics_shader::constants::VertexInfoBuffer;
-use ryujinx_graphics_shader::translation::mesh_emulation::MESH_VERTEX_CURSOR_WORD;
+use ryujinx_graphics_shader::translation::mesh_emulation::{
+    MESH_OVERFLOW_WORD, MESH_VERTEX_CURSOR_WORD, MeshWorkgroupOutput,
+};
 
 use crate::memory::BufferManager;
 use crate::shader::AmpereMeshProgram;
@@ -80,8 +88,8 @@ const HEADER_BYTES: i32 = HEADER_SLOTS * SLOT_STRIDE;
 const TABLE_RESERVE: i32 = HEADER_BYTES + (HEADER_SLOTS - 1) * SLOT_STRIDE;
 
 /// Clean header of `SB 1`: `VkDrawIndexedIndirectCommand { indexCount, instanceCount,
-/// firstIndex, vertexOffset, firstInstance }` and the vertex cursor.
-const DRAW_HEADER: [u32; 6] = [0, 1, 0, 0, 0, 0];
+/// firstIndex, vertexOffset, firstInstance }`, the vertex cursor and the overflow count.
+const DRAW_HEADER: [u32; 7] = [0, 1, 0, 0, 0, 0, 0];
 /// Clean header of `SB 2`: `VkDispatchIndirectCommand { x, y, z }` and padding.
 const DISPATCH_HEADER: [u32; 4] = [0, 1, 1, 0];
 /// Size of a `VkDrawIndexedIndirectCommand`.
@@ -91,10 +99,16 @@ const DRAW_HEADER_BYTES: i32 = DRAW_HEADER.len() as i32 * 4;
 /// Size of a header of `SB 2`.
 const DISPATCH_HEADER_BYTES: i32 = DISPATCH_HEADER.len() as i32 * 4;
 const _: () = assert!(DRAW_COMMAND_BYTES == MESH_VERTEX_CURSOR_WORD * 4);
-const _: () = assert!(DRAW_HEADER_BYTES == (MESH_VERTEX_CURSOR_WORD + 1) * 4);
+const _: () = assert!(MESH_OVERFLOW_WORD == MESH_VERTEX_CURSOR_WORD + 1);
+const _: () = assert!(DRAW_HEADER_BYTES == (MESH_OVERFLOW_WORD + 1) * 4);
 
 /// Size of an entry of `task_work_table`.
 const WORK_ENTRY_BYTES: i32 = 8;
+/// Mesh workgroups that a task workgroup is expected to launch at most.
+const EXPECTED_MESH_WGS_PER_TASK: u64 = 16;
+/// Most workgroups of a dispatch: the `maxComputeWorkGroupCount` that every Vulkan device
+/// supports. The backend doesn't tell whether this one supports more.
+const MAX_DISPATCH_WORKGROUPS: i32 = 65535;
 
 /// Words of the `VertexInfoBuffer` that mesh draws use: `vertex_counts` and
 /// `geometry_counts`.
@@ -113,9 +127,8 @@ const COMMAND_BYTES: i32 = 8;
 /// its dispatches even if the count buffer excludes it, so calls with a higher
 /// limit are better off with a readback of the count.
 const MAX_INDIRECT_DRAWS: i32 = 32;
-/// Most task (or mesh, without a task shader) workgroups of one indirect draw:
-/// the `maxComputeWorkGroupCount` that every Vulkan device supports.
-const MAX_INDIRECT_TASKS: i32 = 65535;
+/// Most task (or mesh, without a task shader) workgroups of one indirect draw.
+const MAX_INDIRECT_TASKS: i32 = MAX_DISPATCH_WORKGROUPS;
 /// Least scratch memory of an indirect draw that shares a batch with others.
 ///
 /// Nobody knows on the CPU what it needs. For the outputs this is what direct draws whose
@@ -146,7 +159,7 @@ const MAX_CONTROL_COMMAND_BYTES: i32 = 64 * 1024;
 const CONTROL_BYTES: i32 = CONTROL_COMMANDS_OFFSET + MAX_CONTROL_COMMAND_BYTES;
 
 /// `uvec4`s with the prelude parameters of one draw.
-const PRELUDE_PARAMETER_VECTORS: u32 = 2;
+const PRELUDE_PARAMETER_VECTORS: u32 = 3;
 /// Words of the prelude parameters of one draw.
 const PRELUDE_PARAMETER_WORDS: usize = PRELUDE_PARAMETER_VECTORS as usize * 4;
 /// Size of the prelude parameters of [`MAX_INDIRECT_DRAWS`] draws. The prelude finds those
@@ -386,7 +399,7 @@ mod spv {
 ///
 /// ```glsl
 /// layout(local_size_x = 1) in;
-/// layout(std140) uniform Parameters { uvec4 p[2 * MAX_INDIRECT_DRAWS]; };
+/// layout(std140) uniform Parameters { uvec4 p[3 * MAX_INDIRECT_DRAWS]; };
 /// buffer Control { uint control[]; };
 /// buffer DrawCommand { uint draw[]; };
 /// buffer DispatchCommand { uint dispatch[]; };
@@ -395,7 +408,8 @@ mod spv {
 ///     uint index = gl_WorkGroupID.x;
 ///     // a = { command word, has count, max tasks, max output vertices }
 ///     // b = { payload stride, max mesh workgroups, first words of the tables }
-///     uvec4 a = p[index * 2], b = p[index * 2 + 1];
+///     // c = { max output indices, unused }
+///     uvec4 a = p[index * 3], b = p[index * 3 + 1], c = p[index * 3 + 2];
 ///     uint info = index * CONTROL_DRAW_STRIDE / 4;
 ///     uint header = index * SLOT_STRIDE / 4;
 ///
@@ -405,10 +419,11 @@ mod spv {
 ///     bool runs = in_count && int(task_count) > 0;
 ///     uint tasks = runs ? min(task_count, a.z) : 0;
 ///     control[info + VERTEX_COUNTS + 0..4] = { first_task, tasks, a.w, b.x };
-///     control[info + GEOMETRY_COUNTS + 0..3] = { b.y, b.z, b.w };
+///     control[info + GEOMETRY_COUNTS + 0..4] = { b.y, b.z, b.w, c.x };
 ///     control[info + DISPATCH + 0..3] = { tasks, 1, 1 };
 ///     draw[header] = 0;
 ///     draw[header + VERTEX_CURSOR] = 0;
+///     draw[header + OVERFLOW] = 0;
 ///     dispatch[header] = 0;
 /// }
 /// ```
@@ -505,10 +520,11 @@ fn build_prelude_spirv(bindings: &PreludeBindings) -> Vec<u32> {
     let vertex_count_words =
         [0, 4, 8, 12].map(|i| word_at(VertexInfoBuffer::VERTEX_COUNTS_OFFSET + i));
     let geometry_count_words =
-        [0, 4, 8].map(|i| word_at(VertexInfoBuffer::GEOMETRY_COUNTS_OFFSET + i));
+        [0, 4, 8, 12].map(|i| word_at(VertexInfoBuffer::GEOMETRY_COUNTS_OFFSET + i));
     let dispatch_words = [0, 4, 8].map(|i| word_at(CONTROL_DISPATCH_OFFSET as usize + i));
     let count_word = word_at(CONTROL_COUNT_OFFSET as usize);
     let vertex_cursor_word = word_at(MESH_VERTEX_CURSOR_WORD as usize * 4);
+    let overflow_word = word_at(MESH_OVERFLOW_WORD as usize * 4);
 
     s.op(spv::OP_TYPE_ARRAY, &[parameter_array, uvec4, vector_count]);
     s.op(spv::OP_TYPE_STRUCT, &[parameter_struct, parameter_array]);
@@ -552,6 +568,7 @@ fn build_prelude_spirv(bindings: &PreludeBindings) -> Vec<u32> {
     let draw_index = s.value(spv::OP_LOAD, uint, &[index_pointer]);
     let first_vector = s.value(spv::OP_I_MUL, uint, &[draw_index, vectors_per_draw]);
     let second_vector = s.value(spv::OP_I_ADD, uint, &[first_vector, one]);
+    let third_vector = s.value(spv::OP_I_ADD, uint, &[first_vector, two]);
     let info = s.value(spv::OP_I_MUL, uint, &[draw_index, info_words]);
     let header = s.value(spv::OP_I_MUL, uint, &[draw_index, header_words]);
 
@@ -571,6 +588,7 @@ fn build_prelude_spirv(bindings: &PreludeBindings) -> Vec<u32> {
         work_table_word,
         payload_table_word,
     ] = [zero, one, two, three].map(|component| parameter(second_vector, component));
+    let max_out_indices = parameter(third_vector, zero);
 
     let first_task_word = s.value(spv::OP_I_ADD, uint, &[command_word, one]);
     let mut load_control = |word: u32| {
@@ -600,7 +618,12 @@ fn build_prelude_spirv(bindings: &PreludeBindings) -> Vec<u32> {
     for (word, value) in vertex_count_words.into_iter().zip(vertex_counts) {
         store(control, info, word, value);
     }
-    let geometry_counts = [max_mesh_wgs, work_table_word, payload_table_word];
+    let geometry_counts = [
+        max_mesh_wgs,
+        work_table_word,
+        payload_table_word,
+        max_out_indices,
+    ];
     for (word, value) in geometry_count_words.into_iter().zip(geometry_counts) {
         store(control, info, word, value);
     }
@@ -609,6 +632,7 @@ fn build_prelude_spirv(bindings: &PreludeBindings) -> Vec<u32> {
     }
     store(draw_command, header, zero, zero);
     store(draw_command, header, vertex_cursor_word, zero);
+    store(draw_command, header, overflow_word, zero);
     store(dispatch_command, header, zero, zero);
 
     s.op(spv::OP_RETURN, &[]);
@@ -681,42 +705,98 @@ struct Slice {
     size: i32,
 }
 
+/// Returns the most vertices and indices that a mesh workgroup writes to `SB 0`.
+fn workgroup_output(mesh: &AmpereMeshProgram) -> MeshWorkgroupOutput {
+    let [flat, indexed] = [false, true].map(|indexed| {
+        MeshWorkgroupOutput::new(
+            mesh.max_vertices,
+            mesh.max_primitives.max(1),
+            mesh.indices_per_prim,
+            indexed,
+        )
+    });
+    // The translator decides between the two.
+    let vertices = match mesh.mesh_as_compute.info.geometry_max_output_vertices {
+        count @ 1.. => count as u32,
+        _ => flat.vertices.max(indexed.vertices),
+    };
+    MeshWorkgroupOutput {
+        vertices,
+        indices: flat.indices,
+    }
+}
+
+/// Returns the bytes of `SB 0` that a mesh workgroup with the most output takes.
+fn workgroup_bytes(mesh: &AmpereMeshProgram) -> u64 {
+    let output = workgroup_output(mesh);
+    (u64::from(output.vertices) * record_words(mesh) as u64 + u64::from(output.indices)) * 4
+}
+
+/// Returns the distance between two payloads in `SB 2`, in words.
+fn payload_stride_words(mesh: &AmpereMeshProgram) -> i32 {
+    mesh.payload_stride_words.max(32) as i32
+}
+
+/// Returns how many mesh workgroups a draw is expected to launch at most. Only the task
+/// shader knows that, if there is one.
+fn expected_mesh_wgs(mesh: &AmpereMeshProgram, task_count: i32) -> u64 {
+    let tasks = task_count.max(0) as u64;
+    if mesh.task_as_compute.is_some() {
+        tasks * EXPECTED_MESH_WGS_PER_TASK
+    } else {
+        tasks
+    }
+}
+
 /// Returns the scratch memory that a draw with `task_count` tasks needs, at most
 /// [`MAX_SB_BYTES`].
 fn scratch_needs(mesh: &AmpereMeshProgram, task_count: i32) -> [i32; 3] {
-    let tasks = task_count.max(0) as u64;
-    // `SB 0` has room for as many vertices as indices, and each workgroup may take up
-    // to this number of either.
-    let corners = mesh
-        .max_primitives
-        .max(1)
-        .saturating_mul(mesh.indices_per_prim.max(1));
-    let mesh_wg_bytes = u64::from(mesh.max_vertices.max(corners))
-        .saturating_mul(u64::from(mesh.record_words.max(1)) + 1)
-        .saturating_mul(4);
-
+    let mesh_wgs = expected_mesh_wgs(mesh, task_count);
+    let output_bytes = mesh_wgs.saturating_mul(workgroup_bytes(mesh));
     let needs = if mesh.task_as_compute.is_some() {
-        // Only the task shader knows how many mesh workgroups it launches. A draw in a
-        // batch gets no less room for them than one that runs alone.
-        let mesh_wgs = tasks.saturating_mul(16);
-        let payload_bytes = u64::from(mesh.payload_stride_words.max(32)) * 4;
+        // A draw in a batch gets no less room for its mesh workgroups than one that runs
+        // alone.
+        let payload_bytes = payload_stride_words(mesh) as u64 * 4;
         [
-            mesh_wgs
-                .saturating_mul(mesh_wg_bytes)
-                .max(INITIAL_SB_BYTES[0] as u64),
-            mesh_wgs
-                .saturating_mul(WORK_ENTRY_BYTES as u64)
-                .max(INITIAL_SB_BYTES[1] as u64),
-            tasks.saturating_mul(payload_bytes),
+            output_bytes.max(INITIAL_SB_BYTES[0] as u64),
+            (mesh_wgs * WORK_ENTRY_BYTES as u64).max(INITIAL_SB_BYTES[1] as u64),
+            (task_count.max(0) as u64).saturating_mul(payload_bytes),
         ]
     } else {
-        [tasks.saturating_mul(mesh_wg_bytes), 0, 0]
+        [output_bytes, 0, 0]
     };
     array::from_fn(|sb| {
         needs[sb]
             .min(MAX_SB_BYTES[sb] as u64)
             .next_multiple_of(SLOT_STRIDE as u64) as i32
     })
+}
+
+/// Returns the most tasks of a draw that fit into a dispatch and, as far as that is known
+/// on the CPU, into the largest scratch buffers.
+fn max_draw_tasks(mesh: &AmpereMeshProgram) -> i32 {
+    let tasks = if mesh.task_as_compute.is_some() {
+        MAX_SB_BYTES[2] as u64 / (payload_stride_words(mesh) as u64 * 4)
+    } else {
+        MAX_SB_BYTES[0] as u64 / workgroup_bytes(mesh)
+    };
+    tasks.clamp(1, MAX_DISPATCH_WORKGROUPS as u64) as i32
+}
+
+/// Splits a draw into ones with up to `max_tasks` of its tasks each, in their order.
+fn split_draw(
+    first_task: i32,
+    task_count: i32,
+    max_tasks: i32,
+) -> impl Iterator<Item = (i32, i32)> {
+    (0..task_count)
+        .step_by(max_tasks as usize)
+        .map(move |start| {
+            (
+                first_task.wrapping_add(start),
+                max_tasks.min(task_count - start),
+            )
+        })
 }
 
 /// Divides the scratch buffers among draws that need `needs` of them. What is left is
@@ -774,9 +854,14 @@ impl MeshBatch {
 /// What fits into the scratch memory of a draw.
 #[derive(Debug, Clone, Copy)]
 struct ScratchLimits {
-    /// Most vertices in `SB 0`, and also most indices.
+    /// Mesh workgroups that fit into `SB 0` even if all of them have the most output.
+    full_mesh_wgs: i32,
+    /// Most vertices in `SB 0`.
     max_out_verts: i32,
+    /// Most indices in `SB 0`.
+    max_out_indices: i32,
     payload_stride_words: i32,
+    /// Most mesh workgroups that task shaders can launch.
     max_mesh_wgs: i32,
     /// Task workgroups, or mesh workgroups without a task shader.
     max_tasks: i32,
@@ -784,18 +869,34 @@ struct ScratchLimits {
 
 impl ScratchLimits {
     fn new(mesh: &AmpereMeshProgram, slices: &[Slice; 3], task_count: i32) -> Self {
-        let payload_stride_words = mesh.payload_stride_words.max(32) as i32;
+        let payload_stride_words = payload_stride_words(mesh);
+        // There is room for vertices and indices in the ratio in which a full workgroup
+        // has them, as meshlets have several times more indices than vertices.
+        let output = workgroup_output(mesh);
+        let full_mesh_wgs = (slices[0].size as u64 / workgroup_bytes(mesh)) as i32;
         Self {
-            // Each vertex comes with an index.
-            max_out_verts: slices[0].size / ((record_words(mesh) + 1) * 4),
+            full_mesh_wgs,
+            max_out_verts: full_mesh_wgs * output.vertices as i32,
+            max_out_indices: full_mesh_wgs * output.indices as i32,
             payload_stride_words,
-            max_mesh_wgs: slices[1].size / WORK_ENTRY_BYTES,
+            max_mesh_wgs: (slices[1].size / WORK_ENTRY_BYTES).min(MAX_DISPATCH_WORKGROUPS),
             max_tasks: if mesh.task_as_compute.is_some() {
                 task_count.min(slices[2].size / (payload_stride_words * 4))
             } else {
                 task_count
             },
         }
+    }
+
+    /// Returns whether a draw that launches `mesh_wgs` mesh workgroups may lose some of
+    /// their output.
+    fn may_overflow(&self, mesh: &AmpereMeshProgram, mesh_wgs: u64) -> bool {
+        let fits = if mesh.task_as_compute.is_some() {
+            self.full_mesh_wgs.min(self.max_mesh_wgs)
+        } else {
+            self.full_mesh_wgs
+        };
+        mesh_wgs > fits as u64
     }
 }
 
@@ -974,12 +1075,17 @@ impl VertexInfoCache {
     }
 }
 
+/// Returns whether `RYUJINX_GTS_TRACE` is set.
+fn gts_trace() -> bool {
+    static GTS_TRACE: OnceLock<bool> = OnceLock::new();
+    *GTS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GTS_TRACE").is_some())
+}
+
 /// Logs the first draws if `RYUJINX_GTS_TRACE` is set.
 fn trace_draw(mesh: &AmpereMeshProgram, first_task: i32, tasks: i32, rasterize_enable: bool) {
-    static GTS_TRACE: OnceLock<bool> = OnceLock::new();
-    if *GTS_TRACE.get_or_init(|| std::env::var_os("RYUJINX_GTS_TRACE").is_some()) {
-        static DRAW_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = DRAW_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if gts_trace() {
+        static DRAW_LOG: AtomicU32 = AtomicU32::new(0);
+        let n = DRAW_LOG.fetch_add(1, Ordering::Relaxed);
         if n < 24 {
             eprintln!(
                 "[ampere-mesh-draw] #{n} first={first_task} cnt={tasks} has_task={} rast={rasterize_enable} rec_w={} max_p={} topo={:?}",
@@ -990,6 +1096,30 @@ fn trace_draw(mesh: &AmpereMeshProgram, first_task: i32, tasks: i32, rasterize_e
             );
         }
     }
+}
+
+/// Logs that a draw with `tasks` tasks may launch more mesh workgroups than there is room
+/// for. The same draws come again each frame, so this happens less and less often.
+fn warn_tight_scratch(tasks: i32, mesh_wgs: u64, limits: &ScratchLimits) {
+    static DRAWS: AtomicU32 = AtomicU32::new(0);
+    let n = DRAWS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if n.is_power_of_two() {
+        tracing::warn!(
+            target: "gpu",
+            "mesh draw #{n} with little scratch memory: {tasks} tasks may launch {mesh_wgs} mesh workgroups, with room for {} full ones and {} in total (RYUJINX_GTS_TRACE=1 logs lost output)",
+            limits.full_mesh_wgs,
+            limits.max_mesh_wgs,
+        );
+    }
+}
+
+/// Returns the sum of the overflow counts in `headers` of `SB 1`.
+fn overflow_count(headers: &[u8]) -> u64 {
+    headers
+        .chunks_exact(SLOT_STRIDE as usize)
+        .filter_map(|slot| slot[MESH_OVERFLOW_WORD as usize * 4..].first_chunk())
+        .map(|word| u64::from(u32::from_le_bytes(*word)))
+        .sum()
 }
 
 /// Executes Ampere Task + Mesh draws via compute dispatches + indexed indirect draws.
@@ -1052,9 +1182,32 @@ impl AmpereMeshDraw {
         self.next_slot = 0;
     }
 
+    /// Logs how many workgroups of the draws that used these slots lost output, if
+    /// `RYUJINX_GTS_TRACE` is set. Has to be called before the headers are reset.
+    ///
+    /// This waits for the GPU, so it is not for normal use.
+    fn trace_overflows<R: Renderer>(&self, renderer: &R, first_slot: i32, slots: i32) {
+        if !gts_trace() {
+            return;
+        }
+        let headers = renderer.get_buffer_data(
+            self.sb[1].handle,
+            first_slot * SLOT_STRIDE,
+            slots * SLOT_STRIDE,
+        );
+        let workgroups = overflow_count(&headers);
+        if workgroups != 0 {
+            tracing::warn!(
+                target: "gpu",
+                "{workgroups} workgroups of the last {slots} mesh draws lost output for lack of scratch memory"
+            );
+        }
+    }
+
     /// Returns the first of `count` consecutive slots with clean headers.
     fn take_slots<R: Renderer>(&mut self, renderer: &R, count: i32) -> i32 {
         if self.next_slot + count > MAX_BATCH_DRAWS {
+            self.trace_overflows(renderer, 0, MAX_BATCH_DRAWS);
             self.reset_headers(renderer, MAX_BATCH_DRAWS);
         }
         let first_slot = self.next_slot;
@@ -1159,7 +1312,7 @@ impl AmpereMeshDraw {
         pipeline.set_primitive_topology(mesh.out_topology);
         for draw in draws {
             let output = draw.slices[0];
-            let max_out_verts = draw.limits.max_out_verts;
+            let limits = &draw.limits;
             pipeline.set_storage_buffers(&[BufferAssignment::new(
                 res.vertex_output_storage_buffer_binding,
                 BufferRange::new(self.sb[0].handle, output.offset, output.size),
@@ -1167,8 +1320,8 @@ impl AmpereMeshDraw {
             pipeline.set_index_buffer(
                 BufferRange::new(
                     self.sb[0].handle,
-                    output.offset + max_out_verts * record_words(mesh) * 4,
-                    max_out_verts * 4,
+                    output.offset + limits.max_out_verts * record_words(mesh) * 4,
+                    limits.max_out_indices * 4,
                 ),
                 IndexType::UInt,
             );
@@ -1199,10 +1352,11 @@ impl AmpereMeshDraw {
         };
 
         let mut batch = MeshBatch::default();
-        for &(first_task, task_count) in draws {
-            if task_count <= 0 {
-                continue;
-            }
+        let max_tasks = max_draw_tasks(mesh);
+        let draws = draws
+            .iter()
+            .flat_map(|&(first_task, task_count)| split_draw(first_task, task_count, max_tasks));
+        for (first_task, task_count) in draws {
             let needs = scratch_needs(mesh, task_count);
             if !batch.has_room(needs) {
                 self.run_batch(renderer, mesh, &programs, &batch, rasterize_enable);
@@ -1235,6 +1389,10 @@ impl AmpereMeshDraw {
             (first_slot..).zip(batch.tasks.iter().zip(slices))
         {
             let limits = ScratchLimits::new(mesh, &slices, task_count);
+            let mesh_wgs = expected_mesh_wgs(mesh, task_count);
+            if limits.may_overflow(mesh, mesh_wgs) {
+                warn_tight_scratch(task_count, mesh_wgs, &limits);
+            }
             let vertex_info = [
                 first_task,
                 limits.max_tasks,
@@ -1243,7 +1401,7 @@ impl AmpereMeshDraw {
                 limits.max_mesh_wgs,
                 table_word(slices[1]),
                 table_word(slices[2]),
-                0,
+                limits.max_out_indices,
             ];
             draws.push(PlacedDraw {
                 slot,
@@ -1347,6 +1505,7 @@ impl AmpereMeshDraw {
         // take more VRAM than the direct draws of a game have to begin with.
         self.ensure_scratch(renderer, DEDICATED_SB_BYTES);
         self.ensure_indirect_buffers(renderer);
+        self.trace_overflows(renderer, INDIRECT_SLOT, plan.draw_count);
         let batch_size = indirect_batch_size(self.capacities());
         let draws = self.place_indirect_draws(mesh, plan.draw_count, batch_size);
         self.update_prelude_parameters(renderer, plan, &draws, count.is_some());
@@ -1480,6 +1639,10 @@ impl AmpereMeshDraw {
                 draw.limits.max_mesh_wgs,
                 table_word(draw.slices[1]),
                 table_word(draw.slices[2]),
+                draw.limits.max_out_indices,
+                0,
+                0,
+                0,
             ];
             for (dest, word) in block.chunks_exact_mut(4).zip(words) {
                 dest.copy_from_slice(&word.to_le_bytes());
@@ -1909,17 +2072,24 @@ mod tests {
         }
     }
 
+    /// Bytes of `SB 0` for a mesh workgroup of [`mesh_program`] with the most output:
+    /// 64 vertices of 8 words, and the indices of 126 triangles.
+    const FULL_WORKGROUP_BYTES: i32 = 64 * 32 + 378 * 4;
+
     fn mesh_program(has_task: bool) -> AmpereMeshProgram {
-        let stage = |name| {
+        let stage = |name, geometry_max_output_vertices| {
             ShaderAsCompute::new(
                 Arc::new(NamedProgram(name)),
-                ShaderProgramInfo::default(),
+                ShaderProgramInfo {
+                    geometry_max_output_vertices,
+                    ..ShaderProgramInfo::default()
+                },
                 ResourceReservations::new(false, true),
             )
         };
         AmpereMeshProgram {
-            task_as_compute: has_task.then(|| stage("task")),
-            mesh_as_compute: stage("mesh"),
+            task_as_compute: has_task.then(|| stage("task", 0)),
+            mesh_as_compute: stage("mesh", 64),
             out_topology: PrimitiveTopology::Triangles,
             max_vertices: 64,
             max_primitives: 126,
@@ -1964,6 +2134,15 @@ mod tests {
     ) -> Vec<Call> {
         mesh_draw.draw(renderer, mesh, &NamedProgram("passthrough"), draws, true);
         renderer.take()
+    }
+
+    /// Returns the `VertexInfoBuffer`s that `calls` upload, by their offset.
+    fn uploaded_infos(calls: &[Call], mesh_draw: &AmpereMeshDraw) -> HashMap<i32, Vec<i32>> {
+        // The first upload clears the buffer.
+        uploads(calls, mesh_draw.vertex_infos.buffer)[1..]
+            .iter()
+            .map(|&(offset, data)| (offset, to_words(data)))
+            .collect()
     }
 
     /// Returns the offset and data of each upload to `buffer`.
@@ -2020,6 +2199,8 @@ mod tests {
         written: [Vec<(i32, i32)>; 3],
         /// Start and end of the indices.
         indices: Vec<(i32, i32)>,
+        /// Most vertices and indices.
+        outputs: Vec<(i32, i32)>,
     }
 
     /// Returns what `calls` access, which are for draws with a task shader if `has_task`.
@@ -2042,7 +2223,9 @@ mod tests {
                 {
                     memory.tasks.push((info[0], info[1]));
                     let tables = [0, info[5] * 4, info[6] * 4];
-                    let mut used = [info[2] * 36, info[4] * 8, info[1] * info[3] * 4];
+                    memory.outputs.push((info[2], info[7]));
+                    let output_bytes = info[2] * 32 + info[7] * 4;
+                    let mut used = [output_bytes, info[4] * 8, info[1] * info[3] * 4];
                     if !has_task {
                         // Nothing writes the tables then.
                         used[1..].fill(0);
@@ -2291,7 +2474,7 @@ mod tests {
         let words = build_prelude_spirv(&prelude_bindings());
         let count_word = CONTROL_COUNT_OFFSET as usize / 4;
         let command_word = CONTROL_COMMANDS_OFFSET as usize / 4 + 3;
-        let used_headers = [vec![9, 1, 0, 0, 0, 7], vec![9, 1, 1, 0]];
+        let used_headers = [vec![9, 1, 0, 0, 0, 7, 3], vec![9, 1, 1, 0]];
 
         // Returns the number of tasks for the draw with index `draw`.
         let tasks = |task_count: u32, draw: u32, count: Option<u32>| {
@@ -2312,6 +2495,10 @@ mod tests {
                     333,
                     444,
                     555,
+                    666,
+                    0,
+                    0,
+                    0,
                 ]);
             let [draws, dispatches] = used_headers.clone().map(|header| {
                 let mut slot = vec![UNWRITTEN; SLOT_STRIDE as usize / 4];
@@ -2342,7 +2529,7 @@ mod tests {
             let dispatch_start = start + CONTROL_DISPATCH_OFFSET as usize / 4;
             let dispatch = &control[dispatch_start..][..3];
             let mut expected = old_control;
-            expected[start..][..7].copy_from_slice(&[
+            expected[start..][..8].copy_from_slice(&[
                 FIRST_TASK,
                 dispatch[0],
                 111,
@@ -2350,6 +2537,7 @@ mod tests {
                 333,
                 444,
                 555,
+                666,
             ]);
             expected[dispatch_start..][..3].copy_from_slice(&[dispatch[0], 1, 1]);
             assert_eq!(*control, expected);
@@ -2441,8 +2629,8 @@ mod tests {
             .position(|call| matches!(call, Call::CopyBuffer { .. }))
             .unwrap();
         let header = INDIRECT_SLOT * SLOT_STRIDE;
-        // Each vertex has 8 words and an index.
-        let max_out_verts = size0 / 36;
+        let full_wgs = size0 / FULL_WORKGROUP_BYTES;
+        let [max_out_verts, max_out_indices] = [64, 378].map(|count| full_wgs * count);
         assert_eq!(
             calls[start..],
             [
@@ -2481,7 +2669,7 @@ mod tests {
                 Call::SetTopology(PrimitiveTopology::Triangles),
                 Call::SetStorageBuffers(vec![assign(0, sb0, 0, size0, false)]),
                 Call::SetIndexBuffer(
-                    BufferRange::new(sb0, max_out_verts * 32, max_out_verts * 4),
+                    BufferRange::new(sb0, max_out_verts * 32, max_out_indices * 4),
                     IndexType::UInt
                 ),
                 Call::DrawIndexedIndirect(BufferRange::new(sb1, header, 20)),
@@ -2500,9 +2688,13 @@ mod tests {
                 size2 / (64 * 4),
                 max_out_verts,
                 64,
-                size1 / 8,
+                MAX_DISPATCH_WORKGROUPS,
                 HEADER_BYTES / 4,
                 HEADER_BYTES / 4,
+                max_out_indices,
+                0,
+                0,
+                0,
             ]
         );
 
@@ -2774,8 +2966,11 @@ mod tests {
             .map(|words| words[3])
             .collect();
         let [size, ..] = DEDICATED_SB_BYTES;
-        assert_eq!(max_out_verts[..4], [size / 4 / 36; 4]);
-        assert_eq!(max_out_verts[4], size / 36);
+        assert_eq!(
+            max_out_verts[..4],
+            [size / 4 / FULL_WORKGROUP_BYTES * 64; 4]
+        );
+        assert_eq!(max_out_verts[4], size / FULL_WORKGROUP_BYTES * 64);
 
         // The same draws need no more uploads.
         let calls = draw_indirect_count(&mut mesh_draw, &renderer, &mesh, 5);
@@ -2866,7 +3061,10 @@ mod tests {
         let dispatch_headers = clean_dispatch_headers();
         for slot in [0, MAX_BATCH_DRAWS - 1, INDIRECT_SLOT, HEADER_SLOTS - 1] {
             let start = (slot * SLOT_STRIDE) as usize;
-            assert_eq!(to_words(&draw_headers[start..][..24]), [0, 1, 0, 0, 0, 0]);
+            assert_eq!(
+                to_words(&draw_headers[start..][..28]),
+                [0, 1, 0, 0, 0, 0, 0]
+            );
             assert_eq!(to_words(&dispatch_headers[start..][..16]), [0, 1, 1, 0]);
         }
 
@@ -2930,8 +3128,8 @@ mod tests {
         let [size0, size1, size2] = mesh_draw.capacities();
         assert_eq!([size0, size1, size2], DEDICATED_SB_BYTES);
         let infos = mesh_draw.vertex_infos.buffer;
-        // Each vertex has 8 words and an index.
-        let max_out_verts = size0 / 36;
+        let full_wgs = size0 / FULL_WORKGROUP_BYTES;
+        let [max_out_verts, max_out_indices] = [64, 378].map(|count| full_wgs * count);
 
         let info_uploads = uploads(&first_calls, infos);
         assert_eq!(info_uploads.len(), 2);
@@ -2943,10 +3141,10 @@ mod tests {
                 2,
                 max_out_verts,
                 64,
-                size1 / 8,
+                MAX_DISPATCH_WORKGROUPS,
                 HEADER_BYTES / 4,
                 HEADER_BYTES / 4,
-                0
+                max_out_indices,
             ]
         );
 
@@ -2968,7 +3166,7 @@ mod tests {
                 Call::SetTopology(PrimitiveTopology::Triangles),
                 Call::SetStorageBuffers(vec![assign(0, sb0, 0, size0, false)]),
                 Call::SetIndexBuffer(
-                    BufferRange::new(sb0, max_out_verts * 32, max_out_verts * 4),
+                    BufferRange::new(sb0, max_out_verts * 32, max_out_indices * 4),
                     IndexType::UInt
                 ),
                 Call::DrawIndexedIndirect(BufferRange::new(sb1, SLOT_STRIDE, 20)),
@@ -3007,11 +3205,7 @@ mod tests {
         );
         assert_eq!(drawn_slots(&calls), [0, 1, 2]);
 
-        // The first upload clears the buffer.
-        let infos: HashMap<i32, Vec<i32>> = uploads(&calls, mesh_draw.vertex_infos.buffer)[1..]
-            .iter()
-            .map(|&(offset, data)| (offset, to_words(data)))
-            .collect();
+        let infos = uploaded_infos(&calls, &mesh_draw);
         assert_eq!(infos.len(), 3);
 
         let memory = used_memory(&calls, true, &infos, &mesh_draw.sb);
@@ -3045,10 +3239,7 @@ mod tests {
             (0..MAX_BATCH_DRAWS).collect::<Vec<_>>()
         );
 
-        let infos: HashMap<i32, Vec<i32>> = uploads(&calls, mesh_draw.vertex_infos.buffer)[1..]
-            .iter()
-            .map(|&(offset, data)| (offset, to_words(data)))
-            .collect();
+        let infos = uploaded_infos(&calls, &mesh_draw);
         assert_eq!(infos.len(), 64);
         let memory = used_memory(&calls, false, &infos, &mesh_draw.sb);
         assert_eq!(memory.tasks, draws);
@@ -3144,7 +3335,7 @@ mod tests {
                 &mut mesh_draw,
                 &renderer,
                 &mesh_program(false),
-                &[(0, 5000)],
+                &[(0, 20_000)],
             );
             assert_eq!([0, 1, 2].map(|sb| mesh_draw.sb[sb].handle), buffers);
         }
@@ -3172,12 +3363,13 @@ mod tests {
         assert_eq!(drawn_slots(&calls), [0]);
         let small = mesh_draw.sb[0].handle;
 
-        // More than the largest buffer has room for.
-        let calls = draw(&mut mesh_draw, &renderer, &mesh, &[(0, 5000)]);
+        // As many as the largest buffer has room for.
+        let tasks = max_draw_tasks(&mesh);
+        let calls = draw(&mut mesh_draw, &renderer, &mesh, &[(0, tasks)]);
         let large = mesh_draw.sb[0].handle;
         assert!(calls.contains(&Call::DeleteBuffer(small)));
         assert!(calls.contains(&Call::CreateBuffer(large, MAX_SB_BYTES[0])));
-        assert!(calls.contains(&Call::Dispatch(5000, 1, 1)));
+        assert!(calls.contains(&Call::Dispatch(tasks, 1, 1)));
         assert_eq!(uploads(&calls, mesh_draw.sb[1].handle).len(), 1);
         assert_eq!(drawn_slots(&calls), [0]);
     }
@@ -3240,11 +3432,18 @@ mod tests {
 
     #[test]
     fn scratch_needs_cover_the_largest_output() {
-        // 126 triangles with 3 vertices of 8 words and an index each.
-        let mesh = mesh_program(false);
-        let bytes = (3u32 * 126 * 3 * 36).next_multiple_of(256) as i32;
+        let aligned = |bytes: i32| (bytes as u32).next_multiple_of(256) as i32;
+        let mut mesh = mesh_program(false);
+        let bytes = aligned(3 * FULL_WORKGROUP_BYTES);
         assert_eq!(scratch_needs(&mesh, 3), [bytes, 0, 0]);
         assert_eq!(scratch_needs(&mesh, i32::MAX), [MAX_SB_BYTES[0], 0, 0]);
+
+        // 126 triangles with 3 vertices of their own, of 8 words and an index each. Without
+        // a number from the translator, it may be that many.
+        for vertices in [378, 0] {
+            mesh.mesh_as_compute.info.geometry_max_output_vertices = vertices;
+            assert_eq!(scratch_needs(&mesh, 3), [aligned(3 * 378 * 36), 0, 0]);
+        }
 
         // Vertices that no primitive uses take room as well.
         let points = AmpereMeshProgram {
@@ -3252,9 +3451,9 @@ mod tests {
             max_primitives: 1,
             indices_per_prim: 1,
             record_words: 1,
-            ..mesh_program(false)
+            ..mesh
         };
-        assert_eq!(scratch_needs(&points, 1), [256 * 8, 0, 0]);
+        assert_eq!(scratch_needs(&points, 1), [aligned(256 * 4 + 4), 0, 0]);
 
         // Task shaders may launch any number of mesh workgroups.
         let mesh = mesh_program(true);
@@ -3263,6 +3462,177 @@ mod tests {
             [INITIAL_SB_BYTES[0], INITIAL_SB_BYTES[1], 3 * 64 * 4]
         );
         assert_eq!(scratch_needs(&mesh, i32::MAX), MAX_SB_BYTES);
+    }
+
+    #[test]
+    fn thousands_of_full_meshlets_fit_into_the_largest_buffer() {
+        for (record_words, max_meshlets) in [(8, 18_850), (16, 11_966), (32, 6_915)] {
+            let mesh = AmpereMeshProgram {
+                record_words,
+                ..mesh_program(false)
+            };
+            assert_eq!(max_draw_tasks(&mesh), max_meshlets);
+
+            for meshlets in [2_500, max_meshlets] {
+                let [needed, ..] = scratch_needs(&mesh, meshlets);
+                assert!(needed <= MAX_SB_BYTES[0]);
+                let slices = [needed, 0, 0].map(|size| Slice { offset: 0, size });
+                let limits = ScratchLimits::new(&mesh, &slices, meshlets);
+                assert_eq!(limits.max_tasks, meshlets);
+                assert!(limits.max_out_verts >= meshlets * 64);
+                assert!(limits.max_out_indices >= meshlets * 126 * 3);
+                let record_bytes = limits.max_out_verts * record_words as i32 * 4;
+                assert!(record_bytes + limits.max_out_indices * 4 <= needed);
+                assert!(!limits.may_overflow(&mesh, meshlets as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn split_draws_cover_all_tasks_once() {
+        let split = |first, count, max| split_draw(first, count, max).collect::<Vec<_>>();
+        assert_eq!(split(5, 10, 10), [(5, 10)]);
+        assert_eq!(split(5, 11, 10), [(5, 10), (15, 1)]);
+        assert_eq!(split(5, 30, 10), [(5, 10), (15, 10), (25, 10)]);
+        assert_eq!(split(0, 2, 1), [(0, 1), (1, 1)]);
+        assert_eq!(split(5, 0, 10), []);
+        assert_eq!(split(5, -1, 10), []);
+
+        // Tasks are numbered with a `u32`.
+        assert_eq!(split(i32::MAX, 11, 10), [(i32::MAX, 10), (i32::MIN + 9, 1)]);
+        let (count, tasks) = split_draw(0, i32::MAX, MAX_DISPATCH_WORKGROUPS)
+            .fold((0, 0i64), |(count, tasks), draw| {
+                (count + 1, tasks + i64::from(draw.1))
+            });
+        assert_eq!((count, tasks), (32_769, i64::from(i32::MAX)));
+    }
+
+    #[test]
+    fn oversized_direct_draws_run_without_losing_meshlets() {
+        let renderer = RecordingRenderer::default();
+        let mut mesh_draw = AmpereMeshDraw::new();
+        let mesh = mesh_program(false);
+        let calls = draw(
+            &mut mesh_draw,
+            &renderer,
+            &mesh,
+            &[(7, 40_000), (90_000, 1)],
+        );
+
+        let infos = uploaded_infos(&calls, &mesh_draw);
+        let memory = used_memory(&calls, false, &infos, &mesh_draw.sb);
+        // What is left of the first draw shares a batch with the second one.
+        let tasks = [(7, 18_850), (18_857, 18_850), (37_707, 2_300), (90_000, 1)];
+        assert_eq!(memory.tasks, tasks);
+        for ((_, count), (max_verts, max_indices)) in tasks.into_iter().zip(&memory.outputs) {
+            assert!(calls.contains(&Call::Dispatch(count, 1, 1)));
+            // The slices of all meshlets fit.
+            assert!(count * 64 <= *max_verts);
+            assert!(count * 378 <= *max_indices);
+        }
+        // Each one is drawn before the next one takes its memory.
+        assert_eq!(
+            steps(&calls),
+            [
+                "mesh",
+                "dispatch",
+                "passthrough",
+                "draw",
+                "mesh",
+                "dispatch",
+                "passthrough",
+                "draw",
+                "begin",
+                "mesh",
+                "dispatch",
+                "dispatch",
+                "end",
+                "passthrough",
+                "draw",
+                "draw",
+            ]
+        );
+        assert_eq!(drawn_slots(&calls), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn dispatches_do_not_exceed_the_workgroup_limit() {
+        // Neither of them runs out of memory before.
+        let small_meshlets = AmpereMeshProgram {
+            max_primitives: 2,
+            record_words: 1,
+            ..mesh_program(false)
+        };
+        for mesh in [mesh_program(true), small_meshlets] {
+            assert_eq!(max_draw_tasks(&mesh), MAX_DISPATCH_WORKGROUPS);
+            let renderer = RecordingRenderer::default();
+            let mut mesh_draw = AmpereMeshDraw::new();
+            let calls = draw(&mut mesh_draw, &renderer, &mesh, &[(3, 70_000)]);
+
+            let dispatches: Vec<&Call> = calls
+                .iter()
+                .filter(|call| matches!(call, Call::Dispatch(..)))
+                .collect();
+            let expected = [Call::Dispatch(65_535, 1, 1), Call::Dispatch(4_465, 1, 1)];
+            assert_eq!(dispatches, expected.iter().collect::<Vec<_>>());
+            let infos = uploaded_infos(&calls, &mesh_draw);
+            let mut ranges: Vec<(i32, i32)> = infos.values().map(|i| (i[0], i[1])).collect();
+            ranges.sort_unstable();
+            assert_eq!(ranges, [(3, 65_535), (65_538, 4_465)]);
+            // Task shaders can't exceed it either.
+            assert!(infos.values().all(|info| info[4] <= 65_535));
+        }
+
+        // Large payloads run out of memory before.
+        let mesh = AmpereMeshProgram {
+            payload_stride_words: 4096,
+            ..mesh_program(true)
+        };
+        assert_eq!(max_draw_tasks(&mesh), 2048);
+        let limits = |tasks| {
+            let slices = MAX_SB_BYTES.map(|size| Slice { offset: 0, size });
+            ScratchLimits::new(&mesh, &slices, tasks)
+        };
+        assert_eq!(limits(2048).max_tasks, 2048);
+        assert_eq!(limits(2049).max_tasks, 2048);
+    }
+
+    #[test]
+    fn draws_that_may_lose_output_are_noticed() {
+        let slices = MAX_SB_BYTES.map(|size| Slice { offset: 0, size });
+        let may_overflow = |mesh: &AmpereMeshProgram, tasks| {
+            let limits = ScratchLimits::new(mesh, &slices, tasks);
+            limits.may_overflow(mesh, expected_mesh_wgs(mesh, tasks))
+        };
+        // Each task is expected to launch up to 16 of the 18,850 mesh workgroups that fit.
+        let mesh = mesh_program(true);
+        assert!(!may_overflow(&mesh, 1_178));
+        assert!(may_overflow(&mesh, 1_179));
+        // Small ones run out of work entries instead.
+        let small_meshlets = AmpereMeshProgram {
+            max_primitives: 2,
+            record_words: 1,
+            ..mesh_program(true)
+        };
+        assert!(!may_overflow(&small_meshlets, 4_095));
+        assert!(may_overflow(&small_meshlets, 4_096));
+        // Direct draws without a task shader are split before.
+        let mesh = mesh_program(false);
+        assert!(!may_overflow(&mesh, max_draw_tasks(&mesh)));
+        assert!(may_overflow(&mesh, max_draw_tasks(&mesh) + 1));
+    }
+
+    #[test]
+    fn overflow_counts_of_all_headers_are_added() {
+        let mut headers = clean_draw_headers().to_vec();
+        assert_eq!(overflow_count(&headers), 0);
+        for (slot, count) in [(0, 3u32), (1, u32::MAX), (HEADER_SLOTS - 1, 5)] {
+            let start = (slot * SLOT_STRIDE + MESH_OVERFLOW_WORD * 4) as usize;
+            headers[start..][..4].copy_from_slice(&count.to_le_bytes());
+        }
+        assert_eq!(overflow_count(&headers), u64::from(u32::MAX) + 8);
+        assert_eq!(overflow_count(&headers[..SLOT_STRIDE as usize]), 3);
+        assert_eq!(overflow_count(&[]), 0);
     }
 
     #[test]

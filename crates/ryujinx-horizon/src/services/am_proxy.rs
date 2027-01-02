@@ -24,8 +24,8 @@ use parking_lot::Mutex;
 use crate::applets::{AppletContext, AppletId};
 use crate::services::UNKNOWN_COMMAND;
 use crate::services::am::{
-    ApplicationFunctions, CommonStateGetter, SharedApplet, SharedUserChannelPersistence,
-    UserChannelPersistence, make_launch_params,
+    AccountSaveSizeSlot, ApplicationFunctions, CommonStateGetter, DEFAULT_ACCOUNT_SAVE_SIZES,
+    SharedApplet, SharedUserChannelPersistence, UserChannelPersistence, make_launch_params,
 };
 use crate::services::am_applet::ILibraryAppletCreator;
 use crate::services::am_controllers::{
@@ -39,10 +39,9 @@ use crate::sf::event::ServiceEvent;
 use crate::sf::memory::ServiceMemory;
 use crate::sf::service::{IpcService, RequestMemory, ServiceContext, ServiceReply};
 
-/// Default desired language reported to applications: a packed
-/// `nn::settings::LanguageCode` for `en-US` (the host language settings feed this
-/// once they are wired through).
-const DEFAULT_LANGUAGE_CODE: u64 = u64::from_le_bytes(*b"en-US\0\0\0");
+/// System language used when the settings name none: a packed
+/// `nn::settings::LanguageCode` for `en-US`.
+pub const DEFAULT_LANGUAGE_CODE: u64 = u64::from_le_bytes(*b"en-US\0\0\0");
 
 /// `TitleLanguage` bit index (`0..=17`) to packed `nn::settings::LanguageCode`.
 ///
@@ -70,30 +69,55 @@ const TITLE_LANGUAGE_CODES: [u64; 18] = [
     u64::from_le_bytes(*b"th\0\0\0\0\0\0"), // 17: Thai
 ];
 
-/// Bit index of the default system title language (`AmericanEnglish`).
-const DEFAULT_TITLE_LANGUAGE_BIT: u32 = 0;
+/// The packed `nn::settings::LanguageCode` for a system language named as in the
+/// emulator settings (e.g. `"Japanese"`), or `None` for an unknown name.
+#[must_use]
+pub fn system_language_code(name: &str) -> Option<u64> {
+    let bit = match name {
+        "AmericanEnglish" => 0,
+        "BritishEnglish" => 1,
+        "Japanese" => 2,
+        "French" => 3,
+        "German" => 4,
+        "LatinAmericanSpanish" => 5,
+        "Spanish" => 6,
+        "Italian" => 7,
+        "Dutch" => 8,
+        "CanadianFrench" => 9,
+        "Portuguese" => 10,
+        "Russian" => 11,
+        "Korean" => 12,
+        "TraditionalChinese" | "Taiwanese" => 13,
+        "SimplifiedChinese" | "Chinese" => 14,
+        "BrazilianPortuguese" => 15,
+        "Polish" => 16,
+        "Thai" => 17,
+        _ => return None,
+    };
+    Some(TITLE_LANGUAGE_CODES[bit])
+}
 
 /// Resolve the packed `nn::settings::LanguageCode` returned by
-/// `IApplicationFunctions::GetDesiredLanguage` given an application's NACP
-/// `SupportedLanguageFlag` bitmask.
+/// `IApplicationFunctions::GetDesiredLanguage` given the system language and an
+/// application's NACP `SupportedLanguageFlag` bitmask.
 ///
 /// Mirrors Ryubing `ApplicationFunctions.GetDesiredLanguage`: if the system
-/// language (`en-US`, bit 0) is supported (or no NACP flag is present), return
-/// `en-US`; otherwise fall back to the first supported `TitleLanguage` bit
-/// (e.g. `en-GB` for titles that ship British English rather than US English).
+/// language is supported (or no NACP flag is present), return it; otherwise fall
+/// back to the first supported `TitleLanguage` bit (e.g. `en-GB` for titles that
+/// ship British English rather than US English).
 #[must_use]
-pub const fn resolve_desired_language(supported_language_flag: u32) -> u64 {
-    if supported_language_flag == 0
-        || (supported_language_flag & (1u32 << DEFAULT_TITLE_LANGUAGE_BIT)) != 0
-    {
-        return DEFAULT_LANGUAGE_CODE;
+pub fn resolve_desired_language(system_language: u64, supported_language_flag: u32) -> u64 {
+    let supported = |bit: usize| supported_language_flag & (1u32 << bit) != 0;
+    let system_bit = TITLE_LANGUAGE_CODES
+        .iter()
+        .position(|&code| code == system_language);
+    if supported_language_flag == 0 || system_bit.is_some_and(supported) {
+        return system_language;
     }
-    let first_supported = supported_language_flag.trailing_zeros() as usize;
-    if first_supported < TITLE_LANGUAGE_CODES.len() {
-        TITLE_LANGUAGE_CODES[first_supported]
-    } else {
-        DEFAULT_LANGUAGE_CODE
-    }
+    TITLE_LANGUAGE_CODES
+        .get(supported_language_flag.trailing_zeros() as usize)
+        .copied()
+        .unwrap_or(DEFAULT_LANGUAGE_CODE)
 }
 
 /// Default applet resource user id for the single headless applet (Horizon's id
@@ -131,6 +155,8 @@ pub struct AppletProxyState {
     /// store over the default data root (a real boot shares the host's).
     save_data: crate::services::save_data::SharedSaveData,
     program_id: crate::services::fs_proxy::ProgramIdSlot,
+    /// The loaded title's NACP account-save sizes, also for `EnsureSaveData`.
+    account_save_sizes: AccountSaveSizeSlot,
     user_channel: SharedUserChannelPersistence,
 }
 
@@ -159,6 +185,7 @@ impl AppletProxyState {
                 crate::services::save_data::default_data_root(),
             )),
             program_id: Arc::new(Mutex::new(0)),
+            account_save_sizes: Arc::new(Mutex::new(DEFAULT_ACCOUNT_SAVE_SIZES)),
             user_channel: Arc::new(std::sync::Mutex::new(UserChannelPersistence::new())),
         }
     }
@@ -202,6 +229,14 @@ impl AppletProxyState {
     ) -> Self {
         self.save_data = save_data;
         self.program_id = program_id;
+        self
+    }
+
+    /// Share the loaded title's NACP account-save sizes (used by
+    /// [`ApplicationFunctions`]'s `EnsureSaveData`).
+    #[must_use]
+    pub fn with_account_save_sizes(mut self, sizes: AccountSaveSizeSlot) -> Self {
+        self.account_save_sizes = sizes;
         self
     }
 
@@ -275,6 +310,7 @@ impl AppletProxyState {
                 self.cache_storage_index_max,
                 self.cache_storage_data_and_journal_size_max,
             )
+            .with_account_save_sizes(Arc::clone(&self.account_save_sizes))
             .with_user_channel(Arc::clone(&self.user_channel)),
         )
     }
@@ -1220,14 +1256,33 @@ mod tests {
         let ja = u64::from_le_bytes(*b"ja\0\0\0\0\0\0");
 
         // Zero / no NACP -> default en-US.
-        assert_eq!(resolve_desired_language(0), en_us);
+        assert_eq!(resolve_desired_language(en_us, 0), en_us);
         // AmericanEnglish (bit 0) supported -> en-US.
-        assert_eq!(resolve_desired_language(0b111), en_us);
+        assert_eq!(resolve_desired_language(en_us, 0b111), en_us);
         // BritishEnglish + Japanese (no AmericanEnglish, e.g. Xenoblade Chronicles 3) -> en-GB.
-        assert_eq!(resolve_desired_language(0b110), en_gb);
+        assert_eq!(resolve_desired_language(en_us, 0b110), en_gb);
         // Japanese-only title -> ja.
-        assert_eq!(resolve_desired_language(1 << 2), ja);
+        assert_eq!(resolve_desired_language(en_us, 1 << 2), ja);
         // Only out-of-range bits -> default en-US.
-        assert_eq!(resolve_desired_language(1 << 30), en_us);
+        assert_eq!(resolve_desired_language(en_us, 1 << 30), en_us);
+    }
+
+    #[test]
+    fn resolve_desired_language_prefers_the_system_language() {
+        use super::{DEFAULT_LANGUAGE_CODE, resolve_desired_language, system_language_code};
+        let ja = system_language_code("Japanese").expect("a known language");
+        assert_eq!(ja, u64::from_le_bytes(*b"ja\0\0\0\0\0\0"));
+
+        // Supported, or no NACP: the language the user picked.
+        assert_eq!(resolve_desired_language(ja, 0b111), ja);
+        assert_eq!(resolve_desired_language(ja, 0), ja);
+        // Unsupported: the title's first language.
+        assert_eq!(resolve_desired_language(ja, 0b11), DEFAULT_LANGUAGE_CODE);
+
+        assert_eq!(
+            system_language_code("SimplifiedChinese"),
+            Some(u64::from_le_bytes(*b"zh-Hans\0"))
+        );
+        assert_eq!(system_language_code("Klingon"), None);
     }
 }

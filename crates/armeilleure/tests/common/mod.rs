@@ -12,6 +12,9 @@
 //!
 //! This module is the foundation for all instruction validation tests.
 
+use std::mem::ManuallyDrop;
+use std::sync::RwLock;
+
 use unicorn_engine::RegisterARM64;
 use unicorn_engine::Unicorn;
 use unicorn_engine::unicorn_const::{Arch, Mode, Prot};
@@ -32,14 +35,32 @@ pub const PSTATE_V: u32 = 28;
 /// including `FEAT_RDM`, `FEAT_FP16`, `FEAT_DotProd` and `FEAT_PAuth`.
 const CPU_MODEL_MAX: i32 = 3;
 
+/// Locked for reading while an emulator may generate code, and for writing while one
+/// is destroyed.
+///
+/// On Windows, Unicorn commits the memory for generated code in a vectored exception
+/// handler. Each emulator has its own, but all of them see the exceptions of every
+/// thread, and destroying an emulator frees its handler even if another thread is
+/// running it. That crashes the process, now and then.
+static EXCEPTION_HANDLERS: RwLock<()> = RwLock::new(());
+
 /// AArch64 emulator wrapper for instruction validation.
 pub struct UnicornAArch64<'a> {
-    emu: Unicorn<'a, ()>,
+    emu: ManuallyDrop<Unicorn<'a, ()>>,
+}
+
+impl Drop for UnicornAArch64<'_> {
+    fn drop(&mut self) {
+        let _guard = EXCEPTION_HANDLERS.write().unwrap();
+        // SAFETY: not used again after this.
+        unsafe { ManuallyDrop::drop(&mut self.emu) };
+    }
 }
 
 impl<'a> UnicornAArch64<'a> {
     /// Create a new AArch64 Unicorn emulator with code and data regions mapped.
     pub fn new() -> Self {
+        let _guard = EXCEPTION_HANDLERS.read().unwrap();
         let emu = Unicorn::new(Arch::ARM64, Mode::LITTLE_ENDIAN)
             .expect("failed to create Unicorn instance");
         Self::with_emulator(emu)
@@ -47,6 +68,7 @@ impl<'a> UnicornAArch64<'a> {
 
     /// Like [`Self::new`], on the CPU model with every optional extension.
     pub fn new_max() -> Self {
+        let _guard = EXCEPTION_HANDLERS.read().unwrap();
         let mut emu = Unicorn::new(Arch::ARM64, Mode::LITTLE_ENDIAN)
             .expect("failed to create Unicorn instance");
         emu.ctl_set_cpu_model(CPU_MODEL_MAX)
@@ -66,12 +88,15 @@ impl<'a> UnicornAArch64<'a> {
         emu.reg_write(RegisterARM64::CPACR_EL1, 0x0030_0000)
             .expect("failed to set CPACR_EL1");
 
-        Self { emu }
+        Self {
+            emu: ManuallyDrop::new(emu),
+        }
     }
 
     /// Forget all translated code, as needed before running different opcodes at
     /// an address that has already been executed.
     pub fn flush_code(&mut self) {
+        let _guard = EXCEPTION_HANDLERS.read().unwrap();
         self.emu
             .ctl_flush_tb()
             .expect("failed to flush translated code");
@@ -228,6 +253,7 @@ impl<'a> UnicornAArch64<'a> {
     /// and runs for exactly 1 instruction.
     pub fn run_single(&mut self, opcode: u32) {
         self.write_opcode(CODE_BASE, opcode);
+        let _guard = EXCEPTION_HANDLERS.read().unwrap();
         self.emu
             .emu_start(CODE_BASE, CODE_BASE + 4, 0, 1)
             .expect("unicorn emu_start failed");
@@ -239,6 +265,7 @@ impl<'a> UnicornAArch64<'a> {
         for (i, &op) in opcodes.iter().enumerate() {
             self.write_opcode(CODE_BASE + (i as u64) * 4, op);
         }
+        let _guard = EXCEPTION_HANDLERS.read().unwrap();
         self.emu
             .emu_start(
                 CODE_BASE,
@@ -258,6 +285,7 @@ impl<'a> UnicornAArch64<'a> {
             self.write_opcode(CODE_BASE + (i as u64) * 4, op);
         }
         let ret_addr = CODE_BASE + ((opcodes.len() - 1) as u64) * 4;
+        let _guard = EXCEPTION_HANDLERS.read().unwrap();
         self.emu
             .emu_start(CODE_BASE, ret_addr, 0, max_insns)
             .expect("unicorn emu_start failed");

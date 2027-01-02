@@ -339,6 +339,10 @@ impl GpuAccessorTrait for DiskCacheGpuAccessor {
         self.base.query_host_supports_subgroup_quad()
     }
 
+    fn query_host_supports_subgroup_arithmetic(&self) -> bool {
+        self.base.query_host_supports_subgroup_arithmetic()
+    }
+
     fn query_host_supports_buffer_device_address(&self) -> bool {
         self.base.query_host_supports_buffer_device_address()
     }

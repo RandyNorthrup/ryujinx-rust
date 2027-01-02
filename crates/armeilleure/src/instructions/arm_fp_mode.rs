@@ -8,32 +8,31 @@
 //! rounding mode or flush-to-zero, those paths would compute with the wrong
 //! mode unless the host MXCSR is kept in sync.
 //!
-//! This mirrors C# `InstEmitSimdHelper.EnterArmFpMode` / `ExitArmFpMode`: a
-//! translated block that contains floating-point arithmetic brackets its body,
-//! setting the host MXCSR from the guest FPCR on entry (and again after any
-//! `MSR FPCR`), and restoring the host default (round-to-nearest, no
-//! flush-to-zero) before it returns to the host dispatcher. Pure-integer blocks
-//! are left untouched, so integer-only hot paths pay nothing.
+//! C# does so with `InstEmitSimdHelper.EnterArmFpMode` / `ExitArmFpMode`, which
+//! bracket every function that contains floating-point arithmetic and every call it
+//! makes. Here the mode changes where guest and host code meet instead, so that guest
+//! code can call guest code without a look at the FPCR:
 //!
-//! Translated functions enter and leave each other in the host default mode, so
-//! entering the guest FP mode in every FP function's prologue, and again after
-//! each native call it makes, is what picks up an `MSR FPCR` performed by
-//! *another* function; the inline [`emit_update_arm_fp_mode`] after `MSR FPCR`
-//! covers a change made within the *same* one.
+//! - While generated code runs, MXCSR is in the mode that the FPCR in the native
+//!   context selects. The host enters it on the way into a function
+//!   ([`host_entry`](crate::codegen::host_entry)), and generated code follows each
+//!   `MSR FPCR` with [`emit_update_arm_fp_mode`].
+//! - While host code runs, MXCSR is in the host default mode (round-to-nearest, no
+//!   flush-to-zero). The host gets it back when the function returns, and every part
+//!   of the runtime that generated code calls into holds a [`HostFpMode`] meanwhile.
+//!   Helpers that stand in for guest instructions are the exception, as they have to
+//!   compute what the guest would.
 //!
 //! # Register barriers in the code generator
 //!
 //! Cranelift models FP arithmetic as pure, so only data dependencies keep an
-//! `fadd` on the right side of an MXCSR change. The transitions therefore need
-//! different barriers (see `host_call_effect` in `cranelift_lowering`):
-//!
-//! - **Enter** ([`emit_enter_arm_fp_mode`]) needs none. It only runs where every
-//!   guest register still in use was just (re)loaded from the native context: the
-//!   function prologue, which the translator places outside every loop, or right
-//!   after a supervisor call or a native guest call. No FP operation can already
-//!   have used those values.
-//! - **Update** and **exit** follow FP arithmetic on live values, so they keep
-//!   the full guest-register flush and reload.
+//! `fadd` on the right side of an MXCSR change. Hence all guest registers are flushed
+//! before the one that [`emit_update_arm_fp_mode`] makes and reloaded after it (see
+//! `host_call_effect` in `cranelift_lowering`), and likewise around a guest call, as
+//! the callee may make one. A call into the runtime needs no barrier for this, because
+//! it returns in the mode it was made in.
+
+use std::marker::PhantomData;
 
 use crate::decoders::{InstName, OpCode};
 #[cfg(target_arch = "x86_64")]
@@ -98,24 +97,15 @@ pub extern "C" fn host_set_arm_fp_mode(mode_bits: u32) {
     host_set_mxcsr(next);
 }
 
-/// Enter the guest FP mode: read the FPCR rounding / flush-to-zero flags from
-/// the native context and apply them to the host MXCSR.
-///
-/// Reading the flags from memory, rather than taking them as an argument like
-/// [`host_set_arm_fp_mode`], keeps this function's body distinct so the linker
-/// cannot fold the two together and give both the same address: the code
-/// generator treats only this one as needing no register barrier.
-///
-/// `#[inline(never)]` pins a single instance, so the address the emitter embeds
-/// is the address the code generator compares against.
+/// Enter the guest FP mode from the host default one: read the FPCR rounding /
+/// flush-to-zero flags from the native context and, if they select another mode,
+/// apply them to the host MXCSR.
 ///
 /// # Safety
 ///
-/// `ctx_base` must be the base pointer of a live [`NativeContext`] whose FPCR
-/// flags are up to date in memory.
+/// `ctx_base` must be the base pointer of a live [`NativeContext`].
 #[cfg(target_arch = "x86_64")]
-#[inline(never)]
-pub unsafe extern "C" fn host_enter_arm_fp_mode(ctx_base: *const u8) {
+pub unsafe fn host_enter_arm_fp_mode(ctx_base: *const u8) {
     let is_set = |state: FpState| {
         let flag = Register::new(state as i32, RegisterType::FpFlag);
         let offset = NativeContext::get_register_offset(flag);
@@ -137,29 +127,69 @@ pub unsafe extern "C" fn host_enter_arm_fp_mode(ctx_base: *const u8) {
     if is_set(FpState::RMode1Flag) {
         mode_bits |= mxcsr::RLO;
     }
-    host_set_arm_fp_mode(mode_bits as u32);
+    if mode_bits != 0 {
+        host_set_arm_fp_mode(mode_bits as u32);
+    }
 }
 
-/// `ldmxcsr` -- restore the host default FP mode (round-to-nearest, no
-/// flush-to-zero) in a single helper call.
+/// Restore the host default FP mode (round-to-nearest, no flush-to-zero), and return
+/// the MXCSR it replaces, if it was not in effect.
 #[cfg(target_arch = "x86_64")]
-#[inline(never)]
-pub extern "C" fn host_reset_arm_fp_mode() {
+pub fn host_reset_arm_fp_mode() -> Option<u32> {
     let cur = host_get_mxcsr();
     #[allow(clippy::cast_sign_loss)]
     let next = cur & !(mxcsr::MODE_MASK as u32);
-    host_set_mxcsr(next);
+    (next != cur).then(|| {
+        host_set_mxcsr(next);
+        cur
+    })
+}
+
+/// Keeps the thread in the host default FP mode until dropped, and then returns to the
+/// mode it was in before.
+///
+/// Whatever generated code calls must hold one while it runs host code that is not
+/// part of emulating an instruction (see the module docs).
+#[must_use]
+pub struct HostFpMode {
+    /// The MXCSR to return to, if it is in another mode.
+    #[cfg(target_arch = "x86_64")]
+    guest_mxcsr: Option<u32>,
+    /// MXCSR belongs to the thread, so the guard must stay on it.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl HostFpMode {
+    /// Switch to the host default FP mode.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(clippy::missing_const_for_fn))]
+    pub fn enter() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            guest_mxcsr: host_reset_arm_fp_mode(),
+            _not_send: PhantomData,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for HostFpMode {
+    fn drop(&mut self) {
+        if let Some(mxcsr) = self.guest_mxcsr {
+            host_set_mxcsr(mxcsr);
+        }
+    }
 }
 
 /// Whether a decoded A64 opcode performs floating-point arithmetic whose result
-/// depends on the host FP rounding / flush-to-zero mode -- i.e. whether a block
-/// containing it must bracket its body with the guest FP mode.
+/// depends on the host FP rounding / flush-to-zero mode.
+///
+/// The translator no longer asks: all guest code runs in the guest FP mode.
 ///
 /// Conservative: it includes every SIMD/FP *compute* form (so it can never miss
 /// a rounding op) except the instructions `is_fp_mode_independent` names one
 /// by one. The pure data-movement and memory forms (INS/DUP/EXT/TBL and all SIMD
-/// loads/stores) have opcode classes of their own and never round either, so
-/// integer NEON and `memcpy`/shuffle blocks stay unbracketed.
+/// loads/stores) have opcode classes of their own and never round either.
+#[allow(dead_code)]
 #[must_use]
 pub const fn opcode_uses_host_fp_mode(op: &OpCode) -> bool {
     matches!(
@@ -177,7 +207,7 @@ pub const fn opcode_uses_host_fp_mode(op: &OpCode) -> bool {
 /// Whether a SIMD instruction's emitter uses only integer, bitwise, or
 /// bit-copying host operations, whose results never depend on MXCSR.
 ///
-/// This is an allowlist: an instruction that is not named here is bracketed.
+/// This is an allowlist: an instruction that is not named here counts as dependent.
 /// Naming one means its emitter must stay free of FP arithmetic, compares, and
 /// conversions.
 const fn is_fp_mode_independent(name: InstName) -> bool {
@@ -490,51 +520,9 @@ fn emit_compute_mxcsr_mode_bits(
     ctx.ctx.bitwise_or(bits, r1_sel)
 }
 
-/// Emit code to set the host MXCSR rounding / flush-to-zero from the guest FPCR
-/// (the prologue of an FP block). Fast-paths the default IEEE-754 guest FPCR
-/// (`fz == 0 && rmode == 0`) with zero helper calls or register spills.
-/// No-op on non-x86.
-///
-/// Only emit this where the guest registers were just loaded from the native
-/// context (see the module docs): the helper call is not a barrier for FP
-/// operations emitted before it.
-pub fn emit_enter_arm_fp_mode(ctx: &mut ArmEmitterContext) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use super::inst_emit_helper::get_fp_flag;
-        use super::inst_emit_simd_helper::emit_native_call;
-        use crate::intermediate_repr::BasicBlockFrequency;
-
-        let fz = get_fp_flag(ctx, FpState::FzFlag);
-        let r0 = get_fp_flag(ctx, FpState::RMode0Flag);
-        let r1 = get_fp_flag(ctx, FpState::RMode1Flag);
-
-        // When guest FPCR is in default mode (RN, no FTZ), it matches the host
-        // default MXCSR, so skip the helper call completely on the hot path.
-        let non_default = ctx.ctx.bitwise_or(fz, r0);
-        let non_default = ctx.ctx.bitwise_or(non_default, r1);
-        let lbl_done = ctx.ctx.label();
-        ctx.ctx
-            .branch_if_false(lbl_done, non_default, BasicBlockFrequency::Default);
-
-        let ctx_ptr = ctx.ctx.load_argument(OperandType::I64, 0);
-        emit_native_call(
-            ctx,
-            host_enter_arm_fp_mode as *const (),
-            OperandType::None,
-            &[ctx_ptr],
-        );
-
-        ctx.ctx.mark_label(lbl_done, BasicBlockFrequency::Default);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = ctx;
-    }
-}
-
-/// Re-sync the host MXCSR unconditionally after a guest `MSR FPCR` / `VMSR FPSCR`
-/// within an FP block (including transitions back to default IEEE-754 mode).
+/// Re-sync the host MXCSR after a guest `MSR FPCR` / `VMSR FPSCR`. Every write of the
+/// FPCR must be followed by this, as the code that depends on it may be in another
+/// function. No-op on non-x86.
 pub fn emit_update_arm_fp_mode(ctx: &mut ArmEmitterContext) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -551,41 +539,6 @@ pub fn emit_update_arm_fp_mode(ctx: &mut ArmEmitterContext) {
             OperandType::None,
             &[mode_bits],
         );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = ctx;
-    }
-}
-
-/// Emit code to restore the host default FP mode (round-to-nearest, no
-/// flush-to-zero) before returning to the host or invoking a chained callee.
-/// Skips the helper call completely when guest FPCR is already in default mode.
-/// No-op on non-x86.
-pub fn emit_exit_arm_fp_mode(ctx: &mut ArmEmitterContext) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use super::inst_emit_helper::get_fp_flag;
-        use super::inst_emit_simd_helper::emit_native_call;
-        use crate::intermediate_repr::BasicBlockFrequency;
-
-        let fz = get_fp_flag(ctx, FpState::FzFlag);
-        let r0 = get_fp_flag(ctx, FpState::RMode0Flag);
-        let r1 = get_fp_flag(ctx, FpState::RMode1Flag);
-        let non_default = ctx.ctx.bitwise_or(fz, r0);
-        let non_default = ctx.ctx.bitwise_or(non_default, r1);
-        let lbl_done = ctx.ctx.label();
-        ctx.ctx
-            .branch_if_false(lbl_done, non_default, BasicBlockFrequency::Default);
-
-        emit_native_call(
-            ctx,
-            host_reset_arm_fp_mode as *const (),
-            OperandType::None,
-            &[],
-        );
-
-        ctx.ctx.mark_label(lbl_done, BasicBlockFrequency::Default);
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

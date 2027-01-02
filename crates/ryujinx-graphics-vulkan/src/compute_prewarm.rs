@@ -46,6 +46,7 @@ use crate::compile_gate::{CompileGate, trim_heap_after_compile};
 use crate::device::ForegroundCompiles;
 use crate::driver_cache::{CheckpointTimer, DriverPipelineCache, PsoWork};
 use crate::pipeline_cache::{ComputePipelineKey, create_compute_pipeline_with_flags};
+use crate::program::CompressedSpirv;
 
 #[cfg(windows)]
 mod os_priority {
@@ -274,8 +275,8 @@ fn host_memory_gib() -> u64 {
 pub struct ComputeJob {
     /// Identifies the pipeline. The layout has to stay alive until the job is done.
     pub key: ComputePipelineKey,
-    /// SPIR-V of the program, by stage.
-    pub spirv: Arc<Vec<(ShaderStage, Vec<u8>)>>,
+    /// LZ4-compressed SPIR-V of the program, by stage.
+    pub(crate) spirv: CompressedSpirv,
     /// Subgroup size the shader requires, if any.
     pub subgroup_size: Option<u32>,
     /// Whether `VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT` must be
@@ -1462,9 +1463,12 @@ impl ComputePrewarmer {
     ///
     /// The caller must not hold `state`.
     fn compile(&self, job: &ComputeJob, only_look_up: bool) -> Option<vk::Pipeline> {
-        let (_, bytes) = job
-            .spirv
-            .iter()
+        if !job.spirv.has_stage(ShaderStage::Compute) {
+            return None;
+        }
+        let stages = job.spirv.decompress_stages();
+        let (_, bytes) = stages
+            .into_iter()
             .find(|(stage, _)| *stage == ShaderStage::Compute)?;
         let words: Vec<u32> = bytes
             .chunks_exact(4)
@@ -1801,7 +1805,6 @@ pub mod touchy_device {
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation)]
 pub mod test_shaders {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use ash::vk;
@@ -1943,7 +1946,10 @@ pub mod test_shaders {
                     program_id,
                     pipeline_layout: self.pipeline,
                 },
-                spirv: Arc::new(vec![(ShaderStage::Compute, bytes)]),
+                spirv: crate::program::CompressedSpirv::from_stages(&[(
+                    ShaderStage::Compute,
+                    bytes,
+                )]),
                 subgroup_size: None,
                 require_full_subgroups: false,
             }
@@ -1991,7 +1997,7 @@ mod tests {
     fn job(program_id: u64) -> ComputeJob {
         ComputeJob {
             key: key(program_id),
-            spirv: Arc::new(Vec::new()),
+            spirv: crate::program::CompressedSpirv::empty(),
             subgroup_size: None,
             require_full_subgroups: false,
         }
@@ -2179,7 +2185,10 @@ mod tests {
                         let program_id = 1 + index * THREADS + thread;
                         let mut job = job(program_id);
                         job.key.pipeline_layout = vk::PipelineLayout::from_raw(program_id);
-                        job.spirv = Arc::new(vec![(ShaderStage::Compute, vec![0; 20])]);
+                        job.spirv = crate::program::CompressedSpirv::from_stages(&[(
+                            ShaderStage::Compute,
+                            vec![0; 20],
+                        )]);
                         prewarm.compile_now(&job);
                         if index % 3 == thread % 3 {
                             prewarm.trim_live_handles();
@@ -3479,7 +3488,9 @@ mod tests {
         let layout = test_shaders::Layout::new(&raw);
         let add = |program_id| {
             let job = layout.job(program_id, 10);
-            prewarm.file.add_program(program_id, &job.spirv);
+            prewarm
+                .file
+                .add_program(program_id, &job.spirv.decompress_stages());
             prewarm.compile_now(&job);
             prewarm.file.program_file(program_id).expect("path is set")
         };
@@ -3532,14 +3543,14 @@ mod tests {
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
-        let spirv = Arc::new(vec![(ShaderStage::Compute, bytes)]);
+        let spirv = crate::program::CompressedSpirv::from_stages(&[(ShaderStage::Compute, bytes)]);
         let key = |program_id| ComputePipelineKey {
             program_id,
             pipeline_layout,
         };
         let job = |program_id| ComputeJob {
             key: key(program_id),
-            spirv: Arc::clone(&spirv),
+            spirv: spirv.clone(),
             subgroup_size: None,
             require_full_subgroups: false,
         };

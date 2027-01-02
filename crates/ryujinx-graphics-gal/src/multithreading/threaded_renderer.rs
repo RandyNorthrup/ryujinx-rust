@@ -23,7 +23,8 @@ use super::render_thread::RenderThread;
 use super::threaded_pipeline::ThreadedPipeline;
 use super::threaded_resources::{
     CounterEventPool, CounterSlotPool, ThreadedCounterEvent, ThreadedImageArray, ThreadedProgram,
-    ThreadedSampler, ThreadedTexture, ThreadedTextureArray,
+    ThreadedSampler, ThreadedTexture, ThreadedTextureArray, clear_tls_counter_events,
+    pop_tls_counter_event,
 };
 use crate::enums::*;
 use crate::traits::*;
@@ -36,6 +37,10 @@ pub type BackgroundActionFn = Arc<dyn Fn(Box<dyn FnOnce() + Send>, bool) + Send 
 /// a persistently mapped `BufferAccess::STREAM` ring buffer off the render thread.
 pub type StreamBufferMappedPtrFn =
     Arc<dyn Fn(BufferHandle) -> Option<(usize, usize, bool)> + Send + Sync>;
+
+/// Callback that performs a non-blocking read of `[offset, offset + size)` from
+/// an already-retired readback snapshot off the render thread.
+pub type RetiredBufferReadFn = Arc<dyn Fn(BufferHandle, i32, i32) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Optional direct thread-safe hooks for backends with off-thread sync.
 ///
@@ -52,6 +57,8 @@ pub struct DirectBackendHooks {
     pub note_guest_sync_waiter: Arc<dyn Fn(i32) + Send + Sync>,
     /// Lock-free query of the current completed GPU sync number.
     pub get_current_sync: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Lock-free [`BackendRenderer::get_cleanup_sync`].
+    pub get_cleanup_sync: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// Dispatch a background action (e.g. async shader/pipeline compilation)
     /// directly onto the backend's worker pool without touching the render thread.
     pub background_action: BackgroundActionFn,
@@ -59,6 +66,9 @@ pub struct DirectBackendHooks {
     /// already guaranteed GPU completion, bypassing the render-thread command
     /// stream and avoiding mid-frame flushes.
     pub get_buffer_data_synced: Arc<dyn Fn(BufferHandle, i32, i32) -> Vec<u8> + Send + Sync>,
+    /// Non-blocking read of `[offset, offset + size)` from an already-retired
+    /// readback snapshot on the calling thread without touching `BatchStream`.
+    pub try_get_retired_buffer_data: RetiredBufferReadFn,
     /// Query a buffer's immutable Vulkan 64-bit device address directly on the
     /// calling thread without flushing or synchronizing the render thread.
     /// Returns `Some(addr)` whenever the handle exists (even if `addr == 0`),
@@ -293,7 +303,7 @@ pub struct DirectResourceHooks<R: BackendRenderer + 'static> {
 
 /// Maximum recycled `AsyncCounterSlot` allocations kept per thread-safe
 /// [`ThreadedRenderer`].
-const COUNTER_SLOT_POOL_CAPACITY: usize = 1024;
+const COUNTER_SLOT_POOL_CAPACITY: usize = 4096;
 
 /// The top-level threaded renderer proxy.
 pub struct ThreadedRenderer<R: BackendRenderer + 'static> {
@@ -437,6 +447,7 @@ impl<R: BackendRenderer + 'static> ThreadedRenderer<R> {
         self.begin_shutdown();
         self.stream.shutdown();
         if let Some(ref pool) = self.counter_event_pool {
+            clear_tls_counter_events::<R>(pool);
             while pool.pop().is_some() {}
         }
         if let Some(ref pool) = self.counter_slot_pool {
@@ -641,19 +652,21 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
                 ))
             },
             |event_pool| {
-                event_pool.pop().unwrap_or_else(|| {
-                    let slot = self
-                        .counter_slot_pool
-                        .as_ref()
-                        .and_then(|pool| pool.pop())
-                        .unwrap_or_else(|| Arc::new(OnceLock::new()));
-                    Arc::new(ThreadedCounterEvent::from_slot_pooled(
-                        slot,
-                        Arc::clone(&self.stream),
-                        self.counter_slot_pool.as_ref().map(Arc::clone),
-                        Arc::downgrade(event_pool),
-                    ))
-                })
+                pop_tls_counter_event::<R>(event_pool)
+                    .or_else(|| event_pool.pop())
+                    .unwrap_or_else(|| {
+                        let slot = self
+                            .counter_slot_pool
+                            .as_ref()
+                            .and_then(|pool| pool.pop())
+                            .unwrap_or_else(|| Arc::new(OnceLock::new()));
+                        Arc::new(ThreadedCounterEvent::from_slot_pooled(
+                            slot,
+                            Arc::clone(&self.stream),
+                            self.counter_slot_pool.as_ref().map(Arc::clone),
+                            Arc::downgrade(event_pool),
+                        ))
+                    })
             },
         );
         match notifier {
@@ -723,6 +736,13 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         self.hooks.as_ref().map_or_else(
             || self.stream.invoke_tagged(11, |r| r.get_current_sync()),
             |hooks| (hooks.get_current_sync)(),
+        )
+    }
+
+    fn get_cleanup_sync(&self) -> u64 {
+        self.hooks.as_ref().map_or_else(
+            || self.stream.invoke(|r| r.get_cleanup_sync()),
+            |hooks| (hooks.get_cleanup_sync)(),
         )
     }
 
@@ -991,6 +1011,17 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
         }
     }
 
+    fn try_get_retired_buffer_data(
+        &self,
+        buffer: BufferHandle,
+        offset: i32,
+        size: i32,
+    ) -> Option<Vec<u8>> {
+        self.hooks
+            .as_ref()
+            .and_then(|h| (h.try_get_retired_buffer_data)(buffer, offset, size))
+    }
+
     fn set_buffer_data(&self, buffer: BufferHandle, offset: i32, data: &[u8]) {
         self.stream.with_batch(|batch| {
             let bytes = batch.push_bytes(data);
@@ -1074,6 +1105,21 @@ impl<R: BackendRenderer + 'static> BackendRenderer for ThreadedRenderer<R> {
                 offset,
                 bytes,
             });
+        });
+    }
+
+    fn set_buffer_data_ubo_inline_with(
+        &self,
+        buffer: BufferHandle,
+        offset: usize,
+        size: usize,
+        write_fn: &mut dyn FnMut(&mut [u8]),
+    ) {
+        if size == 0 {
+            return;
+        }
+        self.stream.with_batch(|batch| {
+            batch.push_ubo_inline_with(buffer, offset, size, write_fn);
         });
     }
 
@@ -1521,8 +1567,10 @@ mod tests {
             wait_sync: Arc::new(|_| {}),
             note_guest_sync_waiter: Arc::new(|_| {}),
             get_current_sync: Arc::new(|| 0),
+            get_cleanup_sync: Arc::new(|| 0),
             background_action: Arc::new(|action, _| action()),
             get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            try_get_retired_buffer_data: Arc::new(|_, _, _| None),
             get_buffer_device_address: Arc::new(|_| Some(0)),
             get_stream_buffer_mapped_ptr: Arc::new(|_| None),
             vram_usage_mib: Arc::new(|| (0, 0)),
@@ -2108,8 +2156,10 @@ mod tests {
             wait_sync: Arc::new(|_| {}),
             note_guest_sync_waiter: Arc::new(|_| {}),
             get_current_sync: Arc::new(|| 0),
+            get_cleanup_sync: Arc::new(|| 0),
             background_action: Arc::new(|action, _| action()),
             get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            try_get_retired_buffer_data: Arc::new(|_, _, _| None),
             get_buffer_device_address: Arc::new(|_| Some(0)),
             get_stream_buffer_mapped_ptr: Arc::new(|_| None),
             vram_usage_mib: Arc::new(|| (0, 0)),
@@ -2169,8 +2219,10 @@ mod tests {
                 waiters_note.fetch_add(delta, Ordering::AcqRel);
             }),
             get_current_sync: Arc::new(|| 0),
+            get_cleanup_sync: Arc::new(|| 0),
             background_action: Arc::new(|action, _| action()),
             get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            try_get_retired_buffer_data: Arc::new(|_, _, _| None),
             get_buffer_device_address: Arc::new(|_| Some(0)),
             get_stream_buffer_mapped_ptr: Arc::new(|_| None),
             vram_usage_mib: Arc::new(|| (0, 0)),
@@ -2267,8 +2319,10 @@ mod tests {
             wait_sync: Arc::new(|_| {}),
             note_guest_sync_waiter: Arc::new(|_| {}),
             get_current_sync: Arc::new(|| 0),
+            get_cleanup_sync: Arc::new(|| 0),
             background_action: Arc::new(|action, _| action()),
             get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            try_get_retired_buffer_data: Arc::new(|_, _, _| None),
             get_buffer_device_address: Arc::new(|_| Some(0)),
             get_stream_buffer_mapped_ptr: Arc::new(|_| None),
             vram_usage_mib: Arc::new(|| (0, 0)),
@@ -2391,8 +2445,10 @@ mod tests {
             }),
             note_guest_sync_waiter: Arc::new(|_| {}),
             get_current_sync: Arc::new(|| 0),
+            get_cleanup_sync: Arc::new(|| 0),
             background_action: Arc::new(|action, _| action()),
             get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            try_get_retired_buffer_data: Arc::new(|_, _, _| None),
             get_buffer_device_address: Arc::new(|_| Some(0)),
             get_stream_buffer_mapped_ptr: Arc::new(|_| None),
             vram_usage_mib: Arc::new(|| (0, 0)),
@@ -2430,5 +2486,264 @@ mod tests {
 
         let cleared = set_guest_sync_wait_hooks(None);
         assert!(cleared.is_some());
+    }
+
+    #[test]
+    fn set_images_and_ubo_inline_with_roundtrip_and_tls_counter_pool_avoids_queue_cas() {
+        let log = Log::default();
+        let backend = stub(&log);
+        let hooks = DirectBackendHooks {
+            wait_sync: Arc::new(|_| {}),
+            note_guest_sync_waiter: Arc::new(|_| {}),
+            get_current_sync: Arc::new(|| 0),
+            get_cleanup_sync: Arc::new(|| 0),
+            background_action: Arc::new(|action, _| action()),
+            get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            try_get_retired_buffer_data: Arc::new(|_, _, _| None),
+            get_buffer_device_address: Arc::new(|_| Some(0)),
+            get_stream_buffer_mapped_ptr: Arc::new(|_| None),
+            vram_usage_mib: Arc::new(|| (0, 0)),
+            vram_spill_bytes: Arc::new(|| 0),
+            vram_suballocator_free_bytes: Arc::new(|| 0),
+            is_foreground_pso_compiling: Arc::new(|| false),
+            has_ready_counters: Arc::new(|| true),
+            try_claim_counter_update: Arc::new(|| true),
+            resolved_counter_generation: Arc::new(|| u64::MAX),
+            flush_caches: Arc::new(|| {}),
+            begin_shutdown: Arc::new(|| {}),
+            finish_caches: Arc::new(|| {}),
+        };
+        let renderer = ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks));
+
+        // 1. Batched `set_images` forwards cleanly through `BatchStream` without panicking.
+        let t0 = renderer.create_texture(texture_info());
+        let t1 = renderer.create_texture(texture_info());
+        renderer
+            .pipeline()
+            .set_images(ShaderStage::Compute, &[(0, &t0), (1, &t1)]);
+        // Redundant rebind is deduplicated by producer shadow state.
+        renderer
+            .pipeline()
+            .set_images(ShaderStage::Compute, &[(0, &t0), (1, &t1)]);
+
+        // 2. Zero-copy `set_buffer_data_ubo_inline_with` stages directly into `batch.bytes`.
+        let mut wrote = false;
+        renderer.set_buffer_data_ubo_inline_with(BufferHandle::from_raw(7), 16, 8, &mut |dst| {
+            dst.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            wrote = true;
+        });
+        assert!(wrote);
+
+        // 3. Thread-local counter free-list recycles handles without pushing into `counter_event_pool`.
+        let first = match renderer.report_counter_arc_with_notify(
+            CounterType::SamplesPassed,
+            1.0,
+            false,
+            0,
+            None,
+        ) {
+            ReportedCounter::Pending(ev) => ev,
+            ReportedCounter::Ready(_) => panic!("expected pending counter"),
+        };
+        let first_ptr = Arc::as_ptr(&first).cast::<()>();
+        // Flush render thread so `first` holds the sole strong reference to its slot.
+        let _ = renderer.program_count();
+        first.recycle();
+        // Recycled event should reside in TLS rather than hitting the shared ArrayQueue!
+        assert!(
+            renderer
+                .counter_event_pool
+                .as_ref()
+                .expect("pool")
+                .is_empty(),
+            "recycled counter event should stay in thread-local cache without ArrayQueue CAS"
+        );
+        let second = match renderer.report_counter_arc_with_notify(
+            CounterType::SamplesPassed,
+            1.0,
+            false,
+            0,
+            None,
+        ) {
+            ReportedCounter::Pending(ev) => ev,
+            ReportedCounter::Ready(_) => panic!("expected pending counter"),
+        };
+        assert_eq!(
+            Arc::as_ptr(&second).cast::<()>(),
+            first_ptr,
+            "second report_counter_arc_with_notify must reuse the TLS-recycled Arc"
+        );
+        let _ = renderer.program_count();
+        second.recycle();
+
+        // Dropping `ThreadedRenderer` clears TLS entries so no `BatchStream` cycle leaks.
+        let stream_weak = Arc::downgrade(&renderer.stream);
+        drop(t0);
+        drop(t1);
+        drop(renderer);
+        assert!(stream_weak.upgrade().is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn share_pending_isolates_invalidation_shares_result_and_recycles_cleanly() {
+        let log = Log::default();
+        let backend = stub(&log);
+        backend.immediate_counter.store(42, Ordering::Release);
+        let hooks = DirectBackendHooks {
+            wait_sync: Arc::new(|_| {}),
+            note_guest_sync_waiter: Arc::new(|_| {}),
+            get_current_sync: Arc::new(|| 0),
+            get_cleanup_sync: Arc::new(|| 0),
+            background_action: Arc::new(|action, _| action()),
+            get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            try_get_retired_buffer_data: Arc::new(|_, _, _| None),
+            get_buffer_device_address: Arc::new(|_| Some(0)),
+            get_stream_buffer_mapped_ptr: Arc::new(|_| None),
+            vram_usage_mib: Arc::new(|| (0, 0)),
+            vram_spill_bytes: Arc::new(|| 0),
+            vram_suballocator_free_bytes: Arc::new(|| 0),
+            is_foreground_pso_compiling: Arc::new(|| false),
+            has_ready_counters: Arc::new(|| true),
+            try_claim_counter_update: Arc::new(|| true),
+            resolved_counter_generation: Arc::new(|| u64::MAX),
+            flush_caches: Arc::new(|| {}),
+            begin_shutdown: Arc::new(|| {}),
+            finish_caches: Arc::new(|| {}),
+        };
+        let renderer = ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks));
+
+        let ReportedCounter::Pending(ev_a) =
+            renderer.report_counter_arc(CounterType::SamplesPassed, 1.0, false)
+        else {
+            panic!("expected Pending");
+        };
+        let ev_b = ev_a
+            .share_pending()
+            .expect("valid pending counter must support share_pending");
+        let ev_c = ev_b
+            .share_pending()
+            .expect("shared sibling must also support share_pending");
+
+        // All three handles downcast to `ThreadedCounterEvent` and share one slot.
+        let slot_a = Arc::as_ptr(
+            ev_a.as_any()
+                .and_then(|a| a.downcast_ref::<ThreadedCounterEvent<Stub>>())
+                .expect("downcast a")
+                .slot(),
+        );
+        let slot_b = Arc::as_ptr(
+            ev_b.as_any()
+                .and_then(|a| a.downcast_ref::<ThreadedCounterEvent<Stub>>())
+                .expect("downcast b")
+                .slot(),
+        );
+        let slot_c = Arc::as_ptr(
+            ev_c.as_any()
+                .and_then(|a| a.downcast_ref::<ThreadedCounterEvent<Stub>>())
+                .expect("downcast c")
+                .slot(),
+        );
+        assert_eq!(slot_a, slot_b);
+        assert_eq!(slot_b, slot_c);
+
+        // Drain render thread so the shared slot resolves to `42`.
+        let _ = renderer.program_count();
+        assert_eq!(ev_a.poll_if_valid(), CounterPollState::Ready(42));
+        assert_eq!(ev_b.poll_if_valid(), CounterPollState::Ready(42));
+        assert_eq!(ev_c.poll_if_valid(), CounterPollState::Ready(42));
+
+        // Invalidating `ev_a` must NOT poison `ev_b` or `ev_c`, and an invalid
+        // handle must refuse further `share_pending()`.
+        ev_a.set_invalid(true);
+        assert!(ev_a.invalid());
+        assert_eq!(ev_a.poll_if_valid(), CounterPollState::Invalid);
+        assert!(ev_a.share_pending().is_none());
+        assert!(!ev_b.invalid());
+        assert_eq!(ev_b.poll_if_valid(), CounterPollState::Ready(42));
+        assert!(!ev_c.invalid());
+        assert_eq!(ev_c.poll_if_valid(), CounterPollState::Ready(42));
+
+        // Invalidating `ev_b` must NOT poison `ev_c`.
+        ev_b.set_invalid(true);
+        assert_eq!(ev_b.poll_if_valid(), CounterPollState::Invalid);
+        assert_eq!(ev_c.poll_if_valid(), CounterPollState::Ready(42));
+
+        // Recycling `ev_a` and `ev_b` while `ev_c` still lives must NOT clear
+        // the shared slot out from under `ev_c`.
+        ev_a.recycle();
+        ev_b.recycle();
+        assert_eq!(ev_c.poll_if_valid(), CounterPollState::Ready(42));
+        ev_c.recycle();
+
+        // A freshly reported event after recycling must start clean (unshared, valid).
+        let ReportedCounter::Pending(ev_next) =
+            renderer.report_counter_arc(CounterType::SamplesPassed, 1.0, false)
+        else {
+            panic!("expected Pending");
+        };
+        let _ = renderer.program_count();
+        assert!(!ev_next.invalid());
+        assert_eq!(ev_next.poll_if_valid(), CounterPollState::Ready(42));
+        ev_next.recycle();
+
+        let stream_weak = Arc::downgrade(&renderer.stream);
+        drop(renderer);
+        assert!(stream_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn try_get_retired_buffer_data_forwards_via_direct_hooks_without_stalling_stream() {
+        let log = Log::default();
+        let unhooked = ThreadedRenderer::from_existing(stub(&log));
+        assert_eq!(
+            unhooked.try_get_retired_buffer_data(BufferHandle::from_raw(7), 16, 4),
+            None
+        );
+
+        let backend = stub(&log);
+        let trace = Arc::clone(&backend.trace);
+        let hooks = DirectBackendHooks {
+            wait_sync: Arc::new(|_| {}),
+            note_guest_sync_waiter: Arc::new(|_| {}),
+            get_current_sync: Arc::new(|| 0),
+            get_cleanup_sync: Arc::new(|| 0),
+            background_action: Arc::new(|action, _| action()),
+            get_buffer_data_synced: Arc::new(|_, _, _| Vec::new()),
+            try_get_retired_buffer_data: Arc::new(|handle, offset, size| {
+                (handle == BufferHandle::from_raw(7) && offset == 16 && size == 4)
+                    .then(|| vec![0xDE, 0xAD, 0xBE, 0xEF])
+            }),
+            get_buffer_device_address: Arc::new(|_| Some(0)),
+            get_stream_buffer_mapped_ptr: Arc::new(|_| None),
+            vram_usage_mib: Arc::new(|| (0, 0)),
+            vram_spill_bytes: Arc::new(|| 0),
+            vram_suballocator_free_bytes: Arc::new(|| 0),
+            is_foreground_pso_compiling: Arc::new(|| false),
+            has_ready_counters: Arc::new(|| true),
+            try_claim_counter_update: Arc::new(|| true),
+            resolved_counter_generation: Arc::new(|| u64::MAX),
+            flush_caches: Arc::new(|| {}),
+            begin_shutdown: Arc::new(|| {}),
+            finish_caches: Arc::new(|| {}),
+        };
+        let renderer = ThreadedRenderer::from_existing_with_hooks(backend, Some(hooks));
+
+        assert_eq!(
+            renderer.try_get_retired_buffer_data(BufferHandle::from_raw(7), 16, 4),
+            Some(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
+        assert_eq!(
+            renderer.try_get_retired_buffer_data(BufferHandle::from_raw(7), 0, 4),
+            None
+        );
+        assert_eq!(
+            renderer.try_get_retired_buffer_data(BufferHandle::from_raw(9), 16, 4),
+            None
+        );
+        assert!(
+            trace.lock().expect("trace").is_empty(),
+            "try_get_retired_buffer_data must bypass BatchStream completely"
+        );
     }
 }

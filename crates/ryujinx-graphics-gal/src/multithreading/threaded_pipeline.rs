@@ -253,7 +253,7 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
 
     #[inline]
     fn set_program(&self, program: &Self::Program) {
-        self.stream.push_set_program(program.inner());
+        self.stream.push_set_program(program.id(), program.inner());
     }
 
     #[inline]
@@ -270,12 +270,14 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         self.stream.push_set_image(stage, binding, texture.inner());
     }
 
+    #[inline]
+    fn set_images(&self, stage: ShaderStage, bindings: &[(i32, &Self::Texture)]) {
+        self.stream.push_set_images(stage, bindings);
+    }
+
     fn set_image_array(&self, stage: ShaderStage, binding: i32, array: &Self::ImageArray) {
-        self.stream.push_packed(RenderCmd::SetImageArray {
-            stage,
-            binding,
-            array: Arc::clone(array.inner()),
-        });
+        self.stream
+            .push_set_image_array(stage, binding, array.inner());
     }
 
     fn set_image_array_separate(
@@ -284,8 +286,12 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         set_index: i32,
         array: &Self::ImageArray,
     ) {
-        self.stream
-            .push_set_image_array_separate(stage, set_index, array.inner());
+        self.stream.push_set_image_array_separate(
+            stage,
+            set_index,
+            array.inner(),
+            array.mutation_seq(),
+        );
     }
 
     #[inline]
@@ -318,11 +324,8 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
     }
 
     fn set_texture_array(&self, stage: ShaderStage, binding: i32, array: &Self::TextureArray) {
-        self.stream.push_packed(RenderCmd::SetTextureArray {
-            stage,
-            binding,
-            array: Arc::clone(array.inner()),
-        });
+        self.stream
+            .push_set_texture_array(stage, binding, array.inner());
     }
 
     fn set_texture_array_separate(
@@ -331,8 +334,12 @@ impl<R: BackendRenderer + 'static> Pipeline for ThreadedPipeline<R> {
         set_index: i32,
         array: &Self::TextureArray,
     ) {
-        self.stream
-            .push_set_texture_array_separate(stage, set_index, array.inner());
+        self.stream.push_set_texture_array_separate(
+            stage,
+            set_index,
+            array.inner(),
+            array.mutation_seq(),
+        );
     }
 
     #[inline]
