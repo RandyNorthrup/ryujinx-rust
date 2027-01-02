@@ -24,7 +24,7 @@ use ryujinx_input::{GamepadButtonInputId, GamepadDriver, StickInputId};
 use crate::compat_report::ConsoleFamily;
 use crate::config::EmulatorConfig;
 use crate::emulator::LibraryEntry;
-use crate::updater::current_build_info;
+use crate::updater::{UpdateChannel, current_build_info};
 
 /// Number of game cards visible simultaneously in the horizontal Switch 2 carousel.
 const VISIBLE_CARDS: usize = 5;
@@ -320,6 +320,8 @@ const QUICK_SETTINGS_COUNT: usize = 13;
 /// Live update status summary displayed inside Big Picture Mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BigPictureUpdateInfo {
+    /// Effective update release channel for this session (`Stable` or `Nightly`).
+    pub channel: UpdateChannel,
     /// Concise status indicator (`"Up to date"`, `"Checking..."`, `"Update v0.6.0 available!"`, `"Installing..."`).
     pub status_indicator: String,
     /// Controller-navigable row label in Quick Settings (`"Check for Updates"`, `"Install Update vX.Y.Z & Restart"`, or `"Open Release Page"`).
@@ -331,6 +333,7 @@ pub struct BigPictureUpdateInfo {
 impl Default for BigPictureUpdateInfo {
     fn default() -> Self {
         Self {
+            channel: UpdateChannel::Stable,
             status_indicator: "Up to date".to_owned(),
             action_label: "Check for Updates".to_owned(),
             top_badge: None,
@@ -1653,7 +1656,7 @@ fn render_quick_settings_overlay<'a, M: Clone + 'a>(
                 "OFF"
             }
         ),
-        format!("Update Channel: {}", props.config.update_channel),
+        format!("Update Channel: {}", props.update_info.channel),
         "Rescan Game Library".to_owned(),
         "Close Quick Settings".to_owned(),
     ];

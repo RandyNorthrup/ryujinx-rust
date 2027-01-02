@@ -1247,7 +1247,12 @@ fn check_stable_updates_with_transport<T: UpdateTransport>(
                     saw_skipped_release = true;
                     continue;
                 }
-                if latest <= running.version {
+                let is_up_to_date = if running.is_nightly() {
+                    latest < running.version
+                } else {
+                    latest <= running.version
+                };
+                if is_up_to_date {
                     return Ok(UpdateCheckOutcome::UpToDate {
                         current: running.version.clone(),
                         latest,
@@ -4286,5 +4291,86 @@ mod tests {
             fs::read(dir.path().join("switchemu.exe")).unwrap(),
             b"NEW_NIGHTLY_EXE"
         );
+    }
+
+    #[test]
+    fn stable_channel_offers_same_base_release_to_replace_nightly_build() {
+        let stable_v060 = sample_nightly_release_json(
+            "v0.6.0",
+            "github.com",
+            false,
+            false,
+            "2027-01-05T00:00:00Z",
+            "github.com",
+        );
+
+        let mut transport = MockTransport::default();
+        transport
+            .text_responses
+            .insert(GITHUB_LATEST_RELEASE_API_URL.to_owned(), Ok(stable_v060));
+
+        // 1. Running Nightly on base 0.6.0 -> final Stable v0.6.0 must be offered.
+        let running_nightly_060 = CurrentBuildInfo::nightly(
+            AppVersion::new(0, 6, 0),
+            "nightly-2027-01-01-434a0b297",
+            Some("434a0b297".to_owned()),
+        );
+        let out_nightly = check_for_updates_for_channel_with_transport(
+            &transport,
+            &running_nightly_060,
+            UpdateChannel::Stable,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("nightly->stable same-base check");
+        match out_nightly {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.channel, UpdateChannel::Stable);
+                assert!(!info.is_nightly());
+                assert_eq!(info.latest, AppVersion::new(0, 6, 0));
+                assert_eq!(info.tag_name, "v0.6.0");
+                assert_eq!(info.target_label(), "v0.6.0");
+                assert_eq!(info.current_label, "nightly-2027-01-01-434a0b297");
+                assert!(info.can_self_update());
+            }
+            UpdateCheckOutcome::UpToDate { .. } => {
+                panic!("expected final v0.6.0 to replace same-base 0.6.0 nightly")
+            }
+        }
+
+        // 2. Running Stable 0.6.0 -> v0.6.0 still reports UpToDate.
+        let running_stable_060 = CurrentBuildInfo::stable(AppVersion::new(0, 6, 0));
+        let out_stable = check_for_updates_for_channel_with_transport(
+            &transport,
+            &running_stable_060,
+            UpdateChannel::Stable,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("stable same-version check");
+        assert!(matches!(
+            out_stable,
+            UpdateCheckOutcome::UpToDate {
+                channel: UpdateChannel::Stable,
+                latest_tag: Some(ref tag),
+                ..
+            } if tag == "v0.6.0"
+        ));
+
+        // 3. Running Nightly on newer base 0.7.0 -> older Stable v0.6.0 still reports UpToDate.
+        let running_nightly_070 = CurrentBuildInfo::nightly(
+            AppVersion::new(0, 7, 0),
+            "nightly-2027-02-01-abcdef123",
+            Some("abcdef123".to_owned()),
+        );
+        let out_older = check_for_updates_for_channel_with_transport(
+            &transport,
+            &running_nightly_070,
+            UpdateChannel::Stable,
+            Some("switchemu-windows-x86_64.zip"),
+            InstallWritability::Writable,
+        )
+        .expect("nightly->older-stable check");
+        assert!(matches!(out_older, UpdateCheckOutcome::UpToDate { .. }));
     }
 }

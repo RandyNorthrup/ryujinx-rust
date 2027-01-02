@@ -25,7 +25,7 @@ use crate::emulator::{
     CliOverrides, LaunchOptions, quick_rom_title_id, run_headless, scan_game_library,
     verify_rom_package,
 };
-use crate::gui::run_gui;
+use crate::gui::{GuiLaunchOptions, run_gui};
 use crate::save_manager::{
     backup_title_save_to_zip, import_title_save_from_path, inspect_title_save, list_installed_saves,
 };
@@ -75,9 +75,8 @@ pub fn run() -> Result<()> {
     configure_log_file(&data_dir);
     install_panic_hook(&data_dir);
     let mut config = EmulatorConfig::load_or_create(&data_dir, mode)?;
-    let effective_update_channel = args
-        .update_channel
-        .map_or(config.update_channel, CliUpdateChannel::to_channel);
+    let update_channel_override = args.update_channel.map(CliUpdateChannel::to_channel);
+    let effective_update_channel = update_channel_override.unwrap_or(config.update_channel);
     if let Some(ref prof) = args.profile {
         if !prof.trim().is_empty() {
             prof.trim().clone_into(&mut config.active_profile);
@@ -516,10 +515,6 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
-    if args.update_channel.is_some() {
-        config.update_channel = effective_update_channel;
-    }
-
     let mut relaunch_args = Vec::new();
     if args.portable {
         relaunch_args.push("--portable".to_owned());
@@ -528,15 +523,16 @@ pub fn run() -> Result<()> {
         relaunch_args.push(custom_dir.display().to_string());
     }
 
-    run_gui(
+    run_gui(GuiLaunchOptions {
         data_dir,
         config,
-        args.rom_dirs,
-        args.keys,
-        args.firmware,
-        args.big_picture,
+        extra_rom_dirs: args.rom_dirs,
+        cli_keys: args.keys,
+        cli_firmware: args.firmware,
+        start_big_picture: args.big_picture,
         relaunch_args,
-    )
+        update_channel_override,
+    })
 }
 
 fn resolve_save_target_title_id(

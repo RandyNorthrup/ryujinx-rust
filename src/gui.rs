@@ -811,6 +811,7 @@ struct SwitchEmuGui {
     running_game: Option<RunningGameProcess>,
     // Built-in update checker & verified self-updater state
     relaunch_args: Vec<String>,
+    update_channel_override: Option<UpdateChannel>,
     update_state: GuiUpdateState,
     update_banner_dismissed: bool,
     show_release_notes: bool,
@@ -824,16 +825,18 @@ struct SwitchEmuGui {
 }
 
 impl SwitchEmuGui {
-    fn new(
-        data_dir: PathBuf,
-        mut config: EmulatorConfig,
-        extra_rom_dirs: &[PathBuf],
-        cli_keys: Option<PathBuf>,
-        cli_firmware: Option<PathBuf>,
-        start_big_picture: bool,
-        relaunch_args: Vec<String>,
-    ) -> Self {
-        for dir in extra_rom_dirs {
+    fn new(options: GuiLaunchOptions) -> Self {
+        let GuiLaunchOptions {
+            data_dir,
+            mut config,
+            extra_rom_dirs,
+            cli_keys,
+            cli_firmware,
+            start_big_picture,
+            relaunch_args,
+            update_channel_override,
+        } = options;
+        for dir in &extra_rom_dirs {
             if !config.game_dirs.contains(dir) {
                 config.game_dirs.push(dir.clone());
             }
@@ -889,6 +892,7 @@ impl SwitchEmuGui {
             replay_input_path: None,
             running_game: None,
             relaunch_args,
+            update_channel_override,
             update_state: GuiUpdateState::Idle,
             update_banner_dismissed: false,
             show_release_notes: false,
@@ -1058,7 +1062,15 @@ impl SwitchEmuGui {
         }
     }
 
+    const fn effective_update_channel(&self) -> UpdateChannel {
+        match self.update_channel_override {
+            Some(channel) => channel,
+            None => self.config.update_channel,
+        }
+    }
+
     fn set_update_channel(&mut self, channel: UpdateChannel) {
+        self.update_channel_override = None;
         self.config.update_channel = channel;
         let _ = self.config.save(&self.data_dir);
         let install_in_flight = matches!(
@@ -1081,7 +1093,7 @@ impl SwitchEmuGui {
         if self.update_check_rx.is_some() || self.update_install_rx.is_some() {
             return;
         }
-        let channel = self.config.update_channel;
+        let channel = self.effective_update_channel();
         self.silent_startup_check = silent;
         self.update_state = GuiUpdateState::Checking { channel };
         if !silent {
@@ -1335,7 +1347,7 @@ impl SwitchEmuGui {
 
     fn update_status_readout(&self) -> String {
         let cur = current_build_info().display_label();
-        let cfg_channel = self.config.update_channel.short_label();
+        let cfg_channel = self.effective_update_channel().short_label();
         match &self.update_state {
             GuiUpdateState::Idle => format!("{cur} [{cfg_channel}] (not checked yet)"),
             GuiUpdateState::Checking { channel } => {
@@ -1382,19 +1394,23 @@ impl SwitchEmuGui {
     }
 
     fn big_picture_update_info(&self) -> BigPictureUpdateInfo {
-        let cfg_channel = self.config.update_channel.short_label();
+        let effective = self.effective_update_channel();
+        let cfg_channel = effective.short_label();
         match &self.update_state {
             GuiUpdateState::Idle => BigPictureUpdateInfo {
+                channel: effective,
                 status_indicator: format!("{cfg_channel} • Up to date"),
                 action_label: format!("Check for Updates ({cfg_channel})"),
                 top_badge: None,
             },
             GuiUpdateState::Checking { channel } => BigPictureUpdateInfo {
+                channel: effective,
                 status_indicator: format!("Checking {}...", channel.short_label()),
                 action_label: format!("Checking for {} Updates...", channel.short_label()),
                 top_badge: None,
             },
             GuiUpdateState::UpToDate { channel, .. } => BigPictureUpdateInfo {
+                channel: effective,
                 status_indicator: format!("{} • Up to date", channel.short_label()),
                 action_label: format!("Check for Updates ({} — Up to date)", channel.short_label()),
                 top_badge: None,
@@ -1417,17 +1433,20 @@ impl SwitchEmuGui {
                     format!("Update {target} available!")
                 };
                 BigPictureUpdateInfo {
+                    channel: effective,
                     status_indicator,
                     action_label,
                     top_badge: Some(badge),
                 }
             }
             GuiUpdateState::Installing { info, stage } => BigPictureUpdateInfo {
+                channel: effective,
                 status_indicator: "Installing...".to_owned(),
                 action_label: format!("Installing {}: {stage}", info.target_label()),
                 top_badge: Some("Updating...".to_owned()),
             },
             GuiUpdateState::Restarting { new_label, .. } => BigPictureUpdateInfo {
+                channel: effective,
                 status_indicator: format!("Restarting into {new_label}..."),
                 action_label: format!("Restarting into {new_label}..."),
                 top_badge: Some("Restarting...".to_owned()),
@@ -1445,6 +1464,7 @@ impl SwitchEmuGui {
                     },
                 );
                 BigPictureUpdateInfo {
+                    channel: effective,
                     status_indicator: "Update check failed".to_owned(),
                     action_label,
                     top_badge: None,
@@ -2995,7 +3015,7 @@ impl SwitchEmuGui {
                 ));
             }
             BigPictureCommand::CycleUpdateChannel => {
-                let next = self.config.update_channel.toggled();
+                let next = self.effective_update_channel().toggled();
                 self.set_update_channel(next);
             }
             BigPictureCommand::RefreshLibrary => {
@@ -3845,13 +3865,13 @@ impl SwitchEmuGui {
                         text("Update Channel:").width(160),
                         pick_list(
                             UpdateChannel::ALL,
-                            Some(self.config.update_channel),
+                            Some(self.effective_update_channel()),
                             Message::SelectUpdateChannel,
                         ),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
-                    text(if self.config.update_channel == UpdateChannel::Nightly {
+                    text(if self.effective_update_channel() == UpdateChannel::Nightly {
                         "Nightly builds are automated pre-releases from main (SHA-256 verified) and may contain experimental changes."
                     } else {
                         "Stable receives official tagged releases (recommended for most users)."
@@ -5670,7 +5690,7 @@ impl SwitchEmuGui {
                         text("Update Channel:").size(12),
                         pick_list(
                             UpdateChannel::ALL,
-                            Some(self.config.update_channel),
+                            Some(self.effective_update_channel()),
                             Message::SelectUpdateChannel,
                         ),
                         text(format!("•  {}", self.update_status_readout()))
@@ -5782,7 +5802,7 @@ impl SwitchEmuGui {
                     text("Update Channel:").size(12),
                     pick_list(
                         UpdateChannel::ALL,
-                        Some(self.config.update_channel),
+                        Some(self.effective_update_channel()),
                         Message::SelectUpdateChannel,
                     ),
                     text(format!(
@@ -6061,32 +6081,36 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Startup configuration passed from CLI bootstrap (`app::run`) into [`run_gui`].
+#[derive(Debug, Clone)]
+pub struct GuiLaunchOptions {
+    /// Active `SwitchEmu` user data directory (`Config.json`, saves, mods, logs).
+    pub data_dir: PathBuf,
+    /// Loaded persistent emulator configuration.
+    pub config: EmulatorConfig,
+    /// Additional `--rom-dir` paths passed on the command line.
+    pub extra_rom_dirs: Vec<PathBuf>,
+    /// Optional `--keys` CLI override directory.
+    pub cli_keys: Option<PathBuf>,
+    /// Optional `--firmware` CLI override directory.
+    pub cli_firmware: Option<PathBuf>,
+    /// Whether to start directly in Switch 2 Big Picture Mode (`--big-picture`).
+    pub start_big_picture: bool,
+    /// Arguments forwarded when relaunching after an in-place self-update.
+    pub relaunch_args: Vec<String>,
+    /// Session-only `--update-channel` override kept separate from `config.update_channel`
+    /// so unrelated saves never overwrite `Config.json`.
+    pub update_channel_override: Option<UpdateChannel>,
+}
+
 /// Launches the `iced` desktop GUI and blocks until the user closes it.
 ///
 /// # Errors
 ///
 /// Returns an error if the `iced` runtime fails to initialize or run.
-pub fn run_gui(
-    data_dir: PathBuf,
-    config: EmulatorConfig,
-    extra_rom_dirs: Vec<PathBuf>,
-    cli_keys: Option<PathBuf>,
-    cli_firmware: Option<PathBuf>,
-    start_big_picture: bool,
-    relaunch_args: Vec<String>,
-) -> Result<()> {
+pub fn run_gui(options: GuiLaunchOptions) -> Result<()> {
     iced::application(
-        move || {
-            SwitchEmuGui::new(
-                data_dir.clone(),
-                config.clone(),
-                &extra_rom_dirs,
-                cli_keys.clone(),
-                cli_firmware.clone(),
-                start_big_picture,
-                relaunch_args.clone(),
-            )
-        },
+        move || SwitchEmuGui::new(options.clone()),
         SwitchEmuGui::update,
         SwitchEmuGui::view,
     )
@@ -6109,14 +6133,32 @@ pub fn run_gui(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
-    use super::{GuiUpdateState, Message, RunningGameProcess, SwitchEmuGui};
+    use super::{GuiLaunchOptions, GuiUpdateState, Message, RunningGameProcess, SwitchEmuGui};
     use crate::big_picture::BigPictureCommand;
     use crate::config::EmulatorConfig;
     use crate::updater::{
         AppVersion, InstallWritability, ReleaseAsset, ReleaseUpdateInfo, UpdateChannel,
     };
+
+    fn test_gui(
+        data_dir: PathBuf,
+        config: EmulatorConfig,
+        update_channel_override: Option<UpdateChannel>,
+    ) -> SwitchEmuGui {
+        SwitchEmuGui::new(GuiLaunchOptions {
+            data_dir,
+            config,
+            extra_rom_dirs: Vec::new(),
+            cli_keys: None,
+            cli_firmware: None,
+            start_big_picture: false,
+            relaunch_args: Vec::new(),
+            update_channel_override,
+        })
+    }
 
     /// An installable update whose downloads are refused before any network access.
     fn refused_update() -> ReleaseUpdateInfo {
@@ -6151,7 +6193,7 @@ mod tests {
             check_updates_on_startup: false,
             ..EmulatorConfig::default()
         };
-        let mut gui = SwitchEmuGui::new(dir.clone(), config, &[], None, None, false, Vec::new());
+        let mut gui = test_gui(dir.clone(), config, None);
         gui.update_state = GuiUpdateState::Available(Box::new(refused_update()));
 
         // Stands in for the game: both run until their input ends.
@@ -6205,7 +6247,7 @@ mod tests {
             update_channel: UpdateChannel::Stable,
             ..EmulatorConfig::default()
         };
-        let mut gui = SwitchEmuGui::new(dir.clone(), config, &[], None, None, false, Vec::new());
+        let mut gui = test_gui(dir.clone(), config, None);
         gui.update_state = GuiUpdateState::Available(Box::new(refused_update()));
         gui.update_banner_dismissed = true;
         gui.show_release_notes = true;
@@ -6213,6 +6255,7 @@ mod tests {
         // Switching Stable -> Nightly via GUI message persists Config.json and clears stale state.
         let _ = gui.update(Message::SelectUpdateChannel(UpdateChannel::Nightly));
         assert_eq!(gui.config.update_channel, UpdateChannel::Nightly);
+        assert_eq!(gui.effective_update_channel(), UpdateChannel::Nightly);
         assert!(matches!(gui.update_state, GuiUpdateState::Idle));
         assert!(!gui.update_banner_dismissed);
         assert!(!gui.show_release_notes);
@@ -6226,12 +6269,70 @@ mod tests {
         gui.update_state = GuiUpdateState::Available(Box::new(refused_update()));
         let _ = gui.execute_big_picture_cmd(BigPictureCommand::CycleUpdateChannel);
         assert_eq!(gui.config.update_channel, UpdateChannel::Stable);
+        assert_eq!(gui.effective_update_channel(), UpdateChannel::Stable);
         assert!(matches!(gui.update_state, GuiUpdateState::Idle));
         let raw_cfg_stable =
             std::fs::read_to_string(dir.join("Config.json")).expect("read Config.json");
         assert!(
             raw_cfg_stable.contains("\"update_channel\": \"stable\""),
             "expected stable in Config.json, got: {raw_cfg_stable}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_update_channel_override_is_not_persisted_on_unrelated_config_saves() {
+        let dir = std::env::temp_dir().join(format!(
+            "switchemu_gui_channel_override_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        let config = EmulatorConfig {
+            game_dirs: Vec::new(),
+            check_updates_on_startup: false,
+            update_channel: UpdateChannel::Stable,
+            dark_theme: true,
+            ..EmulatorConfig::default()
+        };
+        config.save(&dir).expect("save initial stable config");
+
+        let mut gui = test_gui(dir.clone(), config, Some(UpdateChannel::Nightly));
+        assert_eq!(gui.config.update_channel, UpdateChannel::Stable);
+        assert_eq!(gui.effective_update_channel(), UpdateChannel::Nightly);
+        assert_eq!(
+            gui.big_picture_update_info().channel,
+            UpdateChannel::Nightly
+        );
+        assert!(gui.update_status_readout().contains("[Nightly]"));
+
+        // An unrelated GUI save (ToggleTheme) must preserve Config.json's persisted Stable channel.
+        let _ = gui.update(Message::ToggleTheme);
+        assert!(!gui.config.dark_theme);
+        assert_eq!(gui.config.update_channel, UpdateChannel::Stable);
+        assert_eq!(gui.effective_update_channel(), UpdateChannel::Nightly);
+        let raw_after_theme =
+            std::fs::read_to_string(dir.join("Config.json")).expect("read Config.json");
+        assert!(
+            raw_after_theme.contains("\"dark_theme\": false"),
+            "ToggleTheme should have saved Config.json: {raw_after_theme}"
+        );
+        assert!(
+            raw_after_theme.contains("\"update_channel\": \"stable\""),
+            "unrelated save overwrote persisted update_channel: {raw_after_theme}"
+        );
+
+        // Explicitly choosing a channel clears the session override and persists the selection.
+        let _ = gui.update(Message::SelectUpdateChannel(UpdateChannel::Nightly));
+        assert_eq!(gui.update_channel_override, None);
+        assert_eq!(gui.config.update_channel, UpdateChannel::Nightly);
+        let raw_after_explicit =
+            std::fs::read_to_string(dir.join("Config.json")).expect("read Config.json");
+        assert!(
+            raw_after_explicit.contains("\"update_channel\": \"nightly\""),
+            "explicit selection should persist nightly: {raw_after_explicit}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
