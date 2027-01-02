@@ -15,6 +15,7 @@ mod disk_cache_load_result;
 mod disk_cache_output_streams;
 mod guest_code_and_cb_data;
 mod parallel_disk_cache_loader;
+mod portable_validator;
 mod shader_binary_serializer;
 
 pub use background_disk_cache_writer::BackgroundDiskCacheWriter;
@@ -33,6 +34,9 @@ pub use disk_cache_load_result::DiskCacheLoadResult;
 pub use disk_cache_output_streams::DiskCacheOutputStreams;
 pub use guest_code_and_cb_data::GuestCodeAndCbData;
 pub use parallel_disk_cache_loader::ParallelDiskCacheLoader;
+pub use portable_validator::{
+    MAX_GUEST_CB1_BYTES, MAX_GUEST_CODE_BYTES, validate_portable_cache_bodies,
+};
 pub use shader_binary_serializer::{
     pack as pack_shader_binaries, unpack as unpack_shader_binaries,
 };

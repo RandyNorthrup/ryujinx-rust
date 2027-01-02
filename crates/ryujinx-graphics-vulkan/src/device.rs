@@ -53,10 +53,50 @@ pub struct PrewarmProgress {
     pub graphics_done: usize,
     /// Graphics GPL shader programs queued or actively compiling.
     pub graphics_pending: usize,
+    /// Number of driver pipeline compilations that failed across compute and graphics.
+    pub failed: u32,
     /// Whether at least one prewarm worker is actively making progress (not sleeping on RAM).
     pub active_workers: bool,
     /// Total live background prewarm worker threads across compute and graphics.
     pub total_workers: usize,
+}
+
+/// Outcome of draining background compute and graphics pipeline pre-warmers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrewarmDrainOutcome {
+    /// All queued jobs finished and all workers exited (check [`PrewarmProgress::failed`]).
+    Completed(PrewarmProgress),
+    /// Cancellation was requested and all workers exited cleanly within the stop timeout.
+    CancelledClean(PrewarmProgress),
+    /// Cancellation was requested, but at least one worker remained stuck inside a
+    /// slow Vulkan driver compile past the stop timeout. Callers must NOT reuse or
+    /// reset this device's pipeline caches.
+    CancelledTimedOut(PrewarmProgress),
+}
+
+/// Stops both prewarmers with `timeout` and, only when every worker exited
+/// cleanly, resets both prewarmers and `driver_cache` for the next batch title.
+///
+/// Returns `false` immediately on timeout without acquiring `Shard::in_use`
+/// write locks so a wedged driver compile can never deadlock reset.
+pub(crate) fn try_reset_after_stop(
+    compute: &ComputePrewarmer,
+    graphics: &GraphicsGplPrewarmer,
+    driver_cache: &DriverPipelineCache,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    compute.cancel();
+    graphics.cancel();
+    let compute_idle = compute.stop(timeout);
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if !(graphics.stop(remaining) && compute_idle) {
+        return false;
+    }
+    compute.reset_for_next_title();
+    graphics.reset_for_next_title();
+    driver_cache.reset_for_next_title();
+    true
 }
 
 /// Errors from Vulkan bring-up.
@@ -5800,6 +5840,14 @@ impl VulkanDevice {
         *saved = true;
     }
 
+    /// Saves all idle pipeline cache shards immediately and waits at most `timeout`
+    /// for any still-busy shards (used on cancellation timeout so teardown stays bounded).
+    pub fn save_pipeline_cache_bounded(&self, timeout: std::time::Duration) {
+        let mut saved = self.cache_saved.lock();
+        self.driver_cache.save_with_timeout(timeout);
+        *saved = true;
+    }
+
     /// Returns the physical GPU and Vulkan driver fingerprint for stale-cache detection.
     #[must_use]
     pub fn driver_fingerprint(&self) -> VulkanDriverFingerprint {
@@ -5821,8 +5869,10 @@ impl VulkanDevice {
     /// Returns a live snapshot of compute and graphics pipeline pre-warm progress.
     #[must_use]
     pub fn prewarm_progress(&self) -> PrewarmProgress {
-        let (compute_done, compute_pending, compute_workers) = self.compute_prewarm.progress();
-        let (graphics_done, graphics_pending, graphics_workers) = self.graphics_prewarm.progress();
+        let (compute_done, compute_pending, compute_workers, compute_failed) =
+            self.compute_prewarm.progress();
+        let (graphics_done, graphics_pending, graphics_workers, graphics_failed) =
+            self.graphics_prewarm.progress();
         let active_workers =
             self.compute_prewarm.has_active_workers() || self.graphics_prewarm.has_active_workers();
         PrewarmProgress {
@@ -5830,6 +5880,7 @@ impl VulkanDevice {
             compute_pending,
             graphics_done,
             graphics_pending,
+            failed: compute_failed.saturating_add(graphics_failed),
             active_workers,
             total_workers: compute_workers + graphics_workers,
         }
@@ -5837,13 +5888,11 @@ impl VulkanDevice {
 
     /// Blocks until all queued compute and graphics pre-warm jobs complete or `cancel`
     /// is triggered, invoking `on_progress` every ~50 ms.
-    ///
-    /// Returns `true` when pre-warming drained cleanly, or `false` if cancelled.
     pub fn drain_prewarm(
         &self,
         cancel: &std::sync::atomic::AtomicBool,
         mut on_progress: impl FnMut(PrewarmProgress),
-    ) -> bool {
+    ) -> PrewarmDrainOutcome {
         const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
         const TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
         let mut last_trim = std::time::Instant::now()
@@ -5855,13 +5904,17 @@ impl VulkanDevice {
             on_progress(progress);
 
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = self.stop_prewarm(PREWARM_DRAIN_TIMEOUT);
-                return false;
+                let stopped = self.stop_prewarm(PREWARM_DRAIN_TIMEOUT);
+                let final_progress = self.prewarm_progress();
+                on_progress(final_progress);
+                return if stopped {
+                    PrewarmDrainOutcome::CancelledClean(final_progress)
+                } else {
+                    PrewarmDrainOutcome::CancelledTimedOut(final_progress)
+                };
             }
-            if progress.total_workers == 0
-                || (progress.compute_pending == 0 && progress.graphics_pending == 0)
-            {
-                return true;
+            if progress.total_workers == 0 {
+                return PrewarmDrainOutcome::Completed(progress);
             }
             // If workers are sleeping on the CompileGate RAM reserve, trim unused
             // prewarmed live handles quietly and return heap pages to the OS so they wake.
@@ -5875,14 +5928,28 @@ impl VulkanDevice {
         }
     }
 
-    /// Stops background prewarmers and resets per-title driver pipeline cache shards
-    /// so this device can pre-compile another title cleanly in the same offline batch.
-    pub fn reset_for_next_title(&self) {
-        let _ = self.stop_prewarm(PREWARM_DRAIN_TIMEOUT);
-        self.compute_prewarm.reset_for_next_title();
-        self.graphics_prewarm.reset_for_next_title();
-        self.driver_cache.reset_for_next_title();
+    /// Stops background prewarmers and, if all workers exited cleanly within the
+    /// stop timeout, resets per-title driver pipeline cache shards so this device
+    /// can pre-compile another title cleanly in the same offline batch.
+    ///
+    /// Returns `false` without blocking on `Shard::in_use` if a worker remained
+    /// stuck inside a slow driver compile; callers must abandon reusing this
+    /// device when `false` is returned.
+    #[must_use]
+    pub fn reset_for_next_title(&self) -> bool {
+        if !try_reset_after_stop(
+            &self.compute_prewarm,
+            &self.graphics_prewarm,
+            &self.driver_cache,
+            PREWARM_DRAIN_TIMEOUT,
+        ) {
+            tracing::warn!(
+                "prewarm worker outlasted stop timeout; skipping driver cache reset to avoid blocking"
+            );
+            return false;
+        }
         *self.cache_saved.lock() = false;
+        true
     }
 
     /// Start [`Self::save_pipeline_cache`] on a worker thread. The save is dropped if

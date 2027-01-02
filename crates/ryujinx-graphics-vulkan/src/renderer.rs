@@ -176,13 +176,11 @@ impl VulkanRenderer {
 
     /// Blocks until all queued compute and graphics pre-warm jobs complete or `cancel`
     /// is triggered, invoking `on_progress` periodically.
-    ///
-    /// Returns `true` when pre-warming drained cleanly, or `false` if cancelled.
     pub fn drain_prewarm(
         &self,
         cancel: &AtomicBool,
         on_progress: impl FnMut(crate::device::PrewarmProgress),
-    ) -> bool {
+    ) -> crate::device::PrewarmDrainOutcome {
         self.device.drain_prewarm(cancel, on_progress)
     }
 
@@ -191,10 +189,18 @@ impl VulkanRenderer {
         self.device.save_pipeline_cache_all();
     }
 
-    /// Stops background prewarmers and resets per-title driver pipeline cache shards
-    /// so this renderer can pre-compile another title cleanly in the same offline batch.
-    pub fn reset_for_next_title(&self) {
-        self.device.reset_for_next_title();
+    /// Saves all idle shards immediately and waits at most `timeout` for busy shards.
+    pub fn save_pipeline_cache_bounded(&self, timeout: std::time::Duration) {
+        self.device.save_pipeline_cache_bounded(timeout);
+    }
+
+    /// Stops background prewarmers and, if all workers exited cleanly, resets per-title
+    /// driver pipeline cache shards for the next title in an offline batch.
+    ///
+    /// Returns `false` if a worker remained stuck past the stop timeout.
+    #[must_use]
+    pub fn reset_for_next_title(&self) -> bool {
+        self.device.reset_for_next_title()
     }
 
     /// Enables or disables async/GPL fast-link pipeline compilation.

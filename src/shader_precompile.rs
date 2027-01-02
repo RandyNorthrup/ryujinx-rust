@@ -21,7 +21,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -32,11 +32,12 @@ use ryujinx_graphics_gpu::GraphicsConfig;
 use ryujinx_graphics_gpu::gpu_context::GpuContext;
 use ryujinx_graphics_gpu::shader::disk_cache::{
     CODEGEN_VERSION, DiskCacheHostStorage, FILE_FORMAT_VERSION_PACKED, host_codegen_caps,
-    is_compatible_shared_version,
+    is_compatible_shared_version, validate_portable_cache_bodies,
 };
 use ryujinx_graphics_gpu::shader::{ShaderCache, ShaderCacheState};
 use ryujinx_graphics_vulkan::{
-    VulkanRenderer, parse_vk_pipeline_cache_header, prune_stale_pipeline_caches,
+    PrewarmDrainOutcome, VulkanRenderer, parse_vk_pipeline_cache_header,
+    prune_stale_pipeline_caches,
 };
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -183,6 +184,24 @@ pub struct PrecompileSidecar {
     pub shared_program_count: usize,
     /// `SwitchEmu` version that wrote this sidecar.
     pub switchemu_version: String,
+    /// Whether the pre-compile pass finished cleanly with zero load and driver compile errors.
+    ///
+    /// Written as `false` before warming starts and upgraded to `true` only after full
+    /// zero-error completion so interrupted or partially failed passes resume cleanly.
+    #[serde(default)]
+    pub complete: bool,
+}
+
+/// Returns `true` only when an offline pre-compile pass finished cleanly with zero
+/// cancellation, zero disk-cache shader load errors, and zero GPU driver compile failures.
+#[must_use]
+pub const fn can_certify_precompile_complete(
+    drained_ok: bool,
+    cancelled: bool,
+    load_errors: i32,
+    driver_failed: u32,
+) -> bool {
+    drained_ok && !cancelled && load_errors == 0 && driver_failed == 0
 }
 
 const fn default_format_version() -> u32 {
@@ -204,6 +223,8 @@ pub enum StaleReason {
     EmulatorUpdated,
     /// Host SPIR-V exists, but driver pipeline cache shards have not been warmed yet.
     MissingPipelineCache,
+    /// Previous offline pre-compile was cancelled or had compile errors; resume warming.
+    IncompletePrecompile,
     /// User explicitly requested a forced full rebuild.
     Forced,
 }
@@ -219,6 +240,9 @@ impl StaleReason {
             Self::DriverChanged => "Driver changed — rebuild recommended",
             Self::EmulatorUpdated => "SwitchEmu updated — rebuild recommended",
             Self::MissingPipelineCache => "Driver pipelines not yet warmed",
+            Self::IncompletePrecompile => {
+                "Previous pre-compile interrupted or incomplete — resume recommended"
+            }
             Self::Forced => "Forced full rebuild",
         }
     }
@@ -232,6 +256,7 @@ impl StaleReason {
                 "REBUILD SHADERS"
             }
             Self::MissingHostSpirv | Self::MissingPipelineCache => "WARM SHADERS",
+            Self::IncompletePrecompile => "RESUME WARM",
             Self::Forced => "REBUILD",
         }
     }
@@ -740,11 +765,19 @@ pub fn classify_title_cache(
                 reason: StaleReason::EmulatorUpdated,
             };
         }
+        if !sc.complete {
+            return CacheClassification::NeedsCompile {
+                program_count,
+                total_bytes,
+                reason: StaleReason::IncompletePrecompile,
+            };
+        }
     }
 
     if pso_files.is_empty() {
         let non_gpl_sidecar_matches = sidecar.as_ref().is_some_and(|sc| {
-            sc.shared_program_count == program_count
+            sc.complete
+                && sc.shared_program_count == program_count
                 && sc.shared_timestamp == summary.shared_timestamp
         });
         if non_gpl_sidecar_matches {
@@ -787,7 +820,9 @@ fn clean_stale_local_outputs(shader_dir: &Path, env: &HostShaderEnvironment, rea
         let _ = fs::remove_file(shader_dir.join("vulkan_pso.bin"));
         let _ = fs::remove_file(shader_dir.join("vulkan_pso.ver"));
     }
-    let _ = fs::remove_file(shader_dir.join(PRECOMPILE_SIDECAR_FILE));
+    if !matches!(reason, StaleReason::IncompletePrecompile) {
+        let _ = fs::remove_file(shader_dir.join(PRECOMPILE_SIDECAR_FILE));
+    }
 }
 
 /// Pre-compiles Vulkan host SPIR-V and driver PSO caches offline for `targets`
@@ -846,6 +881,7 @@ where
     let caps = renderer.get_capabilities();
     let env = HostShaderEnvironment::from_renderer(&renderer, &caps);
     let callback = Arc::new(Mutex::new(on_progress));
+    let mut device_wedged = false;
 
     for (idx, target) in targets.iter().enumerate() {
         let game_idx = idx + 1;
@@ -875,7 +911,7 @@ where
                 reason,
                 ..
             } => {
-                if cancel.load(Ordering::Acquire) {
+                if device_wedged || cancel.load(Ordering::Acquire) {
                     summary.cancelled += 1;
                     summary.per_title.push((
                         target.title_id,
@@ -899,6 +935,42 @@ where
                 );
 
                 clean_stale_local_outputs(&shader_dir, &env, reason);
+
+                // Persist an explicit `complete: false` marker BEFORE warming starts so
+                // cancellation or partial driver failures never look `UpToDate` later.
+                let initial_hdr = DiskCacheHostStorage::inspect_headers_for_host_stem(
+                    &shader_dir,
+                    Some(&env.host_file_stem),
+                );
+                let in_progress_sidecar = PrecompileSidecar {
+                    schema_version: PRECOMPILE_SIDECAR_VERSION,
+                    vendor_id: env.vendor_id,
+                    device_id: env.device_id,
+                    driver_version: env.driver_version,
+                    pipeline_cache_uuid: env.pipeline_cache_uuid,
+                    gpl_supported: env.gpl_supported,
+                    host_file_stem: env.host_file_stem.clone(),
+                    host_codegen_caps: env.host_codegen_caps,
+                    codegen_version: env.codegen_version,
+                    shader_cache_format_version: env.shader_cache_format_version,
+                    shared_timestamp: initial_hdr.shared_timestamp,
+                    shared_program_count: initial_hdr.shared_program_count.max(program_count),
+                    switchemu_version: env.switchemu_version.clone(),
+                    complete: false,
+                };
+                if let Err(err) = write_sidecar(&shader_dir, &in_progress_sidecar) {
+                    summary.failed += 1;
+                    summary.per_title.push((
+                        target.title_id,
+                        target.title_name.clone(),
+                        TitlePrecompileOutcome::Failed {
+                            error: format!(
+                                "failed to write in-progress precompile marker: {err:#}"
+                            ),
+                        },
+                    ));
+                    continue;
+                }
 
                 let pso_path = shader_dir.join("vulkan_pso.bin");
                 prune_stale_pipeline_caches(&pso_path, CODEGEN_VERSION);
@@ -972,7 +1044,7 @@ where
                 // Keep `shader_cache` alive while draining compute & graphics prewarmers
                 // so `VulkanProgram::drop` does not evict queued pipelines prematurely.
                 let mut last_done = 0usize;
-                let drained_ok = renderer.drain_prewarm(cancel, |p| {
+                let drain_outcome = renderer.drain_prewarm(cancel, |p| {
                     let done = p.compute_done + p.graphics_done;
                     last_done = done;
                     let total = (done + p.compute_pending + p.graphics_pending).max(program_count);
@@ -993,6 +1065,12 @@ where
                     });
                 });
 
+                let (drained_ok, stop_timed_out, final_progress) = match drain_outcome {
+                    PrewarmDrainOutcome::Completed(p) => (true, false, p),
+                    PrewarmDrainOutcome::CancelledClean(p) => (false, false, p),
+                    PrewarmDrainOutcome::CancelledTimedOut(p) => (false, true, p),
+                };
+
                 (callback.lock())(PrecompileProgress {
                     game_idx,
                     total_games,
@@ -1003,16 +1081,28 @@ where
                     stage_label: "Saving GPU driver pipeline cache...".to_owned(),
                 });
 
-                // Persist even partial progress on cancel so resuming later is much faster.
-                renderer.save_pipeline_cache_all();
+                // Persist even partial progress on cancel so resuming later is much faster;
+                // bound the shard wait if a worker timed out inside a slow driver compile.
+                if stop_timed_out {
+                    renderer.save_pipeline_cache_bounded(Duration::from_secs(1));
+                } else {
+                    renderer.save_pipeline_cache_all();
+                }
                 let load_errors = shader_cache.last_load_error_count();
 
                 // Drop per-title shader cache & GPU context before resetting the shared device.
                 drop(shader_cache);
                 drop(gpu_ctx);
-                renderer.reset_for_next_title();
+                if stop_timed_out {
+                    // Never acquire `Shard::in_use` write locks while a worker is still stuck
+                    // inside the driver; abandon reusing this headless device cleanly.
+                    device_wedged = true;
+                } else if !renderer.reset_for_next_title() {
+                    device_wedged = true;
+                }
 
-                if !drained_ok || cancel.load(Ordering::Acquire) {
+                let was_cancelled = cancel.load(Ordering::Acquire);
+                if !drained_ok || was_cancelled {
                     summary.cancelled += 1;
                     summary.per_title.push((
                         target.title_id,
@@ -1020,6 +1110,26 @@ where
                         TitlePrecompileOutcome::Cancelled {
                             shaders_done: last_done,
                             total_shaders: program_count,
+                        },
+                    ));
+                    continue;
+                }
+
+                if !can_certify_precompile_complete(
+                    drained_ok,
+                    was_cancelled,
+                    load_errors,
+                    final_progress.failed,
+                ) {
+                    summary.failed += 1;
+                    summary.per_title.push((
+                        target.title_id,
+                        target.title_name.clone(),
+                        TitlePrecompileOutcome::Failed {
+                            error: format!(
+                                "pre-compilation incomplete: {load_errors} shader load error(s), {} GPU driver compile failure(s)",
+                                final_progress.failed
+                            ),
                         },
                     ));
                     continue;
@@ -1043,6 +1153,7 @@ where
                     shared_timestamp: refreshed.shared_timestamp,
                     shared_program_count: refreshed.shared_program_count.max(program_count),
                     switchemu_version: env.switchemu_version.clone(),
+                    complete: true,
                 };
                 if let Err(err) = write_sidecar(&shader_dir, &sidecar) {
                     summary.failed += 1;
@@ -1383,6 +1494,21 @@ fn import_portable_shader_cache_with_cap(
         bail!("portable shader archive contains corrupt or incompatible TOC headers");
     }
 
+    // Strictly validate every guest & shared TOC entry and decompressed body
+    // (offsets, allocation caps, compression streams, bools, enum discriminants)
+    // BEFORE touching the live cache directory.
+    let validated_programs = validate_portable_cache_bodies(&stage_dir).map_err(|err| {
+        anyhow::anyhow!(
+            "portable shader archive failed strict body validation before install: {err:?}"
+        )
+    })?;
+    if validated_programs != staged_summary.shared_program_count {
+        bail!(
+            "portable shader archive entry count mismatch after body validation ({validated_programs} vs {})",
+            staged_summary.shared_program_count
+        );
+    }
+
     // Keep the live shader cache directory clean (only canonical cache files).
     let _ = fs::remove_file(stage_dir.join("manifest.json"));
 
@@ -1536,26 +1662,58 @@ mod tests {
     }
 
     fn seed_portable_cache(data_dir: &Path, tid: u64, programs: usize, timestamp: u64) -> PathBuf {
+        use ryujinx_graphics_gpu::shader::disk_cache::{BinarySerializer, CompressionAlgorithm};
+        use ryujinx_graphics_gpu::shader::{GpuChannelComputeState, ShaderSpecializationState};
+
         let shader_dir = EmulatorConfig::title_shader_cache_dir(data_dir, tid);
         fs::create_dir_all(&shader_dir).expect("create shader dir");
-        write_toc(
-            &shader_dir.join("guest.toc"),
-            *b"TOCG",
-            0x0001_0001,
-            0,
-            0,
-            16,
-        );
-        fs::write(shader_dir.join("guest.data"), b"GUEST_PAYLOAD_DATA").expect("guest.data");
-        write_toc(
-            &shader_dir.join("shared.toc"),
-            *b"TOCS",
-            FILE_FORMAT_VERSION_PACKED,
-            CODEGEN_VERSION,
-            timestamp,
-            programs * 8,
-        );
-        fs::write(shader_dir.join("shared.data"), b"SHARED_PAYLOAD_DATA").expect("shared.data");
+
+        // Build 1 genuine guest shader entry: 4-byte CB1 + CompressionAlgorithm::None + 8-byte code.
+        let mut guest_data = Vec::new();
+        guest_data.extend_from_slice(&[1u8, 2, 3, 4]);
+        guest_data.push(CompressionAlgorithm::None as u8);
+        guest_data.extend_from_slice(&[0x10u8; 8]);
+        fs::write(shader_dir.join("guest.data"), &guest_data).expect("guest.data");
+
+        let mut guest_toc = Vec::with_capacity(48);
+        guest_toc.extend_from_slice(b"TOCG");
+        guest_toc.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        guest_toc.extend_from_slice(&0u32.to_le_bytes());
+        guest_toc.extend_from_slice(&1u32.to_le_bytes());
+        guest_toc.extend_from_slice(&0u64.to_le_bytes());
+        guest_toc.extend_from_slice(&0u64.to_le_bytes());
+        // Entry 0: offset=0, code_size=8, cb1_data_size=4, hash=0
+        guest_toc.extend_from_slice(&0u32.to_le_bytes());
+        guest_toc.extend_from_slice(&8u32.to_le_bytes());
+        guest_toc.extend_from_slice(&4u32.to_le_bytes());
+        guest_toc.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(shader_dir.join("guest.toc"), &guest_toc).expect("guest.toc");
+
+        // Build 1 genuine compressed compute program section and point all `programs` TOC entries to it.
+        let mut raw_section = Vec::new();
+        {
+            let mut w = BinarySerializer::new_writer(&mut raw_section);
+            w.write_pod(&0u32).unwrap(); // stages_bit_mask = 0 => compute
+            w.write_pod(&0i32).unwrap(); // guest_code_index = 0
+            let spec = ShaderSpecializationState::new_compute(&GpuChannelComputeState::default());
+            spec.write(&mut w).unwrap();
+        }
+        let mut shared_data = Vec::with_capacity(1 + raw_section.len());
+        shared_data.push(CompressionAlgorithm::None as u8);
+        shared_data.extend_from_slice(&raw_section);
+        fs::write(shader_dir.join("shared.data"), &shared_data).expect("shared.data");
+
+        let mut shared_toc = Vec::with_capacity(32 + programs * 8);
+        shared_toc.extend_from_slice(b"TOCS");
+        shared_toc.extend_from_slice(&FILE_FORMAT_VERSION_PACKED.to_le_bytes());
+        shared_toc.extend_from_slice(&CODEGEN_VERSION.to_le_bytes());
+        shared_toc.extend_from_slice(&0u32.to_le_bytes());
+        shared_toc.extend_from_slice(&timestamp.to_le_bytes());
+        shared_toc.extend_from_slice(&0u64.to_le_bytes());
+        for _ in 0..programs {
+            shared_toc.extend_from_slice(&0u64.to_le_bytes());
+        }
+        fs::write(shader_dir.join("shared.toc"), &shared_toc).expect("shared.toc");
         shader_dir
     }
 
@@ -1708,6 +1866,7 @@ mod tests {
             shared_timestamp: 5000,
             shared_program_count: 10,
             switchemu_version: "0.4.9".to_owned(),
+            complete: true,
         };
         write_sidecar(&shader_dir, &sidecar).unwrap();
 
@@ -1787,6 +1946,7 @@ mod tests {
             shared_timestamp: 7777,
             shared_program_count: 8,
             switchemu_version: env.switchemu_version.clone(),
+            complete: true,
         };
         write_sidecar(&shader_dir, &sidecar).unwrap();
         assert!(matches!(
@@ -2164,5 +2324,130 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_incomplete_sidecar_returns_needs_compile_even_with_matching_pso_headers() {
+        let dir = unique_temp_dir("incomplete_sidecar");
+        let env = sample_env();
+        let tid = 0x0100_6a80_0016_e000;
+        let shader_dir = seed_portable_cache(&dir, tid, 15, 5000);
+        // Simulate a mid-warm cancellation: host SPIR-V & partial driver PSO headers match,
+        // but `vulkan_precompile.json` still records `complete: false`.
+        seed_matching_host_and_pso(&shader_dir, &env, 15, 5000);
+        let incomplete_sidecar = PrecompileSidecar {
+            schema_version: PRECOMPILE_SIDECAR_VERSION,
+            vendor_id: env.vendor_id,
+            device_id: env.device_id,
+            driver_version: env.driver_version,
+            pipeline_cache_uuid: env.pipeline_cache_uuid,
+            gpl_supported: env.gpl_supported,
+            host_file_stem: env.host_file_stem.clone(),
+            host_codegen_caps: env.host_codegen_caps,
+            codegen_version: env.codegen_version,
+            shader_cache_format_version: env.shader_cache_format_version,
+            shared_timestamp: 5000,
+            shared_program_count: 15,
+            switchemu_version: env.switchemu_version.clone(),
+            complete: false,
+        };
+        write_sidecar(&shader_dir, &incomplete_sidecar).unwrap();
+
+        assert!(matches!(
+            classify_title_cache(&dir, tid, &env, false),
+            CacheClassification::NeedsCompile {
+                program_count: 15,
+                reason: StaleReason::IncompletePrecompile,
+                ..
+            }
+        ));
+
+        // Upgrading to `complete: true` certifies it as UpToDate.
+        let mut complete_sidecar = incomplete_sidecar;
+        complete_sidecar.complete = true;
+        write_sidecar(&shader_dir, &complete_sidecar).unwrap();
+        assert!(matches!(
+            classify_title_cache(&dir, tid, &env, false),
+            CacheClassification::UpToDate {
+                program_count: 15,
+                ..
+            }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn certification_guard_blocks_completion_on_driver_failures_or_load_errors() {
+        assert!(can_certify_precompile_complete(true, false, 0, 0));
+        assert!(!can_certify_precompile_complete(false, false, 0, 0));
+        assert!(!can_certify_precompile_complete(true, true, 0, 0));
+        assert!(!can_certify_precompile_complete(true, false, 1, 0));
+        assert!(!can_certify_precompile_complete(true, false, 0, 1));
+    }
+
+    #[test]
+    fn import_zip_rejects_malformed_shared_bool_enum_and_huge_guest_alloc_preserving_live_cache() {
+        use ryujinx_graphics_gpu::shader::GpuChannelComputeState;
+
+        let src_dir = unique_temp_dir("malformed_body_src");
+        let dst_dir = unique_temp_dir("malformed_body_dst");
+        let tid = 0x0100_0000_0001_0000;
+
+        // Seed an existing healthy live cache in destination that must remain untouched.
+        let live_dir = seed_portable_cache(&dst_dir, tid, 6, 4242);
+
+        // Seed a valid portable source directory, then craft adversarial copies.
+        let valid_src = seed_portable_cache(&src_dir, tid, 2, 9999);
+        let manifest = valid_manifest_bytes(tid);
+        let valid_guest_toc = fs::read(valid_src.join("guest.toc")).unwrap();
+        let valid_guest_data = fs::read(valid_src.join("guest.data")).unwrap();
+        let valid_shared_toc = fs::read(valid_src.join("shared.toc")).unwrap();
+        let valid_shared_data = fs::read(valid_src.join("shared.data")).unwrap();
+
+        // 1. Adversarial `shared.data` with invalid `bool` byte (0x02) inside COMS struct.
+        let mut bad_bool_shared = valid_shared_data.clone();
+        // Offset: 1 (algo) + 4 (mask) + 4 (guest idx) + 4 (queried) + 1 (compute)
+        // + 4 (COMS magic) + 4 (size) = 22.
+        let coms_payload = 22;
+        bad_bool_shared[coms_payload
+            + core::mem::offset_of!(GpuChannelComputeState, has_unaligned_storage_buffer)] = 2;
+        let bad_bool_zip = src_dir.join("bad_bool.zip");
+        build_custom_zip(
+            &bad_bool_zip,
+            &[
+                ("manifest.json", &manifest),
+                ("guest.toc", &valid_guest_toc),
+                ("guest.data", &valid_guest_data),
+                ("shared.toc", &valid_shared_toc),
+                ("shared.data", &bad_bool_shared),
+            ],
+        );
+        let err = import_portable_shader_cache(&dst_dir, tid, &bad_bool_zip).unwrap_err();
+        assert!(format!("{err:#}").contains("body validation"));
+
+        // 2. Adversarial `guest.toc` requesting a 4 GiB `code_size` allocation.
+        let mut huge_guest_toc = valid_guest_toc;
+        huge_guest_toc[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+        let huge_alloc_zip = src_dir.join("huge_alloc.zip");
+        build_custom_zip(
+            &huge_alloc_zip,
+            &[
+                ("manifest.json", &manifest),
+                ("guest.toc", &huge_guest_toc),
+                ("guest.data", &valid_guest_data),
+                ("shared.toc", &valid_shared_toc),
+                ("shared.data", &valid_shared_data),
+            ],
+        );
+        let err = import_portable_shader_cache(&dst_dir, tid, &huge_alloc_zip).unwrap_err();
+        assert!(format!("{err:#}").contains("body validation"));
+
+        // Existing live cache must remain intact after both rejections.
+        let preserved = DiskCacheHostStorage::inspect_headers_for_host_stem(&live_dir, None);
+        assert_eq!(preserved.shared_program_count, 6);
+        assert_eq!(preserved.shared_timestamp, 4242);
+
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
     }
 }

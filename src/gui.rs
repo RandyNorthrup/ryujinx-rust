@@ -1106,6 +1106,63 @@ impl SwitchEmuGui {
         self.stale_shader_titles = stale;
     }
 
+    fn shader_cache_mutation_block_reason(&mut self) -> Option<&'static str> {
+        self.poll_running_game();
+        if self.running_game.is_some() {
+            return Some("Close the running game before modifying or importing a shader cache");
+        }
+        if self.precompile_rx.is_some() {
+            return Some(
+                "Wait for or cancel the active shader pre-compile before modifying or importing a shader cache",
+            );
+        }
+        None
+    }
+
+    fn import_title_shader_cache_from_path(&mut self, tid: u64, src: &Path) -> bool {
+        if let Some(reason) = self.shader_cache_mutation_block_reason() {
+            reason.clone_into(&mut self.status);
+            self.big_picture.banner = Some(reason.to_owned());
+            return false;
+        }
+        let (title_name, rom_path) = self
+            .games
+            .iter()
+            .find(|g| g.meta.title_id == tid)
+            .map_or_else(
+                || (format!("Title {tid:016x}"), None),
+                |g| (g.meta.name.clone(), Some(g.path.clone())),
+            );
+        match import_portable_shader_cache(&self.data_dir, tid, src) {
+            Ok(rep) => {
+                self.refresh_stale_shader_status();
+                self.status = format!(
+                    "Imported {} portable shader(s) ({}) for {title_name} — starting GPU pre-compile...",
+                    rep.program_count,
+                    format_bytes(rep.bytes_imported)
+                );
+                if self.config.graphics_backend == GraphicsBackend::Vulkan
+                    && self.precompile_rx.is_none()
+                    && self.running_game.is_none()
+                {
+                    self.start_precompile_targets(
+                        vec![PrecompileTarget {
+                            title_id: tid,
+                            title_name,
+                            rom_path,
+                        }],
+                        false,
+                    );
+                }
+                true
+            }
+            Err(err) => {
+                self.status = format!("Shader cache import failed: {err:#}");
+                false
+            }
+        }
+    }
+
     fn start_precompile_targets(&mut self, targets: Vec<PrecompileTarget>, force: bool) {
         if self.precompile_rx.is_some() {
             "Shader pre-compilation is already in progress".clone_into(&mut self.status);
@@ -2204,45 +2261,17 @@ impl SwitchEmuGui {
                 }
             }
             Message::ImportTitleShaders(tid) => {
-                let (title_name, rom_path) = self
-                    .games
-                    .iter()
-                    .find(|g| g.meta.title_id == tid)
-                    .map_or_else(
-                        || (format!("Title {tid:016x}"), None),
-                        |g| (g.meta.name.clone(), Some(g.path.clone())),
-                    );
+                if let Some(reason) = self.shader_cache_mutation_block_reason() {
+                    reason.clone_into(&mut self.status);
+                    self.big_picture.banner = Some(reason.to_owned());
+                    return Task::none();
+                }
                 if let Some(src) = rfd::FileDialog::new()
                     .set_title("Import Portable SwitchEmu Shader Cache")
                     .add_filter("Portable Shader Cache ZIP", &["zip"])
                     .pick_file()
                 {
-                    match import_portable_shader_cache(&self.data_dir, tid, &src) {
-                        Ok(rep) => {
-                            self.refresh_stale_shader_status();
-                            self.status = format!(
-                                "Imported {} portable shader(s) ({}) for {title_name} — starting GPU pre-compile...",
-                                rep.program_count,
-                                format_bytes(rep.bytes_imported)
-                            );
-                            if self.config.graphics_backend == GraphicsBackend::Vulkan
-                                && self.precompile_rx.is_none()
-                                && self.running_game.is_none()
-                            {
-                                self.start_precompile_targets(
-                                    vec![PrecompileTarget {
-                                        title_id: tid,
-                                        title_name,
-                                        rom_path,
-                                    }],
-                                    false,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            self.status = format!("Shader cache import failed: {err:#}");
-                        }
-                    }
+                    let _ = self.import_title_shader_cache_from_path(tid, &src);
                 }
             }
             Message::PollShaderPrecompile => {
@@ -2598,6 +2627,11 @@ impl SwitchEmuGui {
                 }
             }
             Message::PurgeTitleShaders(tid) => {
+                if let Some(reason) = self.shader_cache_mutation_block_reason() {
+                    reason.clone_into(&mut self.status);
+                    self.big_picture.banner = Some(reason.to_owned());
+                    return Task::none();
+                }
                 let dir = EmulatorConfig::title_shader_cache_dir(&self.data_dir, tid);
                 match std::fs::remove_dir_all(&dir) {
                     Ok(()) => {
@@ -5502,6 +5536,28 @@ impl SwitchEmuGui {
                     .color(self.muted_text_color()),
             );
         }
+        let shader_busy = self.running_game.is_some() || self.precompile_rx.is_some();
+        let precompile_title_btn = if shader_busy {
+            button(text("Pre-compile Shaders").size(13)).style(button::primary)
+        } else {
+            button(text("Pre-compile Shaders").size(13))
+                .style(button::primary)
+                .on_press(Message::PrecompileTitleShaders(tid, false))
+        };
+        let import_shaders_btn = if shader_busy {
+            button(text("Import Shader Cache (.zip)...").size(13)).style(button::secondary)
+        } else {
+            button(text("Import Shader Cache (.zip)...").size(13))
+                .style(button::secondary)
+                .on_press(Message::ImportTitleShaders(tid))
+        };
+        let purge_shaders_btn = if shader_busy {
+            button(text("Purge Shader Cache").size(13)).style(button::danger)
+        } else {
+            button(text("Purge Shader Cache").size(13))
+                .style(button::danger)
+                .on_press(Message::PurgeTitleShaders(tid))
+        };
         let cache_card = container(
             cache_col
                 .push(
@@ -5527,15 +5583,11 @@ impl SwitchEmuGui {
                 .push(ext_import_row)
                 .push(
                     row![
-                        button(text("Pre-compile Shaders").size(13))
-                            .style(button::primary)
-                            .on_press(Message::PrecompileTitleShaders(tid, false)),
+                        precompile_title_btn,
                         button(text("Export Shader Cache (.zip)...").size(13))
                             .style(button::secondary)
                             .on_press(Message::ExportTitleShaders(tid)),
-                        button(text("Import Shader Cache (.zip)...").size(13))
-                            .style(button::secondary)
-                            .on_press(Message::ImportTitleShaders(tid)),
+                        import_shaders_btn,
                     ]
                     .spacing(8),
                 )
@@ -5544,9 +5596,7 @@ impl SwitchEmuGui {
                         button(text("Purge PPTC Cache").size(13))
                             .style(button::danger)
                             .on_press(Message::PurgeTitlePptc(tid)),
-                        button(text("Purge Shader Cache").size(13))
-                            .style(button::danger)
-                            .on_press(Message::PurgeTitleShaders(tid)),
+                        purge_shaders_btn,
                     ]
                     .spacing(10),
                 ),
@@ -6948,5 +6998,137 @@ mod tests {
         assert!(gui.view_precompile_panel().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_import_is_blocked_while_game_or_precompile_is_active() {
+        use std::fs;
+        use std::sync::mpsc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use super::PrecompileEvent;
+        use crate::shader_precompile::export_portable_shader_cache;
+        use ryujinx_common::configuration::GraphicsBackend;
+        use ryujinx_graphics_gpu::shader::disk_cache::{
+            BinarySerializer, CODEGEN_VERSION, CompressionAlgorithm, DiskCacheHostStorage,
+            FILE_FORMAT_VERSION_PACKED,
+        };
+        use ryujinx_graphics_gpu::shader::{GpuChannelComputeState, ShaderSpecializationState};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "switchemu_gui_import_guard_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let src_dir = dir.join("src");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&src_dir).expect("create test dirs");
+
+        let tid = 0x0100_6a80_0016_e000;
+        let seed_cache = |root: &std::path::Path, programs: usize, ts: u64| {
+            let shader_dir = EmulatorConfig::title_shader_cache_dir(root, tid);
+            fs::create_dir_all(&shader_dir).unwrap();
+            let mut guest_data = vec![1u8, 2, 3, 4, CompressionAlgorithm::None as u8];
+            guest_data.extend_from_slice(&[0x10u8; 8]);
+            fs::write(shader_dir.join("guest.data"), &guest_data).unwrap();
+            let mut guest_toc = Vec::new();
+            guest_toc.extend_from_slice(b"TOCG");
+            guest_toc.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+            guest_toc.extend_from_slice(&0u32.to_le_bytes());
+            guest_toc.extend_from_slice(&1u32.to_le_bytes());
+            guest_toc.extend_from_slice(&0u64.to_le_bytes());
+            guest_toc.extend_from_slice(&0u64.to_le_bytes());
+            guest_toc.extend_from_slice(&0u32.to_le_bytes());
+            guest_toc.extend_from_slice(&8u32.to_le_bytes());
+            guest_toc.extend_from_slice(&4u32.to_le_bytes());
+            guest_toc.extend_from_slice(&0u32.to_le_bytes());
+            fs::write(shader_dir.join("guest.toc"), &guest_toc).unwrap();
+
+            let mut raw_section = Vec::new();
+            {
+                let mut w = BinarySerializer::new_writer(&mut raw_section);
+                w.write_pod(&0u32).unwrap();
+                w.write_pod(&0i32).unwrap();
+                ShaderSpecializationState::new_compute(&GpuChannelComputeState::default())
+                    .write(&mut w)
+                    .unwrap();
+            }
+            let mut shared_data = vec![CompressionAlgorithm::None as u8];
+            shared_data.extend_from_slice(&raw_section);
+            fs::write(shader_dir.join("shared.data"), &shared_data).unwrap();
+
+            let mut shared_toc = Vec::new();
+            shared_toc.extend_from_slice(b"TOCS");
+            shared_toc.extend_from_slice(&FILE_FORMAT_VERSION_PACKED.to_le_bytes());
+            shared_toc.extend_from_slice(&CODEGEN_VERSION.to_le_bytes());
+            shared_toc.extend_from_slice(&0u32.to_le_bytes());
+            shared_toc.extend_from_slice(&ts.to_le_bytes());
+            shared_toc.extend_from_slice(&0u64.to_le_bytes());
+            for _ in 0..programs {
+                shared_toc.extend_from_slice(&0u64.to_le_bytes());
+            }
+            fs::write(shader_dir.join("shared.toc"), &shared_toc).unwrap();
+            shader_dir
+        };
+
+        // Export a valid 5-shader portable archive; destination currently has 1 shader.
+        seed_cache(&src_dir, 5, 2222);
+        let zip_path = dir.join("portable.zip");
+        export_portable_shader_cache(&src_dir, tid, Some("Test"), &zip_path).expect("export zip");
+        let live_dir = seed_cache(&dir, 1, 1111);
+
+        // Use OpenGL backend in this test so successful import doesn't spawn a Vulkan thread.
+        let config = EmulatorConfig {
+            game_dirs: Vec::new(),
+            check_updates_on_startup: false,
+            graphics_backend: GraphicsBackend::OpenGl,
+            ..EmulatorConfig::default()
+        };
+        let mut gui = SwitchEmuGui::new(dir.clone(), config, &[], None, None, false, Vec::new());
+
+        // 1. Active running game blocks import without modifying files on disk.
+        let mut child = Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let stdin = child.stdin.take();
+        gui.running_game = Some(RunningGameProcess {
+            child,
+            title_id: Some(tid),
+            control_file: dir.join("control.txt"),
+        });
+
+        assert!(!gui.import_title_shader_cache_from_path(tid, &zip_path));
+        assert!(gui.status.contains("running game"), "{}", gui.status);
+        let unchanged = DiskCacheHostStorage::inspect_headers_for_host_stem(&live_dir, None);
+        assert_eq!(unchanged.shared_program_count, 1);
+
+        drop(stdin);
+        gui.running_game
+            .as_mut()
+            .expect("child")
+            .child
+            .wait()
+            .expect("wait");
+
+        // 2. Active shader pre-compile blocks import without modifying files on disk.
+        let (_tx, rx) = mpsc::channel::<PrecompileEvent>();
+        gui.precompile_rx = Some(rx);
+        assert!(!gui.import_title_shader_cache_from_path(tid, &zip_path));
+        assert!(gui.status.contains("pre-compile"), "{}", gui.status);
+        let unchanged2 = DiskCacheHostStorage::inspect_headers_for_host_stem(&live_dir, None);
+        assert_eq!(unchanged2.shared_program_count, 1);
+
+        // 3. Once idle, import succeeds and updates the live cache to 5 shaders.
+        gui.precompile_rx = None;
+        assert!(gui.import_title_shader_cache_from_path(tid, &zip_path));
+        let updated = DiskCacheHostStorage::inspect_headers_for_host_stem(&live_dir, None);
+        assert_eq!(updated.shared_program_count, 5);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

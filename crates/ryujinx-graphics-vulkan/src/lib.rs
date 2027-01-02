@@ -44,7 +44,9 @@ pub mod swapchain;
 pub mod texture;
 
 pub use buffer::VulkanBuffer;
-pub use device::{PrewarmProgress, VulkanDevice, VulkanDriverFingerprint, VulkanError};
+pub use device::{
+    PrewarmDrainOutcome, PrewarmProgress, VulkanDevice, VulkanDriverFingerprint, VulkanError,
+};
 pub use driver_cache::{
     VkPipelineCacheHeader, parse_vk_pipeline_cache_header, prune_stale_pipeline_caches,
 };
