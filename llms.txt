@@ -37,6 +37,6 @@
 ## Optional
 
 - [Website](https://switchemu.dev/): project overview
-- [Forgejo mirror](https://git.switchemu.dev/RandyNorthrup/ryujinx-rust): self-hosted copy of the repository and wiki
+- [Forgejo mirror](https://git.switchemu.dev/RandyNorthrup/switchemu): self-hosted copy of the repository and wiki
 - [Discord](https://discord.gg/UJwzDaa5aY): support and testing community
-- [OpenSSF Best Practices](https://www.bestpractices.dev/projects/18269): project badge entry
+- [OpenSSF Best Practices](https://www.bestpractices.dev/projects/19156): project badge entry

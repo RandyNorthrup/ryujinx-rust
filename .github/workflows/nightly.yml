@@ -42,7 +42,10 @@ jobs:
     name: Sync nightly branch from main
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -68,7 +71,15 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_run" ] && [ -n "$WORKFLOW_RUN_SHA" ]; then
-            TARGET_SHA="$WORKFLOW_RUN_SHA"
+            if ! [[ "$WORKFLOW_RUN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid workflow_run head_sha: $WORKFLOW_RUN_SHA"
+              exit 1
+            fi
+            # Prove the triggering CI commit is an ancestor of trusted `main`
+            # so untrusted commits can never be promoted while still releasing
+            # the exact commit that passed CI even if newer commits land on main.
+            git merge-base --is-ancestor "${WORKFLOW_RUN_SHA}^{commit}" HEAD
+            TARGET_SHA="$(git rev-parse "${WORKFLOW_RUN_SHA}^{commit}")"
           else
             TARGET_SHA="$(git rev-parse HEAD)"
           fi
@@ -110,7 +121,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.sync-nightly-branch.outputs.sha }}
+          ref: nightly
+          persist-credentials: false
+      - name: Verify checked-out nightly commit
+        env:
+          EXPECTED_SHA: ${{ needs.sync-nightly-branch.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::nightly HEAD ($ACTUAL_SHA) != synced SHA ($EXPECTED_SHA)"
+            exit 1
+          fi
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -214,7 +236,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.sync-nightly-branch.outputs.sha }}
+          ref: nightly
+          persist-credentials: false
+      - name: Verify checked-out nightly commit
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ needs.sync-nightly-branch.outputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne $env:EXPECTED_SHA) {
+            Write-Error "nightly HEAD ($actual) != synced SHA ($env:EXPECTED_SHA)"
+            exit 1
+          }
       - name: Install native Windows dependencies (vcpkg + FFmpeg 8.1 LGPL shared)
         shell: pwsh
         run: |
@@ -488,7 +522,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.sync-nightly-branch.outputs.sha }}
+          ref: nightly
+          persist-credentials: false
+      - name: Verify checked-out nightly commit
+        env:
+          EXPECTED_SHA: ${{ needs.sync-nightly-branch.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::nightly HEAD ($ACTUAL_SHA) != synced SHA ($EXPECTED_SHA)"
+            exit 1
+          fi
       - name: Install native macOS dependencies (Homebrew + minimal LGPL FFmpeg on Intel)
         env:
           ARCH: ${{ matrix.arch }}

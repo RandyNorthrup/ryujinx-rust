@@ -21,7 +21,7 @@
   <a href="https://github.com/RandyNorthrup/switchemu/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RandyNorthrup/switchemu/ci.yml?branch=main&style=flat-square&logo=githubactions&label=CI" alt="CI Status" /></a>
   <a href="https://github.com/RandyNorthrup/switchemu/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/RandyNorthrup/switchemu/codeql.yml?branch=main&style=flat-square&logo=github&label=CodeQL" alt="CodeQL" /></a>
   <a href="https://securityscorecards.dev/viewer/?uri=github.com/RandyNorthrup/switchemu"><img src="https://api.scorecard.dev/projects/github.com/RandyNorthrup/switchemu/badge" alt="OpenSSF Scorecard" /></a>
-  <a href="https://www.bestpractices.dev/projects/18269"><img src="https://www.bestpractices.dev/projects/18269/badge" alt="OpenSSF Best Practices" /></a>
+  <a href="https://www.bestpractices.dev/projects/19156"><img src="https://www.bestpractices.dev/projects/19156/badge" alt="OpenSSF Best Practices" /></a>
   <a href="https://git.switchemu.dev/RandyNorthrup/switchemu"><img src="https://img.shields.io/badge/Self--Hosted_Mirror-git.switchemu.dev-FF3B5C?style=flat-square&logo=forgejo" alt="Forgejo Mirror" /></a>
 </p>
 
