@@ -70,7 +70,7 @@ test("numbers on the page come from the portal", async () => {
     assert.match(html, /<strong>120 of 5,222<\/strong> cataloged games have been tested/);
     assert.match(html, /119 are rated Playable and 1 Perfect/);
     assert.equal(html.match(/<th scope="row"><a href="https:\/\/compat\.switchemu\.dev\/game\//g).length, 17);
-    assert.match(html, /Mario Kart World<\/a><\/th><td class="tier">Playable<\/td><td class="num">29\.69 FPS/);
+    assert.match(html, /Mario Kart World<\/a><\/th><td class="tier">Playable<\/td><td class="num">21\.43 FPS/);
     assert.ok(html.includes('href="https://github.com/RandyNorthrup/switchemu/releases?q=nightly&expanded=true"'));
     assert.ok(!html.includes(COMMUNITY_ID));
 

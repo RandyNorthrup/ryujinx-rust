@@ -1,10 +1,10 @@
-# SwitchEmu (ryujinx-rust)
+# SwitchEmu
 
-> SwitchEmu is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on 64-bit Windows and Linux PCs with Vulkan or OpenGL.
+> SwitchEmu is a free, MIT-licensed emulator for Nintendo Switch and Nintendo Switch 2 software. It is written in Rust and runs on 64-bit Windows, Linux, and macOS (Apple Silicon and Intel via MoltenVK) with Vulkan or OpenGL.
 
-- The product name is SwitchEmu. The repository, crate, and binary are named `ryujinx-rust`.
+- The product, repository, and binary are named `switchemu` (workspace root package `ryujinx` in `Cargo.toml`).
 - The Switch 1 core is a Rust port of Ryujinx, the MIT-licensed emulator written in C#, which was also the reference for testing and debugging. Switch 2 support, native 4K mode, Big Picture mode, and the cheat engine are clean-room work added on top: they were not ported from Ryujinx. The Switch 2 GPU code follows public NVIDIA documentation and the MIT-licensed Mesa drivers.
-- It contains no Nintendo code, firmware, keys, or games. Users dump those from their own console.
+- It contains no Nintendo code, firmware, keys, or games. Users dump those from their own console. One up-to-date Switch 2 (or Switch 1) firmware install plus one up-to-date `prod.keys` file covers both Switch 1 and Switch 2 games.
 - Compatibility counts, tiers, and frame rates change with testing. Read them from the live sources below instead of quoting numbers from this repository.
 - "Playable" means live gameplay works. It does not mean full speed. "Initial check only" means one short check with no frame rate recorded.
 
@@ -17,11 +17,11 @@
 
 ## Using SwitchEmu
 
-- [Releases](https://github.com/RandyNorthrup/ryujinx-rust/releases): Windows and Linux x86_64 builds with checksums and build attestations
-- [Getting started](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Getting-Started): requirements, keys, firmware, first launch, and building from source
-- [User guide and controls](https://github.com/RandyNorthrup/ryujinx-rust/wiki/User-Guide-and-Controls): interfaces, updates, DLC, mods, saves, and hotkeys
-- [Graphics and performance tuning](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Graphics-and-Performance-Tuning): settings explained
-- [Troubleshooting and FAQ](https://github.com/RandyNorthrup/ryujinx-rust/wiki/Troubleshooting-and-FAQ): common problems
+- [Releases](https://github.com/RandyNorthrup/switchemu/releases): Stable and rolling Nightly builds for Windows x86_64 (Azure-signed), Linux x86_64, and macOS (arm64 & x86_64 via MoltenVK) with SHA-256 checksums, SPDX 2.3 SBOMs, and Sigstore build attestations
+- [Getting started](https://github.com/RandyNorthrup/switchemu/wiki/Getting-Started): requirements, keys, firmware, first launch, and building from source
+- [User guide and controls](https://github.com/RandyNorthrup/switchemu/wiki/User-Guide-and-Controls): interfaces, updates, DLC, mods, saves, and hotkeys
+- [Graphics and performance tuning](https://github.com/RandyNorthrup/switchemu/wiki/Graphics-and-Performance-Tuning): settings explained
+- [Troubleshooting and FAQ](https://github.com/RandyNorthrup/switchemu/wiki/Troubleshooting-and-FAQ): common problems
 
 ## Working on the code
 
