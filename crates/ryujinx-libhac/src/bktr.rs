@@ -129,12 +129,11 @@ pub(crate) fn read_to_vec(
 ) -> Result<Vec<u8>, NcaError> {
     let len = usize::try_from(size).map_err(|_| NcaError::Truncated)?;
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|_| NcaError::Truncated)?;
     while bytes.len() < len {
         let start = bytes.len();
-        bytes.resize(len.min(start + READ_STEP), 0);
+        let step = (len - start).min(READ_STEP);
+        bytes.try_reserve(step).map_err(|_| NcaError::Truncated)?;
+        bytes.resize(start + step, 0);
         let at = offset
             .checked_add(start as u64)
             .ok_or(NcaError::Truncated)?;

@@ -1600,8 +1600,9 @@ pub fn read_nup_extent(
             Ok(raw.to_vec())
         }
         NupCodec::Zstd => {
+            const MAX_INITIAL_RESERVE: usize = 16 * 1024 * 1024;
             let mut out = Vec::new();
-            out.try_reserve_exact(expected)
+            out.try_reserve_exact(expected.min(MAX_INITIAL_RESERVE))
                 .map_err(|e| NupError::Decompress(e.to_string()))?;
             zstd::stream::read::Decoder::new(raw)
                 .map_err(|e| NupError::Decompress(e.to_string()))?

@@ -904,6 +904,7 @@ pub fn transcode_zbic_to_zstd(src: &[u8]) -> Result<Vec<u8>, ZbicError> {
 /// Returns [`ZbicError`] if transcoding fails, Zstandard decompression fails,
 /// or the output length does not match `expected_size`.
 pub fn decompress_zbic(src: &[u8], expected_size: usize) -> Result<Vec<u8>, ZbicError> {
+    const MAX_INITIAL_RESERVE: usize = 16 * 1024 * 1024;
     let transcoded;
     let std_zstd = if is_zbic(src) {
         transcoded = transcode_zbic_to_zstd(src)?;
@@ -916,10 +917,16 @@ pub fn decompress_zbic(src: &[u8], expected_size: usize) -> Result<Vec<u8>, Zbic
 
     let mut decoded = Vec::new();
     decoded
-        .try_reserve_exact(expected_size)
+        .try_reserve_exact(expected_size.min(MAX_INITIAL_RESERVE))
         .map_err(|_| ZbicError::DecompressFailed)?;
-    zstd::bulk::Decompressor::new()
-        .and_then(|mut decoder| decoder.decompress_to_buffer(std_zstd, &mut decoded))
+    let limit = u64::try_from(expected_size)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut reader = std::io::Read::take(
+        zstd::stream::read::Decoder::new(std_zstd).map_err(|_| ZbicError::DecompressFailed)?,
+        limit,
+    );
+    std::io::Read::read_to_end(&mut reader, &mut decoded)
         .map_err(|_| ZbicError::DecompressFailed)?;
     if decoded.len() != expected_size {
         return Err(ZbicError::DecompressFailed);

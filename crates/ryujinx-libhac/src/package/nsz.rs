@@ -100,6 +100,7 @@ fn try_zeroed(len: usize) -> Result<Vec<u8>, NszError> {
 
 /// Decompresses one Zstd `NCZBLOCK` block that must yield `expected` bytes.
 fn decompress_block(comp: &[u8], expected: usize) -> Result<Vec<u8>, NszError> {
+    const MAX_INITIAL_RESERVE: usize = 16 * 1024 * 1024;
     // Check the size the frame declares before allocating for it.
     if let Ok(Some(declared)) = zstd::zstd_safe::get_frame_content_size(comp) {
         if declared != expected as u64 {
@@ -108,10 +109,16 @@ fn decompress_block(comp: &[u8], expected: usize) -> Result<Vec<u8>, NszError> {
     }
     let mut block = Vec::new();
     block
-        .try_reserve_exact(expected)
+        .try_reserve_exact(expected.min(MAX_INITIAL_RESERVE))
         .map_err(|_| NszError::MalformedNcz)?;
-    zstd::bulk::Decompressor::new()
-        .and_then(|mut decoder| decoder.decompress_to_buffer(comp, &mut block))
+    let limit = u64::try_from(expected)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut reader = std::io::Read::take(
+        zstd::stream::read::Decoder::new(comp).map_err(|e| NszError::Zstd(e.to_string()))?,
+        limit,
+    );
+    std::io::Read::read_to_end(&mut reader, &mut block)
         .map_err(|e| NszError::Zstd(e.to_string()))?;
     if block.len() != expected {
         return Err(NszError::MalformedNcz);
