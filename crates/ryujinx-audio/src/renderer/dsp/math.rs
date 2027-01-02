@@ -12,6 +12,11 @@
 /// `2^23`: from here up every finite `f32` is already an integer.
 const INTEGER_THRESHOLD: f32 = 8_388_608.0;
 
+/// Filter/delay memory below this magnitude is flushed to zero. It sits 18
+/// orders of magnitude above the largest subnormal `f32` and far below one
+/// 24-bit PCM step (`~1e-7` of full scale), so flushing is inaudible.
+const STATE_FLUSH_THRESHOLD: f32 = 1.0e-20;
+
 /// Rounds to the nearest integer, ties to even; bit-identical to
 /// [`f32::round_ties_even`] for every input (signed zeros, infinities, and NaN
 /// included).
@@ -38,6 +43,28 @@ pub fn madd(a: f32, b: f32, c: f32) -> f32 {
         a.mul_add(b, c)
     } else {
         a * b + c
+    }
+}
+
+/// `value`, or `fallback` when it is NaN or infinite.
+#[inline]
+pub const fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// `value` made safe to keep in recursive filter/delay memory: NaN, infinities,
+/// and magnitudes below [`STATE_FLUSH_THRESHOLD`] become zero.
+///
+/// A non-finite sample would otherwise circulate through the feedback path
+/// forever, and a decaying tail would end in subnormals, which x86 FPUs process
+/// many times slower than normal values.
+#[inline]
+pub fn flush_state(value: f32) -> f32 {
+    // NaN fails both comparisons, so one range test covers every case.
+    if (STATE_FLUSH_THRESHOLD..=f32::MAX).contains(&value.abs()) {
+        value
+    } else {
+        0.0
     }
 }
 
@@ -75,7 +102,39 @@ pub fn is_silent(samples: &[f32]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_silent, madd, round_even, split_position};
+    use super::{finite_or, flush_state, is_silent, madd, round_even, split_position};
+
+    #[test]
+    fn finite_or_replaces_only_non_finite_values() {
+        for v in [0.0f32, -1.5, f32::MAX, f32::MIN, f32::MIN_POSITIVE * 0.5] {
+            assert_eq!(finite_or(v, 7.0).to_bits(), v.to_bits());
+        }
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(finite_or(v, 7.0), 7.0);
+        }
+    }
+
+    #[test]
+    fn flush_state_zeroes_non_finite_and_vanishing_values() {
+        for v in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE * 0.5,
+            -f32::MIN_POSITIVE * 0.5,
+            f32::from_bits(1),
+            9.9e-21,
+            -9.9e-21,
+        ] {
+            assert_eq!(flush_state(v), 0.0, "{v:e}");
+        }
+        // One 24-bit step and everything louder is untouched, in either scale.
+        for v in [1.0e-20f32, 1.0 / 8_388_608.0, 0.5, 1.0, 32_767.0, f32::MAX] {
+            assert_eq!(flush_state(v).to_bits(), v.to_bits(), "{v:e}");
+            assert_eq!(flush_state(-v).to_bits(), (-v).to_bits(), "-{v:e}");
+        }
+    }
 
     #[test]
     fn is_silent_ignores_the_sign_of_zero() {

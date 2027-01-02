@@ -11,7 +11,7 @@
 //! channel routing.
 
 use super::delay_line::{DecayDelay, DelayLine, rate_khz, sample_count_for};
-use crate::renderer::dsp::math::madd;
+use crate::renderer::dsp::math::{finite_or, flush_state, madd};
 
 /// The renderer scales reverb I/O by this factor internally (matches the Switch).
 const INTERNAL_SCALE: f32 = 64.0;
@@ -344,9 +344,6 @@ impl ReverbState {
                 if direct.is_finite() { direct } else { 0.0 };
             self.high_frequency_decay_previous_gain[i] =
                 if temp_c.is_finite() { temp_c } else { 0.0 };
-            if !self.previous_feedback_output[i].is_finite() {
-                self.previous_feedback_output[i] = 0.0;
-            }
 
             let coloration = if parameter.coloration.is_finite() {
                 parameter.coloration.clamp(0.0, 1.0)
@@ -496,6 +493,10 @@ impl ReverbEffect {
     /// length) and writes the reverberated result to `outputs`. Mirrors C#
     /// `ReverbCommand.ProcessReverbGeneric`.
     ///
+    /// Non-finite input samples are treated as silence, and everything fed back
+    /// into the network is flushed (see [`DelayLine::update`]), so the output is
+    /// always finite and no bad sample can circulate.
+    ///
     /// # Panics
     ///
     /// Panics if `inputs`/`outputs` do not both have the configured channel
@@ -543,7 +544,7 @@ impl ReverbEffect {
             // Feed the (scaled) channel inputs into the pre-delay line.
             let mut target_pre_delay_value = 0.0f32;
             for channel in 0..self.channel_count {
-                let scaled = inputs[channel][sample_index] * INTERNAL_SCALE;
+                let scaled = finite_or(inputs[channel][sample_index] * INTERNAL_SCALE, 0.0);
                 channel_input[channel] = scaled;
                 target_pre_delay_value = madd(scaled, self.reverb_gain, target_pre_delay_value);
             }
@@ -560,11 +561,11 @@ impl ReverbEffect {
             for (i, fb) in feedback_output.iter_mut().enumerate() {
                 let direct = self.state.fdn_delay_lines[i].read();
                 let previous = self.state.previous_feedback_output[i];
-                *fb = madd(
+                *fb = flush_state(madd(
                     direct,
                     self.state.high_frequency_decay_direct_gain[i],
                     previous * self.state.high_frequency_decay_previous_gain[i],
-                );
+                ));
                 self.state.previous_feedback_output[i] = *fb;
             }
 
@@ -605,7 +606,7 @@ impl ReverbEffect {
                     self.out_gain,
                     channel_input[channel] * self.dry_gain,
                 );
-                outputs[channel][sample_index] = wet / INTERNAL_SCALE;
+                outputs[channel][sample_index] = finite_or(wet / INTERNAL_SCALE, 0.0);
             }
         }
     }
@@ -614,8 +615,8 @@ impl ReverbEffect {
 #[cfg(test)]
 mod tests {
     use super::{
-        EARLY_GAIN_BASE, HIGH_FREQUENCY_DECAY_GAIN_SCALE, ReverbEarlyMode, ReverbEffect,
-        ReverbLateMode, ReverbParameter, ReverbState,
+        DecayDelay, DelayLine, EARLY_GAIN_BASE, HIGH_FREQUENCY_DECAY_GAIN_SCALE, ReverbEarlyMode,
+        ReverbEffect, ReverbLateMode, ReverbParameter, ReverbState,
     };
 
     fn rms(samples: &[f32]) -> f32 {
@@ -852,5 +853,134 @@ mod tests {
                 .iter()
                 .any(|&g| g != 0.0)
         );
+    }
+
+    /// Runs one block with every channel set to `input`.
+    fn run(effect: &mut ReverbEffect, input: &[f32]) -> Vec<Vec<f32>> {
+        let channels = effect.channel_count();
+        let mut outs = vec![vec![0.0f32; input.len()]; channels];
+        let mut outputs: Vec<&mut [f32]> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+        effect.process(&vec![input; channels], &mut outputs);
+        outs
+    }
+
+    /// Every sample of feedback memory in the network.
+    fn feedback_memory(state: &ReverbState) -> impl Iterator<Item = f32> + '_ {
+        let decay_lines = state.decay_delays.iter().map(DecayDelay::line);
+        state
+            .fdn_delay_lines
+            .iter()
+            .chain(decay_lines)
+            .chain([&state.pre_delay_line, &state.front_center_delay_line])
+            .flat_map(DelayLine::samples)
+            .chain(&state.previous_feedback_output)
+            .copied()
+    }
+
+    /// A short plate with the high-frequency decay filter engaged.
+    fn plate(channel_count: usize) -> ReverbEffect {
+        let param = ReverbParameter {
+            channel_count,
+            late_mode: ReverbLateMode::Plate,
+            high_frequency_decay_ratio: 0.5,
+            decay_time: 0.1,
+            ..ReverbParameter::default()
+        };
+        ReverbEffect::new(&param, false)
+    }
+
+    #[test]
+    fn a_non_finite_sample_is_dropped_without_poisoning_the_network() {
+        for channels in [1, 2, 4, 6] {
+            for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+                // The reference hears silence in place of the bad sample.
+                let mut silenced = [100.0f32; 960];
+                silenced[20] = 0.0;
+                let mut poisoned = silenced;
+                poisoned[20] = poison;
+
+                let (mut reference, mut effect) = (plate(channels), plate(channels));
+                assert_eq!(run(&mut effect, &poisoned), run(&mut reference, &silenced));
+                let clean = [50.0f32; 960];
+                assert_eq!(run(&mut effect, &clean), run(&mut reference, &clean));
+                assert!(feedback_memory(&effect.state).all(f32::is_finite));
+            }
+        }
+    }
+
+    #[test]
+    fn poisoned_filter_memory_and_gains_recover_on_the_next_frame() {
+        for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut effect = plate(2);
+            effect.state.previous_feedback_output = [poison; 4];
+            let out = run(&mut effect, &[100.0; 240]);
+            assert!(out.iter().flatten().all(|s| s.is_finite()));
+            assert!(feedback_memory(&effect.state).all(f32::is_finite));
+
+            effect.update_parameter(&ReverbParameter {
+                early_gain: poison,
+                late_gain: poison,
+                reverb_gain: poison,
+                out_gain: poison,
+                dry_gain: poison,
+                ..ReverbParameter::default()
+            });
+            let out = run(&mut effect, &[100.0; 240]);
+            assert!(out.iter().flatten().all(|s| s.is_finite()));
+            assert!(feedback_memory(&effect.state).all(f32::is_finite));
+
+            effect.update_parameter(&ReverbParameter::default());
+            let out = run(&mut effect, &[100.0; 240]);
+            assert!(out.iter().flatten().all(|s| s.is_finite() && *s != 0.0));
+        }
+    }
+
+    #[test]
+    fn decaying_tails_never_leave_subnormals() {
+        for channels in [1, 2, 4, 6] {
+            let mut effect = plate(channels);
+            run(&mut effect, &[32_767.0; 480]);
+            let mut last = Vec::new();
+            for _ in 0..200 {
+                last = run(&mut effect, &[0.0; 480]);
+                assert!(!feedback_memory(&effect.state).any(f32::is_subnormal));
+            }
+            // The tail reaches true silence instead of a subnormal limit cycle.
+            assert!(last.iter().flatten().all(|&s| s == 0.0));
+
+            run(&mut effect, &[f32::MIN_POSITIVE * 0.5; 480]);
+            assert!(feedback_memory(&effect.state).all(|s| s == 0.0));
+        }
+    }
+
+    #[test]
+    fn extreme_parameters_are_bounded() {
+        let rates = [0, 48, 262_143, u32::MAX];
+        let values = [
+            2_147_483_647.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -1.0,
+        ];
+        for (rate, value) in rates
+            .into_iter()
+            .flat_map(|rate| values.map(|value| (rate, value)))
+        {
+            let param = ReverbParameter {
+                sample_rate_khz: rate,
+                pre_delay_time_ms: value,
+                decay_time: value,
+                high_frequency_decay_ratio: value,
+                coloration: value,
+                ..ReverbParameter::default()
+            };
+            let mut effect = ReverbEffect::new(&param, true);
+            // The longest line is the 350 ms pre-delay, at no more than 96 kHz.
+            assert!(effect.state.pre_delay_line.sample_count_max() <= 350 * 96);
+            let out = run(&mut effect, &[100.0; 64]);
+            assert!(out.iter().flatten().all(|s| s.is_finite()), "{value}");
+        }
     }
 }
