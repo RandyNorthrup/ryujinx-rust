@@ -42,8 +42,6 @@ struct SmmuMapping {
     cpu_va: u64,
     /// The `map` calls that no `unmap` has undone yet.
     users: u32,
-    /// [`SmmuState::clock`] when this was last mapped or accessed.
-    last_use: u64,
 }
 
 /// Interior state of [`Host1xSmmu`].
@@ -53,7 +51,6 @@ struct SmmuState {
     mappings: BTreeMap<u64, SmmuMapping>,
     /// The sizes of the unused DMA ranges by address. No two are adjacent.
     free: BTreeMap<u64, u64>,
-    clock: u64,
 }
 
 impl SmmuState {
@@ -61,13 +58,7 @@ impl SmmuState {
         Self {
             mappings: BTreeMap::new(),
             free: BTreeMap::from([(SMMU_BASE_VA, SMMU_ARENA_SIZE)]),
-            clock: 0,
         }
-    }
-
-    const fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
     }
 
     /// The mapping that covers `dma_va`, and its address.
@@ -103,19 +94,6 @@ impl SmmuState {
             size += free;
         }
         self.free.insert(start, size);
-    }
-
-    /// Removes the mapping unused for the longest time. Returns `false` if there is none.
-    fn remove_least_recently_used(&mut self) -> bool {
-        let oldest = self
-            .mappings
-            .iter()
-            .min_by_key(|(_, mapping)| mapping.last_use)
-            .map(|(&start, _)| start);
-        if let Some(start) = oldest {
-            self.remove(start);
-        }
-        oldest.is_some()
     }
 }
 
@@ -170,9 +148,9 @@ impl Host1xSmmu {
     /// Maps `size` bytes of guest memory at `cpu_va` into the 32-bit Host1x
     /// DMA address space, returning the assigned 32-bit DMA address.
     ///
-    /// Memory that is mapped already keeps its address. When the address space
-    /// is full, the mappings unused for the longest time make room: the guest
-    /// cannot back 3.75 GiB of video buffers, so most of them are long gone.
+    /// Memory that is mapped already keeps its address and increments its user
+    /// count. Live mappings are never evicted; if no free range can satisfy
+    /// `size`, returns `None` until callers release ranges via [`unmap`](Self::unmap).
     #[must_use]
     pub fn map(&self, cpu_va: u64, size: u64) -> Option<u32> {
         let size = size
@@ -183,7 +161,6 @@ impl Host1xSmmu {
             return None;
         }
         let mut st = self.state.lock();
-        let now = st.tick();
         let existing = st.mappings.iter_mut().find(|(_, m)| {
             cpu_va >= m.cpu_va
                 && end <= m.cpu_va + m.size
@@ -191,24 +168,15 @@ impl Host1xSmmu {
         });
         let va = if let Some((&start, mapping)) = existing {
             mapping.users += 1;
-            mapping.last_use = now;
             start + (cpu_va - mapping.cpu_va)
         } else {
-            let start = loop {
-                if let Some(start) = st.allocate(size) {
-                    break start;
-                }
-                if !st.remove_least_recently_used() {
-                    return None;
-                }
-            };
+            let start = st.allocate(size)?;
             st.mappings.insert(
                 start,
                 SmmuMapping {
                     size,
                     cpu_va,
                     users: 1,
-                    last_use: now,
                 },
             );
             start
@@ -244,9 +212,7 @@ impl Host1xSmmu {
     /// Translates `dma_va` to `(cpu_va, available_bytes)` via the SMMU table.
     fn translate(&self, dma_va: u64) -> Option<(u64, usize)> {
         let mut st = self.state.lock();
-        let now = st.tick();
         let (start, mapping) = st.mapping_at(dma_va)?;
-        mapping.last_use = now;
         let offset = dma_va - start;
         let avail = usize::try_from(mapping.size - offset).unwrap_or(usize::MAX);
         let cpu_va = mapping.cpu_va + offset;
@@ -545,9 +511,7 @@ mod tests {
     use std::time::Duration;
 
     use ryujinx_cpu::HostMappedAddressSpace;
-    use ryujinx_graphics_device::{
-        DeviceMemory, IDeviceState, IDeviceStateWithContext, SynchronizationManager,
-    };
+    use ryujinx_graphics_device::{IDeviceState, IDeviceStateWithContext, SynchronizationManager};
     use ryujinx_graphics_gpu::null_renderer::NullRenderer;
     use ryujinx_graphics_host1x::{ClassId, Host1xDevice};
     use ryujinx_horizon::services::gpu_backend::GpuChannelBackend;
@@ -556,7 +520,7 @@ mod tests {
 
     use super::{
         GpuSyncManager, Host1xExecutor, Host1xSmmu, Host1xSyncAdapter, Host1xWork, Host1xWorker,
-        SMMU_ARENA_SIZE, SMMU_BASE_VA, SmmuState,
+        SMMU_ARENA_SIZE, SMMU_BASE_VA,
     };
     use crate::gpu_executor::GpuExecutor;
 
@@ -899,37 +863,79 @@ mod tests {
     }
 
     #[test]
-    fn smmu_replaces_the_least_recently_used_mappings_when_full() {
+    fn smmu_preserves_live_mappings_when_full_and_reuses_after_unmap() {
         const SIZE: u64 = 0x1000_0000;
         let space = HostMappedAddressSpace::new(16);
         let smmu = Host1xSmmu::new(space.memory_view());
         let cpu_va = |index: u64| 0x10_0000_0000 + index * SIZE;
-        // All but one page short of 15 * 256 MiB fits.
-        let in_use = smmu.map(cpu_va(0), SIZE).unwrap();
-        for index in 1..14 {
-            assert!(smmu.map(cpu_va(index), SIZE).is_some());
+        // All but one page short of 15 * 256 MiB fits (14 x 256 MiB live mappings).
+        let mut mapped = Vec::new();
+        for index in 0..14 {
+            mapped.push(smmu.map(cpu_va(index), SIZE).unwrap());
         }
-        for index in 14..100 {
-            let mut word = [0u8; 4];
-            smmu.read(u64::from(in_use), &mut word);
-            let dma_va = smmu.map(cpu_va(index), SIZE).unwrap();
+        assert_eq!(smmu.mapping_count(), 14);
+
+        // Once the arena is full of live mappings, a new allocation must fail
+        // instead of evicting an in-use mapping out from under its caller.
+        assert_eq!(smmu.map(cpu_va(14), SIZE), None);
+        assert_eq!(smmu.mapping_count(), 14);
+        for (index, &dma_va) in mapped.iter().enumerate() {
             assert_eq!(
                 smmu.translate(u64::from(dma_va)),
-                Some((cpu_va(index), 0x1000_0000))
+                Some((cpu_va(index as u64), 0x1000_0000))
             );
-            assert_eq!(
-                smmu.translate(u64::from(in_use)),
-                Some((cpu_va(0), 0x1000_0000))
-            );
-            assert_eq!(smmu.mapping_count(), 14);
         }
 
-        // A size that cannot ever fit takes no mapping down with it.
+        // Unmapping one live range immediately returns its DMA address for reuse.
+        let freed = mapped[0];
+        smmu.unmap(freed);
+        let reused = smmu.map(cpu_va(14), SIZE).unwrap();
+        assert_eq!(reused, freed);
+        assert_eq!(
+            smmu.translate(u64::from(reused)),
+            Some((cpu_va(14), 0x1000_0000))
+        );
+
+        // Sizes that cannot ever fit take no mapping down with them.
         assert_eq!(smmu.map(0, SMMU_ARENA_SIZE + 1), None);
         assert_eq!(smmu.map(0, u64::MAX), None);
         assert_eq!(smmu.map(u64::MAX - 0xFFF, 0x2000), None);
         assert_eq!(smmu.mapping_count(), 14);
-        assert!(!SmmuState::new().remove_least_recently_used());
+    }
+
+    #[test]
+    fn nvdrv_unmap_command_buffer_and_free_release_smmu_ranges() {
+        let mut space = HostMappedAddressSpace::new(64);
+        let base = space.guest_base();
+        space
+            .map_heap(base, 64, KMemoryPermission::READ_AND_WRITE)
+            .expect("map heap");
+        let gpu = GpuExecutor::start_with(NullRenderer, space.memory_view());
+        let mut nv = NvDrv::new()
+            .with_syncpoints(gpu.syncpoints())
+            .with_gpu(Arc::clone(&gpu) as Arc<dyn GpuChannelBackend>);
+        let nvmap_fd = nv.open("/dev/nvmap").expect("open nvmap");
+        let nvdec_fd = nv.open("/dev/nvhost-nvdec").expect("open nvdec");
+
+        // Map handle 1, then explicitly UnmapCommandBuffer -> handle 2 reuses the exact DMA address.
+        let (h1, dma1) = nvmap_alloc_and_map(&mut nv, nvmap_fd, nvdec_fd, base, 0x1000);
+        let mut unmap = vec![0u8; 20];
+        unmap[0..4].copy_from_slice(&1u32.to_le_bytes());
+        unmap[12..16].copy_from_slice(&h1.to_le_bytes());
+        assert_eq!(
+            nv.ioctl(nvdec_fd, ioctl_code(0x00, 0x0a), &mut unmap),
+            nv_result::SUCCESS
+        );
+        let (h2, dma2) = nvmap_alloc_and_map(&mut nv, nvmap_fd, nvdec_fd, base + 0x2000, 0x1000);
+        assert_eq!(dma2, dma1, "UnmapCommandBuffer must release SMMU range");
+
+        // Freeing handle 2 without explicit UnmapCommandBuffer also releases its SMMU range.
+        let mut free = vec![0u8; 24];
+        free[0..4].copy_from_slice(&h2.to_le_bytes());
+        assert_eq!(nv.ioctl(nvmap_fd, 0x05, &mut free), nv_result::SUCCESS);
+        let (_, dma3) = nvmap_alloc_and_map(&mut nv, nvmap_fd, nvdec_fd, base + 0x4000, 0x1000);
+        assert_eq!(dma3, dma1, "NvMap::Free must release remaining SMMU range");
+        gpu.stop();
     }
 
     /// Full E2E video pipeline through `nvdrv`: `/dev/nvhost-nvdec` decodes a

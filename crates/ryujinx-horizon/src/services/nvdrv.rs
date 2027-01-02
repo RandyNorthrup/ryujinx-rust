@@ -955,17 +955,24 @@ impl NvDrv {
             0x05 => {
                 const FLAG_NOT_FREED_YET: u32 = 1;
                 let handle = read_u32(data, 0);
+                let mut freed_dma = 0u32;
                 let mut nvmap = self.nvmap.lock();
                 if let Some(freed) = nvmap.free(handle) {
                     write_u64(data, 8, freed.address);
                     write_u32(data, 16, freed.size);
                     write_u32(data, 20, 0);
+                    freed_dma = freed.dma_address;
                 } else if let Some(still_alive) = nvmap.get(handle) {
                     write_u64(data, 8, 0);
                     write_u32(data, 16, still_alive.size);
                     write_u32(data, 20, FLAG_NOT_FREED_YET);
                 }
                 drop(nvmap);
+                if freed_dma != 0 {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        gpu.unmap_host1x_buffer(freed_dma);
+                    }
+                }
                 nv_result::SUCCESS
             }
             // GetId { out u32 id; in u32 handle }
@@ -2270,12 +2277,19 @@ impl NvDrv {
                 return nv_result::INVALID_INPUT;
             };
             if entry.dma_address == 0 {
-                let va = self
-                    .gpu
-                    .as_ref()
-                    .and_then(|gpu| gpu.map_host1x_buffer(entry.address, u64::from(entry.size)))
-                    .unwrap_or_else(|| u32::try_from(entry.address & 0xFFFF_FFFF).unwrap_or(0));
+                let va = if let Some(gpu) = self.gpu.as_ref() {
+                    let Some(va) = gpu.map_host1x_buffer(entry.address, u64::from(entry.size))
+                    else {
+                        return nv_result::OUT_OF_MEMORY;
+                    };
+                    va
+                } else {
+                    u32::try_from(entry.address & 0xFFFF_FFFF).unwrap_or(0)
+                };
                 entry.dma_address = va;
+                entry.dma_map_count = 1;
+            } else {
+                entry.dma_map_count = entry.dma_map_count.saturating_add(1);
             }
             write_u32(data, off + 4, entry.dma_address);
         }
@@ -2284,7 +2298,9 @@ impl NvDrv {
     }
 
     /// `UnmapCommandBuffer` (`NV_HOST_CUSTOM_MAGIC`, `0x0A`): validates each
-    /// handle exists in `nvmap`. Mirrors C# `NvHostChannelDeviceFile.UnmapCommandBuffer`.
+    /// handle exists in `nvmap` and releases its Host1x SMMU mapping once its
+    /// last command-buffer reference is unmapped. Mirrors C#
+    /// `NvHostChannelDeviceFile.UnmapCommandBuffer`.
     fn host1x_unmap_command_buffer(&self, data: &[u8]) -> u32 {
         const HEADER_SIZE: usize = 12;
         const ENTRY_SIZE: usize = 8;
@@ -2295,7 +2311,8 @@ impl NvDrv {
         if HEADER_SIZE.saturating_add(num_entries.saturating_mul(ENTRY_SIZE)) > data.len() {
             return nv_result::INVALID_INPUT;
         }
-        let nvmap = self.nvmap.lock();
+        let mut to_unmap = Vec::new();
+        let mut nvmap = self.nvmap.lock();
         for i in 0..num_entries {
             let off = HEADER_SIZE + i * ENTRY_SIZE;
             let handle = read_u32(data, off);
@@ -2303,7 +2320,23 @@ impl NvDrv {
                 return nv_result::INVALID_INPUT;
             }
         }
+        for i in 0..num_entries {
+            let off = HEADER_SIZE + i * ENTRY_SIZE;
+            let handle = read_u32(data, off);
+            if let Some(entry) = nvmap.get_mut(handle) {
+                entry.dma_map_count = entry.dma_map_count.saturating_sub(1);
+                if entry.dma_map_count == 0 && entry.dma_address != 0 {
+                    to_unmap.push(entry.dma_address);
+                    entry.dma_address = 0;
+                }
+            }
+        }
         drop(nvmap);
+        if let Some(gpu) = self.gpu.as_ref() {
+            for dma_va in to_unmap {
+                gpu.unmap_host1x_buffer(dma_va);
+            }
+        }
         nv_result::SUCCESS
     }
 

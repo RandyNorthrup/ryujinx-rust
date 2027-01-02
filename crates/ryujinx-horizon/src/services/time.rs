@@ -220,6 +220,7 @@ struct TimeZoneState {
     rule: time_zone::TimeZoneRule,
     location_names: Vec<String>,
     blobs: Vec<(String, Vec<u8>)>,
+    operation_events: Vec<ServiceEvent>,
 }
 
 impl Default for TimeZoneState {
@@ -229,6 +230,7 @@ impl Default for TimeZoneState {
             rule: time_zone::TimeZoneRule::new(),
             location_names: Vec::new(),
             blobs: Vec::new(),
+            operation_events: Vec::new(),
         }
     }
 }
@@ -1152,8 +1154,9 @@ impl IpcService for ITimeZoneService {
                 }
                 state.rule = rule;
                 state.location = name;
+                let events = state.operation_events.clone();
                 drop(state);
-                if let Some(event) = &self.operation_event {
+                for event in &events {
                     event.signal();
                 }
                 ServiceReply::ok(vec![])
@@ -1196,11 +1199,19 @@ impl IpcService for ITimeZoneService {
                 }
             }
             // GetDeviceLocationNameOperationEventReadableHandle(9) -> handle<copy>:
-            // signalled when this session sets the location.
+            // signalled whenever any session updates the shared device location.
             9 => {
                 let event = self
                     .operation_event
-                    .get_or_insert_with(ServiceEvent::new)
+                    .get_or_insert_with(|| {
+                        let event = ServiceEvent::new();
+                        self.shared
+                            .time_zone
+                            .lock()
+                            .operation_events
+                            .push(event.clone());
+                        event
+                    })
                     .clone();
                 self.pending_events.push(event);
                 ServiceReply::ok(vec![])
@@ -1922,6 +1933,38 @@ mod tests {
         ));
         assert_eq!(call(&mut tz, 1, &super::location_name("UTC")).result, 0);
         assert!(event.is_signaled());
+    }
+
+    /// Changing the device location through one session (e.g. `time:a`) wakes
+    /// read-only subscribers opened on another session (e.g. `time:u`).
+    #[test]
+    fn location_name_change_notifies_other_time_zone_sessions() {
+        let shared = shared();
+        let mut utc = b"TZif2".to_vec();
+        utc.resize(0x14, 0);
+        for count in [0u32, 0, 0, 0, 1, 4] {
+            utc.extend_from_slice(&count.to_be_bytes());
+        }
+        utc.extend_from_slice(b"\0\0\0\0\0\0UTC\0");
+        assert!(shared.set_time_zone_database(
+            vec!["UTC".to_owned()],
+            vec![("UTC".to_owned(), utc)],
+            "UTC"
+        ));
+
+        let mut reader = super::ITimeZoneService::new(Arc::clone(&shared), false);
+        let mut admin = super::ITimeZoneService::new(shared, true);
+        assert_eq!(call(&mut reader, 9, &[]).result, 0);
+        let reader_event = reader.take_pending_events().pop().expect("reader event");
+        assert!(!reader_event.is_signaled());
+
+        // Read-only session cannot change the location itself.
+        assert_ne!(call(&mut reader, 1, &super::location_name("UTC")).result, 0);
+        assert!(!reader_event.is_signaled());
+
+        // Admin session updates the shared device location -> reader event wakes.
+        assert_eq!(call(&mut admin, 1, &super::location_name("UTC")).result, 0);
+        assert!(reader_event.is_signaled());
     }
 
     /// Malformed rules and files from the guest answer
