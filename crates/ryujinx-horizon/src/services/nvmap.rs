@@ -26,6 +26,8 @@ pub struct NvMapHandle {
     pub address: u64,
     /// Host1x SMMU 32-bit DMA address (assigned by `MapCommandBuffer`).
     pub dma_address: u32,
+    /// Number of active `MapCommandBuffer` references holding `dma_address`.
+    pub dma_map_count: u32,
     /// Whether `Alloc` has bound backing memory.
     pub allocated: bool,
     /// Reference count (duplications); the handle is freed at zero.
@@ -39,6 +41,8 @@ pub struct NvMapFreed {
     pub address: u64,
     /// The handle's size.
     pub size: u32,
+    /// Host1x SMMU DMA address that was still mapped when freed (0 if unmapped).
+    pub dma_address: u32,
 }
 
 /// The `nvmap` handle registry for one `nvdrv` session.
@@ -77,6 +81,7 @@ impl NvMap {
                 kind: 0,
                 address: 0,
                 dma_address: 0,
+                dma_map_count: 0,
                 allocated: false,
                 dupes: 1,
             },
@@ -132,6 +137,7 @@ impl NvMap {
         Some(NvMapFreed {
             address: removed.address,
             size: removed.size,
+            dma_address: removed.dma_address,
         })
     }
 

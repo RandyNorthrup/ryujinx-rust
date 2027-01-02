@@ -845,7 +845,15 @@ fn generate_bindless_access(
     let bindless_handle = *tex_op.op.source(0);
 
     if !is_bindless_access_allowed(bindless_handle, blocks, def_map) {
-        return None;
+        if !can_be_bindless_handle(bindless_handle, blocks, def_map) {
+            return None;
+        }
+        // The indices are clamped to the pools, so that an unexpected value can not do
+        // more harm than sampling the wrong texture.
+        tracing::debug!(
+            "Unrecognized handle source for bindless access by \"{:?}\", using the pools.",
+            tex_op.op.inst
+        );
     }
 
     let (new_ops, tex_pair, sampler_pair, texture_index_var) = build_bindless_ops(
@@ -985,9 +993,24 @@ fn build_bindless_ops(
     (new_ops, tex_pair, sampler_pair, texture_index_var)
 }
 
-/// Returns `true` when the bindless handle source is allowed for pool-based
-/// bindless access (constant buffer, shader input, storage buffer load, or
-/// phi/bit-packing expressions combining those with constants).
+/// Returns `true` unless all possible values of `handle` are constants, or are left over
+/// from something other than a handle.
+fn can_be_bindless_handle(
+    handle: Operand,
+    blocks: &[BasicBlock],
+    def_map: &HashMap<i32, (usize, usize)>,
+) -> bool {
+    let mut leaves = Vec::new();
+    let mut visited = Vec::new();
+    collect_handle_leaves(handle, blocks, def_map, &mut visited, &mut leaves);
+    leaves.iter().any(|&leaf| {
+        leaf.op_type != OperandType::Constant && !is_dead_non_handle_leaf(leaf, blocks, def_map)
+    })
+}
+
+/// Returns `true` when the bindless handle source is known to be suitable for
+/// pool-based bindless access (constant buffer, shader input, storage buffer load,
+/// or phi/bit-packing expressions combining those with constants).
 fn is_bindless_access_allowed(
     handle: Operand,
     blocks: &[BasicBlock],
@@ -1675,5 +1698,79 @@ mod tests {
             rm.try_get_cbuf_slot_and_handle_for_texture(tex_ops[0].binding),
             Some((2, 20))
         );
+    }
+
+    /// Runs the pass on a sample with a handle that is loaded from `storage_kind` and then
+    /// processed by `inst`, if any. Returns the node that defines the result.
+    fn lower_sample_with_handle(
+        storage_kind: StorageKind,
+        inst: Option<Instruction>,
+    ) -> (IrNode, ResourceManager) {
+        let constant = Operand::constant(4);
+        let mut handle = emitter_context::local();
+        let dest = emitter_context::local();
+        let mut block = BasicBlock::with_index(0);
+        block.append(IrNode::Op(Operation::with_storage(
+            Instruction::LOAD,
+            storage_kind,
+            Some(handle),
+            vec![constant, constant],
+        )));
+        if let Some(inst) = inst {
+            let sources = vec![handle, constant];
+            handle = emitter_context::local();
+            block.append(IrNode::Op(Operation::with_dest(
+                inst,
+                Some(handle),
+                sources,
+            )));
+        }
+        block.append(IrNode::TextureOp(Box::new(TextureOperation::new(
+            Instruction::TEXTURE_SAMPLE,
+            SamplerType::TEXTURE_2D,
+            TextureFormat::Unknown,
+            TextureFlags::BINDLESS,
+            0,
+            0,
+            0,
+            vec![dest],
+            vec![handle, Operand::constant(0), Operand::constant(0)],
+        ))));
+        let mut blocks = vec![block];
+        let mut rm = make_resource_manager();
+        run_pass(&mut blocks, 0, &mut rm, &NullGpuAccessor);
+        let mut operations = blocks.remove(0).operations.into_iter();
+        let node = operations.find(|node| node.dest() == Some(&dest)).unwrap();
+        (node, rm)
+    }
+
+    #[test]
+    fn handles_of_unrecognized_origin_use_the_pools() {
+        for (storage_kind, inst) in [
+            (StorageKind::LocalMemory, None),
+            (StorageKind::SharedMemory, None),
+            (StorageKind::StorageBuffer, Some(Instruction::MULTIPLY)),
+            (StorageKind::StorageBuffer, Some(Instruction::SUBTRACT)),
+            (
+                StorageKind::StorageBuffer,
+                Some(Instruction::SHIFT_RIGHT_S32),
+            ),
+        ] {
+            let (node, rm) = lower_sample_with_handle(storage_kind, inst);
+            let tex_op = node
+                .as_texture_op()
+                .unwrap_or_else(|| panic!("{storage_kind:?} {inst:?} must not be zeroed"));
+            assert!(!tex_op.flags.contains(TextureFlags::BINDLESS));
+            assert!(rm.is_array_of_textures_or_images(tex_op.set, tex_op.binding, false));
+        }
+    }
+
+    #[test]
+    fn values_that_are_not_handles_are_still_zeroed() {
+        let inst = Instruction::MULTIPLY | Instruction::FP32;
+        let (node, _) = lower_sample_with_handle(StorageKind::StorageBuffer, Some(inst));
+        let op = node.as_operation().unwrap();
+        assert_eq!(op.inst, Instruction::COPY);
+        assert_eq!(*op.source(0), Operand::constant(0));
     }
 }

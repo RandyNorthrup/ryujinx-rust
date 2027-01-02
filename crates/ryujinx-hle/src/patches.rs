@@ -26,6 +26,9 @@ pub struct PchtxtRecord {
     pub bytes: Vec<u8>,
 }
 
+/// UTF-8 byte-order mark, written by Windows editors at the start of a file.
+const UTF8_BOM: char = '\u{feff}';
+
 /// Parsed contents of a single `.pchtxt` patch file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PchtxtPatch {
@@ -46,6 +49,9 @@ pub fn parse_pchtxt(text: &str) -> Option<PchtxtPatch> {
     let mut records = Vec::new();
 
     for raw_line in text.lines() {
+        // Files concatenated by mod tools can carry a BOM on any line, and
+        // `trim` does not treat U+FEFF as whitespace.
+        let raw_line = raw_line.trim_start_matches(UTF8_BOM);
         if raw_line.trim().is_empty() {
             enabled = false;
             continue;
@@ -56,6 +62,7 @@ pub fn parse_pchtxt(text: &str) -> Option<PchtxtPatch> {
         }
         if let Some(bid) = strip_ascii_prefix_ignore_case(line, "@nsobid-") {
             let clean: String = bid
+                .trim_start_matches(UTF8_BOM)
                 .chars()
                 .take_while(char::is_ascii_hexdigit)
                 .map(|c| c.to_ascii_uppercase())
@@ -249,8 +256,12 @@ fn strip_comment(line: &str) -> &str {
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    // `get` rather than indexing: `prefix.len()` may fall inside a multi-byte
+    // character of a non-ASCII line.
+    if s.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -271,7 +282,7 @@ fn parse_signed_int(tok: &str) -> Option<i64> {
     } else {
         rest.parse::<i64>().ok()?
     };
-    Some(if neg { -val } else { val })
+    if neg { val.checked_neg() } else { Some(val) }
 }
 
 fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
@@ -354,6 +365,55 @@ mod tests {
         assert_eq!(patch.records[1].bytes, b"60FPS\0".to_vec());
         assert_eq!(patch.records[2].nso_offset, 0x130);
         assert_eq!(patch.records[2].bytes, vec![0x01, 0x02, 0x03, 0x04]);
+    }
+
+    #[test]
+    fn non_ascii_lines_do_not_panic_and_keep_valid_records() {
+        use std::fmt::Write as _;
+        // Every line is checked against prefixes of several lengths, so shift
+        // the multi-byte characters across all of those boundaries.
+        let mut doc = String::from("中文说明：六十帧补丁\n@nsobid-AABBCCDD11223344\n");
+        for pad in 0..12 {
+            let pad = "a".repeat(pad);
+            let _ = writeln!(doc, "{pad}中文说明中文说明");
+            let _ = writeln!(doc, "{pad}Améliorée été déjà vu");
+            let _ = writeln!(doc, "{pad}🎮🎮🎮🎮");
+            let _ = writeln!(doc, "@{pad}é中🎮");
+        }
+        doc.push_str("@enabled\n中文 说明\n00000110 1F2003D5 // 注释 🎮\n🎮 DEADBEEF\n");
+        doc.push_str("00000120 \"é\"\n00000130 中文\n");
+
+        let patch = parse_pchtxt(&doc).expect("valid pchtxt");
+        assert_eq!(patch.nso_build_id, "AABBCCDD11223344");
+        assert_eq!(patch.records.len(), 2);
+        assert_eq!(patch.records[0].nso_offset, 0x110);
+        assert_eq!(patch.records[0].bytes, vec![0x1F, 0x20, 0x03, 0xD5]);
+        assert_eq!(patch.records[1].nso_offset, 0x120);
+        assert_eq!(patch.records[1].bytes, "é\0".as_bytes().to_vec());
+    }
+
+    #[test]
+    fn strips_utf8_bom_before_and_after_build_id_directive() {
+        for doc in [
+            "\u{feff}@nsobid-AABBCCDD11223344\n@enabled\n00000110 1F2003D5\n",
+            "@nsobid-\u{feff}AABBCCDD11223344\n@enabled\n00000110 1F2003D5\n",
+            "@nsobid-AABBCCDD11223344\n\u{feff}@enabled\n\u{feff}00000110 1F2003D5\n",
+            "\u{feff}# 中文说明\r\n@nsobid-AABBCCDD11223344\r\n@enabled\r\n00000110 1F2003D5\r\n",
+        ] {
+            let patch = parse_pchtxt(doc).expect("valid pchtxt");
+            assert_eq!(patch.nso_build_id, "AABBCCDD11223344", "{doc:?}");
+            assert_eq!(patch.records.len(), 1, "{doc:?}");
+            assert_eq!(patch.records[0].nso_offset, 0x110);
+            assert_eq!(patch.records[0].bytes, vec![0x1F, 0x20, 0x03, 0xD5]);
+        }
+    }
+
+    #[test]
+    fn extreme_offset_shift_does_not_overflow() {
+        let doc = "@nsobid-AABB\n@flag offset_shift -0x-8000000000000000\n@enabled\n10 FF\n";
+        let patch = parse_pchtxt(doc).expect("valid pchtxt");
+        assert_eq!(patch.records.len(), 1);
+        assert_eq!(patch.records[0].nso_offset, 0x10);
     }
 
     #[test]

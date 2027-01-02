@@ -95,6 +95,8 @@ pub enum IoVariable {
     SampleId = 42,
     /// Number of workgroups (`gl_NumWorkGroups`).
     NumWorkgroups = 43,
+    /// Coverage mask of the fragment (`gl_SampleMaskIn`).
+    SampleMask = 44,
 }
 
 impl IoVariable {
@@ -148,6 +150,7 @@ impl IoVariable {
             41 => Some(Self::ViewportMask),
             42 => Some(Self::SampleId),
             43 => Some(Self::NumWorkgroups),
+            44 => Some(Self::SampleMask),
             _ => None,
         }
     }

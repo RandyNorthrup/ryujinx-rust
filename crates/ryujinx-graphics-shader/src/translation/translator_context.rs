@@ -16,11 +16,14 @@
 
 use std::sync::Arc;
 
+use ryujinx_common::hash::Hash128;
+
 use crate::enums::ShaderStage;
 use crate::gpu_accessor::GpuAccessor;
 use crate::ir::IrFunction;
 use crate::program::{ShaderProgram, ShaderProgramInfo};
 use crate::structured_ir::structured_program;
+use crate::structured_ir::uniformity::{BarrierDemotion, demote_divergent_barriers};
 use crate::translation::attribute_usage::AttributeUsage;
 use crate::translation::control_flow_graph::ControlFlowGraph;
 use crate::translation::dominance;
@@ -780,6 +783,20 @@ impl TranslatorContext {
 
     // -- Code generation --------------------------------------------------
 
+    /// Logs that the shader has control barriers that had to be omitted, as the
+    /// host does not support them in divergent control flow.
+    fn log_omitted_barriers(&self, stage: ShaderStage) {
+        let code = self.gpu_accessor.get_code(self.address, self.size);
+        let code = &code[..code.len().min(self.size as usize / size_of::<u64>())];
+        let code: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.gpu_accessor.log(&format!(
+            "{stage:?} shader {} at 0x{:x} has divergent barriers that can not be made uniform, \
+             using memory barriers instead.",
+            Hash128::compute(&code),
+            self.address,
+        ));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn generate(
         &self,
@@ -885,7 +902,7 @@ impl TranslatorContext {
         if definitions.stage == ShaderStage::Compute
             && !host_caps.supports_shader_barrier_divergence
         {
-            crate::structured_ir::uniformity::demote_divergent_barriers(
+            let demotion = demote_divergent_barriers(
                 &mut s_info,
                 &mut arena,
                 &mut resource_manager.properties,
@@ -895,6 +912,9 @@ impl TranslatorContext {
                     definitions.compute_local_size_z,
                 ],
             );
+            if demotion == BarrierDemotion::BailedOut {
+                self.log_omitted_barriers(original_definitions.stage);
+            }
         }
 
         let parameters = CodeGenParameters {
@@ -1247,58 +1267,7 @@ impl TranslatorContext {
             const_val(reservations.output_size_per_invocation),
         );
 
-        // Sort deterministically by offset so generated shaders are reproducible.
-        let mut sorted_offsets: Vec<_> = reservations
-            .offsets()
-            .iter()
-            .filter(|(io_def, _)| io_def.storage_kind == StorageKind::Output)
-            .collect();
-        sorted_offsets.sort_by_key(|(io_def, off)| {
-            (
-                **off,
-                io_def.io_variable as u32,
-                io_def.location,
-                io_def.component,
-            )
-        });
-
-        for (io_def, &input_offset) in sorted_offsets {
-            let vertex_offset = if input_offset != 0 {
-                ctx.i_add(base_offset, const_val(input_offset))
-            } else {
-                base_offset
-            };
-            let value = ctx.load_binding_2(
-                StorageKind::StorageBuffer,
-                vertex_data_sb_binding,
-                const_val(0),
-                vertex_offset,
-            );
-
-            if io_def.io_variable == IoVariable::UserDefined {
-                ctx.store_io_indexed(
-                    StorageKind::Output,
-                    &[
-                        const_val(io_def.io_variable as i32),
-                        const_val(io_def.location),
-                        const_val(io_def.component),
-                        value,
-                    ],
-                );
-                attribute_usage.set_output_user_attribute(io_def.location as u32);
-            } else if ResourceReservations::is_vector_or_array_variable(io_def.io_variable) {
-                ctx.store_io_indexed(
-                    StorageKind::Output,
-                    &[
-                        const_val(io_def.io_variable as i32),
-                        const_val(io_def.component),
-                        value,
-                    ],
-                );
-            } else {
-                ctx.store_io(StorageKind::Output, io_def.io_variable as i32, None, value);
-            }
-        }
+        emit_compute_output_passthrough(&mut ctx, &mut attribute_usage, &reservations, base_offset);
 
         let operations = ctx.get_operations();
         let cfg = ControlFlowGraph::create(operations);
@@ -1653,19 +1622,101 @@ pub(crate) const fn depth_output_register(omap_targets: i32) -> i32 {
     active_targets * 4 + 1
 }
 
+/// Emits the part of the passthrough vertex shader for compute that copies all
+/// outputs of the vertex at `base_offset` from the output storage buffer.
+fn emit_compute_output_passthrough(
+    ctx: &mut crate::translation::emitter_context::EmitterContext,
+    attribute_usage: &mut AttributeUsage,
+    reservations: &ResourceReservations,
+    base_offset: crate::ir::Operand,
+) {
+    use crate::ir::{IoVariable, StorageKind};
+    use crate::translation::emitter_context::const_val;
+
+    // Sort deterministically by offset so generated shaders are reproducible.
+    let mut sorted_offsets: Vec<_> = reservations
+        .offsets()
+        .iter()
+        .filter(|(io_def, _)| io_def.storage_kind == StorageKind::Output)
+        .collect();
+    sorted_offsets.sort_by_key(|(io_def, off)| {
+        (
+            **off,
+            io_def.io_variable as u32,
+            io_def.location,
+            io_def.component,
+        )
+    });
+
+    // As for other vertex shaders, no clip distance may be left undefined if any is written.
+    let clip_distances_written = sorted_offsets
+        .iter()
+        .filter(|(io_def, _)| io_def.io_variable == IoVariable::ClipDistance)
+        .fold(0u8, |written, (io_def, _)| written | 1 << io_def.component);
+    if clip_distances_written != 0 {
+        translator::initialize_clip_distances(ctx, !clip_distances_written);
+    }
+
+    for (io_def, &input_offset) in sorted_offsets {
+        let vertex_offset = if input_offset != 0 {
+            ctx.i_add(base_offset, const_val(input_offset))
+        } else {
+            base_offset
+        };
+        let value = ctx.load_binding_2(
+            StorageKind::StorageBuffer,
+            reservations.vertex_output_storage_buffer_binding,
+            const_val(0),
+            vertex_offset,
+        );
+
+        if io_def.io_variable == IoVariable::UserDefined {
+            ctx.store_io_indexed(
+                StorageKind::Output,
+                &[
+                    const_val(io_def.io_variable as i32),
+                    const_val(io_def.location),
+                    const_val(io_def.component),
+                    value,
+                ],
+            );
+            attribute_usage.set_output_user_attribute(io_def.location as u32);
+        } else if ResourceReservations::is_vector_or_array_variable(io_def.io_variable) {
+            ctx.store_io_indexed(
+                StorageKind::Output,
+                &[
+                    const_val(io_def.io_variable as i32),
+                    const_val(io_def.component),
+                    value,
+                ],
+            );
+        } else {
+            ctx.store_io(StorageKind::Output, io_def.io_variable as i32, None, value);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
-    use super::{TranslatorContext, depth_output_register};
+    use ryujinx_common::hash::Hash128;
+
+    use super::{TranslatorContext, depth_output_register, emit_compute_output_passthrough};
     use crate::decoders::decoded_program::{DecodedFunction, DecodedProgram};
     use crate::descriptors::SetBindingPair;
     use crate::enums::{OutputTopology, ShaderStage};
     use crate::gpu_accessor::GpuAccessor;
-    use crate::ir::{IoVariable, StorageKind};
+    use crate::ir::{
+        BasicBlock, Instruction, IoVariable, IrFunction, IrNode, Operation, StorageKind,
+    };
     use crate::program::GpuGraphicsState;
     use crate::translation::attribute_usage::AttributeUsage;
+    use crate::translation::emitter_context::{EmitterContext, const_f, const_val};
     use crate::translation::feature_flags::FeatureFlags;
+    use crate::translation::io_usage::IoUsage;
+    use crate::translation::resource_reservations::ResourceReservations;
     use crate::translation::shader_definitions::ShaderDefinitions;
     use crate::translation::translation_options::TranslationOptions;
 
@@ -1954,5 +2005,138 @@ mod tests {
         assert!(ops.iter().any(|(op, args)| {
             *op == spirv::Op::Constant as u32 && args.get(2).copied() == Some(2.0f32.to_bits())
         }));
+    }
+
+    /// Accessor for a shader that only has the given code, which keeps all logged messages.
+    struct LogGpuAccessor {
+        code: Vec<u64>,
+        messages: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl GpuAccessor for LogGpuAccessor {
+        fn log(&self, message: &str) {
+            self.messages.lock().unwrap().push(message.to_string());
+        }
+
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &self.code
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_host_supports_shader_barrier_divergence(&self) -> bool {
+            false
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
+
+    #[test]
+    fn omitted_barriers_are_logged_with_the_shader_hash() {
+        let barrier = || IrNode::Op(Operation::with_dest(Instruction::BARRIER, None, vec![]));
+        for is_divergent in [false, true] {
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            // Accessors may return more code than what was asked for.
+            let accessor = LogGpuAccessor {
+                code: vec![1, 2, 3],
+                messages: messages.clone(),
+            };
+            let definitions = ShaderDefinitions::compute(ShaderStage::Compute, 8, 1, 1);
+            let attr_usage = AttributeUsage::new();
+            let functions = HashMap::from([(0, DecodedFunction::new(0))]);
+            let program =
+                DecodedProgram::new(0, functions, attr_usage.clone(), FeatureFlags::NONE, 0, 0);
+            let ctx = TranslatorContext::new(
+                0x1000,
+                16,
+                0,
+                definitions.clone(),
+                Box::new(accessor),
+                TranslationOptions::default(),
+                program,
+            );
+
+            // Helper functions can be called from divergent control flow.
+            let mut blocks = [BasicBlock::with_index(0), BasicBlock::with_index(0)];
+            blocks[usize::from(is_divergent)].append(barrier());
+            let [main, helper] = blocks.map(|mut block| {
+                let inst = Instruction::RETURN;
+                block.append(IrNode::Op(Operation::with_dest(inst, None, vec![])));
+                IrFunction::new(vec![block], "fun".to_string(), false, 0, 0)
+            });
+            let mut resource_manager = ctx.create_resource_manager(false);
+            ctx.generate(
+                &mut [main, helper],
+                &attr_usage,
+                &definitions,
+                &definitions,
+                &mut resource_manager,
+                FeatureFlags::NONE,
+                0,
+            );
+
+            let messages = messages.lock().unwrap();
+            assert_eq!(messages.len(), usize::from(is_divergent));
+            if let Some(message) = messages.first() {
+                let code = [1_u64.to_le_bytes(), 2_u64.to_le_bytes()].concat();
+                let hash = Hash128::compute(&code).to_string();
+                assert!(message.starts_with(&format!("Compute shader {hash} at 0x1000")));
+            }
+        }
+    }
+
+    #[test]
+    fn compute_output_passthrough_writes_all_clip_distances_or_none() {
+        for (written, expected) in [(0, 0), (0b1, 8), (0b1010_0000, 8)] {
+            let usage = IoUsage::new(FeatureFlags::NONE, written, 0);
+            let reservations =
+                ResourceReservations::with_io(&TestGpuAccessor, false, true, None, usage);
+            let mut ctx = EmitterContext::new();
+            emit_compute_output_passthrough(
+                &mut ctx,
+                &mut AttributeUsage::new(),
+                &reservations,
+                const_val(0),
+            );
+
+            let ops = ctx.get_operations();
+            let clip_distance = const_val(IoVariable::ClipDistance as i32);
+            let mut zeroed = 0u8;
+            let mut elements = Vec::new();
+            for op in ops.iter().filter_map(IrNode::as_operation) {
+                if op.inst == Instruction::STORE && *op.source(0) == clip_distance {
+                    let element = op.source(1).value;
+                    elements.push(element);
+                    zeroed |= u8::from(*op.source(2) == const_f(0.0)) << element;
+                }
+            }
+            elements.sort_unstable();
+            assert_eq!(elements, (0..expected).collect::<Vec<_>>());
+            assert_eq!(zeroed, if written == 0 { 0 } else { !written });
+        }
     }
 }

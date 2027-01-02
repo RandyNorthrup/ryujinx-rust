@@ -16,6 +16,10 @@ use crate::fs::read_u32;
 const MAGIC: &[u8; 4] = b"NSO0";
 const HEADER_SIZE: usize = 0x100;
 
+/// Largest memory image an executable may describe (2 GiB). Retail modules stay
+/// far below it; header fields alone can ask for more than 8 GiB.
+pub const MAX_IMAGE_SIZE: usize = 0x8000_0000;
+
 /// Errors from parsing an NSO.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum NsoError {
@@ -29,6 +33,9 @@ pub enum NsoError {
     /// size.
     #[error("NSO segment decompression failed")]
     Decompress,
+    /// The segments and `.bss` span more than [`MAX_IMAGE_SIZE`].
+    #[error("NSO image is too large")]
+    ImageTooLarge,
 }
 
 /// One loaded NSO segment (decompressed).
@@ -59,6 +66,35 @@ pub struct Nso {
     pub bss_size: u32,
 }
 
+/// Size of an image holding `.text`, `.rodata` and `.data`, each given as
+/// `(memory_offset, size)`, with `.bss` directly after `.data`. Headers may
+/// place the segments in any order.
+pub(crate) fn image_extent(
+    text: (u32, usize),
+    rodata: (u32, usize),
+    data: (u32, usize),
+    bss_size: u32,
+) -> usize {
+    let end = |(offset, size): (u32, usize)| (offset as usize).saturating_add(size);
+    end(text)
+        .max(end(rodata))
+        .max(end(data).saturating_add(bss_size as usize))
+}
+
+/// Reads the `(memory_offset, size)` the segment header at `seg_off` describes,
+/// without decompressing it.
+fn segment_extent(
+    data: &[u8],
+    seg_off: usize,
+    comp_off: usize,
+    compressed: bool,
+) -> Result<(u32, usize), NsoError> {
+    let memory_offset = read_u32(data, seg_off + 0x04).ok_or(NsoError::Truncated)?;
+    let size_off = if compressed { seg_off + 0x08 } else { comp_off };
+    let size = read_u32(data, size_off).ok_or(NsoError::Truncated)? as usize;
+    Ok((memory_offset, size))
+}
+
 /// Reads one segment header (`file_off`, `mem_off`, `decompressed_size`) at
 /// `seg_off`, its compressed size at `comp_off`, its hash at `hash_off`, and
 /// returns the decompressed segment.
@@ -81,16 +117,12 @@ fn read_segment(
     let raw = data.get(file_off..end).ok_or(NsoError::Truncated)?;
 
     let decompressed = if compressed {
-        let out = if use_zbic || crate::zbic::is_zbic(raw) {
+        if use_zbic || crate::zbic::is_zbic(raw) {
             crate::zbic::decompress_zbic(raw, decompressed_size)
                 .map_err(|_| NsoError::Decompress)?
         } else {
-            lz4_flex::block::decompress(raw, decompressed_size).map_err(|_| NsoError::Decompress)?
-        };
-        if out.len() != decompressed_size {
-            return Err(NsoError::Decompress);
+            crate::zbic::decompress_lz4_block(raw, decompressed_size).ok_or(NsoError::Decompress)?
         }
-        out
     } else {
         raw.to_vec()
     };
@@ -115,8 +147,9 @@ impl Nso {
     ///
     /// # Errors
     ///
-    /// Returns an [`NsoError`] if the magic is wrong, the data is truncated, or
-    /// a compressed segment fails to decompress.
+    /// Returns an [`NsoError`] if the magic is wrong, the data is truncated, a
+    /// compressed segment fails to decompress, or the image would exceed
+    /// [`MAX_IMAGE_SIZE`].
     pub fn read(data: &[u8]) -> Result<Self, NsoError> {
         if data.len() < HEADER_SIZE {
             return Err(NsoError::Truncated);
@@ -126,12 +159,23 @@ impl Nso {
         }
         let flags = read_u32(data, 0x0C).ok_or(NsoError::Truncated)?;
         let use_zbic = flags & 0x80 != 0;
+        let bss_size = read_u32(data, 0x3C).ok_or(NsoError::Truncated)?;
+
+        // Checked before decompressing, since these sizes drive allocations.
+        let image_size = image_extent(
+            segment_extent(data, 0x10, 0x60, flags & 0x1 != 0)?,
+            segment_extent(data, 0x20, 0x64, flags & 0x2 != 0)?,
+            segment_extent(data, 0x30, 0x68, flags & 0x4 != 0)?,
+            bss_size,
+        );
+        if image_size > MAX_IMAGE_SIZE {
+            return Err(NsoError::ImageTooLarge);
+        }
 
         let text = read_segment(data, 0x10, 0x60, 0xA0, flags & 0x1 != 0, use_zbic)?;
         let rodata = read_segment(data, 0x20, 0x64, 0xC0, flags & 0x2 != 0, use_zbic)?;
         let segdata = read_segment(data, 0x30, 0x68, 0xE0, flags & 0x4 != 0, use_zbic)?;
 
-        let bss_size = read_u32(data, 0x3C).ok_or(NsoError::Truncated)?;
         let module_id = data
             .get(0x40..0x60)
             .and_then(|s| s.try_into().ok())
@@ -147,18 +191,27 @@ impl Nso {
         })
     }
 
+    /// Size in bytes of [`Self::image`]: the furthest segment end, including
+    /// `.bss`. At most [`MAX_IMAGE_SIZE`] for an NSO from [`Self::read`].
+    #[must_use]
+    pub fn image_size(&self) -> usize {
+        let extent = |seg: &NsoSegment| (seg.memory_offset, seg.data.len());
+        image_extent(
+            extent(&self.text),
+            extent(&self.rodata),
+            extent(&self.data),
+            self.bss_size,
+        )
+    }
+
     /// Lays the segments out at their memory offsets, followed by zeroed `.bss`,
     /// producing the loadable image.
     #[must_use]
     pub fn image(&self) -> Vec<u8> {
-        let data_end = self.data.memory_offset as usize + self.data.data.len();
-        let total = data_end + self.bss_size as usize;
-        let mut image = vec![0u8; total];
+        let mut image = vec![0u8; self.image_size()];
         for seg in [&self.text, &self.rodata, &self.data] {
             let start = seg.memory_offset as usize;
-            if let Some(dst) = image.get_mut(start..start + seg.data.len()) {
-                dst.copy_from_slice(&seg.data);
-            }
+            image[start..start + seg.data.len()].copy_from_slice(&seg.data);
         }
         image
     }
@@ -181,7 +234,7 @@ impl Nso {
 
 #[cfg(test)]
 mod tests {
-    use super::{Nso, NsoError};
+    use super::{MAX_IMAGE_SIZE, Nso, NsoError};
     use crate::crypto::sha256;
 
     fn put(buf: &mut [u8], off: usize, bytes: &[u8]) {
@@ -260,6 +313,44 @@ mod tests {
         assert_eq!(image.len(), 0x2000 + "writable".len() + 0x100);
         assert_eq!(&image[0x1000..0x1000 + 8], b"readonly");
         assert_eq!(&image[0x2000..0x2000 + 8], b"writable");
+    }
+
+    #[test]
+    fn image_keeps_segments_placed_after_data() {
+        let mut raw = build_nso();
+        put(&mut raw, 0x14, &0x5000u32.to_le_bytes()); // .text after .data + .bss
+        let nso = Nso::read(&raw).unwrap();
+        let image = nso.image();
+        assert_eq!(image.len(), 0x5000 + nso.text.data.len());
+        assert_eq!(image.len(), nso.image_size());
+        assert_eq!(&image[0x5000..], nso.text.data.as_slice());
+        assert_eq!(&image[0x1000..0x1008], b"readonly");
+        assert_eq!(&image[0x2000..0x2008], b"writable");
+    }
+
+    #[test]
+    fn rejects_images_over_the_size_limit() {
+        // .text/.rodata/.data memory offsets, .text decompressed size, .bss.
+        for field in [0x14, 0x24, 0x34, 0x18, 0x3C] {
+            for value in [0x8000_0001u32, u32::MAX] {
+                let mut raw = build_nso();
+                put(&mut raw, field, &value.to_le_bytes());
+                assert_eq!(Nso::read(&raw).unwrap_err(), NsoError::ImageTooLarge);
+            }
+        }
+
+        // The limit itself is allowed.
+        let mut raw = build_nso();
+        let bss = MAX_IMAGE_SIZE - 0x2000 - "writable".len();
+        put(&mut raw, 0x3C, &u32::try_from(bss).unwrap().to_le_bytes());
+        assert_eq!(Nso::read(&raw).unwrap().image_size(), MAX_IMAGE_SIZE);
+    }
+
+    #[test]
+    fn rejects_segment_that_cannot_expand_to_its_declared_size() {
+        let mut raw = build_nso();
+        put(&mut raw, 0x18, &0x7000_0000u32.to_le_bytes());
+        assert_eq!(Nso::read(&raw).unwrap_err(), NsoError::Decompress);
     }
 
     #[test]

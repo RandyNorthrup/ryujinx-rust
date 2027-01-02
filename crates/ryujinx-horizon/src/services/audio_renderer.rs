@@ -21,12 +21,16 @@
 //! worker thread, one frame behind the guest, as the console's audio coprocessor
 //! does: `RequestUpdate` folds the blob, hands the frame to the worker, and
 //! replies without waiting for the mix. Every command that touches the render
-//! state waits for the frame in flight first, so the worker and the IPC side
-//! never interleave and the output matches rendering inline.
+//! state waits for the frames already handed over first, so the worker and the
+//! IPC side never interleave and the output matches rendering inline.
+//!
+//! Each host tick is worth one frame in that mode ([`FramePacing`]). A tick the
+//! guest answers with `RequestUpdate` renders right then; one it misses renders
+//! from the last committed state when the next tick arrives, so a guest that
+//! stalls does not leave a hole in the audio.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -42,6 +46,10 @@ use ryujinx_audio::renderer::server::behaviour::BehaviourInfo;
 
 /// The output device channel count (the stereo jack the HLE renderer exposes).
 const OUTPUT_CHANNEL_COUNT: usize = 2;
+
+/// The most frames that may wait for the `ryujinx-adsp` worker. If it falls
+/// further behind, frames are dropped instead of playing in a burst later.
+const MAX_FRAMES_DUE: u64 = 3;
 
 use crate::services::{INVALID_REQUEST, UNKNOWN_COMMAND};
 use crate::sf::event::ServiceEvent;
@@ -75,6 +83,138 @@ fn decode_device_name(bytes: &[u8]) -> &str {
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
+/// How the guest responded to the latest host tick.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TickState {
+    /// The host has not ticked since `Start`, so nothing paces the guest and
+    /// every `RequestUpdate` renders a frame.
+    #[default]
+    None,
+    /// The tick has no frame yet.
+    Unanswered,
+    /// `RequestUpdate` rendered the tick's frame.
+    Answered,
+}
+
+/// The state behind a [`FramePacing`].
+#[derive(Default)]
+struct PacingState {
+    /// Whether the renderer is between `Start` and `Stop`.
+    started: bool,
+    /// Whether a `ryujinx-adsp` worker renders the frames. Without one, ticks
+    /// only signal the guest.
+    has_worker: bool,
+    tick: TickState,
+    /// Frames handed to the worker so far.
+    queued: u64,
+    /// Frames of `queued` the worker is done with.
+    finished: u64,
+    /// Whether the renderer is closing: the worker exits once nothing is due.
+    shutdown: bool,
+}
+
+impl PacingState {
+    /// Hands the worker a frame, unless [`MAX_FRAMES_DUE`] are waiting already.
+    const fn queue_frame(&mut self) {
+        if self.queued - self.finished < MAX_FRAMES_DUE {
+            self.queued += 1;
+        }
+    }
+}
+
+/// Decides when an [`AudioRenderer`]'s worker renders. The renderer, the worker,
+/// and the manager's tick hook share it. It has its own lock, so a tick never
+/// waits for a frame that is rendering.
+#[derive(Default)]
+pub struct FramePacing {
+    state: Mutex<PacingState>,
+    /// Signaled whenever `queued`, `finished` or `shutdown` changes.
+    changed: Condvar,
+}
+
+impl FramePacing {
+    /// Lets ticks signal the guest and, with a worker, render the frames it misses.
+    fn start(&self, has_worker: bool) {
+        let mut state = self.state.lock();
+        state.started = true;
+        state.has_worker = has_worker;
+    }
+
+    /// Ends what [`start`](Self::start) began. Frames already handed over still
+    /// render.
+    fn stop(&self) {
+        let mut state = self.state.lock();
+        state.started = false;
+        state.tick = TickState::None;
+    }
+
+    /// Stops and makes the worker exit once it finished the frames it has.
+    fn shut_down(&self) {
+        self.stop();
+        self.state.lock().shutdown = true;
+        self.changed.notify_all();
+    }
+
+    /// Counts a host tick, rendering the previous one's frame if the guest never
+    /// answered it. Returns whether the renderer is started, in which case the
+    /// guest must be signaled.
+    fn tick(&self) -> bool {
+        let mut state = self.state.lock();
+        if !state.started {
+            return false;
+        }
+        if state.has_worker {
+            let missed = state.tick == TickState::Unanswered;
+            state.tick = TickState::Unanswered;
+            if missed {
+                state.queue_frame();
+                drop(state);
+                self.changed.notify_all();
+            }
+        }
+        true
+    }
+
+    /// Hands over the frame of a `RequestUpdate`. If the current tick already has
+    /// its frame, the new state waits for the next tick's.
+    fn answer_tick(&self) {
+        let mut state = self.state.lock();
+        match state.tick {
+            TickState::None => {}
+            TickState::Unanswered => state.tick = TickState::Answered,
+            TickState::Answered => return,
+        }
+        state.queue_frame();
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Waits until the worker finished every frame handed over before the call.
+    /// Ticks that arrive meanwhile do not prolong the wait.
+    fn wait_for_frames(&self) {
+        let mut state = self.state.lock();
+        let target = state.queued;
+        while state.finished < target {
+            self.changed.wait(&mut state);
+        }
+    }
+
+    /// Blocks the worker until a frame is due. Returns `false` once it must exit.
+    fn next_frame(&self) -> bool {
+        let mut state = self.state.lock();
+        while state.finished == state.queued && !state.shutdown {
+            self.changed.wait(&mut state);
+        }
+        state.finished < state.queued
+    }
+
+    /// Marks the frame [`next_frame`](Self::next_frame) announced as done.
+    fn finish_frame(&self) {
+        self.state.lock().finished += 1;
+        self.changed.notify_all();
+    }
+}
+
 /// The render state an [`AudioRenderer`] shares with its `ryujinx-adsp` worker.
 struct AdspState {
     system: AudioRenderSystem,
@@ -87,18 +227,13 @@ struct AdspState {
     /// The interleaved PCM16 bytes of one output frame. The device session hands
     /// the storage back after each push, so steady-state playback reuses it.
     pcm_scratch: Vec<u8>,
-    /// Whether `RequestUpdate` accepted a frame the worker has yet to finish.
-    render_pending: bool,
-    /// Whether the renderer is closing: the worker exits once nothing is pending.
-    shutdown: bool,
 }
 
 /// An `IAudioRenderer` instance: wraps an [`AudioRenderSystem`] and drives it
 /// from guest `RequestUpdate` blobs. Mirrors C# `IAudioRenderer`.
 pub struct AudioRenderer {
-    /// The render state, and the condvar signaled whenever `render_pending` or
-    /// `shutdown` changes. Lock it through [`idle`](Self::idle).
-    adsp: Arc<(Mutex<AdspState>, Condvar)>,
+    /// The render state. Lock it through [`idle`](Self::idle).
+    adsp: Arc<Mutex<AdspState>>,
     /// The `ryujinx-adsp` thread, spawned by the first `Start` in `Auto` mode and
     /// joined on drop.
     worker: Option<JoinHandle<()>>,
@@ -108,10 +243,10 @@ pub struct AudioRenderer {
     /// to the guest (as a real handle) by `QuerySystemEvent`.
     system_event: ServiceEvent,
     /// Shared with [`AudioRendererManager`]'s tick hook so the coordinator can
-    /// drive `system_event` at the 5 ms audio-frame cadence whenever the
-    /// renderer is started, even if the guest audio thread waits on
+    /// drive `system_event` and the worker at the 5 ms audio-frame cadence
+    /// whenever the renderer is started, even if the guest audio thread waits on
     /// `QuerySystemEvent` before issuing its first `RequestUpdate`.
-    active_flag: Arc<AtomicBool>,
+    pacing: Arc<FramePacing>,
     pending_events: Vec<ServiceEvent>,
     execution_mode: ExecutionMode,
     /// Reusable receive-buffer scratch for `RequestUpdate` (avoids per-call
@@ -142,8 +277,6 @@ impl AdspState {
             rendering_time_limit: 100,
             voice_drop_parameter: 1.0,
             pcm_scratch: Vec::new(),
-            render_pending: false,
-            shutdown: false,
         }
     }
 
@@ -251,78 +384,63 @@ impl AdspState {
     }
 }
 
-/// The body of the `ryujinx-adsp` thread: renders each frame `RequestUpdate`
-/// hands over until the renderer closes. The state mutex is released while
-/// queuing the rendered buffer to the host audio driver so callers waiting on
-/// [`AudioRenderer::idle`] park cleanly on the condvar; `render_pending` stays
-/// `true` until the push finishes so strict frame ordering and `pcm_scratch`
-/// reuse are preserved.
-fn run_adsp(adsp: &(Mutex<AdspState>, Condvar)) {
-    let (mutex, signal) = adsp;
-    let mut state = mutex.lock();
-    loop {
-        if state.render_pending {
-            // Clear the flag even if the frame panics; otherwise the next command
-            // and the join on drop would wait forever.
-            let pending_push = catch_unwind(AssertUnwindSafe(|| state.render_and_prepare_output()))
-                .unwrap_or_else(|_| {
-                    tracing::error!("AudioRenderer frame panicked and was dropped");
-                    None
-                });
-            if let Some((session, mut buffer)) = pending_push {
-                drop(state);
-                let reclaimed = catch_unwind(AssertUnwindSafe(|| {
-                    session.register_buffer(&mut buffer);
-                    session.queue_buffer_reclaim(buffer)
-                }));
-                drop(session);
-                state = mutex.lock();
-                match reclaimed {
-                    Ok(buf) => state.pcm_scratch = buf,
-                    Err(_) => {
-                        tracing::error!("AudioRenderer output push panicked and was dropped");
-                    }
+/// The body of the `ryujinx-adsp` thread: renders each frame that is due until
+/// the renderer closes. The state mutex is released while queuing the rendered
+/// buffer to the host audio driver; the frame counts as finished only after the
+/// push, so strict frame ordering and `pcm_scratch` reuse are preserved.
+fn run_adsp(adsp: &Mutex<AdspState>, pacing: &FramePacing) {
+    while pacing.next_frame() {
+        // Finish the frame even if it panics; otherwise the next command and the
+        // join on drop would wait forever.
+        let mut state = adsp.lock();
+        let pending_push = catch_unwind(AssertUnwindSafe(|| state.render_and_prepare_output()))
+            .unwrap_or_else(|_| {
+                tracing::error!("AudioRenderer frame panicked and was dropped");
+                None
+            });
+        drop(state);
+        if let Some((session, mut buffer)) = pending_push {
+            let reclaimed = catch_unwind(AssertUnwindSafe(|| {
+                session.register_buffer(&mut buffer);
+                session.queue_buffer_reclaim(buffer)
+            }));
+            drop(session);
+            match reclaimed {
+                Ok(buf) => adsp.lock().pcm_scratch = buf,
+                Err(_) => {
+                    tracing::error!("AudioRenderer output push panicked and was dropped");
                 }
             }
-            state.render_pending = false;
-            signal.notify_all();
-        } else if state.shutdown {
-            break;
-        } else {
-            signal.wait(&mut state);
         }
+        pacing.finish_frame();
     }
-    drop(state);
 }
 
 impl Drop for AudioRenderer {
     fn drop(&mut self) {
-        self.active_flag.store(false, Ordering::Release);
+        self.pacing.shut_down();
         if let Some(worker) = self.worker.take() {
-            let (state, signal) = &*self.adsp;
-            state.lock().shutdown = true;
-            signal.notify_all();
             let _ = worker.join();
         }
     }
 }
 
 impl AudioRenderer {
-    /// Creates a stopped renderer for `config`. `system_event` and `active_flag`
-    /// are shared with the manager's tick hook.
+    /// Creates a stopped renderer for `config`. `system_event` and `pacing` are
+    /// shared with the manager's tick hook.
     fn new(
         config: &AudioRendererConfiguration,
         driver: Arc<dyn HardwareDeviceDriver>,
         memory: Arc<dyn AudioMemoryManager>,
         system_event: ServiceEvent,
-        active_flag: Arc<AtomicBool>,
+        pacing: Arc<FramePacing>,
     ) -> Self {
         Self {
-            adsp: Arc::new((Mutex::new(AdspState::new(config, memory)), Condvar::new())),
+            adsp: Arc::new(Mutex::new(AdspState::new(config, memory))),
             worker: None,
             driver,
             system_event,
-            active_flag,
+            pacing,
             pending_events: Vec::new(),
             execution_mode: config.execution_mode,
             output_scratch: Vec::new(),
@@ -333,14 +451,10 @@ impl AudioRenderer {
         }
     }
 
-    /// Locks the render state once no frame is in flight.
+    /// Locks the render state once the frames already handed over are finished.
     fn idle(&self) -> MutexGuard<'_, AdspState> {
-        let (state, signal) = &*self.adsp;
-        let mut state = state.lock();
-        while state.render_pending {
-            signal.wait(&mut state);
-        }
-        state
+        self.pacing.wait_for_frames();
+        self.adsp.lock()
     }
 
     /// Spawns the `ryujinx-adsp` thread unless it already runs. If the host
@@ -350,19 +464,21 @@ impl AudioRenderer {
             return;
         }
         let adsp = Arc::clone(&self.adsp);
+        let pacing = Arc::clone(&self.pacing);
         self.worker = std::thread::Builder::new()
             .name("ryujinx-adsp".into())
-            .spawn(move || run_adsp(&adsp))
+            .spawn(move || run_adsp(&adsp, &pacing))
             .inspect_err(|err| tracing::warn!("failed to spawn ryujinx-adsp: {err}"))
             .ok();
     }
 
     /// Command 4/10: `RequestUpdate` -- parse the input blob (a send buffer),
     /// fold it into the renderer state, write the reply blob (a receive buffer),
-    /// and advance one render frame (routing its output to the device session).
+    /// and advance one render frame (routing its output to the device session)
+    /// unless the current host tick already has its frame.
     ///
     /// The frame itself renders on the worker after this returns; only the
-    /// previous one, if still running, is waited for.
+    /// previous ones, if still running, are waited for.
     fn request_update(
         &mut self,
         ctx: &ServiceContext,
@@ -392,9 +508,8 @@ impl AudioRenderer {
             // and stray renders while Stopped).
             if state.system.is_active() && self.execution_mode == ExecutionMode::Auto {
                 if self.worker.is_some() {
-                    state.render_pending = true;
                     drop(state);
-                    self.adsp.1.notify_all();
+                    self.pacing.answer_tick();
                 } else {
                     state.render_frame();
                     drop(state);
@@ -479,7 +594,6 @@ impl AudioRenderer {
         }
         let mut state = self.idle();
         state.system.set_active(true);
-        self.active_flag.store(true, Ordering::Release);
         if let Some(session) = &state.session {
             // Restarting after a prior `Stop` must call `session.start()` again;
             // skipping this branch permanently silenced audio after any Stop->Start.
@@ -503,12 +617,14 @@ impl AudioRenderer {
             }
         }
         drop(state);
+        self.pacing.start(self.worker.is_some());
         self.system_event.signal();
     }
 
     /// Command 6: `Stop` -- mark the renderer inactive and stop the session.
     fn stop(&self) {
-        self.active_flag.store(false, Ordering::Release);
+        // First, so no tick adds a frame once `idle` returns.
+        self.pacing.stop();
         let mut state = self.idle();
         state.system.set_active(false);
         if let Some(session) = &state.session {
@@ -821,9 +937,9 @@ impl IpcService for AudioDevice {
     }
 }
 
-/// Shared table of live `AudioRenderer` sessions for the host tick hook to
-/// signal their `QuerySystemEvent` handles every audio frame (~5 ms).
-pub type RendererEventTable = Arc<Mutex<Vec<(Arc<AtomicBool>, ServiceEvent)>>>;
+/// Shared table of live `AudioRenderer` sessions for the host tick hook to pace
+/// and signal their `QuerySystemEvent` handles every audio frame (~5 ms).
+pub type RendererEventTable = Arc<Mutex<Vec<(Arc<FramePacing>, ServiceEvent)>>>;
 
 /// The `audren:u` service: `IAudioRendererManager`. Mirrors C#
 /// `IAudioRendererManager`.
@@ -871,15 +987,18 @@ impl AudioRendererManager {
     }
 
     /// Returns a host-side per-tick callback (for [`crate::sf::server::ServerManager::register_tick_hook`])
-    /// that signals `QuerySystemEvent` for every started [`AudioRenderer`] and
-    /// prunes closed sessions (mirrors C# `AudioRendererManager.Worker`).
+    /// that signals `QuerySystemEvent` for every started [`AudioRenderer`], has
+    /// `Auto`-mode ones render the frames their guest missed, and prunes closed
+    /// sessions (mirrors C# `AudioRendererManager.Worker`).
     pub fn tick_hook(&self) -> Box<dyn FnMut() + Send> {
         let renderers = Arc::clone(&self.active_renderers);
         Box::new(move || {
             let mut list = renderers.lock();
-            list.retain(|(active, _)| Arc::strong_count(active) > 1);
-            for (active, event) in list.iter() {
-                if active.load(Ordering::Acquire) {
+            list.retain(|(pacing, _)| Arc::strong_count(pacing) > 1);
+            for (pacing, event) in list.iter() {
+                // Count the tick first, so the update it wakes the guest for
+                // answers this tick.
+                if pacing.tick() {
                     event.signal();
                 }
             }
@@ -897,16 +1016,16 @@ impl AudioRendererManager {
             return ServiceReply::err(rc::OPERATION_FAILED);
         }
         let system_event = ServiceEvent::new();
-        let active_flag = Arc::new(AtomicBool::new(false));
+        let pacing = Arc::<FramePacing>::default();
         self.active_renderers
             .lock()
-            .push((Arc::clone(&active_flag), system_event.clone()));
+            .push((Arc::clone(&pacing), system_event.clone()));
         self.pending.push(Box::new(AudioRenderer::new(
             &config,
             Arc::clone(&self.driver),
             Arc::clone(&self.memory),
             system_event,
-            active_flag,
+            pacing,
         )));
         ServiceReply::ok(vec![])
     }
@@ -2147,6 +2266,196 @@ mod tests {
                 assert_eq!(session.frame_count(), queued, "cycle {cycle}");
             }
         }
+    }
+
+    /// A [`voice_renderer`] and the host tick hook that paces it.
+    fn ticked_renderer(
+        mode: ExecutionMode,
+        session: &Arc<RecordingSession>,
+    ) -> (AudioRenderer, Box<dyn FnMut() + Send>) {
+        let renderer = voice_renderer(mode, wave_memory(), session);
+        let audren = AudioRendererManager::new(dummy_driver(), wave_memory());
+        audren
+            .shared_renderers()
+            .lock()
+            .push((Arc::clone(&renderer.pacing), renderer.system_event.clone()));
+        (renderer, audren.tick_hook())
+    }
+
+    /// The PCM of every frame `session` received.
+    fn pcm(session: &RecordingSession) -> Vec<Vec<u8>> {
+        session
+            .frames
+            .lock()
+            .iter()
+            .map(|f| f.pcm.clone())
+            .collect()
+    }
+
+    /// A guest that stalls for ten ticks misses none of their frames: each tick
+    /// it leaves unanswered renders from the state it committed last, exactly as
+    /// if the audio had gone on without it.
+    #[test]
+    fn ticks_render_the_frames_a_blocked_guest_misses() {
+        let session = Arc::new(RecordingSession::default());
+        let (mut renderer, mut tick) = ticked_renderer(ExecutionMode::Auto, &session);
+        call(&mut renderer, 5);
+        request_update(&mut renderer, 0);
+        for ticks in 1..=10 {
+            tick();
+            drop(renderer.idle());
+            // The first frame is the update's own. The latest tick is still open.
+            assert_eq!(session.frame_count(), ticks, "after tick {ticks}");
+        }
+        request_update(&mut renderer, 1);
+        drop(renderer.idle());
+
+        let memory = wave_memory();
+        let mut inline = AudioRenderSystem::new(&voice_config(ExecutionMode::Auto));
+        inline.set_active(true);
+        let mut expected = Vec::new();
+        for (update, frames) in [(0, 10), (1, 1)] {
+            inline
+                .update(&voice_blob(update), &mut [0u8; 0x400])
+                .unwrap();
+            for _ in 0..frames {
+                inline.render_device_output(memory.as_ref());
+                let mut bytes = Vec::new();
+                super::write_stereo_pcm16(inline.device_output(), &mut bytes);
+                expected.push(bytes);
+            }
+        }
+        assert!(pcm(&session) == expected, "the audio did not go on");
+        assert!(expected.iter().all(|f| f.iter().any(|&b| b != 0)));
+    }
+
+    /// Ticks render before the first `RequestUpdate` too, and a worker that falls
+    /// behind catches up by a few frames at most.
+    #[test]
+    fn a_stalled_worker_catches_up_by_a_bounded_number_of_frames() {
+        let cap = usize::try_from(super::MAX_FRAMES_DUE).unwrap();
+        let session = Arc::new(RecordingSession::default());
+        let (mut renderer, mut tick) = ticked_renderer(ExecutionMode::Auto, &session);
+        call(&mut renderer, 5);
+
+        session.close_gate();
+        for _ in 0..10 {
+            tick();
+        }
+        session.wait_until_held();
+        assert_eq!(session.frame_count(), 0);
+        session.open_gate();
+        drop(renderer.idle());
+        assert_eq!(session.frame_count(), cap);
+        assert!(cap > 1);
+
+        // The frames that were dropped stay dropped, and pacing goes on.
+        tick();
+        drop(renderer.idle());
+        assert_eq!(session.frame_count(), cap + 1);
+    }
+
+    /// Updates and ticks never render the same tick twice, whether the guest is
+    /// on time, late, or sends more than one update for a tick.
+    #[test]
+    fn updates_and_ticks_render_one_frame_per_tick() {
+        let session = Arc::new(RecordingSession::default());
+        let (mut renderer, mut tick) = ticked_renderer(ExecutionMode::Auto, &session);
+        call(&mut renderer, 5);
+        let mut frames = 0;
+        let mut expect = |renderer: &AudioRenderer, new: usize, when: &str| {
+            drop(renderer.idle());
+            frames += new;
+            assert_eq!(session.frame_count(), frames, "{when}");
+        };
+
+        for frame in 0..8 {
+            tick();
+            expect(&renderer, 0, "a tick leaves the guest time to answer");
+            request_update(&mut renderer, frame);
+            expect(&renderer, 1, "an update in time");
+        }
+        // The tick's event is still latched when a late guest comes back, so it
+        // updates twice in a row.
+        tick();
+        tick();
+        expect(&renderer, 1, "a missed tick");
+        request_update(&mut renderer, 8);
+        expect(&renderer, 1, "a late update");
+        request_update(&mut renderer, 9);
+        expect(&renderer, 0, "a second update for the same tick");
+        // Its state is not lost: the next frame has the new volume.
+        assert_eq!(renderer.idle().system.voices()[0].volume, 3.0 / 8.0);
+        tick();
+        expect(&renderer, 0, "the next tick");
+        tick();
+        expect(&renderer, 1, "the next missed tick");
+    }
+
+    /// A tick neither waits for a frame that is rendering nor for a command.
+    #[test]
+    fn ticks_do_not_wait_for_the_render_state() {
+        let session = Arc::new(RecordingSession::default());
+        let (mut renderer, mut tick) = ticked_renderer(ExecutionMode::Auto, &session);
+        call(&mut renderer, 5);
+        let state = renderer.adsp.lock();
+        let (done, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for _ in 0..3 {
+                    tick();
+                }
+                done.send(()).unwrap();
+            });
+            let ticked = finished.recv_timeout(STUCK);
+            drop(state);
+            ticked.expect("a tick waited for the render state");
+        });
+        drop(renderer.idle());
+        assert_eq!(session.frame_count(), 2);
+    }
+
+    /// In `Manual` mode ticks signal the guest but never render.
+    #[test]
+    fn ticks_never_render_in_manual_mode() {
+        let session = Arc::new(RecordingSession::default());
+        let (mut renderer, mut tick) = ticked_renderer(ExecutionMode::Manual, &session);
+        call(&mut renderer, 5);
+        request_update(&mut renderer, 0);
+        renderer.system_event.clear();
+        for _ in 0..10 {
+            tick();
+        }
+        assert!(renderer.system_event.is_signaled());
+        assert_eq!(session.frame_count(), 0);
+        for frames in 1..=3 {
+            call(&mut renderer, 11);
+            tick();
+            tick();
+            assert_eq!(session.frame_count(), frames);
+        }
+    }
+
+    /// Ticks render nothing before `Start` or after `Stop`, and a restart does not
+    /// make up for the ticks in between.
+    #[test]
+    fn ticks_render_only_while_started() {
+        let session = Arc::new(RecordingSession::default());
+        let (mut renderer, mut tick) = ticked_renderer(ExecutionMode::Auto, &session);
+        let mut run = |renderer: &AudioRenderer| {
+            for _ in 0..3 {
+                tick();
+                drop(renderer.idle());
+            }
+            session.frame_count()
+        };
+        assert_eq!(run(&renderer), 0);
+        call(&mut renderer, 5);
+        assert_eq!(run(&renderer), 2);
+        call(&mut renderer, 6);
+        assert_eq!(run(&renderer), 2);
+        call(&mut renderer, 5);
+        assert_eq!(run(&renderer), 4);
     }
 
     /// A frame that panics is dropped without stranding the commands, or the

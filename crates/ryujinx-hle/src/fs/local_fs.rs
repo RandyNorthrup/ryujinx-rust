@@ -10,7 +10,7 @@
 use std::os::unix::fs::FileExt as _;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{DirectoryEntry, DirectoryEntryType, FsError, IFile, IFileSystem};
 
@@ -39,11 +39,15 @@ impl LocalFileSystem {
         Ok(Self { root })
     }
 
-    /// Resolve a mount-relative path to a host path under the root, rejecting
-    /// `..` traversal.
+    /// Resolve a mount-relative path to a host path under the root. Only plain
+    /// names separated by `/` are accepted: besides `..`, a Windows host also
+    /// gives `\` and `:` (drives, alternate data streams) a meaning.
     fn host_path(&self, path: &str) -> Result<PathBuf, FsError> {
         let rel = path.trim_start_matches('/');
-        if rel.split('/').any(|c| c == "..") {
+        let all_plain_names = Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+        if !all_plain_names || rel.contains(['\\', ':', '\0']) {
             return Err(FsError::InvalidPath);
         }
         Ok(self.root.join(rel))
@@ -144,12 +148,17 @@ impl IFileSystem for LocalFileSystem {
         Ok(entries)
     }
 
+    /// Fails with [`FsError::Io`] if the file exists, keeping its contents.
     fn create_file(&self, path: &str, size: u64) -> Result<(), FsError> {
         let host = self.host_path(path)?;
         if let Some(parent) = Path::new(&host).parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(&e))?;
         }
-        let file = std::fs::File::create(&host).map_err(|e| io_err(&e))?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&host)
+            .map_err(|e| io_err(&e))?;
         file.set_len(size).map_err(|e| io_err(&e))?;
         Ok(())
     }
@@ -158,7 +167,7 @@ impl IFileSystem for LocalFileSystem {
 #[cfg(test)]
 mod tests {
     use super::LocalFileSystem;
-    use crate::fs::{DirectoryEntryType, IFileSystem};
+    use crate::fs::{DirectoryEntryType, FsError, IFileSystem};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A unique temp directory for one test (cleaned up on drop).
@@ -215,5 +224,61 @@ mod tests {
         let dir = TempDir::new();
         let fs = LocalFileSystem::new(&dir.0).unwrap();
         assert!(fs.open_file("../escape").is_err());
+    }
+
+    #[test]
+    fn rejects_paths_that_are_not_plain_names() {
+        let dir = TempDir::new();
+        let fs = LocalFileSystem::new(dir.0.join("root")).unwrap();
+        for path in [
+            r"..\..\x",
+            r"a\..\..\x",
+            r"\x",
+            "C:/x",
+            "/C:/x",
+            "C:x",
+            r"\\server\share\x",
+            "file.txt:stream",
+            "nul\0byte",
+            "a/../b",
+            "a/..",
+            "..",
+            "/../x",
+        ] {
+            assert_eq!(
+                fs.create_file(path, 1),
+                Err(FsError::InvalidPath),
+                "{path:?}"
+            );
+            assert_eq!(
+                fs.open_file(path).err(),
+                Some(FsError::InvalidPath),
+                "{path:?}"
+            );
+            assert_eq!(fs.list(path), Err(FsError::InvalidPath), "{path:?}");
+            assert_eq!(fs.entry_type(path), Err(FsError::InvalidPath), "{path:?}");
+        }
+        // Nothing was created beside or inside the root.
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert_eq!(fs.list("/"), Ok(Vec::new()));
+        assert_eq!(fs.list(""), Ok(Vec::new()));
+        assert_eq!(fs.entry_type("/"), Ok(DirectoryEntryType::Directory));
+    }
+
+    #[test]
+    fn create_file_keeps_an_existing_file() {
+        let dir = TempDir::new();
+        let fs = LocalFileSystem::new(&dir.0).unwrap();
+        fs.create_file("/save.bin", 4).unwrap();
+        let mut file = fs.open_file("/save.bin").unwrap();
+        file.write(0, b"data").unwrap();
+
+        assert!(matches!(
+            fs.create_file("/save.bin", 0),
+            Err(FsError::Io(_))
+        ));
+        let mut buf = [0u8; 4];
+        assert_eq!(file.read(0, &mut buf), Ok(4));
+        assert_eq!(&buf, b"data");
     }
 }

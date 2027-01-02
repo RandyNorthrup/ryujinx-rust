@@ -628,21 +628,50 @@ fn emit_iadd(
     extended: bool,
     write_cc: bool,
 ) {
-    let src_a = context.i_negate_cond(src_a, avg_mode == AvgMode::NegA);
-    let src_b = context.i_negate_cond(src_b, avg_mode == AvgMode::NegB);
-
-    let mut res = context.i_add(src_a, src_b);
-
-    if extended {
-        let cf = context.bitwise_and(get_cf(), emitter_context::const_val(1));
-        res = context.i_add(res, cf);
-    }
-
-    set_iadd_flags(context, res, src_a, src_b, write_cc, extended);
+    let res = add_cond_negated(context, src_a, src_b, avg_mode, extended, write_cc);
 
     // NOTE: [upstream] SAT.
 
     context.copy_to(get_dest(rd), res);
+}
+
+/// Adds two values of which `avg_mode` can negate one, and sets the flags.
+///
+/// A negated value is inverted, and the one that is then missing is added as carry. So
+/// subtractions set CF if they do not borrow, and `extended` ones only add CF.
+fn add_cond_negated(
+    context: &mut EmitterContext,
+    src_a: Operand,
+    src_b: Operand,
+    avg_mode: AvgMode,
+    extended: bool,
+    write_cc: bool,
+) -> Operand {
+    let (src_a, src_b, negate_b) = match avg_mode {
+        AvgMode::NegA => (src_b, src_a, true),
+        AvgMode::NegB => (src_a, src_b, true),
+        _ => (src_a, src_b, false),
+    };
+    let inverted_b = if negate_b && (extended || write_cc) {
+        context.bitwise_not(src_b)
+    } else {
+        src_b
+    };
+
+    let res = if extended {
+        let sum = context.i_add(src_a, inverted_b);
+        let cf = context.bitwise_and(get_cf(), emitter_context::const_val(1));
+        context.i_add(sum, cf)
+    } else {
+        let src_b = context.i_negate_cond(src_b, negate_b);
+        context.i_add(src_a, src_b)
+    };
+
+    set_iadd_flags(
+        context, res, src_a, inverted_b, write_cc, extended, negate_b,
+    );
+
+    res
 }
 
 fn emit_iadd3(
@@ -756,12 +785,7 @@ fn emit_iscadd(
 ) {
     let src_a = context.shift_left(src_a, emitter_context::const_val(shift));
 
-    let src_a = context.i_negate_cond(src_a, avg_mode == AvgMode::NegA);
-    let src_b = context.i_negate_cond(src_b, avg_mode == AvgMode::NegB);
-
-    let res = context.i_add(src_a, src_b);
-
-    set_iadd_flags(context, res, src_a, src_b, write_cc, false);
+    let res = add_cond_negated(context, src_a, src_b, avg_mode, false, write_cc);
 
     context.copy_to(get_dest(rd), res);
 }
@@ -913,16 +937,15 @@ fn emit_xmad_cop(
 
     let product = res;
 
+    res = context.i_add(res, src_c);
+
     if extended {
         // Add with carry.
         let cf = context.bitwise_and(get_cf(), emitter_context::const_val(1));
         res = context.i_add(res, cf);
-    } else {
-        // Add (no carry in).
-        res = context.i_add(res, src_c);
     }
 
-    set_iadd_flags(context, res, product, src_c, write_cc, extended);
+    set_iadd_flags(context, res, product, src_c, write_cc, extended, false);
 
     if merge {
         res = context.bitwise_and(res, emitter_context::const_val(0xffff));
@@ -954,6 +977,8 @@ fn extend_16_to_32(
     }
 }
 
+/// Sets the flags for the sum of `src_a`, `src_b` and the carry, which is CF if `extended`.
+/// Otherwise it is one if `subtract`, for which `src_b` must be inverted.
 fn set_iadd_flags(
     context: &mut EmitterContext,
     res: Operand,
@@ -961,6 +986,7 @@ fn set_iadd_flags(
     src_b: Operand,
     set_cc: bool,
     extended: bool,
+    subtract: bool,
 ) {
     if !set_cc {
         return;
@@ -974,6 +1000,10 @@ fn set_iadd_flags(
         let temp_c0 = context.bitwise_and(temp_c0, get_cf());
 
         let cf = context.bitwise_or(temp_c0, temp_c1);
+        context.copy_to(get_cf(), cf);
+    } else if subtract {
+        // C = d <= a
+        let cf = context.i_compare_less_or_equal_unsigned(res, src_a);
         context.copy_to(get_cf(), cf);
     } else {
         // C = d < a
@@ -1158,4 +1188,195 @@ pub(crate) fn emit_prmt_value(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoders::operand_enums::IComp;
+    use crate::instructions::inst_emit_helper::{get_nf, get_zf};
+    use crate::instructions::inst_emit_integer_comparison::get_int_comparison_ext;
+    use crate::ir::RegisterType;
+    use crate::ir::interpreter::{Values, run, truth};
+    use crate::translation::emitter_context::{const_val, register};
+
+    /// Words around the values that carry, borrow or overflow.
+    const WORDS: [u32; 8] = [
+        0,
+        1,
+        2,
+        0x7fff_ffff,
+        0x8000_0000,
+        0x8000_0001,
+        0xffff_fffe,
+        0xffff_ffff,
+    ];
+    /// Words for the 64-bit tests, which take all combinations of four.
+    const HALVES: [u32; 5] = [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+
+    /// Runs the code that `emit` adds with the values of `R0` to `R3`. All flags are set
+    /// before.
+    fn run_on(registers: [u32; 4], emit: impl FnOnce(&mut EmitterContext, [Operand; 4])) -> Values {
+        let gprs = [0, 1, 2, 3].map(|index| register(index, RegisterType::Gpr));
+        let mut values: Values = gprs.into_iter().zip(registers).collect();
+        for flag in [get_zf(), get_nf(), get_cf(), get_vf()] {
+            values.insert(flag, truth(true));
+        }
+        let mut context = EmitterContext::new();
+        emit(&mut context, gprs);
+        run(&context.get_operations(), &mut values);
+        values
+    }
+
+    #[test]
+    fn additions_and_subtractions_set_the_flags() {
+        for a in WORDS {
+            for b in WORDS {
+                for (avg_mode, x, y, negate) in [
+                    (AvgMode::NoNeg, a, b, false),
+                    (AvgMode::NegB, a, b, true),
+                    (AvgMode::NegA, b, a, true),
+                ] {
+                    let check = |values: &Values, x: u32| {
+                        let (res, carry, overflow) = if negate {
+                            let overflow = (x as i32).overflowing_sub(y as i32).1;
+                            (x.wrapping_sub(y), x >= y, overflow)
+                        } else {
+                            let overflow = (x as i32).overflowing_add(y as i32).1;
+                            (x.wrapping_add(y), x.checked_add(y).is_none(), overflow)
+                        };
+                        let case = format!("{avg_mode:?} of {a:#x} and {b:#x}");
+                        assert_eq!(values[&get_dest(4)], res, "{case}");
+                        assert_eq!(values[&get_zf()], truth(res == 0), "{case}");
+                        assert_eq!(values[&get_nf()], truth(res >> 31 != 0), "{case}");
+                        assert_eq!(values[&get_cf()], truth(carry), "{case}");
+                        assert_eq!(values[&get_vf()], truth(overflow), "{case}");
+                    };
+                    check(
+                        &run_on([a, b, 0, 0], |context, [a, b, ..]| {
+                            emit_iadd(context, a, b, 4, avg_mode, false, true);
+                        }),
+                        x,
+                    );
+                    // The shift is applied to the operand that is not negated here.
+                    if avg_mode != AvgMode::NegA {
+                        check(
+                            &run_on([a, b, 0, 0], |context, [a, b, ..]| {
+                                emit_iscadd(context, a, b, 4, 3, avg_mode, true);
+                            }),
+                            x << 3,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Calls `check` with all pairs of values that have [`HALVES`].
+    fn for_each_pair(mut check: impl FnMut([u32; 4], u64, u64)) {
+        let wide = |low: u32, high: u32| u64::from(low) | (u64::from(high) << 32);
+        for a_low in HALVES {
+            for a_high in HALVES {
+                for b_low in HALVES {
+                    for b_high in HALVES {
+                        check(
+                            [a_low, a_high, b_low, b_high],
+                            wide(a_low, a_high),
+                            wide(b_low, b_high),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extended_additions_and_subtractions_use_the_carry() {
+        for_each_pair(|registers, a, b| {
+            for (avg_mode, expected, carry) in [
+                (
+                    AvgMode::NoNeg,
+                    a.wrapping_add(b),
+                    a.checked_add(b).is_none(),
+                ),
+                (AvgMode::NegB, a.wrapping_sub(b), a >= b),
+                (AvgMode::NegA, b.wrapping_sub(a), b >= a),
+            ] {
+                let values = run_on(registers, |context, [a_low, a_high, b_low, b_high]| {
+                    emit_iadd(context, a_low, b_low, 4, avg_mode, false, true);
+                    emit_iadd(context, a_high, b_high, 5, avg_mode, true, true);
+                });
+                let case = format!("{avg_mode:?} of {a:#x} and {b:#x}");
+                assert_eq!(values[&get_dest(4)], expected as u32, "{case}");
+                assert_eq!(values[&get_dest(5)], (expected >> 32) as u32, "{case}");
+                assert_eq!(values[&get_cf()], truth(carry), "{case}");
+                assert_eq!(values[&get_zf()], truth(expected == 0), "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn extended_comparisons_use_the_flags_of_the_lower_words() {
+        for_each_pair(|registers, a, b| {
+            let (signed_a, signed_b) = (a as i64, b as i64);
+            for (cond, unsigned, signed) in [
+                (IComp::Lt, a < b, signed_a < signed_b),
+                (IComp::Eq, a == b, a == b),
+                (IComp::Le, a <= b, signed_a <= signed_b),
+                (IComp::Gt, a > b, signed_a > signed_b),
+                (IComp::Ne, a != b, a != b),
+                (IComp::Ge, a >= b, signed_a >= signed_b),
+            ] {
+                for (is_signed, expected) in [(false, unsigned), (true, signed)] {
+                    let values = run_on(registers, |context, [a_low, a_high, b_low, b_high]| {
+                        emit_iadd(context, a_low, b_low, 255, AvgMode::NegB, false, true);
+                        let res =
+                            get_int_comparison_ext(context, cond, a_high, b_high, is_signed, true);
+                        context.copy_to(get_dest(4), res);
+                    });
+                    assert_eq!(
+                        values[&get_dest(4)],
+                        truth(expected),
+                        "{cond:?} of {a:#x} and {b:#x}, signed: {is_signed}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn extended_multiply_adds_keep_the_addend() {
+        let emit = |context: &mut EmitterContext, [a, b, c]: [Operand; 3], rd, extended| {
+            emit_xmad_cop(
+                context,
+                XmadCop::Cfull,
+                a,
+                b,
+                c,
+                rd,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                extended,
+                true,
+            );
+        };
+        for_each_pair(|[c_low, c_high, a, b], c, _| {
+            let values = run_on([a, b, c_low, c_high], |context, [a, b, c_low, c_high]| {
+                let zero = const_val(0);
+                emit(context, [a, b, c_low], 4, false);
+                emit(context, [zero, zero, c_high], 5, true);
+            });
+            let product = u64::from((a & 0xffff) * (b & 0xffff));
+            let expected = c.wrapping_add(product);
+            let case = format!("{a:#x} * {b:#x} + {c:#x}");
+            assert_eq!(values[&get_dest(4)], expected as u32, "{case}");
+            assert_eq!(values[&get_dest(5)], (expected >> 32) as u32, "{case}");
+            let carry = truth(c.checked_add(product).is_none());
+            assert_eq!(values[&get_cf()], carry, "{case}");
+        });
+    }
 }

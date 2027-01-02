@@ -11,18 +11,26 @@
 
 use std::sync::Arc;
 
-use ryujinx_common::utilities::bit_utils::{align_down_i32, align_up};
+use ryujinx_common::utilities::bit_utils::align_up;
 use ryujinx_graphics_device::DeviceState;
 use ryujinx_graphics_gal::{Rectangle, Renderer, Texture as GalTexture};
+use ryujinx_graphics_texture::GOB_HEIGHT;
 use ryujinx_graphics_texture::offset_calculator::OffsetCalculator;
 use ryujinx_memory::range::AddressRange;
 
 use super::inline_to_memory_class_state::InlineToMemoryClassState;
+use crate::engine::dma::dma_class::CopySurface;
 use crate::engine::guest_write_journal::GuestWriteJournal;
 use crate::gpu_channel::GpuChannel;
 use crate::gpu_context::GpuContext;
 use crate::image::texture_cache::TextureCache;
-use crate::memory::{BufferCache, PTE_UNMAPPED};
+use crate::memory::{BufferCache, MemoryManager, PTE_UNMAPPED};
+
+/// Maximum bytes of a transfer, all of which are buffered (safety guard, 64 MiB). Only
+/// malformed commands ask for more.
+const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
+/// Bytes of a line that are always contiguous in a block-linear surface.
+const SECTOR_BYTES: usize = 16;
 
 /// Register byte offsets for fields that trigger handler callbacks.
 pub(crate) mod offsets {
@@ -231,17 +239,6 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
 
         let line_length = state.line_length_in;
         let line_count = state.line_count;
-        self.size = align_up(line_length as usize * 4, 4) / 4 * line_count as usize * 4;
-
-        // C# calculates: AlignUp(LineLengthIn, 4) * LineCount  (in bytes)
-        // then count = size / 4 (in words)
-        let aligned_line = align_up(line_length as usize, 4);
-        self.size = aligned_line * line_count as usize;
-        let count = self.size / 4;
-
-        if self.buffer.len() < count {
-            self.buffer.resize(count, 0);
-        }
 
         let dst_gpu_va =
             ((u64::from(state.offset_out_upper) & 0x1_FFFF) << 32) | u64::from(state.offset_out);
@@ -252,11 +249,57 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
         self.dst_width = state.set_dst_width as i32;
         self.dst_height = state.set_dst_height as i32;
         self.dst_stride = state.pitch_out as i32;
-        self.dst_gob_blocks_in_y = 1 << (state.set_dst_block_size_height() as i32);
-        self.dst_gob_blocks_in_z = 1 << (state.set_dst_block_size_depth() as i32);
+        // The enums of these do not have all values that the guest can set.
+        self.dst_gob_blocks_in_y = 1 << ((state.set_dst_block_size >> 4) & 0xF);
+        self.dst_gob_blocks_in_z = 1 << ((state.set_dst_block_size >> 8) & 0xF);
         self.line_length_in = line_length as i32;
         self.line_count = line_count as i32;
-        self.finished = false;
+
+        // C# calculates: AlignUp(LineLengthIn, 4) * LineCount  (in bytes)
+        // then count = size / 4 (in words)
+        let size = u64::from(line_length)
+            .next_multiple_of(4)
+            .checked_mul(u64::from(line_count))
+            .filter(|&size| size <= MAX_TRANSFER_BYTES)
+            .filter(|_| self.is_single_line() || self.surface().is_valid());
+        if size.is_none() {
+            tracing::warn!(
+                target: "gpu",
+                "ignored inline transfer of {line_count:#x} lines of {line_length:#x} bytes to {dst_gpu_va:#x} ({:?})",
+                self.surface()
+            );
+        }
+        self.size = size.unwrap_or(0) as usize;
+        let count = self.size / 4;
+
+        if self.buffer.len() < count {
+            self.buffer.resize(count, 0);
+        }
+        // There is no data to wait for if it is empty or ignored.
+        self.finished = count == 0;
+    }
+
+    /// Whether only a single range of memory is written.
+    const fn is_single_line(&self) -> bool {
+        self.is_linear && self.line_count == 1
+    }
+
+    /// Returns where the transfer goes to. Pixels are bytes.
+    const fn surface(&self) -> CopySurface {
+        CopySurface {
+            is_linear: self.is_linear,
+            stride: self.dst_stride,
+            width: self.dst_width,
+            height: self.dst_height,
+            gob_blocks_in_y: self.dst_gob_blocks_in_y,
+            gob_blocks_in_z: self.dst_gob_blocks_in_z,
+            bytes_per_pixel: 1,
+            x: self.dst_x,
+            y: self.dst_y,
+            layer: 0,
+            x_count: self.line_length_in,
+            y_count: self.line_count,
+        }
     }
 
     /// Handles a single word of inline data.
@@ -290,7 +333,7 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
         let word_count = self.size / 4;
         let data: &[u8] = bytemuck_cast_slice(&self.buffer[..word_count], self.size);
 
-        if self.is_linear && self.line_count == 1 {
+        if self.is_single_line() {
             // Fast path: single linear line.
             let has_caches = caches.is_some();
             let len = self.line_length_in as usize;
@@ -408,16 +451,11 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
                 }
             }
 
-            let dst_calc = OffsetCalculator::new_with_order(
-                self.dst_width,
-                self.dst_height,
-                self.dst_stride,
-                self.is_linear,
-                self.dst_gob_blocks_in_y,
-                self.dst_gob_blocks_in_z,
-                1, // bytes_per_pixel = 1 (byte-level addressing)
-                self.context.is_ampere(),
-            );
+            let Some(dst_calc) = self.surface().offset_calculator(self.context.is_ampere()) else {
+                // Was checked at the launch.
+                self.finished = true;
+                return;
+            };
 
             let (dst_base_offset, dst_total_size) = dst_calc.get_rectangle_range(
                 self.dst_x,
@@ -442,57 +480,7 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
                 }
             }
 
-            let mut src_offset: usize = 0;
-
-            for y in self.dst_y..self.dst_y + self.line_count {
-                let x1 = self.dst_x;
-                let x2 = self.dst_x + self.line_length_in;
-                let x1_round = align_up(x1 as usize, 16) as i32;
-                let x2_trunc = align_down_i32(x2, 16);
-
-                let mut x = x1;
-
-                // Byte-by-byte head (unaligned prefix before 16-byte boundary).
-                if x1_round <= x2 {
-                    while x < x1_round {
-                        let dst_offset = dst_calc.get_offset_xy(x, y) as u64;
-                        let dst_address = self.dst_gpu_va.wrapping_add(dst_offset);
-                        if src_offset < data.len() {
-                            mm.write(dst_address, &data[src_offset..=src_offset]);
-                        }
-                        x += 1;
-                        src_offset += 1;
-                    }
-                }
-
-                // 16-byte aligned middle.
-                while x < x2_trunc {
-                    let dst_offset = dst_calc.get_offset_xy(x, y) as u64;
-                    let dst_address = self.dst_gpu_va.wrapping_add(dst_offset);
-                    if src_offset + 16 <= data.len() {
-                        mm.write(dst_address, &data[src_offset..src_offset + 16]);
-                    }
-                    x += 16;
-                    src_offset += 16;
-                }
-
-                // Byte-by-byte tail.
-                while x < x2 {
-                    let dst_offset = dst_calc.get_offset_xy(x, y) as u64;
-                    let dst_address = self.dst_gpu_va.wrapping_add(dst_offset);
-                    if src_offset < data.len() {
-                        mm.write(dst_address, &data[src_offset..=src_offset]);
-                    }
-                    x += 1;
-                    src_offset += 1;
-                }
-
-                // Lines must be 4-byte aligned (data pushed one word at a time).
-                let misalignment = self.line_length_in & 3;
-                if misalignment != 0 {
-                    src_offset += (4 - misalignment) as usize;
-                }
-            }
+            self.write_lines(&mm, &dst_calc, data);
 
             if let Some((buffer_cache, texture_cache)) = caches {
                 if dst_total_size > 0 {
@@ -513,6 +501,67 @@ impl<R: Renderer + 'static> InlineToMemoryClass<R> {
         }
 
         self.finished = true;
+    }
+
+    /// Writes all lines in `data` to guest memory, with as few writes as possible.
+    fn write_lines(&self, mm: &MemoryManager, dst_calc: &OffsetCalculator, data: &[u8]) {
+        // Lines must be 4-byte aligned (data pushed one word at a time).
+        let length = self.line_length_in as usize;
+        let aligned_length = align_up(length, 4);
+        let lines = (self.dst_y..).zip(data.chunks_exact(aligned_length));
+
+        if self.is_linear {
+            let write = |y, line: &[u8]| {
+                let dst_offset = dst_calc.get_offset_xy(self.dst_x, y) as u64;
+                mm.write(self.dst_gpu_va.wrapping_add(dst_offset), line);
+            };
+            if length == aligned_length && self.dst_stride == self.line_length_in {
+                write(self.dst_y, data);
+            } else {
+                // In order, as they may overlap.
+                for (y, line) in lines {
+                    write(y, &line[..length]);
+                }
+            }
+            return;
+        }
+
+        // Neighbors within a line are apart in memory, but what is between them belongs to
+        // other lines of the same row of blocks.
+        let block_height = self.dst_gob_blocks_in_y * GOB_HEIGHT;
+        let head_length =
+            (align_up(self.dst_x as usize, SECTOR_BYTES) - self.dst_x as usize).min(length);
+        let mut sectors = Vec::new();
+        for (y, line) in lines {
+            if y % block_height == 0 {
+                self.write_sectors(mm, &mut sectors);
+            }
+            let (head, rest) = line[..length].split_at(head_length);
+            let mut x = self.dst_x;
+            for sector in std::iter::once(head).chain(rest.chunks(SECTOR_BYTES)) {
+                if !sector.is_empty() {
+                    sectors.push((dst_calc.get_offset_xy(x, y), sector));
+                    x += sector.len() as i32;
+                }
+            }
+        }
+        self.write_sectors(mm, &mut sectors);
+    }
+
+    /// Takes the data of `sectors`, which do not overlap, and writes it to their offsets.
+    /// Contiguous ones are written at once.
+    fn write_sectors(&self, mm: &MemoryManager, sectors: &mut Vec<(i32, &[u8])>) {
+        sectors.sort_unstable_by_key(|&(offset, _)| offset);
+        let mut joined = Vec::new();
+        for run in sectors.chunk_by(|(offset, data), (next, _)| offset + data.len() as i32 == *next)
+        {
+            joined.clear();
+            for (_, data) in run {
+                joined.extend_from_slice(data);
+            }
+            mm.write(self.dst_gpu_va.wrapping_add(run[0].0 as u64), &joined);
+        }
+        sectors.clear();
     }
 
     /// Marks textures overlapping a written range within a physical page dirty.
@@ -569,6 +618,8 @@ fn bytemuck_cast_slice(words: &[i32], max_len: usize) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::engine::test_utils::MockRenderer;
     use crate::gpu_context::GpuContext;
@@ -583,12 +634,15 @@ mod tests {
     /// Simple physical memory mock backed by a byte array.
     struct MockPhysicalMem {
         data: std::sync::Mutex<Vec<u8>>,
+        /// Number of writes.
+        writes: Arc<AtomicUsize>,
     }
 
     impl MockPhysicalMem {
         fn new(size: usize) -> Self {
             Self {
                 data: std::sync::Mutex::new(vec![0u8; size]),
+                writes: Arc::default(),
             }
         }
     }
@@ -613,6 +667,7 @@ mod tests {
         }
 
         fn write(&self, pa: u64, buf: &[u8]) {
+            self.writes.fetch_add(1, Ordering::Relaxed);
             let mut d = self.data.lock().unwrap();
             let start = pa as usize;
             let end = (start + buf.len()).min(d.len());
@@ -645,6 +700,14 @@ mod tests {
     }
 
     fn make_channel_with_mm(phys_mem_size: usize) -> (Arc<GpuChannel>, Arc<MemoryManager>) {
+        let (channel, mm, _) = make_channel_counting_writes(phys_mem_size);
+        (channel, mm)
+    }
+
+    /// Like [`make_channel_with_mm`], but also returns the number of writes to memory.
+    fn make_channel_counting_writes(
+        phys_mem_size: usize,
+    ) -> (Arc<GpuChannel>, Arc<MemoryManager>, Arc<AtomicUsize>) {
         use crate::engine::gpfifo::gpfifo_device::GPFifoDevice;
         use crate::memory::PteKind;
 
@@ -652,13 +715,14 @@ mod tests {
         let channel = Arc::new(GpuChannel::new(device));
 
         let phys = Box::new(MockPhysicalMem::new(phys_mem_size));
+        let writes = Arc::clone(&phys.writes);
         let mm = MemoryManager::new(phys);
         // Map VA 0x1000 -> PA 0x1000, 4 pages.
         mm.map(0x1000, 0x1000, 0x4000, PteKind::Pitch);
         let mm = Arc::new(mm);
         channel.bind_memory(mm.clone());
 
-        (channel, mm)
+        (channel, mm, writes)
     }
 
     // -----------------------------------------------------------------------
@@ -989,5 +1053,259 @@ mod tests {
         engine.write(offsets::LAUNCH_DMA, 1);
 
         assert_eq!(engine.size, 8);
+    }
+
+    #[test]
+    fn malformed_transfers_are_ignored() {
+        type Change = fn(&mut InlineToMemoryClassState);
+        const SIZES: [Change; 9] = [
+            |s| s.line_length_in = u32::MAX,
+            |s| s.line_length_in = 1 << 31,
+            |s| s.line_length_in = MAX_TRANSFER_BYTES as u32 + 1,
+            |s| (s.line_length_in, s.line_count) = (u32::MAX, 1),
+            |s| (s.line_length_in, s.line_count) = (1 << 31, 1),
+            |s| (s.line_length_in, s.line_count) = (u32::MAX, u32::MAX),
+            // The product is zero with 32 bits.
+            |s| (s.line_length_in, s.line_count) = (1 << 16, 1 << 16),
+            |s| s.line_count = u32::MAX,
+            |s| s.line_count = 1 << 31,
+        ];
+        const LINEAR: [Change; 2] = [|s| s.pitch_out = 1 << 31, |s| s.pitch_out = i32::MAX as u32];
+        const BLOCK_LINEAR: [Change; 7] = [
+            |s| s.set_dst_width = u32::MAX,
+            |s| s.set_dst_width = i32::MAX as u32,
+            |s| s.set_dst_height = 1 << 31,
+            |s| s.set_dst_height = i32::MAX as u32,
+            |s| s.set_dst_block_size = 0x060,
+            |s| s.set_dst_block_size = 0x600,
+            |s| s.set_dst_block_size = 0xFF0,
+        ];
+
+        for (argument, changes) in [(1, &LINEAR[..]), (0, &BLOCK_LINEAR[..])] {
+            let (channel, mm, writes) = make_channel_counting_writes(0x10000);
+            let mut engine =
+                InlineToMemoryClass::<MockRenderer>::new(make_context(), channel, true);
+            let state = engine.state.state_mut();
+            (state.line_length_in, state.line_count) = (16, 2);
+            state.offset_out = 0x1000;
+            state.pitch_out = 64;
+            (state.set_dst_width, state.set_dst_height) = (64, 8);
+            let valid = *state;
+
+            for (i, change) in SIZES.iter().chain(changes).enumerate() {
+                change(engine.state.state_mut());
+                engine.write(offsets::LAUNCH_DMA, argument);
+                assert!(engine.finished, "{argument} {i}");
+                assert_eq!((engine.size, engine.buffer.capacity()), (0, 0));
+                engine.load_inline_data(&[-1; 16]);
+                engine.write(offsets::LOAD_INLINE_DATA, -1);
+                assert_eq!(writes.load(Ordering::Relaxed), 0);
+                *engine.state.state_mut() = valid;
+            }
+
+            engine.write(offsets::LAUNCH_DMA, argument);
+            assert!(!engine.finished);
+            engine.load_inline_data(&[0x0101_0101; 8]);
+            assert!(engine.finished);
+            assert_eq!(mm.get_span(0x1000, 16, false), [1; 16]);
+        }
+    }
+
+    /// The registers may still have what an earlier transfer needed.
+    #[test]
+    fn linear_transfers_ignore_the_registers_of_others() {
+        for lines in [1, 2] {
+            let (channel, mm) = make_channel_with_mm(0x10000);
+            let mut engine =
+                InlineToMemoryClass::<MockRenderer>::new(make_context(), channel, true);
+            let state = engine.state.state_mut();
+            (state.line_length_in, state.line_count) = (8, lines);
+            state.offset_out = 0x1000;
+            // Not needed for a single line either.
+            state.pitch_out = if lines == 1 { 1 << 31 } else { 8 };
+            state.set_dst_width = i32::MAX as u32;
+            state.set_dst_height = u32::MAX;
+            state.set_dst_block_size = 0xFF0;
+            engine.write(offsets::LAUNCH_DMA, 1);
+            let words = lines as usize * 2;
+            engine.load_inline_data(&vec![0x0202_0202; words]);
+            assert!(engine.finished);
+            assert_eq!(mm.get_span(0x1000, words * 4, false), vec![2; words * 4]);
+        }
+    }
+
+    #[test]
+    fn empty_transfers_do_not_wait_for_data() {
+        let (channel, _, writes) = make_channel_counting_writes(0x10000);
+        let mut engine = InlineToMemoryClass::<MockRenderer>::new(make_context(), channel, true);
+        for argument in [0, 1] {
+            for (length, lines) in [(0, 1), (0, 4), (4, 0), (0, 0), (0, u32::MAX)] {
+                let state = engine.state.state_mut();
+                (state.line_length_in, state.line_count) = (length, lines);
+                engine.write(offsets::LAUNCH_DMA, argument);
+                engine.load_inline_data(&[1, 2]);
+                assert!(engine.finished);
+            }
+        }
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+    }
+
+    /// Destination of a transfer of several lines.
+    #[derive(Clone, Copy, Debug)]
+    struct Lines {
+        is_linear: bool,
+        pitch: i32,
+        width: i32,
+        height: i32,
+        gob_blocks_in_y: i32,
+        x: i32,
+        y: i32,
+        length: i32,
+        count: i32,
+    }
+
+    /// Checks all of guest memory after a transfer against a copy of each byte on its own,
+    /// and returns the number of writes.
+    fn check_lines(lines: Lines, is_ampere: bool) -> usize {
+        use crate::memory::PteKind;
+
+        const BASE: u64 = 0x1000;
+        const MAPPED: usize = 0x20000;
+        // Lines with a negative pitch go down from there.
+        const DST: u64 = BASE + 0x2200;
+
+        let ctx = make_context();
+        ctx.set_ampere_mode(is_ampere);
+        let (channel, mm, writes) = make_channel_counting_writes(0x40000);
+        mm.map(BASE, BASE, MAPPED as u64, PteKind::Pitch);
+
+        let aligned_length = align_up(lines.length as usize, 4);
+        let data: Vec<u8> = (0..aligned_length * lines.count as usize)
+            .map(|i| (i % 251) as u8 + 1)
+            .collect();
+        let calculator = OffsetCalculator::new_with_order(
+            lines.width,
+            lines.height,
+            lines.pitch,
+            lines.is_linear,
+            lines.gob_blocks_in_y,
+            1,
+            1,
+            is_ampere,
+        );
+        let mut expected = vec![0; MAPPED];
+        for (y, line) in (lines.y..).zip(data.chunks(aligned_length)) {
+            for (x, &byte) in (lines.x..lines.x + lines.length).zip(line) {
+                let offset = i64::from(calculator.get_offset_xy(x, y));
+                expected[((DST - BASE) as i64 + offset) as usize] = byte;
+            }
+        }
+
+        let mut engine = InlineToMemoryClass::<MockRenderer>::new(ctx, channel, true);
+        let state = engine.state.state_mut();
+        state.line_length_in = lines.length as u32;
+        state.line_count = lines.count as u32;
+        state.offset_out = DST as u32;
+        state.pitch_out = lines.pitch as u32;
+        state.set_dst_width = lines.width as u32;
+        state.set_dst_height = lines.height as u32;
+        state.set_dst_block_size = lines.gob_blocks_in_y.ilog2() << 4;
+        state.set_dst_origin_bytes_x = lines.x as u32;
+        state.set_dst_origin_samples_y = lines.y as u32;
+        engine.write(offsets::LAUNCH_DMA, i32::from(lines.is_linear));
+        let words: Vec<i32> = data
+            .chunks_exact(4)
+            .map(|word| i32::from_ne_bytes(word.try_into().expect("word")))
+            .collect();
+        engine.load_inline_data(&words);
+        assert!(engine.finished);
+        let written = mm.get_span(BASE, MAPPED, false);
+        assert!(written == expected, "{lines:?} ampere {is_ampere}");
+        writes.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn multi_line_transfers_match_single_byte_copies() {
+        for is_ampere in [false, true] {
+            for (x, y) in [(0, 0), (16, 8), (5, 3), (30, 17)] {
+                for length in [1, 3, 11, 16, 18, 64, 67, 128] {
+                    for count in [1, 2, 9, 40] {
+                        // The last one is too narrow for most of the lines.
+                        for (gob_blocks_in_y, width) in [(1, 200), (2, 200), (16, 200), (2, 64)] {
+                            let lines = Lines {
+                                is_linear: false,
+                                pitch: 0,
+                                width,
+                                height: 64,
+                                gob_blocks_in_y,
+                                x,
+                                y,
+                                length,
+                                count,
+                            };
+                            check_lines(lines, is_ampere);
+                        }
+                    }
+                }
+            }
+        }
+        // Apart, contiguous with and without padding in the data, overlapping, and in
+        // reverse order.
+        for (pitch, length) in [
+            (256, 60),
+            (64, 64),
+            (67, 67),
+            (16, 40),
+            (-64, 64),
+            (-20, 33),
+        ] {
+            for (x, y) in [(0, 0), (5, 3)] {
+                let lines = Lines {
+                    is_linear: true,
+                    pitch,
+                    width: 0,
+                    height: 0,
+                    gob_blocks_in_y: 1,
+                    x,
+                    y,
+                    length,
+                    count: 9,
+                };
+                check_lines(lines, false);
+            }
+        }
+    }
+
+    #[test]
+    fn contiguous_lines_are_written_at_once() {
+        let whole = Lines {
+            is_linear: false,
+            pitch: 128,
+            width: 128,
+            height: 64,
+            gob_blocks_in_y: 2,
+            x: 0,
+            y: 0,
+            length: 128,
+            count: 64,
+        };
+        for is_ampere in [false, true] {
+            // Once per row of blocks.
+            assert_eq!(check_lines(whole, is_ampere), 4);
+            // The upper GOB of the blocks is apart from the next one.
+            let upper_half = Lines { count: 8, ..whole };
+            assert_eq!(check_lines(upper_half, is_ampere), 2);
+        }
+
+        let linear = Lines {
+            is_linear: true,
+            ..whole
+        };
+        assert_eq!(check_lines(linear, false), 1);
+        let apart = Lines {
+            pitch: 256,
+            ..linear
+        };
+        assert_eq!(check_lines(apart, false), 64);
     }
 }

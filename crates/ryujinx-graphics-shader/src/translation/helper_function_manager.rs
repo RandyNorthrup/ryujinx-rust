@@ -317,10 +317,15 @@ impl HelperFunctionManager {
 
 fn generate_convert_double_to_float() -> IrFunction {
     let mut ctx = EmitterContext::new();
+    emit_convert_double_to_float(&mut ctx);
+    build_function(ctx, "ConvertDoubleToFloat", true, 2, 0)
+}
 
+fn emit_convert_double_to_float(ctx: &mut EmitterContext) {
     let value_low = argument(0);
     let value_high = argument(1);
 
+    // The lowest bit of the mantissa is set if any of the bits below it are.
     let mantissa_low = ctx.bitwise_and(value_low, const_val((1 << 22) - 1));
     let mut mantissa = ctx.shift_right_u32(value_low, const_val(22));
 
@@ -332,23 +337,29 @@ fn generate_convert_double_to_float() -> IrFunction {
 
     let high_shr = ctx.shift_right_u32(value_high, const_val(20));
     let mut exp = ctx.bitwise_and(high_shr, const_val(0x7ff));
-    let sign = ctx.shift_right_s32(value_high, const_val(31));
+    let result_sign = ctx.bitwise_and(value_high, const_val(i32::MIN));
 
-    let result_sign = ctx.shift_left(sign, const_val(31));
-
-    let not_zero = ctx.bitwise_or(mantissa, exp);
-
-    let lbl_not_zero = label();
-    ctx.branch_if_true(lbl_not_zero, not_zero);
-    ctx.return_val(result_sign);
-    ctx.mark_label(lbl_not_zero);
-
-    let not_nan_or_inf = ctx.i_compare_not_equal(exp, const_val(0x7ff));
+    let is_nan_or_inf = ctx.i_compare_equal(exp, const_val(0x7ff));
+    let m_not_zero = ctx.i_compare_not_equal(mantissa, const_val(0));
+    let is_nan = ctx.bitwise_and(is_nan_or_inf, m_not_zero);
+    let nan_payload = ctx.shift_right_u32(mantissa, const_val(7));
+    let nan = ctx.bitwise_or(nan_payload, const_val(0x7fc0_0000));
 
     mantissa = ctx.bitwise_or(mantissa, const_val(0x4000_0000));
     exp = ctx.i_subtract(exp, const_val(0x381));
 
-    // Note: Overflow cases are not handled and might produce incorrect results.
+    // Results below the smallest normal have a smaller mantissa instead of a smaller
+    // exponent. Zeros and subnormal doubles are far below, so that nothing is left of it.
+    let denorm_shift = ctx.i_negate(exp);
+    let denorm_shift = ctx.i_maximum_s32(denorm_shift, const_val(0));
+    let denorm_shift = ctx.i_minimum_s32(denorm_shift, const_val(31));
+    let kept_mask = ctx.shift_left(const_val(!0), denorm_shift);
+    let lost_mask = ctx.bitwise_not(kept_mask);
+    let lost_bits = ctx.bitwise_and(mantissa, lost_mask);
+    let lost_sel = ctx.conditional_select(lost_bits, const_val(1), const_val(0));
+    mantissa = ctx.shift_right_u32(mantissa, denorm_shift);
+    mantissa = ctx.bitwise_or(mantissa, lost_sel);
+    exp = ctx.i_maximum_s32(exp, const_val(0));
 
     let round_bits = ctx.bitwise_and(mantissa, const_val(0x7f));
     let round_bits_xor64 = ctx.bitwise_exclusive_or(round_bits, const_val(0x40));
@@ -357,16 +368,16 @@ fn generate_convert_double_to_float() -> IrFunction {
     let rb_sel = ctx.conditional_select(round_bits_xor64, const_val(!0), const_val(!1));
     mantissa = ctx.bitwise_and(mantissa, rb_sel);
 
-    exp = ctx.conditional_select(mantissa, exp, const_val(0));
-    exp = ctx.conditional_select(not_nan_or_inf, exp, const_val(0xff));
-
+    // The implicit bit of the mantissa adds one to the exponent.
     let exp_shifted = ctx.shift_left(exp, const_val(23));
-    let sum1 = ctx.i_add(mantissa, exp_shifted);
-    let result = ctx.i_add(sum1, result_sign);
+    let finite = ctx.i_add(mantissa, exp_shifted);
+
+    let overflows = ctx.i_compare_greater_or_equal(exp, const_val(0xfe));
+    let result = ctx.conditional_select(overflows, const_val(0x7f80_0000), finite);
+    let result = ctx.conditional_select(is_nan, nan, result);
+    let result = ctx.bitwise_or(result, result_sign);
 
     ctx.return_val(result);
-
-    build_function(ctx, "ConvertDoubleToFloat", true, 2, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -375,44 +386,48 @@ fn generate_convert_double_to_float() -> IrFunction {
 
 fn generate_convert_float_to_double() -> IrFunction {
     let mut ctx = EmitterContext::new();
+    emit_convert_float_to_double(&mut ctx);
+    build_function(ctx, "ConvertFloatToDouble", false, 1, 2)
+}
 
+fn emit_convert_float_to_double(ctx: &mut EmitterContext) {
     let value = argument(0);
 
     let mut mantissa = ctx.bitwise_and(value, const_val(0x007f_ffff));
     let val_shr = ctx.shift_right_u32(value, const_val(23));
     let mut exp = ctx.bitwise_and(val_shr, const_val(0xff));
-    let sign = ctx.shift_right_s32(value, const_val(31));
+    let sign = ctx.bitwise_and(value, const_val(i32::MIN));
 
     let not_nan_or_inf = ctx.i_compare_not_equal(exp, const_val(0xff));
     let exp_not_zero = ctx.i_compare_not_equal(exp, const_val(0));
     let m_eq_zero = ctx.i_compare_equal(mantissa, const_val(0));
     let not_denorm = ctx.bitwise_or(exp_not_zero, m_eq_zero);
 
-    exp = ctx.i_add(exp, const_val(0x380));
+    // Zero keeps its exponent.
+    let normal_exp = ctx.i_add(exp, const_val(0x380));
+    exp = ctx.conditional_select(exp_not_zero, normal_exp, const_val(0));
 
+    // The highest bit of a subnormal becomes the implicit one, which is not stored.
     let msb = ctx.find_msb_u32(mantissa);
-    let shift_dist = ctx.i_subtract(const_val(32), msb);
-    let sub1 = ctx.i_subtract(const_val(1), shift_dist);
-    let norm_exp = ctx.i_subtract(sub1, const_val(1));
+    let shift_dist = ctx.i_subtract(const_val(23), msb);
+    let norm_exp = ctx.i_add(msb, const_val(0x36a));
     let norm_mant = ctx.shift_left(mantissa, shift_dist);
+    let norm_mant = ctx.bitwise_and(norm_mant, const_val(0x007f_ffff));
 
     exp = ctx.conditional_select(not_nan_or_inf, exp, const_val(0x7ff));
     exp = ctx.conditional_select(not_denorm, exp, norm_exp);
-    mantissa = ctx.conditional_select(exp_not_zero, mantissa, norm_mant);
+    mantissa = ctx.conditional_select(not_denorm, mantissa, norm_mant);
 
     let result_low = ctx.shift_left(mantissa, const_val(29));
     let mut result_high = ctx.shift_right_u32(mantissa, const_val(3));
 
     let exp_shifted = ctx.shift_left(exp, const_val(20));
-    result_high = ctx.i_add(result_high, exp_shifted);
-    let sign_shifted = ctx.shift_left(sign, const_val(31));
-    result_high = ctx.i_add(result_high, sign_shifted);
+    result_high = ctx.bitwise_or(result_high, exp_shifted);
+    result_high = ctx.bitwise_or(result_high, sign);
 
     ctx.copy_to(argument(1), result_low);
     ctx.copy_to(argument(2), result_high);
     ctx.return_void();
-
-    build_function(ctx, "ConvertFloatToDouble", false, 1, 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -970,4 +985,86 @@ fn build_function_vec(
         in_arguments_count,
         out_arguments_count,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::interpreter::{Values, run};
+
+    fn to_double(value: f32) -> f64 {
+        let mut ctx = EmitterContext::new();
+        emit_convert_float_to_double(&mut ctx);
+        let mut values = Values::from([(argument(0), value.to_bits())]);
+        run(&ctx.get_operations(), &mut values);
+        let [low, high] = [1, 2].map(|index| u64::from(values[&argument(index)]));
+        f64::from_bits(low | (high << 32))
+    }
+
+    fn to_float(value: f64) -> f32 {
+        let mut ctx = EmitterContext::new();
+        emit_convert_double_to_float(&mut ctx);
+        let bits = value.to_bits();
+        let mut values = Values::from([
+            (argument(0), bits as u32),
+            (argument(1), (bits >> 32) as u32),
+        ]);
+        f32::from_bits(run(&ctx.get_operations(), &mut values).unwrap())
+    }
+
+    #[test]
+    fn floats_convert_to_doubles_and_back() {
+        let two_to_minus_128 = f32::from_bits(1 << 21);
+        for (value, expected) in [
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (f32::INFINITY, f64::INFINITY),
+            (f32::NEG_INFINITY, f64::NEG_INFINITY),
+            (two_to_minus_128, 2.0_f64.powi(-128)),
+            (1.0, 1.0),
+            (-42.5, -42.5),
+        ] {
+            assert_eq!(to_double(value).to_bits(), expected.to_bits(), "{value}");
+            assert_eq!(to_float(expected).to_bits(), value.to_bits(), "{value}");
+        }
+
+        // All exponents, with mantissas of every length.
+        for top in 0..1 << 9 {
+            for mantissa in (0..23).flat_map(|bit| [1 << bit, (2 << bit) - 1, 0x2a_aaaa >> bit]) {
+                let value = f32::from_bits((top << 23) | mantissa);
+                let double = to_double(value);
+                if value.is_nan() {
+                    assert!(double.is_nan() && to_float(double).is_nan());
+                    assert_eq!(double.is_sign_negative(), value.is_sign_negative());
+                } else {
+                    assert_eq!(double.to_bits(), f64::from(value).to_bits(), "{value:e}");
+                    assert_eq!(to_float(double).to_bits(), value.to_bits(), "{value:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn doubles_round_to_the_nearest_float() {
+        // Around the smallest and the largest floats, and where the mantissa is cut off.
+        let exponents = (0..3)
+            .chain(0x360..0x384)
+            .chain(0x47c..0x481)
+            .chain([0x7fe]);
+        for exponent in exponents {
+            for bit in 0..52 {
+                for mantissa in [0, 1 << bit, (2_u64 << bit) - 1, !0 << bit, !0 << bit | 1] {
+                    let mantissa = mantissa & ((1 << 52) - 1);
+                    for sign in [0, 1 << 63] {
+                        let value = f64::from_bits(sign | (exponent << 52) | mantissa);
+                        let expected = value as f32;
+                        assert_eq!(to_float(value).to_bits(), expected.to_bits(), "{value:e}");
+                    }
+                }
+            }
+        }
+        assert!(to_float(f64::NAN).is_nan());
+        // A NaN that only has bits which a float has no space for.
+        assert!(to_float(f64::from_bits((0x7ff << 52) | 1)).is_nan());
+    }
 }

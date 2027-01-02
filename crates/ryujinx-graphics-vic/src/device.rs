@@ -17,7 +17,9 @@ use ryujinx_graphics_texture::layout_converter::{
 };
 use ryujinx_graphics_texture::size_calculator::get_block_linear_texture_size;
 
-use crate::blender::{apply_output_postprocess, blend_slot, fill_background};
+use crate::blender::{
+    SlotGeometry, apply_output_postprocess, blend_slot, fill_background, replaces_color, soft_clamp,
+};
 use crate::common::pitch;
 use crate::config::{
     CONFIG_STRUCT_SIZE, ConfigStruct, DeinterlaceMode, FrameFormat, OutputConfig,
@@ -43,6 +45,23 @@ fn i32_of(value: usize) -> i32 {
 /// Converts a (non-negative) block-linear byte size to `usize`.
 fn usize_of(value: i32) -> usize {
     usize::try_from(value).expect("block-linear size is non-negative")
+}
+
+/// Largest `BlockHeight` the block-linear layout supports (32 GOBs per block).
+const MAX_BLOCK_HEIGHT: u32 = 5;
+
+/// The GOB blocks-in-Y of a surface. Returns `None` for a block-linear surface
+/// whose guest-supplied `block_height` is not a valid layout; linear surfaces
+/// ignore the field.
+fn gob_blocks_in_y(block_kind: u32, block_height: u32) -> Option<usize> {
+    if block_kind == 0 {
+        return Some(1);
+    }
+    if block_height > MAX_BLOCK_HEIGHT {
+        tracing::warn!(block_height, "VIC: invalid block-linear block height");
+        return None;
+    }
+    Some(1 << block_height)
 }
 
 /// The layout of a guest surface plane: dimensions, bytes-per-pixel, the GOB
@@ -146,8 +165,12 @@ impl<M: DeviceMemory> VicDevice<M> {
         let Some(config) = ConfigStruct::parse(&config_bytes) else {
             return false;
         };
+        let out_cfg = &config.output_surface_config;
+        let Some(out_gob) = gob_blocks_in_y(out_cfg.block_kind, out_cfg.block_height) else {
+            return false;
+        };
 
-        if self.try_execute_nv12_passthrough(&config) {
+        if self.try_execute_nv12_passthrough(&config, out_gob) {
             return true;
         }
 
@@ -176,18 +199,19 @@ impl<M: DeviceMemory> VicDevice<M> {
 
         let output =
             apply_output_postprocess(output, &config.output_config, &config.out_color_matrix);
-        self.write_output(&output, &config.output_surface_config);
+        self.write_output(&output, &config.output_surface_config, out_gob);
         true
     }
 
     /// Fast path for the overwhelmingly common progressive 1:1 NV12 -> NV12
-    /// pass-through (single enabled slot, color matrix disabled, full output
-    /// rect, clamp covers full 8-bit upsampled range `0..=1020`).
+    /// pass-through (single enabled slot that replaces the background colour,
+    /// color matrix disabled, unscaled rects covering the full output, clamp covers
+    /// full 8-bit upsampled range `0..=1020`).
     ///
-    /// Bit-for-bit identical to `read_nv12` -> `blend_one` -> `write_nv12`,
+    /// Bit-for-bit identical to `read_nv12` -> `blend_slot` -> `write_nv12`,
     /// without allocating/copying two 16+ MB RGBA16 intermediate surfaces.
     #[allow(clippy::too_many_lines)]
-    fn try_execute_nv12_passthrough(&mut self, config: &ConfigStruct) -> bool {
+    fn try_execute_nv12_passthrough(&mut self, config: &ConfigStruct, out_gob: usize) -> bool {
         let out_cfg = &config.output_surface_config;
         if PixelFormat::from_u32(out_cfg.pixel_format) != Some(PixelFormat::Y8V8U8N420) {
             return false;
@@ -215,17 +239,19 @@ impl<M: DeviceMemory> VicDevice<M> {
         if frame_format.is_field() || frame_format.is_interlaced() {
             return false;
         }
+        let (clamp_low, clamp_high) = soft_clamp(&slot.config);
         if slot.color_matrix.is_enabled()
             || config.out_color_matrix.is_enabled()
             || config.output_config.output_flip_x
             || config.output_config.output_flip_y
             || config.output_config.output_transpose
-            || slot.config.soft_clamp_low != 0
-            || slot.config.soft_clamp_high < 0x3fc
-            || (slot.config.source_rect_right > slot.config.source_rect_left
-                && slot.config.source_rect_bottom > slot.config.source_rect_top)
-            || slot.config.dst_rect_right > 0
-            || slot.config.dst_rect_bottom > 0
+            || clamp_low != 0
+            || clamp_high < 0x3fc
+            || !replaces_color(
+                &slot.config,
+                &slot.blending,
+                config.output_config.background_alpha,
+            )
         {
             return false;
         }
@@ -233,27 +259,39 @@ impl<M: DeviceMemory> VicDevice<M> {
         let out_width = usz(out_cfg.surface_width) + 1;
         let out_height = usz(out_cfg.surface_height) + 1;
         let rect = target_rect(&config.output_config, out_width, out_height);
-        if rect.x != 0
-            || rect.y != 0
-            || rect.width != i32_of(out_width)
-            || rect.height != i32_of(out_height)
-        {
-            return false;
-        }
-
         let src_luma_w = usz(src_cfg.luma_width) + 1;
         let src_luma_h = usz(src_cfg.luma_height) + 1;
         let src_chroma_w = usz(src_cfg.chroma_width) + 1;
         let src_chroma_h = usz(src_cfg.chroma_height) + 1;
-        if src_luma_w < out_width
-            || src_luma_h < out_height
-            || src_chroma_w < out_width.div_ceil(2)
-            || src_chroma_h < out_height.div_ceil(2)
+        let Some(geometry) = SlotGeometry::resolve(
+            &slot.config,
+            (src_luma_w, src_luma_h),
+            (out_width, out_height),
+            rect,
+        ) else {
+            return false;
+        };
+        if (geometry.x_start, geometry.y_start) != (0, 0)
+            || (geometry.x_end, geometry.y_end) != (out_width, out_height)
+        {
+            return false;
+        }
+        // An odd source offset would split the 2x2 luma block a chroma sample covers.
+        let Some((src_x, src_y)) = geometry
+            .unscaled_origin
+            .filter(|(x, y)| x % 2 == 0 && y % 2 == 0)
+        else {
+            return false;
+        };
+        if src_chroma_w < src_x / 2 + out_width.div_ceil(2)
+            || src_chroma_h < src_y / 2 + out_height.div_ceil(2)
         {
             return false;
         }
 
-        let src_gob = 1usize << src_cfg.block_height;
+        let Some(src_gob) = gob_blocks_in_y(src_cfg.block_kind, src_cfg.block_height) else {
+            return false;
+        };
         let src_linear = src_cfg.block_kind == 0;
         let src_offs = self.registers.surface_offsets(slot_index, 0);
 
@@ -261,7 +299,6 @@ impl<M: DeviceMemory> VicDevice<M> {
         let out_luma_h = usz(out_cfg.luma_height) + 1;
         let out_chroma_w = usz(out_cfg.chroma_width) + 1;
         let out_chroma_h = usz(out_cfg.chroma_height) + 1;
-        let out_gob = 1usize << out_cfg.block_height;
         let out_linear = out_cfg.block_kind == 0;
         let out_offs = self.registers.output_surface();
 
@@ -295,7 +332,8 @@ impl<M: DeviceMemory> VicDevice<M> {
         self.scratch.out_y.resize(out_y_len, 0);
         for y in 0..copy_h {
             let dst_row = &mut self.scratch.out_y[y * out_y_stride..(y + 1) * out_y_stride];
-            let src_row = &self.scratch.linear_y[y * src_y_stride..y * src_y_stride + copy_w];
+            let src_start = (src_y + y) * src_y_stride + src_x;
+            let src_row = &self.scratch.linear_y[src_start..src_start + copy_w];
             dst_row[..copy_w].copy_from_slice(src_row);
             dst_row[copy_w..].fill(0);
         }
@@ -334,8 +372,9 @@ impl<M: DeviceMemory> VicDevice<M> {
         self.scratch.out_uv.resize(out_uv_len, 0);
         for y in 0..uv_copy_h {
             let dst_row = &mut self.scratch.out_uv[y * out_uv_stride..(y + 1) * out_uv_stride];
-            let src_row =
-                &self.scratch.linear_uv[y * src_uv_stride..y * src_uv_stride + uv_copy_bytes];
+            // `src_x` luma columns are `src_x / 2` two-byte chroma pairs.
+            let src_start = (src_y / 2 + y) * src_uv_stride + src_x;
+            let src_row = &self.scratch.linear_uv[src_start..src_start + uv_copy_bytes];
             dst_row[..uv_copy_bytes].copy_from_slice(src_row);
             dst_row[uv_copy_bytes..].fill(0);
         }
@@ -391,7 +430,7 @@ impl<M: DeviceMemory> VicDevice<M> {
             return None;
         };
 
-        let gob = 1usize << surface_config.block_height;
+        let gob = gob_blocks_in_y(surface_config.block_kind, surface_config.block_height)?;
         let linear = surface_config.block_kind == 0;
         let luma_width = usz(surface_config.luma_width) + 1;
         let luma_height = usz(surface_config.luma_height) + 1;
@@ -678,9 +717,8 @@ impl<M: DeviceMemory> VicDevice<M> {
     }
 
     /// Encodes the output surface to its format and writes it to guest memory.
-    fn write_output(&self, output: &Surface, config: &OutputSurfaceConfig) {
+    fn write_output(&self, output: &Surface, config: &OutputSurfaceConfig, gob: usize) {
         let offsets = self.registers.output_surface();
-        let gob = 1usize << config.block_height;
         let linear = config.block_kind == 0;
         let (width, height) = (output.width(), output.height());
         let rgba = PlaneLayout {
@@ -823,7 +861,7 @@ fn target_rect(output_config: &OutputConfig, out_width: usize, out_height: usize
 
 #[cfg(test)]
 mod tests {
-    use super::{VicDevice, block_linear_size, i32_of};
+    use super::{VicDevice, block_linear_size, gob_blocks_in_y, i32_of};
     use crate::common::pitch;
     use crate::config::CONFIG_STRUCT_SIZE;
     use crate::registers::VicRegisters;
@@ -1022,121 +1060,238 @@ mod tests {
         assert_red_output(&run(mem));
     }
 
-    #[test]
-    fn nv12_passthrough_matches_rgba16_pipeline_with_stride_padding() {
-        // 64x64 block-linear NV12 input -> 64x64 surface with 128x64 linear NV12 output planes
-        // (mirrors 1920x1088 surface written into 2048-stride linear output planes).
-        let gob = 2usize; // block_height = 1
-        let mut cfg = vec![0u8; CONFIG_STRUCT_SIZE];
-        // OutputConfig target rect: [0..63] x [0..63] (word 4 at byte 0x20).
-        let out_cfg = (63u64 << 16) | (63u64 << 48);
-        cfg[0x20..0x28].copy_from_slice(&out_cfg.to_le_bytes());
-        // OutputSurfaceConfig (0x28): pixel_format=68 (Y8V8U8N420), linear (block_kind=0),
-        // surface=64x64, luma=128x64, chroma=64x32.
-        let out_w0 = 0x44u64 | (63u64 << 32) | (63u64 << 46);
-        let out_w1 = 127u64 | (63u64 << 14) | (63u64 << 28) | (31u64 << 42);
-        cfg[0x28..0x30].copy_from_slice(&out_w0.to_le_bytes());
-        cfg[0x30..0x38].copy_from_slice(&out_w1.to_le_bytes());
-        // Slot 0 enabled, progressive, clamp [0, 1023], matrix disabled.
-        let slot_w0 = 1u64 | (1023u64 << 42);
-        cfg[0x40..0x48].copy_from_slice(&slot_w0.to_le_bytes());
-        // Slot 0 surface: NV12 block-linear (block_kind=1, block_height=1 -> gob=2), 64x64.
-        let src_w0 = 0x44u64 | (1u64 << 15) | (1u64 << 19) | (63u64 << 32) | (63u64 << 46);
-        let src_w1 = 63u64 | (63u64 << 14) | (31u64 << 28) | (31u64 << 42);
-        cfg[0x70..0x78].copy_from_slice(&src_w0.to_le_bytes());
-        cfg[0x78..0x80].copy_from_slice(&src_w1.to_le_bytes());
+    /// Builds a 64x64 NV12 (slot 0) -> NV12 config with the colour matrix disabled:
+    /// block-linear input (`block_height` 1 -> gob 2) and a linear output whose
+    /// 128-wide planes are wider than the surface (mirrors a 1920x1088 surface
+    /// written into 2048-stride planes).
+    fn build_nv12_config() -> Vec<u8> {
+        let mut c = vec![0u8; CONFIG_STRUCT_SIZE];
+        set(&mut c, 0x18, 80, 63); // OutputConfig right
+        set(&mut c, 0x18, 112, 63); // OutputConfig bottom
+        set(&mut c, 0x20, 0, 68); // output pixel_format
+        set(&mut c, 0x20, 32, 63); // surface_width - 1
+        set(&mut c, 0x20, 46, 63); // surface_height - 1
+        set(&mut c, 0x28, 64, 127); // luma_width - 1
+        set(&mut c, 0x28, 78, 63); // luma_height - 1
+        set(&mut c, 0x28, 96, 63); // chroma_width - 1
+        set(&mut c, 0x28, 110, 31); // chroma_height - 1
+        set(&mut c, 0x90, 0, 1); // slot_enable
+        set(&mut c, 0xA0, 138, 1023); // soft_clamp_high
+        set(&mut c, 0xD0, 0, 68); // slot pixel_format
+        set(&mut c, 0xD0, 11, 1); // block_kind
+        set(&mut c, 0xD0, 15, 1); // block_height
+        set(&mut c, 0xD8, 64, 63); // luma_width - 1
+        set(&mut c, 0xD8, 78, 63); // luma_height - 1
+        set(&mut c, 0xD8, 96, 31); // chroma_width - 1
+        set(&mut c, 0xD8, 110, 31); // chroma_height - 1
+        c
+    }
 
+    /// Shrinks the output surface and target rect of `c` to 32x32.
+    fn shrink_output_to_32(c: &mut [u8]) {
+        c[0x18..0x20].fill(0);
+        set(c, 0x18, 80, 31);
+        set(c, 0x18, 112, 31);
+        c[0x20..0x28].fill(0);
+        set(c, 0x20, 0, 68);
+        set(c, 0x20, 32, 31);
+        set(c, 0x20, 46, 31);
+    }
+
+    /// Programs slot 0's inclusive `[left, top, right, bottom]` pixel rects.
+    fn set_slot_rects(c: &mut [u8], src: [u64; 4], dst: [u64; 4]) {
+        set(c, 0xB0, 256, src[0] << 16);
+        set(c, 0xB0, 288, src[2] << 16);
+        set(c, 0xB8, 320, src[1] << 16);
+        set(c, 0xB8, 352, src[3] << 16);
+        set(c, 0xC0, 384, dst[0]);
+        set(c, 0xC0, 400, dst[2]);
+        set(c, 0xC0, 416, dst[1]);
+        set(c, 0xC0, 432, dst[3]);
+    }
+
+    /// Enables an identity slot colour matrix, which changes no pixel but rules
+    /// out the passthrough copy.
+    fn force_rgba16_path(c: &mut [u8]) {
+        set(c, 0xF0, 0, 256); // c00
+        set(c, 0xF8, 84, 256); // c11
+        set(c, 0xF8, 127, 1); // enable
+        set(c, 0x100, 168, 256); // c22
+    }
+
+    /// A 64x64 NV12 picture as linear 256-pitch planes.
+    fn nv12_picture() -> (Vec<u8>, Vec<u8>) {
         let y_stride = pitch(64, 1);
-        let mut y_linear = vec![0u8; y_stride * 64];
+        let mut luma = vec![0u8; y_stride * 64];
         for row in 0..64 {
             for col in 0..64 {
-                y_linear[row * y_stride + col] = u8::try_from((row * 3 + col * 5) & 0xff).unwrap();
+                luma[row * y_stride + col] = u8::try_from((row * 3 + col * 5) & 0xff).unwrap();
             }
         }
-        let mut y_bl = vec![0u8; block_linear_size(64, 64, 1, gob)];
-        convert_linear_to_block_linear(
-            &mut y_bl,
-            64,
-            64,
-            i32_of(y_stride),
-            1,
-            i32_of(gob),
-            &y_linear,
-        );
-
         let uv_stride = pitch(32, 2);
-        let mut uv_linear = vec![0u8; uv_stride * 32];
+        let mut chroma = vec![0u8; uv_stride * 32];
         for row in 0..32 {
             for col in 0..32 {
-                uv_linear[row * uv_stride + col * 2] =
-                    u8::try_from((row + col * 7) & 0xff).unwrap();
-                uv_linear[row * uv_stride + col * 2 + 1] =
+                chroma[row * uv_stride + col * 2] = u8::try_from((row + col * 7) & 0xff).unwrap();
+                chroma[row * uv_stride + col * 2 + 1] =
                     u8::try_from((row * 11 + col) & 0xff).unwrap();
             }
         }
-        let mut uv_bl = vec![0u8; block_linear_size(32, 32, 2, gob)];
-        convert_linear_to_block_linear(
-            &mut uv_bl,
-            32,
-            32,
-            i32_of(uv_stride),
-            2,
-            i32_of(gob),
-            &uv_linear,
-        );
+        (luma, chroma)
+    }
 
-        let setup_mem = |config_bytes: &[u8]| {
-            let mem = FlatMemory::new(0x40000);
-            mem.write(0x1000, config_bytes);
-            mem.write(0x4000, &y_bl);
-            mem.write(0x10000, &uv_bl);
-            mem
+    /// Composites [`nv12_picture`] with `config` and returns whether the
+    /// passthrough ran, plus the output luma and chroma planes.
+    fn run_nv12(config: &[u8]) -> (bool, Vec<u8>, Vec<u8>) {
+        let gob = 2;
+        let (luma, chroma) = nv12_picture();
+        let swizzle = |linear: &[u8], width: usize, height: usize, bpp: usize| {
+            let mut out = vec![0u8; block_linear_size(width, height, bpp, gob)];
+            convert_linear_to_block_linear(
+                &mut out,
+                i32_of(width),
+                i32_of(height),
+                i32_of(pitch(width, bpp)),
+                i32_of(bpp),
+                i32_of(gob),
+                linear,
+            );
+            out
         };
+        let mem = FlatMemory::new(0x40000);
+        mem.write(0x1000, config);
+        mem.write(0x4000, &swizzle(&luma, 64, 64, 1));
+        mem.write(0x10000, &swizzle(&chroma, 32, 32, 2));
 
-        // Fast path: clamp_high = 1023.
-        let mut dev_fast = VicDevice::new(setup_mem(&cfg));
-        dev_fast.write(0x708, 0x10);
-        dev_fast.write(0x400, 0x40);
-        dev_fast.write(0x404, 0x100);
-        dev_fast.write(0x720, 0x200);
-        dev_fast.write(0x724, 0x280);
-        assert!(dev_fast.write(VicRegisters::execute_offset(), 0));
+        let mut device = VicDevice::new(mem);
+        device.write(0x708, 0x10);
+        device.write(0x400, 0x40);
+        device.write(0x404, 0x100);
+        device.write(0x720, 0x200);
+        device.write(0x724, 0x280);
+        assert!(device.write(VicRegisters::execute_offset(), 0));
 
-        // Reference slow path: force fallback via clamp_high = 1020? No, enable identity matrix.
-        let mut cfg_slow = cfg.clone();
-        // ColorMatrix at slot0 + 0x50 = 0x90: identity (diag 256) with enable bit (word1 bit 63).
-        let mut mwords = [0u64; 4];
-        mwords[0] |= 256u64; // row0 col0
-        mwords[1] |= (256u64 << 20) | (1u64 << 63); // row1 col1 + enable
-        mwords[2] |= 256u64 << 40; // row2 col2
-        for (i, w) in mwords.iter().enumerate() {
-            cfg_slow[0x90 + i * 8..0x98 + i * 8].copy_from_slice(&w.to_le_bytes());
-        }
-        let mut dev_slow = VicDevice::new(setup_mem(&cfg_slow));
-        dev_slow.write(0x708, 0x10);
-        dev_slow.write(0x400, 0x40);
-        dev_slow.write(0x404, 0x100);
-        dev_slow.write(0x720, 0x200);
-        dev_slow.write(0x724, 0x280);
-        assert!(dev_slow.write(VicRegisters::execute_offset(), 0));
+        let mut out_y = vec![0u8; pitch(128, 1) * 64];
+        let mut out_uv = vec![0u8; pitch(64, 2) * 32];
+        device.memory().read(0x20000, &mut out_y);
+        device.memory().read(0x28000, &mut out_uv);
+        // Only the passthrough uses the scratch planes.
+        (!device.scratch.out_y.is_empty(), out_y, out_uv)
+    }
 
-        let out_y_len = pitch(128, 1) * 64;
-        let out_uv_len = pitch(64, 2) * 32;
-        let (mut fast_y, mut slow_y) = (vec![0u8; out_y_len], vec![0u8; out_y_len]);
-        let (mut fast_uv, mut slow_uv) = (vec![0u8; out_uv_len], vec![0u8; out_uv_len]);
-        dev_fast.memory().read(0x20000, &mut fast_y);
-        dev_slow.memory().read(0x20000, &mut slow_y);
-        dev_fast.memory().read(0x28000, &mut fast_uv);
-        dev_slow.memory().read(0x28000, &mut slow_uv);
-        assert_eq!(
-            fast_y, slow_y,
-            "NV12 passthrough luma must match RGBA16 path bit-for-bit"
-        );
+    /// Asserts `config` takes the passthrough and matches the RGBA16 pipeline,
+    /// returning the output planes.
+    fn assert_passthrough_matches(config: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (fast, fast_y, fast_uv) = run_nv12(config);
+        assert!(fast, "expected the NV12 passthrough");
+        let mut slow_config = config.to_vec();
+        force_rgba16_path(&mut slow_config);
+        let (slow, slow_y, slow_uv) = run_nv12(&slow_config);
+        assert!(!slow, "expected the RGBA16 pipeline");
+        assert_eq!(fast_y, slow_y, "luma must match RGBA16 path bit-for-bit");
         assert_eq!(
             fast_uv, slow_uv,
-            "NV12 passthrough chroma must match RGBA16 path bit-for-bit"
+            "chroma must match RGBA16 path bit-for-bit"
         );
+        (fast_y, fast_uv)
+    }
+
+    #[test]
+    fn nv12_passthrough_matches_rgba16_pipeline_with_stride_padding() {
+        let (luma, _) = assert_passthrough_matches(&build_nv12_config());
+        let (expected, _) = nv12_picture();
+        assert_eq!(luma[..64], expected[..64]);
         // Verify padded columns beyond surface width (64..128) are zeroed.
-        assert!(fast_y[64..128].iter().all(|&b| b == 0));
+        assert!(luma[64..128].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn nv12_passthrough_accepts_explicit_full_frame_rects() {
+        let mut config = build_nv12_config();
+        set_slot_rects(&mut config, [0, 0, 63, 63], [0, 0, 63, 63]);
+        let (luma, chroma) = assert_passthrough_matches(&config);
+        let (expected_y, expected_uv) = nv12_picture();
+        assert_eq!(luma[..64], expected_y[..64]);
+        assert_eq!(chroma[..64], expected_uv[..64]);
+    }
+
+    #[test]
+    fn nv12_passthrough_applies_even_source_offsets_to_both_planes() {
+        let mut config = build_nv12_config();
+        shrink_output_to_32(&mut config);
+        set_slot_rects(&mut config, [10, 6, 41, 37], [0, 0, 31, 31]);
+        let (luma, chroma) = assert_passthrough_matches(&config);
+        let (expected_y, expected_uv) = nv12_picture();
+        let start = 6 * pitch(64, 1) + 10;
+        assert_eq!(luma[..32], expected_y[start..start + 32]);
+        let start = 3 * pitch(32, 2) + 10;
+        assert_eq!(chroma[..32], expected_uv[start..start + 32]);
+    }
+
+    #[test]
+    fn nv12_passthrough_declines_odd_offsets_scaling_and_translucency() {
+        // An odd offset cannot be copied in whole chroma samples.
+        let mut odd = build_nv12_config();
+        shrink_output_to_32(&mut odd);
+        set_slot_rects(&mut odd, [11, 6, 42, 37], [0, 0, 31, 31]);
+        let (fast, luma, _) = run_nv12(&odd);
+        assert!(!fast);
+        let start = 6 * pitch(64, 1) + 11;
+        assert_eq!(luma[..32], nv12_picture().0[start..start + 32]);
+
+        let mut scaled = build_nv12_config();
+        set_slot_rects(&mut scaled, [0, 0, 31, 31], [0, 0, 63, 63]);
+        assert!(!run_nv12(&scaled).0);
+
+        // Alpha-over at K1 = 512 halves the picture over the black background.
+        let mut translucent = build_nv12_config();
+        set(&mut translucent, 0x130, 0, 512); // alpha_k1
+        set(&mut translucent, 0x130, 32, 3); // src_fact_c = K1 * src_a
+        set(&mut translucent, 0x130, 36, 4); // dst_fact_c = 1 - K1 * src_a
+        let (fast, luma, _) = run_nv12(&translucent);
+        assert!(!fast, "a translucent slot must be blended");
+        assert_eq!((nv12_picture().0[20], luma[20]), (100, 50));
+    }
+
+    #[test]
+    fn nv12_passthrough_treats_zero_soft_clamp_as_unclamped() {
+        let mut config = build_nv12_config();
+        config[0xA0..0xA8].fill(0);
+        let (luma, _) = assert_passthrough_matches(&config);
+        assert_eq!(luma[..64], nv12_picture().0[..64]);
+    }
+
+    #[test]
+    fn oversized_block_heights_are_rejected() {
+        assert_eq!(gob_blocks_in_y(1, 5), Some(32));
+        assert_eq!(gob_blocks_in_y(1, 6), None);
+        // Linear surfaces never use the field.
+        assert_eq!(gob_blocks_in_y(0, 15), Some(1));
+
+        // A bad source slot is skipped, leaving the background.
+        let mem = FlatMemory::new(0x20000);
+        mem.write(0x1000, &build_config(1, 15));
+        mem.write(0x4000, &vec![0x40u8; pitch(64, 1) * 64]);
+        let device = run(mem);
+        let mut out = vec![0xffu8; 4];
+        device.memory().read(0x10000, &mut out);
+        assert_eq!(out, [0; 4]);
+
+        // A bad output surface rejects the whole composite.
+        let mut config = build_config(0, 0);
+        set(&mut config, 0x20, 11, 1); // block_kind
+        set(&mut config, 0x20, 15, 15); // block_height
+        let mem = FlatMemory::new(0x20000);
+        mem.write(0x1000, &config);
+        mem.write(0x10000, &[0xAA; 16]);
+        let mut device = VicDevice::new(mem);
+        device.write(0x708, 0x10);
+        device.write(0x400, 0x40);
+        device.write(0x404, 0x80);
+        device.write(0x720, 0x100);
+        assert!(!device.write(VicRegisters::execute_offset(), 0));
+        let mut out = vec![0u8; 16];
+        device.memory().read(0x10000, &mut out);
+        assert_eq!(out, [0xAA; 16], "the output must be left untouched");
     }
 }

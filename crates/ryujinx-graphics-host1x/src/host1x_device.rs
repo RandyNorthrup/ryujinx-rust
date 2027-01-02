@@ -110,7 +110,9 @@ impl Host1xDevice {
 
     /// Submit a command buffer for processing.
     ///
-    /// Each element in `buffer` is a 32-bit Host1x command word.
+    /// Each element in `buffer` is a 32-bit Host1x command word. Writes that the
+    /// buffer has no data for are dropped. The current class is kept, as guests can
+    /// split a submission into several buffers and only set it in the first one.
     pub fn submit(&mut self, buffer: &[i32]) {
         self.submit_with_context(buffer, -1);
     }
@@ -120,6 +122,26 @@ impl Host1xDevice {
         self.bind_context(context_id);
         for &value in buffer {
             self.step(value);
+        }
+        self.finish_buffer();
+    }
+
+    /// Process a single 32-bit Host1x command word from an in-progress command
+    /// buffer. Call [`Self::finish_buffer`] once the buffer completes so any
+    /// truncated trailing command cannot corrupt the next submission.
+    pub fn step_word(&mut self, value: i32) {
+        self.step(value);
+    }
+
+    /// Drop any incomplete multi-word command left at the end of a command
+    /// buffer so the first words of the next buffer are never misread as data.
+    pub fn finish_buffer(&mut self) {
+        // Otherwise the first commands of the next buffer would be used as data.
+        let missing = self.count + self.mask.count_ones() as i32;
+        if missing != 0 {
+            tracing::warn!("Host1x: command buffer ends with {missing} missing data words");
+            self.count = 0;
+            self.mask = 0;
         }
     }
 
@@ -136,10 +158,11 @@ impl Host1xDevice {
         // If we have a pending count (Incr/NonIncr), handle it.
         if self.count != 0 {
             self.count -= 1;
-            self.device_write(self.offset, value);
+            let offset = self.offset;
             if self.incrementing {
                 self.offset += 1;
             }
+            self.device_write(offset, value);
             return;
         }
 
@@ -414,5 +437,28 @@ mod tests {
         assert_eq!(bound.load(Ordering::Relaxed), 7);
         dev.destroy_context(id);
         assert_eq!(destroyed.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn truncated_buffers_do_not_affect_the_next_one() {
+        let set_class = make_set_class(ClassId::Host1x as u32, 0, 0);
+        let set_class_with_mask = make_set_class(ClassId::Host1x as u32, 0, 0b111);
+        let mask = (OpCode::Mask as i32) << 28 | 0b110;
+        for truncated in [
+            vec![set_class, make_incr(1, 3), 0x11],
+            vec![set_class, make_non_incr(1, 3), 0x11],
+            vec![set_class, mask, 0x11],
+            vec![set_class_with_mask, 0x10, 0x11],
+        ] {
+            let mut dev = Host1xDevice::new(Arc::new(MockSync));
+            dev.submit(&truncated);
+            assert_eq!(dev.class.read(4), 0x11);
+
+            // The class is still set.
+            dev.submit(&[make_imm(2, 0x42), make_imm(3, 0x43)]);
+            assert_eq!(dev.class.read(4), 0x11);
+            assert_eq!(dev.class.read(8), 0x42);
+            assert_eq!(dev.class.read(12), 0x43);
+        }
     }
 }

@@ -8,11 +8,29 @@
 //! [`DecayDelay`] is the decaying all-pass-style line the reverb's
 //! feedback-delay network is built from (mirrors `Renderer/Dsp/Effect/DecayDelay`).
 
-use crate::renderer::dsp::math::madd;
+use crate::renderer::dsp::math::{flush_state, madd};
 
-/// A sample rate in samples-per-millisecond (kHz) as `f32`.
+/// Highest sample rate (kHz) an effect runs at. The renderer itself only uses
+/// 32 and 48 kHz; the headroom matches the 3D reverb's parameter parser.
+pub(crate) const MAX_SAMPLE_RATE_KHZ: u32 = 96;
+/// Longest delay (ms) a line can hold. Together with [`MAX_SAMPLE_RATE_KHZ`]
+/// this caps a line at 960,000 samples (under 4 MiB), whatever the guest asks
+/// for.
+pub(crate) const MAX_DELAY_TIME_MS: f32 = 10_000.0;
+
+/// A sample rate in samples-per-millisecond (kHz) as `f32`, capped at
+/// [`MAX_SAMPLE_RATE_KHZ`].
 pub(crate) fn rate_khz(sample_rate_khz: u32) -> f32 {
-    num_traits::cast::<u32, f32>(sample_rate_khz).unwrap_or(1.0)
+    num_traits::cast::<u32, f32>(sample_rate_khz.min(MAX_SAMPLE_RATE_KHZ)).unwrap_or(1.0)
+}
+
+/// `delay_time_ms` limited to zero through [`MAX_DELAY_TIME_MS`] (NaN is no delay).
+pub(crate) const fn clamp_delay_time(delay_time_ms: f32) -> f32 {
+    if delay_time_ms.is_nan() {
+        0.0
+    } else {
+        delay_time_ms.clamp(0.0, MAX_DELAY_TIME_MS)
+    }
 }
 
 /// Number of delay samples for `delay_time_ms` at `sample_rate_khz`. Mirrors C#
@@ -24,9 +42,12 @@ pub(crate) fn rate_khz(sample_rate_khz: u32) -> f32 {
 /// modes diverge only at an exact even+0.5 sample product (e.g. a runtime reverb
 /// pre-delay landing on a half-sample), where this returns one sample fewer than
 /// `f32::round` would.
+///
+/// Both factors are capped first, so the product can neither overflow nor size
+/// an unreasonable allocation.
 pub(crate) fn sample_count_for(sample_rate_khz: u32, delay_time_ms: f32) -> usize {
-    num_traits::cast::<f32, usize>((rate_khz(sample_rate_khz) * delay_time_ms).round_ties_even())
-        .unwrap_or(0)
+    let samples = rate_khz(sample_rate_khz) * clamp_delay_time(delay_time_ms);
+    num_traits::cast::<f32, usize>(samples.round_ties_even()).unwrap_or(0)
 }
 
 /// A single circular delay line. Mirrors C# `DelayLine`.
@@ -40,8 +61,8 @@ pub struct DelayLine {
 }
 
 impl DelayLine {
-    /// Creates a delay line sized for `delay_time_max_ms`, initially set to the
-    /// maximum delay.
+    /// Creates a delay line sized for `delay_time_max_ms` (at most ten seconds),
+    /// initially set to the maximum delay.
     #[must_use]
     pub fn new(sample_rate_khz: u32, delay_time_max_ms: f32) -> Self {
         let max = sample_count_for(sample_rate_khz, delay_time_max_ms);
@@ -94,7 +115,11 @@ impl DelayLine {
     /// slots (wrapping at `sample_count`), returning the sample that was there.
     /// Mirrors C# `DelayLine.Update` without leaving slot `sample_count - 1`
     /// permanently unwritten.
+    ///
+    /// Effects feed a line's output back into it, so a non-finite or vanishing
+    /// `value` is stored as zero: the line never holds NaN or subnormals.
     pub fn update(&mut self, value: f32) -> f32 {
+        let value = flush_state(value);
         if self.sample_count == 0 {
             return value;
         }
@@ -125,6 +150,12 @@ impl DelayLine {
             sample_index
         };
         self.tap_unsafe(clamped, -1)
+    }
+
+    /// Every stored sample.
+    #[cfg(test)]
+    pub(crate) fn samples(&self) -> &[f32] {
+        &self.buffer
     }
 
     /// `targetIndex = currentIndex - (sampleIndex + offset)`, wrapped once by
@@ -184,6 +215,12 @@ impl DecayDelay {
         self.line.read()
     }
 
+    /// The wrapped line.
+    #[cfg(test)]
+    pub(crate) const fn line(&self) -> &DelayLine {
+        &self.line
+    }
+
     /// All-pass decay update. Mirrors C# `DecayDelay.Update`:
     /// `processed = value - decay * read()`, then
     /// `return line.update(processed) + processed * decay`.
@@ -197,7 +234,7 @@ impl DecayDelay {
 
 #[cfg(test)]
 mod tests {
-    use super::{DecayDelay, DelayLine, sample_count_for};
+    use super::{DecayDelay, DelayLine, clamp_delay_time, sample_count_for};
 
     fn approx(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-3, "{a} != {b}");
@@ -219,6 +256,47 @@ mod tests {
         // Non-midpoint values round to nearest exactly as before.
         assert_eq!(sample_count_for(48, 1.0), 48);
         assert_eq!(sample_count_for(1, 5.0), 5);
+    }
+
+    /// Hostile delay times and sample rates are capped instead of overflowing or
+    /// allocating gigabytes.
+    #[test]
+    fn extreme_delay_times_and_rates_are_bounded() {
+        const MAX_SAMPLES: usize = 960_000; // 96 kHz * 10 s
+        for rate in [0, 1, 48, 96, 262_143, u32::MAX] {
+            for time in [f32::MAX, f32::INFINITY, 4_294_967_295.0, 1.0e9] {
+                let count = sample_count_for(rate, time);
+                let line = DelayLine::new(rate, time);
+                assert!(count <= MAX_SAMPLES, "{rate} kHz, {time} ms: {count}");
+                assert_eq!(line.sample_count_max(), count);
+            }
+            for time in [f32::NAN, f32::NEG_INFINITY, f32::MIN, -1.0] {
+                assert_eq!(DelayLine::new(rate, time).sample_count_max(), 0);
+            }
+        }
+        assert_eq!(sample_count_for(u32::MAX, f32::MAX), MAX_SAMPLES);
+        assert_eq!(clamp_delay_time(250.0), 250.0);
+    }
+
+    /// Neither a plain nor a decaying line ever stores NaN, infinity, or a
+    /// subnormal.
+    #[test]
+    fn bad_samples_are_never_stored() {
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE * 0.5,
+        ] {
+            let mut line = DelayLine::new(1, 3.0);
+            line.update(bad);
+            assert!(line.samples().iter().all(|&s| s == 0.0), "{bad}");
+
+            let mut decay = DecayDelay::new(DelayLine::new(1, 3.0));
+            decay.set_decay_rate(0.5);
+            decay.update(bad);
+            assert!(decay.line().samples().iter().all(|&s| s == 0.0), "{bad}");
+        }
     }
 
     /// Push 10,20,30,40,50 into a 5-sample line, then verify the exact tap wrap

@@ -9,6 +9,30 @@ use std::path::Path;
 
 use crate::fs::{FsError, PartitionEntry, PartitionFileSystem};
 
+/// Returns `true` if `name` has the extension `ext`, ignoring ASCII case
+/// (dumping tools disagree on `.nca` versus `.NCA`).
+pub(super) fn has_extension(name: &str, ext: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Opens the file `name` in `pfs`, preferring an exact match over one that
+/// differs in ASCII case.
+pub(super) fn open_entry<'a>(
+    pfs: &PartitionFileSystem,
+    data: &'a [u8],
+    name: &str,
+) -> Option<&'a [u8]> {
+    pfs.open(data, name).or_else(|| {
+        let index = pfs
+            .entries()
+            .iter()
+            .position(|e| e.name.eq_ignore_ascii_case(name))?;
+        pfs.file_data(data, index)
+    })
+}
+
 /// A parsed NSP (just the outer PFS0 header; contents are read on demand).
 #[derive(Debug, Clone)]
 pub struct Nsp {
@@ -36,7 +60,7 @@ impl Nsp {
     /// Returns the bytes of the named file from the backing slice.
     #[must_use]
     pub fn open<'a>(&self, data: &'a [u8], name: &str) -> Option<&'a [u8]> {
-        self.pfs.open(data, name)
+        open_entry(&self.pfs, data, name)
     }
 
     /// Iterates the `.nca` entries (content archives) in the package.
@@ -44,7 +68,7 @@ impl Nsp {
         self.pfs
             .entries()
             .iter()
-            .filter(|e| Path::new(&e.name).extension() == Some("nca".as_ref()))
+            .filter(|e| has_extension(&e.name, "nca"))
     }
 
     /// Iterates the `.tik` (ticket) entries in the package.
@@ -52,7 +76,7 @@ impl Nsp {
         self.pfs
             .entries()
             .iter()
-            .filter(|e| Path::new(&e.name).extension() == Some("tik".as_ref()))
+            .filter(|e| has_extension(&e.name, "tik"))
     }
 }
 
@@ -107,6 +131,32 @@ mod tests {
         let tiks: Vec<_> = nsp.ticket_entries().map(|e| e.name.as_str()).collect();
         assert_eq!(tiks, vec!["0001.tik"]);
         assert_eq!(nsp.open(&raw, "0001.tik"), Some(&b"c"[..]));
+    }
+
+    #[test]
+    fn matches_extensions_and_names_case_insensitively() {
+        let raw = build_pfs0(&[
+            ("ABCD.NCA", b"a"),
+            ("ABCD.Cnmt.Nca", b"b"),
+            ("ABCD.TIK", b"c"),
+            ("abcd.cnmt.nca.bak", b"d"),
+            ("mixed.nca", b"exact"),
+            ("MIXED.NCA", b"other"),
+        ]);
+        let nsp = Nsp::read(&raw).unwrap();
+        let ncas: Vec<_> = nsp.nca_entries().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            ncas,
+            vec!["ABCD.NCA", "ABCD.Cnmt.Nca", "mixed.nca", "MIXED.NCA"]
+        );
+        let tiks: Vec<_> = nsp.ticket_entries().map(|e| e.name.as_str()).collect();
+        assert_eq!(tiks, vec!["ABCD.TIK"]);
+        // CNMT-derived names are lowercase.
+        assert_eq!(nsp.open(&raw, "abcd.nca"), Some(&b"a"[..]));
+        assert_eq!(nsp.open(&raw, "abcd.cnmt.nca"), Some(&b"b"[..]));
+        // An exact match wins over one that differs in case.
+        assert_eq!(nsp.open(&raw, "MIXED.NCA"), Some(&b"other"[..]));
+        assert_eq!(nsp.open(&raw, "missing.nca"), None);
     }
 
     /// Real-asset validation: loads an NSP named by `$RYUJINX_TEST_NSP`,
