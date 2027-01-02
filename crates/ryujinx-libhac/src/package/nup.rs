@@ -13,6 +13,7 @@ use std::io::Read;
 
 use crate::crypto::sha256;
 use crate::fs::{read_u16, read_u32, read_u64};
+use crate::zbic::decompress_lz4_block;
 
 /// Superblock magic bytes (`NUP\x01`).
 pub const NUP_MAGIC: &[u8; 4] = b"NUP\x01";
@@ -100,7 +101,7 @@ impl NupPackageKind {
     }
 }
 
-/// Per-file storage codec in `NupFile::codec`.
+/// Per-file storage codec returned by [`NupFile::codec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NupCodec {
     /// Raw uncompressed extent (`0`).
@@ -170,6 +171,20 @@ pub struct NupPackage {
     pub meta_size: u32,
 }
 
+impl NupPackage {
+    /// Whether this update replaces the base package instead of overlaying it.
+    #[must_use]
+    pub const fn is_standalone(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    /// Application ID shared by a base package and its updates: an update is
+    /// `(base & !0xFFF) | 0x800`.
+    const fn application_id(&self) -> u64 {
+        self.title_id & !0xFFF
+    }
+}
+
 /// One directory record (`0x18` bytes) inside the TOC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NupDir {
@@ -198,10 +213,22 @@ pub struct NupFile {
     pub extent_size: u64,
     /// SHA-256 hash of the uncompressed file bytes.
     pub sha256: [u8; 32],
-    /// Storage compression codec.
-    pub codec: NupCodec,
+    /// Raw storage codec byte; see [`Self::codec`].
+    pub raw_codec: u8,
     /// Codec-specific flags.
     pub codec_flags: u8,
+}
+
+impl NupFile {
+    /// Storage compression codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NupError::UnsupportedCodec`] for an unknown codec. Resolving
+    /// it on use keeps the container's other files readable.
+    pub const fn codec(&self) -> Result<NupCodec, NupError> {
+        NupCodec::from_raw(self.raw_codec)
+    }
 }
 
 /// A resolved child node inside a [`NupDir`].
@@ -275,6 +302,8 @@ pub struct Nup {
     files: Vec<NupFile>,
     children: Vec<u32>,
     string_pool: Vec<u8>,
+    /// Actual container length, which bounds every stored extent.
+    container_len: u64,
 }
 
 impl Nup {
@@ -438,7 +467,7 @@ impl Nup {
                 extent_offset: read_u64(rec, 0x10).ok_or(NupError::Truncated)?,
                 extent_size: read_u64(rec, 0x18).ok_or(NupError::Truncated)?,
                 sha256: hash,
-                codec: NupCodec::from_raw(rec[0x40])?,
+                raw_codec: rec[0x40],
                 codec_flags: rec[0x41],
             });
         }
@@ -464,6 +493,7 @@ impl Nup {
             files,
             children,
             string_pool,
+            container_len: data.len() as u64,
         })
     }
 
@@ -562,33 +592,34 @@ impl Nup {
         out
     }
 
-    /// Selects the primary runnable package in the container: prefers the
-    /// highest-version `Update` package carrying an `ExeFS` (or `RomFS`), else
-    /// the `Base` package, else the first package.
+    /// Selects the primary runnable package in the container: the
+    /// highest-version `Update` carrying an `ExeFS` for the first `Base`
+    /// package's title (for any title if there is no `Base`), else that `Base`
+    /// package, else the first package.
     #[must_use]
     pub fn select_primary_package(&self) -> Option<(usize, &NupPackage)> {
-        let best_update = self
-            .packages
-            .iter()
-            .enumerate()
+        let packages = || self.packages.iter().enumerate();
+        let base = packages().find(|(_, p)| p.kind == NupPackageKind::Base);
+        packages()
             .filter(|(_, p)| p.kind == NupPackageKind::Update && p.exefs_dir != NUP_NO_DIR)
-            .max_by_key(|(_, p)| p.version);
-        if best_update.is_some() {
-            return best_update;
-        }
-        let base = self
-            .packages
-            .iter()
-            .enumerate()
-            .find(|(_, p)| p.kind == NupPackageKind::Base && p.exefs_dir != NUP_NO_DIR);
-        if base.is_some() {
-            return base;
-        }
+            .filter(|(_, p)| base.is_none_or(|(_, b)| b.application_id() == p.application_id()))
+            .max_by_key(|(_, p)| p.version)
+            .or_else(|| base.filter(|(_, b)| b.exefs_dir != NUP_NO_DIR))
+            .or_else(|| {
+                packages()
+                    .find(|(_, p)| p.kind != NupPackageKind::Update && p.exefs_dir != NUP_NO_DIR)
+            })
+            .or_else(|| packages().next())
+    }
+
+    /// Packages of the title [`Self::select_primary_package`] runs.
+    fn primary_title_packages(&self) -> impl Iterator<Item = &NupPackage> {
+        let application_id = self
+            .select_primary_package()
+            .map(|(_, p)| p.application_id());
         self.packages
             .iter()
-            .enumerate()
-            .find(|(_, p)| p.exefs_dir != NUP_NO_DIR)
-            .or_else(|| self.packages.first().map(|p| (0, p)))
+            .filter(move |p| Some(p.application_id()) == application_id)
     }
 
     /// Parses the TLV metadata block of a single package.
@@ -656,10 +687,9 @@ impl Nup {
     pub fn merged_metadata(&self, data: &[u8]) -> NupMeta {
         let mut out = NupMeta::default();
         let base_pkg = self
-            .packages
-            .iter()
+            .primary_title_packages()
             .find(|p| p.kind == NupPackageKind::Base)
-            .or_else(|| self.packages.first());
+            .or_else(|| self.primary_title_packages().next());
         if let Some(base) = base_pkg {
             out = self.package_metadata(data, base);
         }
@@ -687,12 +717,29 @@ impl Nup {
         out
     }
 
+    /// Checks that `file`'s stored extent lies inside the container and returns
+    /// its codec. Empty files store no extent.
+    fn checked_codec(&self, file: &NupFile) -> Result<NupCodec, NupError> {
+        if file.size == 0 {
+            return Ok(NupCodec::Raw);
+        }
+        let in_container = file
+            .extent_offset
+            .checked_add(file.extent_size)
+            .is_some_and(|end| end <= self.container_len);
+        let codec = file.codec()?;
+        if !in_container || (codec == NupCodec::Raw && file.size > file.extent_size) {
+            return Err(NupError::Truncated);
+        }
+        Ok(codec)
+    }
+
     /// Reads and decompresses file `file_idx` from the container bytes `data`.
     ///
     /// # Errors
     ///
-    /// Returns [`NupError`] if the file index or extent is out of bounds or
-    /// decompression fails.
+    /// Returns [`NupError`] if the file index or extent is out of bounds, its
+    /// codec is unknown, or decompression fails.
     pub fn read_file(&self, data: &[u8], file_idx: usize) -> Result<Vec<u8>, NupError> {
         let file = self.files.get(file_idx).ok_or(NupError::NotFound)?;
         read_nup_extent(
@@ -700,7 +747,7 @@ impl Nup {
             file.extent_offset,
             file.extent_size,
             file.size,
-            file.codec,
+            self.checked_codec(file)?,
         )
     }
 
@@ -736,12 +783,11 @@ impl Nup {
         Ok(out)
     }
 
-    /// Returns the base application title ID (`Base` package if present,
-    /// otherwise the primary package's `title_id`).
+    /// Returns the base application title ID (the primary title's `Base` package
+    /// if present, otherwise the primary package's `title_id`).
     #[must_use]
     pub fn application_title_id(&self) -> Option<u64> {
-        self.packages
-            .iter()
+        self.primary_title_packages()
             .find(|p| p.kind == NupPackageKind::Base)
             .map(|p| p.title_id)
             .or_else(|| self.select_primary_package().map(|(_, p)| p.title_id))
@@ -768,34 +814,34 @@ impl Nup {
         Ok(entries)
     }
 
-    /// Builds a virtual `RomFS` layout merging `Base` and the highest-version
-    /// `Update` `RomFS` trees (update files override base files at matching
-    /// paths, supporting both sparse-overlay and full-replacement updates).
+    /// Builds a virtual `RomFS` layout merging the primary title's `Base` and
+    /// highest-version `Update` `RomFS` trees (update files override base files
+    /// at matching paths). A standalone update replaces the base tree, so files
+    /// it removed stay removed.
     ///
     /// Returns `Ok(None)` if no package contains a `RomFS` directory.
     ///
     /// # Errors
     ///
-    /// Returns [`NupError`] if any `RomFS` directory reference is malformed.
+    /// Returns [`NupError`] if any `RomFS` directory reference is malformed, or
+    /// a file's extent is out of bounds or uses an unknown codec.
     pub fn build_merged_virtual_romfs_layout(
         &self,
     ) -> Result<Option<VirtualRomFsLayout>, NupError> {
-        let base_dir = self
-            .packages
-            .iter()
-            .find(|p| p.kind == NupPackageKind::Base && p.romfs_dir != NUP_NO_DIR)
-            .map(|p| p.romfs_dir);
-        let update_dir = self
-            .packages
-            .iter()
+        let update = self
+            .primary_title_packages()
             .filter(|p| p.kind == NupPackageKind::Update && p.romfs_dir != NUP_NO_DIR)
-            .max_by_key(|p| p.version)
+            .max_by_key(|p| p.version);
+        let base_dir = self
+            .primary_title_packages()
+            .find(|p| p.kind == NupPackageKind::Base && p.romfs_dir != NUP_NO_DIR)
+            .filter(|_| !update.is_some_and(NupPackage::is_standalone))
             .map(|p| p.romfs_dir);
         let mut roots = Vec::new();
         if let Some(d) = base_dir {
             roots.push(d);
         }
-        if let Some(d) = update_dir {
+        if let Some(d) = update.map(|p| p.romfs_dir) {
             if !roots.contains(&d) {
                 roots.push(d);
             }
@@ -866,11 +912,14 @@ impl Nup {
             if root_idx >= self.dirs.len() {
                 return Err(NupError::BadToc("romfs_dir out of range"));
             }
+            let mut visited = vec![false; self.dirs.len()];
+            visited[root_idx] = true;
             let mut stack = vec![(root_idx, 0usize)];
             while let Some((nup_dir, m_idx)) = stack.pop() {
                 for child in self.dir_children(nup_dir) {
                     match child {
                         NupChild::Dir(cd) => {
+                            visit_dir(&mut visited, cd)?;
                             let name = self
                                 .dir_name(cd)
                                 .ok_or(NupError::BadToc("invalid romfs dir name"))?
@@ -960,6 +1009,7 @@ impl Nup {
                     .files
                     .get(fidx)
                     .ok_or(NupError::BadToc("romfs file index out of range"))?;
+                let codec = self.checked_codec(f)?;
                 let name_bytes = name.as_bytes().to_vec();
                 let entry_off = file_table_len;
                 let padded_name = (name_bytes.len() + 3) & !3;
@@ -989,7 +1039,7 @@ impl Nup {
                     size: f.size,
                     extent_offset: f.extent_offset,
                     extent_size: f.extent_size,
-                    codec: f.codec,
+                    codec,
                     sha256: f.sha256,
                 });
             }
@@ -1164,6 +1214,9 @@ impl Nup {
             .checked_add(u32::try_from(DIR_ENTRY_FIXED).unwrap_or(u32::MAX))
             .ok_or(NupError::BadToc("romfs dir table overflow"))?;
 
+        let mut visited = vec![false; self.dirs.len()];
+        visited[root_nup_dir] = true;
+
         // Breadth-first traversal guarantees bounded stack depth even on deep trees.
         let mut cursor = 0usize;
         while cursor < pdirs.len() {
@@ -1179,6 +1232,7 @@ impl Nup {
             for child in children {
                 match child {
                     NupChild::Dir(child_nup_dir) => {
+                        visit_dir(&mut visited, child_nup_dir)?;
                         let name_bytes = self
                             .dir_name(child_nup_dir)
                             .ok_or(NupError::BadToc("invalid romfs dir name"))?
@@ -1216,6 +1270,7 @@ impl Nup {
                             .files
                             .get(child_file_idx)
                             .ok_or(NupError::BadToc("romfs file index out of range"))?;
+                        let codec = self.checked_codec(f)?;
                         let name_bytes = self
                             .file_name(child_file_idx)
                             .ok_or(NupError::BadToc("invalid romfs file name"))?
@@ -1252,7 +1307,7 @@ impl Nup {
                             size: f.size,
                             extent_offset: f.extent_offset,
                             extent_size: f.extent_size,
-                            codec: f.codec,
+                            codec,
                             sha256: f.sha256,
                         });
                     }
@@ -1370,6 +1425,64 @@ impl Nup {
     }
 }
 
+/// Marks `dir` as visited during a `RomFS` directory walk. A directory has one
+/// parent, so reaching it twice means the table of contents has a cycle.
+const fn visit_dir(visited: &mut [bool], dir: usize) -> Result<(), NupError> {
+    if std::mem::replace(&mut visited[dir], true) {
+        return Err(NupError::BadToc("romfs directory is reachable twice"));
+    }
+    Ok(())
+}
+
+/// Decompresses a Zstd stream into `writer`, which never receives more than the
+/// `expected` bytes the stream must yield.
+fn copy_zstd_to_writer<R: std::io::Read, W: std::io::Write>(
+    source: R,
+    expected: u64,
+    writer: &mut W,
+) -> Result<(), NupError> {
+    let mut decoder = zstd::stream::read::Decoder::new(source)
+        .map_err(|e| NupError::Decompress(e.to_string()))?
+        .take(expected.saturating_add(1));
+    let mut chunk = vec![0u8; 1024 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = decoder
+            .read(&mut chunk)
+            .map_err(|e| NupError::Decompress(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > expected {
+            return Err(NupError::Decompress(format!(
+                "decompressed stream exceeded expected {expected} bytes"
+            )));
+        }
+        writer
+            .write_all(&chunk[..n])
+            .map_err(|e| NupError::Decompress(e.to_string()))?;
+    }
+    if total != expected {
+        return Err(NupError::Decompress(format!(
+            "expected {expected} bytes, got {total}"
+        )));
+    }
+    Ok(())
+}
+
+/// Decompresses an LZ4 block that must yield `uncompressed_size` bytes.
+fn decompress_lz4(raw: &[u8], uncompressed_size: u64) -> Result<Vec<u8>, NupError> {
+    usize::try_from(uncompressed_size)
+        .ok()
+        .and_then(|expected| decompress_lz4_block(raw, expected))
+        .ok_or_else(|| {
+            NupError::Decompress(format!(
+                "LZ4 block does not yield {uncompressed_size} bytes"
+            ))
+        })
+}
+
 /// Streams a single stored extent from a `.nup` container into `writer` without
 /// materializing multi-gigabyte extents in RAM.
 ///
@@ -1402,49 +1515,10 @@ pub fn copy_nup_extent_to_writer<W: std::io::Write>(
                 .write_all(raw)
                 .map_err(|e| NupError::Decompress(e.to_string()))
         }
-        NupCodec::Zstd => {
-            let mut decoder = zstd::stream::read::Decoder::new(raw)
-                .map_err(|e| NupError::Decompress(e.to_string()))?;
-            let mut chunk = vec![0u8; 1024 * 1024];
-            let mut total: u64 = 0;
-            loop {
-                let n = decoder
-                    .read(&mut chunk)
-                    .map_err(|e| NupError::Decompress(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                writer
-                    .write_all(&chunk[..n])
-                    .map_err(|e| NupError::Decompress(e.to_string()))?;
-                total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                if total > uncompressed_size {
-                    return Err(NupError::Decompress(format!(
-                        "decompressed stream exceeded expected {uncompressed_size} bytes"
-                    )));
-                }
-            }
-            if total != uncompressed_size {
-                return Err(NupError::Decompress(format!(
-                    "expected {uncompressed_size} bytes, got {total}"
-                )));
-            }
-            Ok(())
-        }
-        NupCodec::Lz4Block => {
-            let expected = usize::try_from(uncompressed_size).map_err(|_| NupError::Truncated)?;
-            let out = lz4_flex::block::decompress(raw, expected)
-                .map_err(|e| NupError::Decompress(e.to_string()))?;
-            if out.len() != expected {
-                return Err(NupError::Decompress(format!(
-                    "expected {expected} bytes, got {}",
-                    out.len()
-                )));
-            }
-            writer
-                .write_all(&out)
-                .map_err(|e| NupError::Decompress(e.to_string()))
-        }
+        NupCodec::Zstd => copy_zstd_to_writer(raw, uncompressed_size, writer),
+        NupCodec::Lz4Block => writer
+            .write_all(&decompress_lz4(raw, uncompressed_size)?)
+            .map_err(|e| NupError::Decompress(e.to_string())),
     }
 }
 
@@ -1457,7 +1531,7 @@ pub fn copy_nup_extent_to_writer<W: std::io::Write>(
 /// Returns [`NupError`] if the stream ends prematurely, fails to decompress,
 /// or `writer` returns an I/O error.
 pub fn copy_nup_extent_from_reader<R: std::io::Read, W: std::io::Write>(
-    mut reader: R,
+    reader: R,
     extent_size: u64,
     uncompressed_size: u64,
     codec: NupCodec,
@@ -1479,53 +1553,19 @@ pub fn copy_nup_extent_from_reader<R: std::io::Read, W: std::io::Write>(
             }
             Ok(())
         }
-        NupCodec::Zstd => {
-            let limited = reader.take(extent_size);
-            let mut decoder = zstd::stream::read::Decoder::new(limited)
-                .map_err(|e| NupError::Decompress(e.to_string()))?;
-            let mut chunk = vec![0u8; 1024 * 1024];
-            let mut total: u64 = 0;
-            loop {
-                let n = decoder
-                    .read(&mut chunk)
-                    .map_err(|e| NupError::Decompress(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                writer
-                    .write_all(&chunk[..n])
-                    .map_err(|e| NupError::Decompress(e.to_string()))?;
-                total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                if total > uncompressed_size {
-                    return Err(NupError::Decompress(format!(
-                        "decompressed stream exceeded expected {uncompressed_size} bytes"
-                    )));
-                }
-            }
-            if total != uncompressed_size {
-                return Err(NupError::Decompress(format!(
-                    "expected {uncompressed_size} bytes, got {total}"
-                )));
-            }
-            Ok(())
-        }
+        NupCodec::Zstd => copy_zstd_to_writer(reader.take(extent_size), uncompressed_size, writer),
         NupCodec::Lz4Block => {
-            let stored_len = usize::try_from(extent_size).map_err(|_| NupError::Truncated)?;
-            let expected = usize::try_from(uncompressed_size).map_err(|_| NupError::Truncated)?;
-            let mut raw = vec![0u8; stored_len];
-            reader
-                .read_exact(&mut raw)
+            // Grows with the bytes that exist, not with the declared size.
+            let mut raw = Vec::new();
+            let stored = reader
+                .take(extent_size)
+                .read_to_end(&mut raw)
                 .map_err(|_| NupError::Truncated)?;
-            let out = lz4_flex::block::decompress(&raw, expected)
-                .map_err(|e| NupError::Decompress(e.to_string()))?;
-            if out.len() != expected {
-                return Err(NupError::Decompress(format!(
-                    "expected {expected} bytes, got {}",
-                    out.len()
-                )));
+            if stored as u64 != extent_size {
+                return Err(NupError::Truncated);
             }
             writer
-                .write_all(&out)
+                .write_all(&decompress_lz4(&raw, uncompressed_size)?)
                 .map_err(|e| NupError::Decompress(e.to_string()))
         }
     }
@@ -1560,10 +1600,12 @@ pub fn read_nup_extent(
             Ok(raw.to_vec())
         }
         NupCodec::Zstd => {
-            let mut decoder = zstd::stream::read::Decoder::new(raw)
+            let mut out = Vec::new();
+            out.try_reserve_exact(expected)
                 .map_err(|e| NupError::Decompress(e.to_string()))?;
-            let mut out = Vec::with_capacity(expected);
-            decoder
+            zstd::stream::read::Decoder::new(raw)
+                .map_err(|e| NupError::Decompress(e.to_string()))?
+                .take(uncompressed_size.saturating_add(1))
                 .read_to_end(&mut out)
                 .map_err(|e| NupError::Decompress(e.to_string()))?;
             if out.len() != expected {
@@ -1574,17 +1616,7 @@ pub fn read_nup_extent(
             }
             Ok(out)
         }
-        NupCodec::Lz4Block => {
-            let out = lz4_flex::block::decompress(raw, expected)
-                .map_err(|e| NupError::Decompress(e.to_string()))?;
-            if out.len() != expected {
-                return Err(NupError::Decompress(format!(
-                    "expected {expected} bytes, got {}",
-                    out.len()
-                )));
-            }
-            Ok(out)
-        }
+        NupCodec::Lz4Block => decompress_lz4(raw, uncompressed_size),
     }
 }
 
@@ -1817,6 +1849,252 @@ mod tests {
         assert_eq!(
             parsed_romfs.open(&flat, "/sub/b.bin"),
             Some(&b"hello compressed zstd romfs data repeated repeated repeated"[..])
+        );
+    }
+
+    /// Offsets of the file records and the children table in
+    /// [`build_synthetic_nup`].
+    const FILES_AT: usize =
+        NUP_SUPERBLOCK_SIZE + NUP_TOC_HEADER_SIZE + NUP_PACKAGE_SIZE + 4 * NUP_DIR_SIZE;
+    const CHILDREN_AT: usize = FILES_AT + 3 * NUP_FILE_SIZE;
+
+    #[test]
+    fn unknown_codec_only_fails_the_file_that_uses_it() {
+        let mut raw = build_synthetic_nup();
+        raw[FILES_AT + 2 * NUP_FILE_SIZE + 0x40] = 9; // sub/b.bin
+        let nup = Nup::read(&raw).unwrap();
+        assert_eq!(nup.read_merged_exefs_entries(&raw).unwrap().len(), 1);
+        assert_eq!(nup.read_file(&raw, 1).unwrap(), b"hello raw romfs");
+        assert_eq!(nup.read_file(&raw, 2), Err(NupError::UnsupportedCodec(9)));
+        assert_eq!(
+            nup.build_virtual_romfs_layout(2).unwrap_err(),
+            NupError::UnsupportedCodec(9)
+        );
+    }
+
+    #[test]
+    fn rejects_extents_past_the_end_of_the_container() {
+        // `extent_offset` and `extent_size` of a raw and a Zstd file.
+        for file in [1, 2] {
+            for field in [0x10, 0x18] {
+                for value in [1u64 << 40, u64::MAX] {
+                    let mut raw = build_synthetic_nup();
+                    let at = FILES_AT + file * NUP_FILE_SIZE + field;
+                    raw[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                    let nup = Nup::read(&raw).unwrap();
+                    assert_eq!(nup.read_file(&raw, file), Err(NupError::Truncated));
+                    assert_eq!(
+                        nup.build_virtual_romfs_layout(2).unwrap_err(),
+                        NupError::Truncated
+                    );
+                    assert_eq!(
+                        nup.build_overlay_virtual_romfs_layout(&[2, 2]).unwrap_err(),
+                        NupError::Truncated
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_romfs_directory_cycles() {
+        // The last children slot is `sub`'s only child. Point it at `sub` itself
+        // (directory 3), then at its parent `romfs` (directory 2).
+        for child in [3u32, 2] {
+            let mut raw = build_synthetic_nup();
+            let at = CHILDREN_AT + 5 * 4;
+            raw[at..at + 4].copy_from_slice(&child.to_le_bytes());
+            let nup = Nup::read(&raw).unwrap();
+            assert!(matches!(
+                nup.build_virtual_romfs_layout(2),
+                Err(NupError::BadToc(_))
+            ));
+            assert!(matches!(
+                nup.build_overlay_virtual_romfs_layout(&[2, 2]),
+                Err(NupError::BadToc(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn extents_must_decompress_to_their_declared_size() {
+        let plain = vec![0x5Au8; 3 * 1024 * 1024];
+        let size = plain.len() as u64;
+        let stored = [
+            (NupCodec::Raw, plain.clone()),
+            (
+                NupCodec::Zstd,
+                zstd::stream::encode_all(plain.as_slice(), 3).unwrap(),
+            ),
+            (NupCodec::Lz4Block, lz4_flex::block::compress(&plain)),
+        ];
+        for (codec, raw) in stored {
+            let stored_len = raw.len() as u64;
+            assert!(
+                read_nup_extent(&raw, 0, stored_len, size, codec).is_ok_and(|out| out == plain)
+            );
+
+            for wrong in [1, size - 1, size + 1, 1 << 40, u64::MAX] {
+                let mut to_writer = Vec::new();
+                let mut from_reader = Vec::new();
+                assert!(read_nup_extent(&raw, 0, stored_len, wrong, codec).is_err());
+                assert!(
+                    copy_nup_extent_to_writer(&raw, 0, stored_len, wrong, codec, &mut to_writer)
+                        .is_err()
+                );
+                assert!(
+                    copy_nup_extent_from_reader(
+                        raw.as_slice(),
+                        stored_len,
+                        wrong,
+                        codec,
+                        &mut from_reader
+                    )
+                    .is_err()
+                );
+                assert!(to_writer.len() as u64 <= wrong);
+                assert!(from_reader.len() as u64 <= wrong);
+            }
+
+            let mut to_writer = Vec::new();
+            copy_nup_extent_to_writer(&raw, 0, stored_len, size, codec, &mut to_writer).unwrap();
+            let mut from_reader = Vec::new();
+            copy_nup_extent_from_reader(raw.as_slice(), stored_len, size, codec, &mut from_reader)
+                .unwrap();
+            assert!(to_writer == plain && from_reader == plain);
+
+            // A reader shorter than the declared extent. A Zstd frame marks its
+            // own end, so only the other codecs depend on the extent length.
+            if codec != NupCodec::Zstd {
+                let mut sink = std::io::sink();
+                assert_eq!(
+                    copy_nup_extent_from_reader(raw.as_slice(), size + 1, size, codec, &mut sink),
+                    Err(NupError::Truncated)
+                );
+            }
+        }
+    }
+
+    /// Builds a container from `(kind, title_id, version, flags, romfs_files)`
+    /// packages. Package `i` has its `RomFS` in directory `i`; all of them share
+    /// an empty `ExeFS`.
+    fn nup_with_packages(packages: &[(NupPackageKind, u64, u32, u8, &[&str])]) -> Nup {
+        let index = |n: usize| u32::try_from(n).unwrap();
+        let mut nup = Nup::read(&build_synthetic_nup()).unwrap();
+        let exefs_dir = index(packages.len());
+        nup.packages.clear();
+        nup.dirs.clear();
+        nup.files.clear();
+        nup.children.clear();
+        nup.string_pool.clear();
+        for &(kind, title_id, version, flags, romfs_files) in packages {
+            nup.packages.push(NupPackage {
+                title_id,
+                root_dir: NUP_NO_DIR,
+                exefs_dir,
+                romfs_dir: index(nup.dirs.len()),
+                version,
+                kind,
+                flags,
+                meta_offset: 0,
+                meta_size: 0,
+            });
+            nup.dirs.push(NupDir {
+                name_off: 0,
+                name_len: 0,
+                first_child: index(nup.children.len()),
+                child_count: index(romfs_files.len()),
+            });
+            for name in romfs_files {
+                // Node IDs count the directories first, including the `ExeFS`.
+                nup.children.push(exefs_dir + 1 + index(nup.files.len()));
+                nup.files.push(NupFile {
+                    name_off: index(nup.string_pool.len()),
+                    name_len: index(name.len()),
+                    size: 1,
+                    extent_offset: 0,
+                    extent_size: 1,
+                    sha256: [0; 32],
+                    raw_codec: 0,
+                    codec_flags: 0,
+                });
+                nup.string_pool.extend_from_slice(name.as_bytes());
+            }
+        }
+        nup.dirs.push(NupDir {
+            name_off: 0,
+            name_len: 0,
+            first_child: 0,
+            child_count: 0,
+        });
+        nup
+    }
+
+    fn merged_romfs_paths(nup: &Nup) -> Vec<String> {
+        let layout = nup.build_merged_virtual_romfs_layout().unwrap().unwrap();
+        let romfs = RomFs::read(&layout.header_and_tables).unwrap();
+        let mut paths: Vec<String> = romfs.files().iter().map(|f| f.path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    const TITLE_A: u64 = 0x0100_0000_0001_0000;
+    const TITLE_B: u64 = 0x0100_0000_0002_0000;
+
+    #[test]
+    fn two_title_container_pairs_the_base_with_its_own_update() {
+        let nup = nup_with_packages(&[
+            (NupPackageKind::Update, TITLE_B | 0x800, 9, 0, &["b9.bin"]),
+            (NupPackageKind::Base, TITLE_A, 0, 0, &["a.bin"]),
+            (NupPackageKind::Base, TITLE_B, 0, 0, &["b.bin"]),
+            (NupPackageKind::Update, TITLE_A | 0x800, 1, 0, &["a1.bin"]),
+            (NupPackageKind::Update, TITLE_A | 0x800, 2, 0, &["a2.bin"]),
+        ]);
+        assert_eq!(nup.select_primary_package().unwrap().0, 4);
+        assert_eq!(nup.application_title_id(), Some(TITLE_A));
+        assert_eq!(merged_romfs_paths(&nup), ["/a.bin", "/a2.bin"]);
+
+        // Another title's update never stands in for a missing one.
+        let nup = nup_with_packages(&[
+            (NupPackageKind::Base, TITLE_A, 0, 0, &["a.bin"]),
+            (NupPackageKind::Update, TITLE_B | 0x800, 9, 0, &["b9.bin"]),
+        ]);
+        assert_eq!(nup.select_primary_package().unwrap().0, 0);
+        assert_eq!(merged_romfs_paths(&nup), ["/a.bin"]);
+
+        // Without a base package the newest update is still runnable.
+        let nup = nup_with_packages(&[
+            (NupPackageKind::Update, TITLE_A | 0x800, 1, 0, &["a1.bin"]),
+            (NupPackageKind::Update, TITLE_A | 0x800, 2, 0, &["a2.bin"]),
+        ]);
+        assert_eq!(nup.select_primary_package().unwrap().0, 1);
+        assert_eq!(merged_romfs_paths(&nup), ["/a2.bin"]);
+    }
+
+    #[test]
+    fn standalone_update_omits_base_files() {
+        let packages = |flags| {
+            nup_with_packages(&[
+                (
+                    NupPackageKind::Base,
+                    TITLE_A,
+                    0,
+                    0,
+                    &["kept.bin", "removed.bin"],
+                ),
+                (
+                    NupPackageKind::Update,
+                    TITLE_A | 0x800,
+                    1,
+                    flags,
+                    &["kept.bin"],
+                ),
+            ])
+        };
+        assert_eq!(merged_romfs_paths(&packages(1)), ["/kept.bin"]);
+        assert_eq!(
+            merged_romfs_paths(&packages(0)),
+            ["/kept.bin", "/removed.bin"]
         );
     }
 }
