@@ -34,6 +34,9 @@
 //! - **Flat**: every corner of a primitive is written as a vertex of its own, and the
 //!   indices only count up. Needed for per-primitive outputs, which are copied to the
 //!   corners ([`MeshRecordLayout::supports_indexed_emission`]).
+//!
+//! In both modes, the upper bits of an index are the viewport of its primitive if that
+//! is selected with a `ViewportMask` ([`MeshRecordLayout::indices_have_viewport`]).
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -46,9 +49,13 @@
 use crate::ir::{Instruction, IoVariable, Operand, StorageKind};
 use crate::translation::emitter_context::{EmitterContext, const_f, const_val, label, local};
 use crate::translation::shader_header::MeshOutputComp;
+use crate::translation::translator::initialize_clip_distances;
 
 /// Word of `SB 1` that counts the vertices reserved by indexed emission.
 pub const MESH_VERTEX_CURSOR_WORD: i32 = 5;
+
+/// First bit of the viewport in an index. `SB 0` has room for much fewer vertices.
+const INDEX_VIEWPORT_SHIFT: i32 = 28;
 
 /// Configuration for translating an Ampere Task or Mesh shader as compute.
 #[derive(Debug, Clone)]
@@ -127,6 +134,10 @@ pub struct MeshRecordLayout {
     pub pos_x_record_offset: Option<u32>,
     /// Per-primitive skew index of `ViewportMask`, if present (value `0` culls primitive).
     pub prim_viewport_mask_skew: Option<u32>,
+    /// Whether the upper bits of the indices are the viewport that `ViewportMask` selects.
+    ///
+    /// Unlike a field, this lets primitives with different viewports share vertices.
+    pub indices_have_viewport: bool,
     /// Bitmask of `ClipDistance[0..8]` written.
     pub clip_distances_written: u8,
     /// Whether `gl_Layer` is written.
@@ -221,12 +232,18 @@ impl MeshRecordLayout {
 
         // Ensure non-zero stride so buffer sizing and multiplication stay well-defined.
         let record_words = record_words.max(1);
+        let has_viewport_field = fields
+            .iter()
+            .any(|field: &MeshRecordField| field.comp == MeshOutputComp::ViewportIndex);
 
         Self {
             fields,
             record_words,
             pos_x_record_offset,
             prim_viewport_mask_skew,
+            indices_have_viewport: prim_viewport_mask_skew.is_some()
+                && supports_viewport_vs
+                && !has_viewport_field,
             clip_distances_written,
             uses_rt_layer,
             writes_point_size,
@@ -852,12 +869,26 @@ impl MeshEpilogue<'_> {
         self.load_shared(ctx, word)
     }
 
-    /// Returns whether the primitive that starts at `p_base_w` has an empty
-    /// `ViewportMask`, if the shader writes one.
-    fn is_culled(&self, ctx: &mut EmitterContext, p_base_w: Operand) -> Option<Operand> {
-        let skew_idx = self.record.prim_viewport_mask_skew?;
+    /// Loads the `ViewportMask` of the primitive that starts at `p_base_w`, if the
+    /// shader writes one. Returns whether it is empty, which culls the primitive, and
+    /// the bits that select the viewport in its indices.
+    fn load_viewport_mask(
+        &self,
+        ctx: &mut EmitterContext,
+        p_base_w: Operand,
+    ) -> (Option<Operand>, Option<Operand>) {
+        let Some(skew_idx) = self.record.prim_viewport_mask_skew else {
+            return (None, None);
+        };
         let mask = self.load_component(ctx, p_base_w, skew_idx);
-        Some(ctx.i_compare_equal(mask, const_val(0)))
+        let is_culled = ctx.i_compare_equal(mask, const_val(0));
+        let viewport_bits = self.record.indices_have_viewport.then(|| {
+            // Only the first viewport of the mask gets the primitive.
+            let lsb = ctx.find_lsb(mask);
+            let viewport = ctx.i_maximum_s32(lsb, const_val(0));
+            ctx.shift_left(viewport, const_val(INDEX_VIEWPORT_SHIFT))
+        });
+        (Some(is_culled), viewport_bits)
     }
 
     /// Loads the vertex of a corner from the primitive map in `stage[3]`.
@@ -980,12 +1011,15 @@ impl MeshEpilogue<'_> {
         let (lbl_loop, p) = self.begin_shared_loop(ctx, safe_prims, lbl_exit);
 
         let p_base_w = self.primitive_word(ctx, p);
-        let culled = self.is_culled(ctx, p_base_w);
+        let (culled, viewport_bits) = self.load_viewport_mask(ctx, p_base_w);
         let first_corner = ctx.i_multiply(p, const_val(self.ipp));
         let dst_base = ctx.i_add(index_base_w, first_corner);
         for k in 0..self.ipp {
             let v = self.load_corner(ctx, first_corner, k);
             let mut index = ctx.i_add(base_vert, v);
+            if let Some(viewport_bits) = viewport_bits {
+                index = ctx.bitwise_or(index, viewport_bits);
+            }
             if let Some(is_culled) = culled {
                 // A triangle with three times the same vertex covers nothing.
                 index = ctx.conditional_select(is_culled, const_val(0), index);
@@ -1011,7 +1045,7 @@ impl MeshEpilogue<'_> {
         let (lbl_loop, p) = self.begin_shared_loop(ctx, safe_prims, lbl_exit);
 
         let p_base_w = self.primitive_word(ctx, p);
-        let culled = self.is_culled(ctx, p_base_w);
+        let (culled, viewport_bits) = self.load_viewport_mask(ctx, p_base_w);
         let first_corner = ctx.i_multiply(p, const_val(self.ipp));
         let out_vert_base = ctx.i_add(base_vert, first_corner);
         let index_dst_base = ctx.i_add(index_base_w, first_corner);
@@ -1038,8 +1072,9 @@ impl MeshEpilogue<'_> {
                 self.store_output(ctx, dst_w, val);
             }
 
+            let index = viewport_bits.map_or(out_vert, |bits| ctx.bitwise_or(out_vert, bits));
             let index_dst_w = add_offset(ctx, index_dst_base, k);
-            self.store_output(ctx, index_dst_w, out_vert);
+            self.store_output(ctx, index_dst_w, index);
         }
 
         self.end_shared_loop(ctx, lbl_loop, p);
@@ -1154,11 +1189,21 @@ pub fn emit_mesh_passthrough_vs_ir(
     use_opengl_vertex_id: bool,
     point_size: f32,
 ) {
-    let vertex_index = if use_opengl_vertex_id {
+    let mut vertex_index = if use_opengl_vertex_id {
         ctx.load_io(StorageKind::Input, IoVariable::VertexId as i32, None)
     } else {
         ctx.load_io(StorageKind::Input, IoVariable::VertexIndex as i32, None)
     };
+    if record.indices_have_viewport {
+        let viewport = ctx.shift_right_u32(vertex_index, const_val(INDEX_VIEWPORT_SHIFT));
+        ctx.store_io(
+            StorageKind::Output,
+            IoVariable::ViewportIndex as i32,
+            None,
+            viewport,
+        );
+        vertex_index = ctx.bitwise_and(vertex_index, const_val((1 << INDEX_VIEWPORT_SHIFT) - 1));
+    }
 
     let base_offset = ctx.i_multiply(vertex_index, const_val(record.record_words as i32));
 
@@ -1177,6 +1222,9 @@ pub fn emit_mesh_passthrough_vs_ir(
             None,
             const_f(point_size),
         );
+    }
+    if record.clip_distances_written != 0 {
+        initialize_clip_distances(ctx, !record.clip_distances_written);
     }
 
     for field in &record.fields {
@@ -1259,6 +1307,7 @@ mod tests {
     use crate::descriptors::SetBindingPair;
     use crate::enums::ShaderStage;
     use crate::gpu_accessor::GpuAccessor;
+    use crate::ir::interpreter::evaluate;
     use crate::ir::{IrNode, OperandType, Operation};
     use crate::translation::resource_manager::ResourceManager;
     use crate::translation::resource_reservations::ResourceReservations;
@@ -1433,6 +1482,8 @@ mod tests {
         shared: Vec<u32>,
         private: u32,
         input: u32,
+        /// Outputs by their variable and element.
+        outputs: HashMap<Vec<u32>, u32>,
     }
 
     impl IrMachine {
@@ -1447,6 +1498,7 @@ mod tests {
                 StorageKind::SharedMemory => &mut self.shared[at[1] as usize],
                 StorageKind::LocalMemory => &mut self.private,
                 StorageKind::Input => &mut self.input,
+                StorageKind::Output => self.outputs.entry(at.to_vec()).or_default(),
                 _ => panic!("unexpected storage kind {kind:?}"),
             }
         }
@@ -1478,9 +1530,9 @@ mod tests {
                         _ => locals[operand],
                     })
                     .collect();
-                let truth = |value: bool| if value { u32::MAX } else { 0 };
 
                 let value = match op.inst {
+                    Instruction::RETURN => return,
                     Instruction::MARK_LABEL
                     | Instruction::BARRIER
                     | Instruction::GROUP_MEMORY_BARRIER => continue,
@@ -1514,28 +1566,7 @@ mod tests {
                         *word = old.min(*value);
                         old
                     }
-                    Instruction::ADD => src[0].wrapping_add(src[1]),
-                    Instruction::SUBTRACT => src[0].wrapping_sub(src[1]),
-                    Instruction::MULTIPLY => src[0].wrapping_mul(src[1]),
-                    Instruction::MULTIPLY_HIGH_U32 => {
-                        ((u64::from(src[0]) * u64::from(src[1])) >> 32) as u32
-                    }
-                    Instruction::MINIMUM_U32 => src[0].min(src[1]),
-                    Instruction::BITWISE_AND => src[0] & src[1],
-                    Instruction::SHIFT_LEFT => src[0] << src[1],
-                    Instruction::SHIFT_RIGHT_U32 => src[0] >> src[1],
-                    Instruction::COMPARE_EQUAL => truth(src[0] == src[1]),
-                    Instruction::COMPARE_NOT_EQUAL => truth(src[0] != src[1]),
-                    Instruction::COMPARE_LESS_U32 => truth(src[0] < src[1]),
-                    Instruction::COMPARE_LESS_OR_EQUAL_U32 => truth(src[0] <= src[1]),
-                    Instruction::CONDITIONAL_SELECT => {
-                        if src[0] == 0 {
-                            src[2]
-                        } else {
-                            src[1]
-                        }
-                    }
-                    inst => panic!("unexpected instruction {inst:?}"),
+                    inst => evaluate(inst, &src),
                 };
                 locals.insert(op.dests[0], value);
             }
@@ -1640,6 +1671,7 @@ mod tests {
             shared,
             private: 0,
             input: 0,
+            outputs: HashMap::new(),
         };
         for _ in 0..workgroups {
             machine.run(&code);
@@ -2045,5 +2077,79 @@ mod tests {
         // Also with indexed emission, which is what this shader gets.
         assert!(record.supports_indexed_emission());
         assert_eq!(count_atomic_adds(mesh_spv), 2);
+    }
+
+    /// Runs the passthrough vertex shader for the vertex with the given index, and
+    /// returns its outputs.
+    fn run_passthrough(
+        record: &MeshRecordLayout,
+        records: &[u32],
+        index: u32,
+    ) -> HashMap<Vec<u32>, u32> {
+        let mut ctx = EmitterContext::new();
+        ctx.set_gpu_accessor(Arc::new(MeshTestAccessor::new(Vec::new(), None)));
+        emit_mesh_passthrough_vs_ir(&mut ctx, record, 0, false, 1.0);
+        let mut machine = IrMachine {
+            constants: [[0; 4]; 2],
+            storage: HashMap::from([(0, records.to_vec())]),
+            shared: Vec::new(),
+            private: 0,
+            input: index,
+            outputs: HashMap::new(),
+        };
+        machine.run(&ctx.get_operations());
+        machine.outputs
+    }
+
+    #[test]
+    fn viewport_masks_select_the_viewport_of_each_primitive() {
+        let prims: [(&[u8], &[u32]); 4] = [
+            (&[0, 1, 2], &[1 << 2, 77]),
+            (&[2, 1, 3], &[1, 77]),
+            (&[1, 2, 3], &[0b1_1000, 77]),
+            (&[0, 1, 2], &[1 << 15, 77]),
+        ];
+        let viewport_index = [IoVariable::ViewportIndex as u32];
+        let position_x = [IoVariable::Position as u32, 0];
+        let p_comps = [MeshOutputComp::ViewportMask, PRIM_USER_COMP];
+        for p_comps in [&p_comps[..1], &p_comps] {
+            let record = MeshRecordLayout::build(&POSITION_COMPS, p_comps, true, true);
+            assert_eq!(record.supports_indexed_emission(), p_comps.len() == 1);
+            let prims = prims.map(|(corners, values)| (corners, &values[..p_comps.len()]));
+            let out = run_mesh_epilogue(p_comps, &prims, 16, 1);
+
+            for (p, viewport) in [2, 0, 3, 15].into_iter().enumerate() {
+                for (k, &v) in prims[p].0.iter().enumerate() {
+                    let index = out.indices[p * 3 + k];
+                    let outputs = run_passthrough(&record, &out.records, index);
+                    assert_eq!(outputs[&viewport_index[..]], viewport);
+                    assert_eq!(outputs[&position_x[..]], vertex_value(u32::from(v), 0));
+                }
+            }
+        }
+
+        // The viewport can't be selected without host support, and not twice.
+        let p_comps = [MeshOutputComp::ViewportMask, MeshOutputComp::ViewportIndex];
+        for (p_comps, supports_viewport) in [(&p_comps[..1], false), (&p_comps, true)] {
+            let record = MeshRecordLayout::build(&POSITION_COMPS, p_comps, true, supports_viewport);
+            assert_eq!(record.prim_viewport_mask_skew, Some(0));
+            assert!(!record.indices_have_viewport);
+        }
+    }
+
+    #[test]
+    fn passthrough_writes_all_clip_distances_or_none() {
+        for (comps, written) in [(4, 0), (5, 8)] {
+            let mut v_comps = POSITION_COMPS.to_vec();
+            v_comps.push(MeshOutputComp::ClipDistance(0));
+            let record = MeshRecordLayout::build(&v_comps[..comps], &[], true, true);
+            let outputs = run_passthrough(&record, &[10, 11, 12, 13, 14], 0);
+
+            let clip_distances: Vec<u32> = (0..8)
+                .filter_map(|i| outputs.get(&[IoVariable::ClipDistance as u32, i][..]))
+                .copied()
+                .collect();
+            assert_eq!(clip_distances, [14, 0, 0, 0, 0, 0, 0, 0][..written]);
+        }
     }
 }

@@ -296,8 +296,11 @@ fn fill_io_offset_map(
         offset += 1;
     }
 
-    if vac_usage.uses_viewport_index()
-        && gpu_accessor.query_host_supports_viewport_index_vertex_tessellation()
+    // Without host support, `generate_attribute_store` turns masks into indices.
+    let supports_viewport_mask = gpu_accessor.query_host_supports_viewport_mask();
+    let uses_viewport_index = vac_usage.uses_viewport_index()
+        || (vac_usage.uses_viewport_mask() && !supports_viewport_mask);
+    if uses_viewport_index && gpu_accessor.query_host_supports_viewport_index_vertex_tessellation()
     {
         offsets.insert(
             IoDefinition::simple(storage_kind, IoVariable::ViewportIndex),
@@ -306,7 +309,7 @@ fn fill_io_offset_map(
         offset += 1;
     }
 
-    if vac_usage.uses_viewport_mask() && gpu_accessor.query_host_supports_viewport_mask() {
+    if vac_usage.uses_viewport_mask() && supports_viewport_mask {
         offsets.insert(
             IoDefinition::simple(storage_kind, IoVariable::ViewportMask),
             offset,
@@ -328,4 +331,82 @@ fn fill_io_offset_map(
     }
 
     offset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::translation::feature_flags::FeatureFlags;
+
+    struct ViewportGpuAccessor {
+        supports_index: bool,
+        supports_mask: bool,
+    }
+
+    impl GpuAccessor for ViewportGpuAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_host_supports_viewport_index_vertex_tessellation(&self) -> bool {
+            self.supports_index
+        }
+
+        fn query_host_supports_viewport_mask(&self) -> bool {
+            self.supports_mask
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            0
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            0
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            0
+        }
+    }
+
+    #[test]
+    fn viewport_masks_reserve_what_the_host_supports() {
+        // Whether the index and mask are supported, and then reserved.
+        for (supported, reserved) in [
+            ([false, false], [false, false]),
+            ([false, true], [false, true]),
+            ([true, false], [true, false]),
+            ([true, true], [false, true]),
+        ] {
+            let accessor = ViewportGpuAccessor {
+                supports_index: supported[0],
+                supports_mask: supported[1],
+            };
+            let usage = IoUsage::new(FeatureFlags::VIEWPORT_MASK, 0, 0);
+            let res = ResourceReservations::with_io(&accessor, false, true, None, usage);
+            let variables = [IoVariable::ViewportIndex, IoVariable::ViewportMask];
+            assert_eq!(
+                variables.map(|variable| res
+                    .try_get_offset_simple(StorageKind::Output, variable)
+                    .is_some()),
+                reserved
+            );
+        }
+    }
 }

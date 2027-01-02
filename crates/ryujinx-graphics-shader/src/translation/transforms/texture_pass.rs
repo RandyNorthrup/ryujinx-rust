@@ -23,6 +23,9 @@ use crate::translation::helper_function_name::HelperFunctionName;
 use crate::translation::resource_manager::ResourceManager;
 use crate::translation::target::TargetLanguage;
 
+/// Maximum level of detail of a texture.
+const MAX_LOD: f32 = 15.0;
+
 /// Returns `true` if this pass should run (always `true` in C#).
 #[must_use]
 pub const fn is_enabled(
@@ -746,10 +749,16 @@ fn extract_and_replace_offsets(
     if is_shadow {
         copy_count += 1;
     }
+    let mut lod_source = LodSource::Implicit;
     if has_derivatives {
+        let derivatives = all_sources[copy_count..copy_count + coords_count * 2].to_vec();
+        lod_source = LodSource::Derivatives(derivatives);
         copy_count += coords_count * 2;
     }
     if is_multisample || has_lod_level {
+        if has_lod_level {
+            lod_source = LodSource::Level(all_sources[copy_count]);
+        }
         copy_count += 1;
     }
 
@@ -773,6 +782,9 @@ fn extract_and_replace_offsets(
     }
 
     if has_lod_bias {
+        if matches!(lod_source, LodSource::Implicit) {
+            lod_source = LodSource::Bias(all_sources[src_idx]);
+        }
         sources.push(all_sources[src_idx]);
         src_idx += 1;
     }
@@ -794,7 +806,7 @@ fn extract_and_replace_offsets(
 
     let mut cur = idx;
 
-    if is_gather && !is_shadow && has_offsets {
+    if is_gather && has_offsets {
         let tex_sizes = insert_texture_base_size(
             block,
             &mut cur,
@@ -908,6 +920,7 @@ fn extract_and_replace_offsets(
                     sampler_set,
                     sampler_binding,
                     &lod_sources,
+                    &lod_source,
                     bindless_handle,
                     coords_count,
                     stage,
@@ -1062,6 +1075,22 @@ fn insert_snorm_normalization(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Inserts an operation before `cur`, increments `cur`, and returns the result operand.
+fn generate_op(
+    block: &mut BasicBlock,
+    cur: &mut usize,
+    inst: Instruction,
+    sources: Vec<Operand>,
+) -> Operand {
+    let res = emitter_context::local();
+    block.operations.insert(
+        *cur,
+        IrNode::Op(Operation::new(inst, 0, vec![res], sources)),
+    );
+    *cur += 1;
+    res
+}
+
 /// Inserts `ConvertS32ToFP32` before `cur`, increments `cur`, and returns
 /// the result operand.
 fn generate_i2f(block: &mut BasicBlock, cur: &mut usize, value: Operand) -> Operand {
@@ -1140,9 +1169,159 @@ fn insert_texture_base_size(
     tex_sizes
 }
 
-/// Inserts LOD query + `TextureQuerySize` per coordinate using the LOD.
+/// Where the level of detail of a texture sample comes from.
+enum LodSource {
+    /// Implicit derivatives.
+    Implicit,
+    /// Implicit derivatives, with a bias that is added to the level.
+    Bias(Operand),
+    /// The level itself.
+    Level(Operand),
+    /// Explicit derivatives, first all of X, then all of Y.
+    Derivatives(Vec<Operand>),
+}
+
+/// Inserts the calculation of the texture size per coordinate, for the level that is
+/// accessed by a sample with the given `lod_source`.
 #[allow(clippy::too_many_arguments)]
 fn insert_texture_lod(
+    block: &mut BasicBlock,
+    cur: &mut usize,
+    sampler_type: SamplerType,
+    format: crate::enums::TextureFormat,
+    flags: TextureFlags,
+    set: i32,
+    binding: i32,
+    sampler_set: i32,
+    sampler_binding: i32,
+    lod_sources: &[Operand],
+    lod_source: &LodSource,
+    bindless_handle: Option<Operand>,
+    coords_count: usize,
+    stage: ShaderStage,
+) -> Vec<Operand> {
+    if matches!(lod_source, LodSource::Implicit) {
+        return insert_texture_implicit_lod(
+            block,
+            cur,
+            sampler_type,
+            format,
+            flags,
+            set,
+            binding,
+            sampler_set,
+            sampler_binding,
+            lod_sources,
+            bindless_handle,
+            coords_count,
+            stage,
+        );
+    }
+
+    let base_sizes = insert_texture_base_size(
+        block,
+        cur,
+        sampler_type,
+        format,
+        flags,
+        set,
+        binding,
+        bindless_handle,
+        coords_count,
+    );
+
+    let lod = match lod_source {
+        LodSource::Bias(bias) if stage == ShaderStage::Fragment => {
+            // The second component is not clamped yet, as the bias is added before that.
+            let lod_var = emitter_context::local();
+            let mut lod_op = TextureOperation::new(
+                Instruction::LOD,
+                sampler_type,
+                format,
+                flags,
+                set,
+                binding,
+                1,
+                vec![lod_var],
+                lod_sources.to_vec(),
+            );
+            lod_op.sampler_set = sampler_set;
+            lod_op.sampler_binding = sampler_binding;
+            block
+                .operations
+                .insert(*cur, IrNode::TextureOp(Box::new(lod_op)));
+            *cur += 1;
+            let inst = Instruction::FP32 | Instruction::ADD;
+            generate_op(block, cur, inst, vec![lod_var, *bias])
+        }
+        // Without implicit derivatives, the bias is used as the level.
+        LodSource::Level(level) | LodSource::Bias(level) => *level,
+        LodSource::Derivatives(derivatives) => {
+            insert_lod_of_derivatives(block, cur, derivatives, &base_sizes)
+        }
+        LodSource::Implicit => unreachable!(),
+    };
+
+    if lod.op_type == OperandType::Constant && lod.as_float() < 1.0 {
+        return base_sizes;
+    }
+
+    // The size of a level that does not exist is undefined when queried, so calculate it.
+    let lod = generate_op(
+        block,
+        cur,
+        Instruction::FP32 | Instruction::CLAMP,
+        vec![lod, Operand::const_f(0.0), Operand::const_f(MAX_LOD)],
+    );
+    let level = generate_f2i(block, cur, lod);
+    let level_size = |size| {
+        let sources = vec![size, level];
+        let size = generate_op(block, cur, Instruction::SHIFT_RIGHT_S32, sources);
+        let sources = vec![size, Operand::constant(1)];
+        generate_op(block, cur, Instruction::MAXIMUM, sources)
+    };
+    base_sizes.into_iter().map(level_size).collect()
+}
+
+/// Inserts the calculation of the level of detail from explicit derivatives of the
+/// normalized coordinates: `log2(max(length(dx * size), length(dy * size)))`.
+fn insert_lod_of_derivatives(
+    block: &mut BasicBlock,
+    cur: &mut usize,
+    derivatives: &[Operand],
+    base_sizes: &[Operand],
+) -> Operand {
+    let mul = Instruction::FP32 | Instruction::MULTIPLY;
+    let add = Instruction::FP32 | Instruction::ADD;
+    let sizes: Vec<Operand> = base_sizes
+        .iter()
+        .map(|&size| generate_i2f(block, cur, size))
+        .collect();
+
+    let mut squared_lengths = Vec::with_capacity(2);
+    for derivative in derivatives.chunks_exact(sizes.len()) {
+        let mut sum = None;
+        for (&component, &size) in derivative.iter().zip(&sizes) {
+            let texels = generate_op(block, cur, mul, vec![component, size]);
+            let squared = generate_op(block, cur, mul, vec![texels, texels]);
+            sum = Some(sum.map_or(squared, |sum| {
+                generate_op(block, cur, add, vec![sum, squared])
+            }));
+        }
+        squared_lengths.extend(sum);
+    }
+
+    let max = Instruction::FP32 | Instruction::MAXIMUM;
+    let max = generate_op(block, cur, max, squared_lengths);
+    let log2 = Instruction::FP32 | Instruction::LOGARITHM_B2;
+    let log2 = generate_op(block, cur, log2, vec![max]);
+    // Half of the logarithm is the logarithm of the square root.
+    generate_op(block, cur, mul, vec![log2, Operand::const_f(0.5)])
+}
+
+/// Inserts LOD query + `TextureQuerySize` per coordinate using the LOD.
+#[allow(clippy::too_many_arguments)]
+fn insert_texture_implicit_lod(
     block: &mut BasicBlock,
     cur: &mut usize,
     sampler_type: SamplerType,
@@ -1567,5 +1746,208 @@ mod tests {
         assert_eq!(div_count, 2);
         assert_eq!(mul_inv_scale_count, 2);
         assert_eq!(add_count, 4);
+    }
+
+    /// Accessor for a host that only supports constant texture offsets.
+    struct ConstOffsetGpuAccessor;
+
+    impl GpuAccessor for ConstOffsetGpuAccessor {
+        fn get_code(&self, _address: u64, _minimum_size: i32) -> &[u64] {
+            &[]
+        }
+
+        fn create_constant_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(0, index)
+        }
+
+        fn create_image_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(3, 0)
+        }
+
+        fn create_storage_buffer_binding(&self, index: i32) -> SetBindingPair {
+            SetBindingPair::new(1, index)
+        }
+
+        fn create_texture_binding(&self, _count: i32, _is_buffer: bool) -> SetBindingPair {
+            SetBindingPair::new(2, 0)
+        }
+
+        fn query_host_supports_non_constant_texture_offset(&self) -> bool {
+            false
+        }
+
+        fn query_host_supports_texture_gather_offsets(&self) -> bool {
+            false
+        }
+
+        fn query_sampler_array_length_from_pool(&self) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_buffer(&self, _slot: i32) -> i32 {
+            1
+        }
+
+        fn query_texture_array_length_from_pool(&self) -> i32 {
+            1
+        }
+    }
+
+    /// Lowers a single sample on a host that only supports constant offsets.
+    fn lower_offsets(
+        stage: ShaderStage,
+        sampler_type: SamplerType,
+        flags: TextureFlags,
+        dests: &[Operand],
+        sources: &[Operand],
+    ) -> Vec<IrNode> {
+        let accessor = Arc::new(ConstOffsetGpuAccessor);
+        let mut hfm = HelperFunctionManager::new(Vec::new(), stage);
+        let mut rm = ResourceManager::new(stage, accessor.clone(), None);
+        let inst = Instruction::TEXTURE_SAMPLE;
+        let format = TextureFormat::Unknown;
+        let pair =
+            rm.get_texture_or_image_binding(inst, sampler_type, format, flags, 0, 8, 1, false);
+        let mut block = BasicBlock::new();
+        block.append(IrNode::TextureOp(Box::new(TextureOperation::new(
+            inst,
+            sampler_type,
+            format,
+            flags,
+            pair.set_index,
+            pair.binding,
+            (1 << dests.len()) - 1,
+            dests.to_vec(),
+            sources.to_vec(),
+        ))));
+        run_pass(&mut hfm, &mut rm, accessor.as_ref(), &mut block, stage);
+        block.operations
+    }
+
+    fn locals<const COUNT: usize>() -> [Operand; COUNT] {
+        [(); COUNT].map(|()| emitter_context::local())
+    }
+
+    fn find_texture_ops(nodes: &[IrNode], inst: Instruction) -> Vec<&TextureOperation> {
+        let tex_ops = nodes.iter().filter_map(IrNode::as_texture_op);
+        tex_ops.filter(|tex_op| tex_op.op.inst == inst).collect()
+    }
+
+    /// Returns all values that `value` is calculated from.
+    fn leaves(nodes: &[IrNode], value: Operand) -> Vec<Operand> {
+        let Some(node) = nodes.iter().find(|node| node.dest() == Some(&value)) else {
+            return vec![value];
+        };
+        let sources = match node {
+            IrNode::TextureOp(tex_op) => &tex_op.op.sources,
+            node => &node.as_operation().unwrap().sources,
+        };
+        let leaves = sources.iter().flat_map(|&source| leaves(nodes, source));
+        leaves.collect()
+    }
+
+    #[test]
+    fn shadow_gathers_with_four_offsets_are_split() {
+        let coords: [_; 2] = locals();
+        let [layer, depth] = locals();
+        let offsets: [_; 8] = locals();
+        for is_array in [false, true] {
+            let mut sampler_type = SamplerType::TEXTURE_2D | SamplerType::SHADOW;
+            let mut sources = coords.to_vec();
+            if is_array {
+                sampler_type = sampler_type | SamplerType::ARRAY;
+                sources.push(layer);
+            }
+            sources.push(depth);
+            let trailing = sources[2..].to_vec();
+            sources.extend(offsets);
+            let dests: [_; 4] = locals();
+            let nodes = lower_offsets(
+                ShaderStage::Fragment,
+                sampler_type,
+                TextureFlags::GATHER | TextureFlags::OFFSETS,
+                &dests,
+                &sources,
+            );
+
+            let gathers = find_texture_ops(&nodes, Instruction::TEXTURE_SAMPLE);
+            assert_eq!(gathers.len(), 4);
+            for (index, gather) in gathers.into_iter().enumerate() {
+                assert_eq!(gather.flags, TextureFlags::GATHER);
+                assert_eq!(gather.op.dests, [dests[index]]);
+                assert_eq!(gather.op.index, 1 << 3);
+                assert_eq!(gather.op.sources[2..], trailing);
+                for axis in 0..2 {
+                    let leaves = leaves(&nodes, gather.op.sources[axis]);
+                    assert!(leaves.contains(&coords[axis]));
+                    let used = offsets.iter().filter(|offset| leaves.contains(offset));
+                    assert_eq!(used.collect::<Vec<_>>(), [&offsets[index * 2 + axis]]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn offsets_are_relative_to_the_accessed_level() {
+        let coords: [_; 2] = locals();
+        let offset: [_; 2] = locals();
+        let lod: [_; 1] = locals();
+        let derivatives: [_; 4] = locals();
+        for stage in [ShaderStage::Fragment, ShaderStage::Compute] {
+            for (flag, lod_sources) in [
+                (TextureFlags::NONE, &[][..]),
+                (TextureFlags::LOD_LEVEL, &lod[..]),
+                (TextureFlags::LOD_BIAS, &lod[..]),
+                (TextureFlags::DERIVATIVES, &derivatives[..]),
+            ] {
+                let sources = if flag == TextureFlags::LOD_BIAS {
+                    [&coords[..], &offset, lod_sources].concat()
+                } else {
+                    [&coords[..], lod_sources, &offset].concat()
+                };
+                let nodes = lower_offsets(
+                    stage,
+                    SamplerType::TEXTURE_2D,
+                    flag | TextureFlags::OFFSET,
+                    &locals::<1>(),
+                    &sources,
+                );
+
+                let sample = find_texture_ops(&nodes, Instruction::TEXTURE_SAMPLE)[0];
+                assert_eq!(sample.flags, flag);
+                assert_eq!(sample.op.sources[2..], *lod_sources);
+                for axis in 0..2 {
+                    let leaves = leaves(&nodes, sample.op.sources[axis]);
+                    assert!(leaves.contains(&offset[axis]));
+                    for source in lod_sources {
+                        assert!(leaves.contains(source), "{stage:?} {flag:?}");
+                    }
+                }
+                let uses_implicit_lod = stage == ShaderStage::Fragment
+                    && matches!(flag, TextureFlags::NONE | TextureFlags::LOD_BIAS);
+                let queries = find_texture_ops(&nodes, Instruction::LOD);
+                assert_eq!(queries.len(), usize::from(uses_implicit_lod));
+            }
+        }
+    }
+
+    #[test]
+    fn offsets_of_the_base_level_use_the_base_size() {
+        let level = Operand::const_f(0.0);
+        let [u, v, offset_u, offset_v] = locals();
+        let nodes = lower_offsets(
+            ShaderStage::Fragment,
+            SamplerType::TEXTURE_2D,
+            TextureFlags::LOD_LEVEL | TextureFlags::OFFSET,
+            &locals::<1>(),
+            &[u, v, level, offset_u, offset_v],
+        );
+        assert!(find_texture_ops(&nodes, Instruction::LOD).is_empty());
+        for query in find_texture_ops(&nodes, Instruction::TEXTURE_QUERY_SIZE) {
+            assert_eq!(query.op.sources, [Operand::constant(0)]);
+        }
+        let operations = nodes.iter().filter_map(IrNode::as_operation);
+        let mut shifts = operations.filter(|op| op.inst == Instruction::SHIFT_RIGHT_S32);
+        assert!(shifts.next().is_none());
     }
 }

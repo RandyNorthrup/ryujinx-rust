@@ -440,6 +440,12 @@ fn emit_tex(
         flags |= TextureFlags::LOD_LEVEL;
     }
 
+    // The sample index takes the place of the level, before the offset.
+    if is_multisample {
+        sources_list.push(rb(context, &mut rb_index));
+        sampler_type = sampler_type | SamplerType::MULTISAMPLE;
+    }
+
     if let Some(po) = packed_offs {
         for index in 0..coords_count {
             sources_list.push(context.bitfield_extract_s32(
@@ -457,11 +463,6 @@ fn emit_tex(
     if matches!(lod_mode, Lod::Lb | Lod::Lba) {
         sources_list.push(lod_value);
         flags |= TextureFlags::LOD_BIAS;
-    }
-
-    if is_multisample {
-        sources_list.push(rb(context, &mut rb_index));
-        sampler_type = sampler_type | SamplerType::MULTISAMPLE;
     }
 
     let pop_count = (component_mask as u32).count_ones() as i32;
@@ -1590,5 +1591,58 @@ mod tests {
             .expect("2D TLD emitted texture operation");
         assert_eq!(tex_op_2d.sampler_type, SamplerType::TEXTURE_2D);
         assert!(tex_op_2d.flags.contains(TextureFlags::LOD_LEVEL));
+    }
+
+    #[test]
+    fn multisample_fetches_take_the_sample_before_the_offset() {
+        use super::emit_tex;
+        use crate::decoders::operand_enums::{Lod, TexDim};
+        use crate::enums::ShaderStage;
+        use crate::gpu_accessor::NullGpuAccessor;
+        use crate::ir::texture_flags::TextureFlags;
+        use crate::ir::{Instruction, Operand, Register, RegisterType};
+        use crate::translation::emitter_context::{EmitterContext, register_from};
+        use crate::translation::resource_manager::ResourceManager;
+        use std::sync::Arc;
+
+        let mut ctx = EmitterContext::new();
+        ctx.set_gpu_accessor(Arc::new(NullGpuAccessor));
+        let accessor = Arc::new(NullGpuAccessor);
+        ctx.set_resource_manager(ResourceManager::new(ShaderStage::Fragment, accessor, None));
+        emit_tex(
+            &mut ctx,
+            TextureFlags::INT_COORDS,
+            TexDim::Dim2d,
+            Lod::Lz,
+            0x10,
+            0b1111,
+            0,
+            8,
+            4,
+            true,
+            false,
+            true,
+        );
+        let ops = ctx.get_operations();
+        let tex_op = ops.iter().find_map(|n| n.as_texture_op()).unwrap();
+        assert!(tex_op.sampler_type.is_multisample());
+        assert!(tex_op.flags.contains(TextureFlags::OFFSET));
+
+        // The offset is in R8, and the sample in R9.
+        let gpr = |index| register_from(Register::new(index, RegisterType::Gpr));
+        let definition = |value: &Operand| {
+            let node = ops.iter().find(|node| node.dest() == Some(value));
+            node.unwrap().as_operation().unwrap()
+        };
+        let sources: Vec<_> = tex_op.op.sources.iter().map(definition).collect();
+        assert_eq!(sources.len(), 5);
+        for (copy, index) in sources[..3].iter().zip([0, 1, 9]) {
+            assert_eq!(copy.inst, Instruction::COPY);
+            assert_eq!(*copy.source(0), gpr(index));
+        }
+        for extract in &sources[3..] {
+            assert_eq!(extract.inst, Instruction::BITFIELD_EXTRACT_S32);
+            assert_eq!(*definition(extract.source(0)).source(0), gpr(8));
+        }
     }
 }

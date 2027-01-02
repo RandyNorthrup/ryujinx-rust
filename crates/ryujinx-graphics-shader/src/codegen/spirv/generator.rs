@@ -463,6 +463,22 @@ pub fn generate(
             }
             if context.info.io_definitions.contains(&IoDefinition::simple(
                 StorageKind::Input,
+                IoVariable::ViewportIndex,
+            )) {
+                context
+                    .module
+                    .add_capability(spirv::Capability::MultiViewport);
+            }
+            if context.info.io_definitions.contains(&IoDefinition::simple(
+                StorageKind::Input,
+                IoVariable::ClipDistance,
+            )) {
+                context
+                    .module
+                    .add_capability(spirv::Capability::ClipDistance);
+            }
+            if context.info.io_definitions.contains(&IoDefinition::simple(
+                StorageKind::Input,
                 IoVariable::SampleId,
             )) {
                 context
@@ -2547,6 +2563,7 @@ fn finish_child_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::spirv::bda_coherency::BdaCoherency;
     use crate::structured_ir::shader_properties::ShaderProperties;
     use crate::translation::attribute_usage::AttributeUsage;
     use crate::translation::host_capabilities::HostCapabilities;
@@ -3478,7 +3495,8 @@ mod tests {
         let sb1_id = var_id_by_name(&ops, "sb1");
         let sb2_id = var_id_by_name(&ops, "sb2");
         assert!(has_decoration(&ops, sb0_id, spirv::Decoration::NonWritable));
-        assert!(has_decoration(&ops, sb0_id, spirv::Decoration::Restrict));
+        // It may alias the written ones.
+        assert!(!has_decoration(&ops, sb0_id, spirv::Decoration::Restrict));
         assert!(!has_decoration(
             &ops,
             sb1_id,
@@ -4332,12 +4350,15 @@ mod tests {
     #[test]
     fn barrier_uniformization_mkw_family1_emits_uniform_spirv_barriers_and_native_wg_any() {
         let (mut arena, mut info, mut props) = build_mkw_family1_ast(1024);
-        assert!(crate::structured_ir::uniformity::demote_divergent_barriers(
-            &mut info,
-            &mut arena,
-            &mut props,
-            [8, 8, 4],
-        ));
+        assert_eq!(
+            crate::structured_ir::uniformity::demote_divergent_barriers(
+                &mut info,
+                &mut arena,
+                &mut props,
+                [8, 8, 4],
+            ),
+            crate::structured_ir::uniformity::BarrierDemotion::Rewritten
+        );
 
         let defs = ShaderDefinitions::compute(ShaderStage::Compute, 8, 8, 4);
         let usage = AttributeUsage::new();
@@ -4491,12 +4512,15 @@ mod tests {
 
         info.functions.push(func);
 
-        assert!(crate::structured_ir::uniformity::demote_divergent_barriers(
-            &mut info,
-            &mut arena,
-            &mut props,
-            [64, 1, 1],
-        ));
+        assert_eq!(
+            crate::structured_ir::uniformity::demote_divergent_barriers(
+                &mut info,
+                &mut arena,
+                &mut props,
+                [64, 1, 1],
+            ),
+            crate::structured_ir::uniformity::BarrierDemotion::Rewritten
+        );
 
         let defs = ShaderDefinitions::compute(ShaderStage::Compute, 64, 1, 1);
         let usage = AttributeUsage::new();
@@ -4543,12 +4567,15 @@ mod tests {
      {
         for (smem_words, expected_stride) in [(12288, 49152u64), (8192, 32768u64)] {
             let (mut arena, mut info, mut props) = build_mkw_family1_ast(smem_words);
-            assert!(crate::structured_ir::uniformity::demote_divergent_barriers(
-                &mut info,
-                &mut arena,
-                &mut props,
-                [8, 8, 4],
-            ));
+            assert_eq!(
+                crate::structured_ir::uniformity::demote_divergent_barriers(
+                    &mut info,
+                    &mut arena,
+                    &mut props,
+                    [8, 8, 4],
+                ),
+                crate::structured_ir::uniformity::BarrierDemotion::Rewritten
+            );
 
             let defs = ShaderDefinitions::compute(ShaderStage::Compute, 8, 8, 4);
             let usage = AttributeUsage::new();
@@ -5021,5 +5048,374 @@ mod tests {
             zero_modes.contains(&(spirv::ExecutionMode::Invocations as u32, vec![1])),
             "generator must clamp Invocations to >= 1, got {zero_modes:?}"
         );
+    }
+
+    /// Creates a shader that accesses global memory through the given helpers. Returns the
+    /// arena, the program and the constant low half of the addresses.
+    fn new_bda_program(helpers: &[&str]) -> (AstArena, StructuredProgramInfo) {
+        let mut arena = AstArena::new();
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(new_main(&mut arena));
+        for name in helpers {
+            let args_count = match *name {
+                "BdaGlobalAtomicAdd" | "BdaGlobalStore32" => 3,
+                _ => 2,
+            };
+            info.functions.push(
+                crate::structured_ir::structured_function::StructuredFunction::new(
+                    arena.alloc_block(AstBlockType::Main, None),
+                    (*name).to_string(),
+                    AggregateType::S32,
+                    vec![AggregateType::S32; args_count],
+                    vec![],
+                ),
+            );
+        }
+        (arena, info)
+    }
+
+    /// Calls the helper `function` with `address` and the value 1, if it takes one.
+    fn alloc_bda_call(
+        arena: &mut AstArena,
+        info: &StructuredProgramInfo,
+        function: usize,
+        address: i32,
+    ) -> NodeId {
+        let mut sources = vec![function as i32, address, 0];
+        sources.resize(1 + info.functions[function].in_arguments.len(), 1);
+        let sources = sources.into_iter().map(|v| alloc_const(arena, v)).collect();
+        alloc_op(arena, Instruction::CALL, StorageKind::None, sources)
+    }
+
+    /// Generates the shader, and returns whether the accesses to guest memory by `inst`
+    /// are `Coherent`, in order of first use and without duplicates.
+    fn bda_access_coherency(
+        arena: &AstArena,
+        info: &mut StructuredProgramInfo,
+        inst: spirv::Op,
+    ) -> Vec<bool> {
+        let mut props = ShaderProperties::new();
+        add_u32_storage_buffer(&mut props, 0, crate::enums::BufferUsageFlags::WRITE);
+        add_vec4_constant_buffer(
+            &mut props,
+            crate::constants::SUPPORT_BUFFER_BINDING as i32,
+            crate::constants::support_buffer_field::BDA_PAGE_TABLE_ADDR as usize + 1,
+        );
+        let host = HostCapabilities {
+            supports_buffer_device_address: true,
+            ..HostCapabilities::default()
+        };
+        let ops = gen_compute(info, arena, &props, &host);
+        let find = |inst: spirv::Op, index: usize, id: u32| {
+            let op = ops
+                .iter()
+                .find(|(op, args)| *op == inst as u32 && args[index] == id);
+            op.map(|(_, args)| args)
+        };
+        let u32_ty = ops
+            .iter()
+            .find(|(op, args)| *op == spirv::Op::TypeInt as u32 && args[1..] == [32, 0])
+            .expect("u32 type")
+            .1[0];
+        let pointer_index = usize::from(inst != spirv::Op::Store) * 2;
+        let mut coherency = Vec::new();
+        for (_, args) in ops.iter().filter(|(op, _)| *op == inst as u32) {
+            // Page table entries are not words, and other memory has no address.
+            let pointer = find(spirv::Op::AccessChain, 1, args[pointer_index]);
+            let Some(block) = pointer.and_then(|ptr| find(spirv::Op::ConvertUToPtr, 1, ptr[2]))
+            else {
+                continue;
+            };
+            let block_ty = find(spirv::Op::TypePointer, 0, block[0]).expect("pointer type")[2];
+            let members = find(spirv::Op::TypeStruct, 0, block_ty).expect("struct type");
+            if members[1] != u32_ty {
+                continue;
+            }
+            let decorations = ops
+                .iter()
+                .filter(|(op, args)| *op == spirv::Op::MemberDecorate as u32 && args[0] == block_ty)
+                .map(|(_, args)| args[2]);
+            let decorations: Vec<u32> = decorations.collect();
+            let count = |decoration| decorations.iter().filter(|&&d| d == decoration).count();
+            assert_eq!(count(spirv::Decoration::Offset as u32), 1);
+            coherency.push(count(spirv::Decoration::Coherent as u32) == 1);
+        }
+        coherency
+    }
+
+    #[test]
+    fn read_only_bda_is_only_coherent_with_device_scope_barriers() {
+        for (barrier, name, is_coherent) in [
+            (None, "BdaGlobalLoad32", false),
+            (
+                Some(Instruction::GROUP_MEMORY_BARRIER),
+                "BdaGlobalLoad32",
+                false,
+            ),
+            (Some(Instruction::MEMORY_BARRIER), "BdaGlobalLoad32", true),
+            (
+                Some(Instruction::MEMORY_BARRIER),
+                "BdaGlobalConstLoad32",
+                false,
+            ),
+        ] {
+            let (mut arena, mut info) = new_bda_program(&[name]);
+            let load = alloc_bda_call(&mut arena, &info, 1, 0x1000);
+            assign_local(&mut arena, &mut info.functions[0], AggregateType::S32, load);
+            if let Some(inst) = barrier {
+                let barrier = alloc_op(&mut arena, inst, StorageKind::None, vec![]);
+                arena.block_add(info.functions[0].main_block, barrier);
+            }
+            let coherency = bda_access_coherency(&arena, &mut info, spirv::Op::Load);
+            assert_eq!(coherency, [is_coherent], "{barrier:?} {name}");
+        }
+    }
+
+    #[test]
+    fn bda_atomics_do_not_make_other_loads_coherent() {
+        let (mut arena, mut info) =
+            new_bda_program(&["BdaGlobalAtomicAdd", "BdaGlobalLoad32", "BdaGlobalStore32"]);
+        for function in [1, 2] {
+            let call = alloc_bda_call(&mut arena, &info, function, 0x1000);
+            assign_local(&mut arena, &mut info.functions[0], AggregateType::S32, call);
+        }
+        info.functions[3].return_type = AggregateType::VOID;
+        let store = alloc_bda_call(&mut arena, &info, 3, 0x1000);
+        arena.block_add(info.functions[0].main_block, store);
+
+        for (inst, is_coherent) in [
+            (spirv::Op::AtomicIAdd, true),
+            (spirv::Op::Load, false),
+            (spirv::Op::Store, true),
+        ] {
+            let coherency = bda_access_coherency(&arena, &mut info, inst);
+            assert_eq!(coherency, [is_coherent], "{inst:?}");
+        }
+    }
+
+    #[test]
+    fn atomics_on_other_memory_do_not_make_bda_coherent() {
+        // The only difference between the two is that buffers can alias global memory.
+        for (storage_kind, is_coherent) in [
+            (StorageKind::SharedMemory, false),
+            (StorageKind::StorageBuffer, true),
+        ] {
+            let (mut arena, info) = new_bda_program(&["BdaGlobalStore32"]);
+            let sources = [0, 0, 0, 1].map(|v| alloc_const(&mut arena, v)).to_vec();
+            let atomic = alloc_op(&mut arena, Instruction::ATOMIC_ADD, storage_kind, sources);
+            arena.block_add(info.functions[0].main_block, atomic);
+            let store = alloc_bda_call(&mut arena, &info, 1, 0x1000);
+            arena.block_add(info.functions[0].main_block, store);
+            let coherency = BdaCoherency::new(&info, &arena);
+            let kind = BdaGlobalKind::Store32;
+            assert_eq!(
+                coherency.is_coherent(kind, "BdaGlobalStore32", store),
+                is_coherent
+            );
+        }
+    }
+
+    #[test]
+    fn loads_that_a_loop_waits_for_are_coherent() {
+        /// How the loop ends.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Exit {
+            Condition,
+            Break,
+            Counter,
+        }
+
+        for has_atomic in [true, false] {
+            for exit in [Exit::Condition, Exit::Break, Exit::Counter] {
+                let helpers = ["BdaGlobalLoad32", "BdaGlobalLoadU8", "BdaGlobalAtomicAdd"];
+                let helpers = &helpers[..2 + usize::from(has_atomic)];
+                let (mut arena, mut info) = new_bda_program(helpers);
+                let main_block = info.functions[0].main_block;
+                if has_atomic {
+                    let atomic = alloc_bda_call(&mut arena, &info, 3, 0x2000);
+                    arena.block_add(main_block, atomic);
+                }
+
+                // do { flag = load(..); data = loadU8(..); i = i + 1; } while (..);
+                let loop_block = arena.alloc_block(AstBlockType::DoWhile, None);
+                arena.block_add(main_block, loop_block);
+                let counter = arena.alloc_local(AggregateType::S32);
+                info.functions[0].locals.insert(counter);
+                let mut assign = |arena: &mut AstArena, dest, source| {
+                    let assignment = arena.alloc_assignment(dest, source);
+                    arena.block_add(loop_block, assignment);
+                    info.functions[0].locals.insert(dest);
+                };
+                let flag = arena.alloc_local(AggregateType::S32);
+                let data = arena.alloc_local(AggregateType::S32);
+                let sources = |values: [i32; 3], arena: &mut AstArena| -> Vec<NodeId> {
+                    values.map(|value| alloc_const(arena, value)).to_vec()
+                };
+                let load_flag = sources([1, 0x1000, 0], &mut arena);
+                let load_data = sources([2, 0x1004, 0], &mut arena);
+                let call = Instruction::CALL;
+                let load_flag = alloc_op(&mut arena, call, StorageKind::None, load_flag);
+                let load_data = alloc_op(&mut arena, call, StorageKind::None, load_data);
+                assign(&mut arena, flag, load_flag);
+                assign(&mut arena, data, load_data);
+                let one = alloc_const(&mut arena, 1);
+                let next = vec![counter, one];
+                let next = alloc_op(&mut arena, Instruction::ADD, StorageKind::None, next);
+                assign(&mut arena, counter, next);
+
+                let value = if exit == Exit::Counter { counter } else { flag };
+                let limit = alloc_const(&mut arena, 0);
+                let compare = Instruction::COMPARE_EQUAL;
+                let mut condition =
+                    alloc_op(&mut arena, compare, StorageKind::None, vec![value, limit]);
+                if exit == Exit::Break {
+                    let if_block = arena.alloc_block(AstBlockType::If, Some(condition));
+                    arena.block_add(loop_block, if_block);
+                    let inst = Instruction::LOOP_BREAK;
+                    let loop_break = alloc_op(&mut arena, inst, StorageKind::None, vec![]);
+                    arena.block_add(if_block, loop_break);
+                    condition = alloc_const(&mut arena, 1);
+                }
+                arena.set_block_condition(loop_block, Some(condition));
+
+                let coherency = BdaCoherency::new(&info, &arena);
+                let is_flag_coherent =
+                    coherency.is_coherent(BdaGlobalKind::Load32, "BdaGlobalLoad32", load_flag);
+                assert_eq!(
+                    is_flag_coherent,
+                    has_atomic && exit != Exit::Counter,
+                    "{exit:?}"
+                );
+                assert!(!coherency.is_coherent(
+                    BdaGlobalKind::LoadU8,
+                    "BdaGlobalLoadU8",
+                    load_data
+                ));
+                if exit != Exit::Break {
+                    let coherency = bda_access_coherency(&arena, &mut info, spirv::Op::Load);
+                    assert_eq!(coherency, [is_flag_coherent, false], "{exit:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loads_of_functions_called_by_a_waiting_loop_are_coherent() {
+        let (mut arena, mut info) = new_bda_program(&["BdaGlobalLoad32", "BdaGlobalAtomicAdd"]);
+        let mut multi_target = new_main(&mut arena);
+        multi_target.name = "MultiTarget".to_string();
+        let load = alloc_bda_call(&mut arena, &info, 1, 0x1000);
+        assign_local(&mut arena, &mut multi_target, AggregateType::S32, load);
+        info.functions.push(multi_target);
+
+        let callee = alloc_const(&mut arena, 3);
+        let call = alloc_op(
+            &mut arena,
+            Instruction::CALL,
+            StorageKind::None,
+            vec![callee],
+        );
+        let loop_block = arena.alloc_block(AstBlockType::DoWhile, Some(call));
+        arena.block_add(info.functions[0].main_block, loop_block);
+        let coherency = BdaCoherency::new(&info, &arena);
+        assert!(coherency.is_coherent(BdaGlobalKind::Load32, "BdaGlobalLoad32", load));
+    }
+
+    #[test]
+    fn readonly_ssbos_are_only_restrict_if_no_ssbo_is_written() {
+        use crate::enums::BufferUsageFlags;
+
+        for other_flags in [BufferUsageFlags::NONE, BufferUsageFlags::WRITE] {
+            let mut arena = AstArena::new();
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(new_main(&mut arena));
+            let mut props = ShaderProperties::new();
+            add_u32_storage_buffer(&mut props, 0, BufferUsageFlags::NONE);
+            add_u32_storage_buffer(&mut props, 1, other_flags);
+
+            let ops = gen_compute(&mut info, &arena, &props, &HostCapabilities::default());
+            let is_written = other_flags == BufferUsageFlags::WRITE;
+            for (name, non_writable) in [("sb0", true), ("sb1", !is_written)] {
+                let id = var_id_by_name(&ops, name);
+                let has = |decoration| has_decoration(&ops, id, decoration);
+                assert_eq!(has(spirv::Decoration::NonWritable), non_writable);
+                assert_eq!(has(spirv::Decoration::Restrict), !is_written);
+            }
+        }
+    }
+
+    #[test]
+    fn fragment_inputs_declare_the_capability_of_their_built_in() {
+        for (io_variable, capability) in [
+            (IoVariable::Layer, spirv::Capability::Geometry),
+            (IoVariable::ViewportIndex, spirv::Capability::MultiViewport),
+            (IoVariable::ClipDistance, spirv::Capability::ClipDistance),
+        ] {
+            let mut arena = AstArena::new();
+            let mut func = new_main(&mut arena);
+            let mut sources = vec![alloc_const(&mut arena, io_variable as i32)];
+            let var_type = if io_variable == IoVariable::ClipDistance {
+                sources.push(alloc_const(&mut arena, 1));
+                AggregateType::FP32
+            } else {
+                AggregateType::S32
+            };
+            let load = alloc_op(&mut arena, Instruction::LOAD, StorageKind::Input, sources);
+            assign_local(&mut arena, &mut func, var_type, load);
+            let mut info = StructuredProgramInfo::new();
+            info.functions.push(func);
+            info.io_definitions
+                .insert(IoDefinition::simple(StorageKind::Input, io_variable));
+
+            let caps = capabilities(&gen_fragment(&mut info, &arena, false));
+            for other in [
+                spirv::Capability::Geometry,
+                spirv::Capability::MultiViewport,
+                spirv::Capability::ClipDistance,
+            ] {
+                assert_eq!(caps.contains(&(other as u32)), other == capability);
+            }
+        }
+    }
+
+    #[test]
+    fn sample_masks_are_loaded_from_an_array() {
+        let mut arena = AstArena::new();
+        let mut func = new_main(&mut arena);
+        let sources = vec![
+            alloc_const(&mut arena, IoVariable::SampleMask as i32),
+            alloc_const(&mut arena, 0),
+        ];
+        let load = alloc_op(&mut arena, Instruction::LOAD, StorageKind::Input, sources);
+        assign_local(&mut arena, &mut func, AggregateType::S32, load);
+        let mut info = StructuredProgramInfo::new();
+        info.functions.push(func);
+        info.io_definitions.insert(IoDefinition::simple(
+            StorageKind::Input,
+            IoVariable::SampleMask,
+        ));
+
+        let ops = gen_fragment(&mut info, &arena, false);
+        let find = |op: spirv::Op, matches: &dyn Fn(&[u32]) -> bool| {
+            let mut found = ops
+                .iter()
+                .filter(|(o, args)| *o == op as u32 && matches(args));
+            found
+                .next()
+                .map(|(_, args)| args.clone())
+                .expect("instruction")
+        };
+        let variable = find(spirv::Op::Decorate, &|args| {
+            args[1..]
+                == [
+                    spirv::Decoration::BuiltIn as u32,
+                    spirv::BuiltIn::SampleMask as u32,
+                ]
+        })[0];
+        let pointer_type = find(spirv::Op::Variable, &|args| args[1] == variable)[0];
+        let array_type = find(spirv::Op::TypePointer, &|args| args[0] == pointer_type)[2];
+        find(spirv::Op::TypeArray, &|args| args[0] == array_type);
+        let element = find(spirv::Op::AccessChain, &|args| args[2] == variable)[1];
+        find(spirv::Op::Load, &|args| args[2] == element);
     }
 }

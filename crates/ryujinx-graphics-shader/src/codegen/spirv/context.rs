@@ -29,6 +29,7 @@ use crate::translation::shader_definitions::ShaderDefinitions;
 use crate::translation::target::TargetApi;
 
 use super::bda::{self, BdaGlobalKind, BdaHelper, BdaPage};
+use super::bda_coherency::BdaCoherency;
 use super::types::{ImageDeclaration, SamplerDeclaration};
 
 // -----------------------------------------------------------------------
@@ -322,24 +323,18 @@ pub struct CodeGenContext<'a> {
     /// Sub-word stores emitted so far, through either access helper.
     pub bda_subword_store_calls: u32,
     /// Whether the shader executes any global/SSBO/image atomic, sub-word BDA
-    /// CAS store, or memory barrier, requiring `Coherent` on written SSBOs and
-    /// BDA memory structs so pre-Volta L1 caches never serve stale values in
-    /// guest spin-waits.
+    /// CAS store, or memory barrier, requiring `Coherent` on written SSBOs so
+    /// pre-Volta L1 caches never serve stale values in guest spin-waits. Global
+    /// memory accesses are covered by `bda_coherency` instead.
     pub uses_atomics_or_membar: bool,
-    /// Lazily-declared `Block` struct holding a single `u32`, shared by the BDA
-    /// and spilled shared-memory pointer types.
-    word_block_struct: Option<Word>,
-    /// Whether `word_block_struct` member 0 has already been decorated `Coherent`.
-    word_block_coherent: bool,
-    /// Lazily-declared `(u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr)`
-    /// `PhysicalStorageBuffer` pointer types for BDA page-table global memory helpers.
-    pub bda_pointer_types: Option<(Word, Word, Word, Word)>,
-    /// Lazily-declared `(words, block_ptr, field_ptr)` `PhysicalStorageBuffer` pointer
-    /// types for `uvec2` and `uvec4` global memory accesses.
-    bda_vector_pointer_types: Vec<(u32, Word, Word)>,
-    /// Lazily-declared `(u32_block_ptr, u32_field_ptr)` `Coherent` `PhysicalStorageBuffer`
-    /// pointer types for spilled compute shared memory.
-    pub smem_bda_pointer_types: Option<(Word, Word)>,
+    /// Global memory accesses that need `Coherent`.
+    pub bda_coherency: BdaCoherency,
+    /// Lazily-declared `(block_ptr, field_ptr)` `PhysicalStorageBuffer` pointer types for
+    /// entries of the BDA page table.
+    bda_table_pointer_types: Option<(Word, Word)>,
+    /// Lazily-declared `((words, is_coherent), (block_ptr, field_ptr))`
+    /// `PhysicalStorageBuffer` pointer types for global and spilled shared memory.
+    bda_word_pointer_types: Vec<((u32, bool), (Word, Word))>,
     /// Reusable `Function`-scope scratch arrays for batching repeated native
     /// `Hmma*` calls in `main()` into a single `DontUnroll` loop.
     pub hmma_batch_scratch: Option<HmmaBatchScratch>,
@@ -362,6 +357,7 @@ impl<'a> CodeGenContext<'a> {
     ) -> Self {
         let module = Module::new(1, 3);
         let uses_atomics_or_membar = scan_uses_atomics_or_membar(info, arena);
+        let bda_coherency = BdaCoherency::new(info, arena);
         Self {
             module,
             info,
@@ -425,11 +421,9 @@ impl<'a> CodeGenContext<'a> {
             bda_direct_access_calls: 0,
             bda_subword_store_calls: 0,
             uses_atomics_or_membar,
-            word_block_struct: None,
-            word_block_coherent: false,
-            bda_pointer_types: None,
-            bda_vector_pointer_types: Vec::new(),
-            smem_bda_pointer_types: None,
+            bda_coherency,
+            bda_table_pointer_types: None,
+            bda_word_pointer_types: Vec::new(),
             hmma_batch_scratch: None,
             shared_mem_bda_layout: HashMap::new(),
             shared_mem_bda_stride_bytes: 0,
@@ -437,161 +431,61 @@ impl<'a> CodeGenContext<'a> {
         }
     }
 
-    /// Lazily creates the `Block`-decorated `struct { u32 }`.
+    /// Declares a `Block` struct with a single member, and the `PhysicalStorageBuffer`
+    /// pointer types `(block_ptr, field_ptr)` to it and its member.
     ///
-    /// `rspirv` deduplicates identical structs, so decorating it once per user
-    /// would repeat `Offset` on the same member, which is invalid SPIR-V.
-    fn ensure_word_block_struct(&mut self) -> Word {
-        if let Some(ty) = self.word_block_struct {
-            return ty;
-        }
-        let u32_ty = self.type_u32();
-        let ty = self.module.type_struct([u32_ty]);
+    /// The struct is never shared with an identical one, whose decorations may differ.
+    fn declare_bda_pointer_types(&mut self, member_ty: Word, is_coherent: bool) -> (Word, Word) {
+        let block_ty = self.module.type_struct_unique([member_ty]);
         self.module
-            .decorate(ty, spv_generator::spirv::Decoration::Block, []);
+            .decorate(block_ty, spv_generator::spirv::Decoration::Block, []);
         self.module.member_decorate(
-            ty,
+            block_ty,
             0,
             spv_generator::spirv::Decoration::Offset,
             [spv_generator::Operand::LiteralBit32(0)],
         );
-        self.word_block_struct = Some(ty);
-        ty
-    }
-
-    /// Decorates `word_block_struct` member 0 with `Decoration::Coherent` at most
-    /// once across both global BDA and spilled shared-memory BDA pointer users.
-    fn ensure_word_block_coherent(&mut self, u32_struct: Word) {
-        if self.word_block_coherent {
-            return;
-        }
-        self.module.member_decorate(
-            u32_struct,
-            0,
-            spv_generator::spirv::Decoration::Coherent,
-            [],
-        );
-        self.word_block_coherent = true;
-    }
-
-    /// Lazily creates and caches the `Block`-decorated `PhysicalStorageBuffer`
-    /// pointer types `(u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr)`.
-    pub fn ensure_bda_pointer_types(&mut self) -> (Word, Word, Word, Word) {
-        if let Some(types) = self.bda_pointer_types {
-            return types;
-        }
-        let u64_ty = self.module.type_int(64, 0);
-        let u64_struct = self.module.type_struct([u64_ty]);
-        self.module
-            .decorate(u64_struct, spv_generator::spirv::Decoration::Block, []);
-        self.module.member_decorate(
-            u64_struct,
-            0,
-            spv_generator::spirv::Decoration::Offset,
-            [spv_generator::Operand::LiteralBit32(0)],
-        );
-        let u64_block_ptr = self.module.type_pointer(
-            None,
-            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
-            u64_struct,
-        );
-        let u64_field_ptr = self.module.type_pointer(
-            None,
-            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
-            u64_ty,
-        );
-
-        let u32_ty = self.type_u32();
-        let u32_struct = self.ensure_word_block_struct();
-        if self.uses_atomics_or_membar {
-            self.ensure_word_block_coherent(u32_struct);
-        }
-        let u32_block_ptr = self.module.type_pointer(
-            None,
-            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
-            u32_struct,
-        );
-        let u32_field_ptr = self.module.type_pointer(
-            None,
-            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
-            u32_ty,
-        );
-
-        let types = (u64_block_ptr, u64_field_ptr, u32_block_ptr, u32_field_ptr);
-        self.bda_pointer_types = Some(types);
-        types
-    }
-
-    /// Lazily creates and caches the `Block`-decorated `PhysicalStorageBuffer`
-    /// pointer types `(block_ptr, field_ptr)` for a vector of `words` `u32`s.
-    pub fn ensure_bda_vector_pointer_types(&mut self, words: u32) -> (Word, Word) {
-        if let Some(&(_, block_ptr, field_ptr)) = self
-            .bda_vector_pointer_types
-            .iter()
-            .find(|types| types.0 == words)
-        {
-            return (block_ptr, field_ptr);
-        }
-        let u32_ty = self.type_u32();
-        let vec_ty = self.module.type_vector(u32_ty, words);
-        // Ids only grow, so a smaller one is the identical struct of a constant buffer
-        // with a single `uvec4`, which already carries the same decorations.
-        let first_new_id = self.module.id();
-        let vec_struct = self.module.type_struct([vec_ty]);
-        if vec_struct > first_new_id {
-            self.module
-                .decorate(vec_struct, spv_generator::spirv::Decoration::Block, []);
+        if is_coherent {
             self.module.member_decorate(
-                vec_struct,
+                block_ty,
                 0,
-                spv_generator::spirv::Decoration::Offset,
-                [spv_generator::Operand::LiteralBit32(0)],
+                spv_generator::spirv::Decoration::Coherent,
+                [],
             );
-            if self.uses_atomics_or_membar {
-                self.module.member_decorate(
-                    vec_struct,
-                    0,
-                    spv_generator::spirv::Decoration::Coherent,
-                    [],
-                );
-            }
         }
-        let block_ptr = self.module.type_pointer(
-            None,
-            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
-            vec_struct,
-        );
-        let field_ptr = self.module.type_pointer(
-            None,
-            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
-            vec_ty,
-        );
-        self.bda_vector_pointer_types
-            .push((words, block_ptr, field_ptr));
+        let storage_class = spv_generator::spirv::StorageClass::PhysicalStorageBuffer;
+        let block_ptr = self.module.type_pointer(None, storage_class, block_ty);
+        let field_ptr = self.module.type_pointer(None, storage_class, member_ty);
         (block_ptr, field_ptr)
     }
 
-    /// Lazily creates and caches `Coherent` `Block`-decorated `PhysicalStorageBuffer`
-    /// pointer types `(u32_block_ptr, u32_field_ptr)` for spilled compute shared memory.
-    pub fn ensure_smem_bda_pointer_types(&mut self) -> (Word, Word) {
-        if let Some(types) = self.smem_bda_pointer_types {
+    /// Lazily creates and caches the pointer types `(block_ptr, field_ptr)` for entries
+    /// of the BDA page table.
+    pub fn ensure_bda_table_pointer_types(&mut self) -> (Word, Word) {
+        if let Some(types) = self.bda_table_pointer_types {
             return types;
         }
-        let u32_ty = self.type_u32();
-        let u32_struct = self.ensure_word_block_struct();
-        self.ensure_word_block_coherent(u32_struct);
-        let u32_block_ptr = self.module.type_pointer(
-            None,
-            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
-            u32_struct,
-        );
-        let u32_field_ptr = self.module.type_pointer(
-            None,
-            spv_generator::spirv::StorageClass::PhysicalStorageBuffer,
-            u32_ty,
-        );
-        let types = (u32_block_ptr, u32_field_ptr);
-        self.smem_bda_pointer_types = Some(types);
+        let u64_ty = self.module.type_int(64, 0);
+        let types = self.declare_bda_pointer_types(u64_ty, false);
+        self.bda_table_pointer_types = Some(types);
+        types
+    }
+
+    /// Lazily creates and caches the pointer types `(block_ptr, field_ptr)` for a `u32`,
+    /// or a vector of `words` `u32`s. Only use `Coherent` ones for memory that is used
+    /// to communicate with other invocations, as they bypass the L1 cache of some GPUs.
+    pub fn ensure_bda_word_pointer_types(&mut self, words: u32, is_coherent: bool) -> (Word, Word) {
+        let key = (words, is_coherent);
+        let mut types = self.bda_word_pointer_types.iter();
+        if let Some(&(_, types)) = types.find(|(declared, _)| *declared == key) {
+            return types;
+        }
+        let mut member_ty = self.type_u32();
+        if words > 1 {
+            member_ty = self.module.type_vector(member_ty, words);
+        }
+        let types = self.declare_bda_pointer_types(member_ty, is_coherent);
+        self.bda_word_pointer_types.push((key, types));
         types
     }
 
