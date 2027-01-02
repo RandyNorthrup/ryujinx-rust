@@ -1776,7 +1776,10 @@ impl AudioRenderSystem {
             }
             .ok_or(UpdateError::InvalidUpdateInfo)?;
             if voice.update(&param) {
-                for &id in &voice.channel_resource_ids {
+                let active_channels = usize::try_from(voice.channel_count)
+                    .unwrap_or(0)
+                    .min(voice.channel_resource_ids.len());
+                for &id in &voice.channel_resource_ids[..active_channels] {
                     if let Some(resource) = usize::try_from(id)
                         .ok()
                         .and_then(|id| self.voice_channel_resources.get_mut(id))
@@ -3946,6 +3949,89 @@ mod tests {
         assert_eq!(ramp[0], TONE);
         assert!(ramp.iter().all(|&s| s >= TONE * 0.5));
         assert!(max_delta(&ramp) <= TONE * 0.5 / 240.0 + 1.0);
+    }
+
+    #[test]
+    fn starting_new_voice_does_not_reset_unrelated_zero_channel_resource() {
+        let memory = tone_memory();
+        let mut cfg = config();
+        cfg.voice_count = 2;
+        let mut system = AudioRenderSystem::new(&cfg);
+        system.mixes[0] = MixServerState {
+            is_used: true,
+            volume: 1.0,
+            sample_rate: 48000,
+            buffer_count: 2,
+            ..MixServerState::default()
+        };
+        system
+            .behaviour
+            .set_user_revision(BehaviourInfo::revision_magic(15));
+
+        let mut header = UpdateDataHeader::new(BehaviourInfo::revision_magic(15));
+        header.voice_resources_size =
+            u32::try_from(2 * VoiceChannelResourceInParameter::SIZE).unwrap();
+        header.voices_size = u32::try_from(2 * VoiceInParameter::SIZE_V2).unwrap();
+
+        let update_pair = |system: &mut AudioRenderSystem,
+                           res0: VoiceChannelResourceInParameter,
+                           mut res1: VoiceChannelResourceInParameter,
+                           v0: &VoiceInParameter,
+                           v1: &VoiceInParameter| {
+            res1.id = 1;
+            let mut res_bytes = Vec::new();
+            res_bytes.extend_from_slice(&res0.to_bytes());
+            res_bytes.extend_from_slice(&res1.to_bytes());
+            system
+                .update_voice_resources(&res_bytes, &header, &mut 0)
+                .unwrap();
+
+            let mut voice_bytes = Vec::new();
+            voice_bytes.extend_from_slice(&v0.to_bytes_v2());
+            voice_bytes.extend_from_slice(&v1.to_bytes_v2());
+            let mut output = [0; 2 * VoiceOutStatus::SIZE];
+            system
+                .update_voices(
+                    &voice_bytes,
+                    &header,
+                    &mut 0,
+                    &mut OutputWriter {
+                        output: &mut output,
+                        offset: 0,
+                    },
+                    &mut UpdateDataHeader::new(0),
+                )
+                .unwrap();
+        };
+
+        // Start mono voice 0 on channel resource 0 at left=1.0, right=0.0.
+        let mut v0 = tone_voice(8);
+        v0.channel_count = 1;
+        v0.channel_resource_ids = [0, 0, 0, 0, 0, 0];
+        let mut v1 = VoiceInParameter::default();
+        update_pair(&mut system, volumes(1.0, 0.0), volumes(0.0, 0.0), &v0, &v1);
+        system.render(&memory);
+
+        // Next frame: voice 0 pans hard right while a brand-new mono voice 1
+        // starts on resource 1 with zero-initialized unused slots `[1, 0, 0, 0, 0, 0]`.
+        // Resource 0 belongs to voice 0 and must keep its volume ramp history.
+        v0.is_new = false;
+        v0.wave_buffers[0].sent_to_server = true;
+        v1 = tone_voice(8);
+        v1.channel_count = 1;
+        v1.channel_resource_ids = [1, 0, 0, 0, 0, 0];
+        v1.volume = 0.0;
+        update_pair(&mut system, volumes(0.0, 1.0), volumes(0.0, 0.0), &v0, &v1);
+
+        let panned = system.render(&memory);
+        let limit = TONE / 240.0 + 1.0;
+        assert!(
+            panned[0][0] > TONE * 0.9,
+            "voice 0 must ramp from previous volume, got {}",
+            panned[0][0]
+        );
+        assert!(max_delta(&panned[0]) <= limit);
+        assert!(max_delta(&panned[1]) <= limit);
     }
 
     #[test]
