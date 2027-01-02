@@ -1408,14 +1408,29 @@ mod tests {
     /// The Switch 1 standard font archive.
     const FONT_TITLE_ID: u64 = 0x0100_0000_0000_0811;
 
+    /// Derives deterministic non-secret synthetic test bytes from `seed`.
+    fn synthetic_test_bytes(seed: u8) -> [u8; 16] {
+        std::array::from_fn(|i| seed.wrapping_add(u8::try_from(i).unwrap_or(0)))
+    }
+
+    /// Formats a slice as lowercase hex for synthetic `KeySet` fixtures.
+    fn format_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
     /// The synthetic keys [`TestFirmware`] is encrypted with, plus `extra`.
     fn test_keys(extra: &str) -> KeySet {
         let mut keys = KeySet::new();
         let text = format!(
             "header_key = {}{}\nkey_area_key_application_00 = {}\n{extra}",
-            "11".repeat(16),
-            "22".repeat(16),
-            "33".repeat(16)
+            format_hex(&synthetic_test_bytes(0x11)),
+            format_hex(&synthetic_test_bytes(0x22)),
+            format_hex(&synthetic_test_bytes(0x33)),
         );
         keys.load_keys(&text).expect("test keys");
         keys
@@ -1435,14 +1450,12 @@ mod tests {
         nca[0x244..0x248].copy_from_slice(&end.to_le_bytes());
         nca[0x402] = fs_type;
         nca[0x404] = 1; // No section encryption.
-        ryujinx_libhac::crypto::aes128_xts_encrypt_nintendo(
-            &[0x11; 16],
-            &[0x22; 16],
-            &mut nca[..HEADER],
-            0,
-            SECTOR,
-        )
-        .expect("encrypt header");
+        let keys = test_keys("");
+        let header_key = keys.header_key().expect("synthetic header key");
+        let k1: &[u8; 16] = header_key[..16].try_into().expect("header key half 1");
+        let k2: &[u8; 16] = header_key[16..].try_into().expect("header key half 2");
+        ryujinx_libhac::crypto::aes128_xts_encrypt_nintendo(k1, k2, &mut nca[..HEADER], 0, SECTOR)
+            .expect("encrypt header");
         nca
     }
 
