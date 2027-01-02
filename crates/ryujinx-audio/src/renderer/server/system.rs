@@ -2084,6 +2084,7 @@ impl AudioRenderSystem {
             render_rate: self.sample_rate,
             sample_count: self.sample_count,
             wave_buffer_v2: self.behaviour.is_wave_buffer_version2_supported(),
+            adpcm_loop_ctx_fix: self.behaviour.is_adpcm_loop_context_bug_fixed(),
         };
         let mut routing = RenderRouting {
             channel_resources: &self.voice_channel_resources,
@@ -2496,6 +2497,8 @@ fn decode_window_from_memory(
     channel_count: usize,
     sample_pos: usize,
     at_region_start: bool,
+    loops_done: i32,
+    adpcm_loop_ctx_fix: bool,
     count: usize,
     adpcm_coefficients: Option<&[i16; 16]>,
     adpcm_ctx: &mut AdpcmLoopContext,
@@ -2512,11 +2515,16 @@ fn decode_window_from_memory(
     match format {
         SampleFormat::Adpcm => {
             if at_region_start {
-                // A pass starts from the context its buffer supplies. Without one
-                // the stream simply continues, so the predictor keeps its history;
-                // only a new, stopped, or flushed voice resets it.
-                let has_context =
-                    wb.context_address != 0 && wb.context_size >= AdpcmLoopContext::SIZE as u64;
+                // Per HOS `IsAdpcmLoopContextBugFixed` (REV2+): for a looping buffer
+                // starting at sample 0 on pass 0 (`loops_done == 0`), the supplied
+                // context describes the loop point rather than sample 0. Non-looping
+                // consecutive buffers still honor an explicit continuation context,
+                // and buffers without one preserve the predictor's running history.
+                let skip_loop_ctx_on_first_pass =
+                    wb.should_loop && adpcm_loop_ctx_fix && loops_done == 0 && sample_pos == 0;
+                let has_context = wb.context_address != 0
+                    && wb.context_size >= AdpcmLoopContext::SIZE as u64
+                    && !skip_loop_ctx_on_first_pass;
                 if has_context {
                     let mut ctx_bytes = [0u8; AdpcmLoopContext::SIZE];
                     memory.read(wb.context_address, &mut ctx_bytes);
@@ -2672,6 +2680,8 @@ struct RingChunk<'a> {
     sample_pos: usize,
     /// Whether the run starts a fresh pass over the buffer's play region.
     at_region_start: bool,
+    /// Loops of the buffer completed before this run.
+    loops_done: i32,
     /// How many samples precede the run in this request.
     produced: usize,
     /// Length of the run.
@@ -2694,6 +2704,7 @@ struct VoiceSource<'a> {
     wave_buffers: &'a [WaveBufferInternal; WAVE_BUFFER_COUNT],
     channel_count: usize,
     wave_buffer_v2: bool,
+    adpcm_loop_ctx_fix: bool,
     reset_played_on_loop: bool,
     adpcm_coefficients: Option<[i16; 16]>,
     memory: &'a dyn AudioMemoryManager,
@@ -2744,6 +2755,7 @@ impl VoiceSource<'_> {
                 wave_buffer: wb,
                 sample_pos: region_start + state.offset,
                 at_region_start: state.offset == 0,
+                loops_done: state.loops_done,
                 produced,
                 len: (count - produced).min(region_len - state.offset),
             });
@@ -2798,6 +2810,8 @@ impl VoiceSource<'_> {
                 self.channel_count,
                 chunk.sample_pos,
                 chunk.at_region_start,
+                chunk.loops_done,
+                self.adpcm_loop_ctx_fix,
                 chunk.len,
                 self.adpcm_coefficients.as_ref(),
                 adpcm,
@@ -2856,6 +2870,7 @@ struct VoiceRenderConfig {
     render_rate: u32,
     sample_count: usize,
     wave_buffer_v2: bool,
+    adpcm_loop_ctx_fix: bool,
 }
 
 /// How a voice's source rate maps onto the render rate.
@@ -3019,6 +3034,7 @@ fn render_voice(
         wave_buffers: &voice.wave_buffers,
         channel_count,
         wave_buffer_v2: config.wave_buffer_v2,
+        adpcm_loop_ctx_fix: config.adpcm_loop_ctx_fix,
         reset_played_on_loop: (voice.decoding_behaviour
             & DECODING_BEHAVIOUR_RESET_PLAYED_SAMPLE_COUNT_WHEN_LOOPING)
             != 0,
@@ -5794,5 +5810,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adpcm_loop_context_skipped_on_first_pass_for_rev2_looping_buffer() {
+        use super::{AdpcmLoopContext, decode_window_from_memory};
+
+        let mem = RwMemory(Mutex::new(vec![0u8; 0x4000]));
+        // 28 ADPCM samples = 2 frames = 16 bytes (header byte 0x00, nibbles 0x11 -> tiny ramp).
+        let adpcm_data = [
+            0x00, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, // frame 0 (samples 0..14)
+            0x00, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, // frame 1 (samples 14..28)
+        ];
+        mem.write(0x1000, &adpcm_data);
+        // Supply a distinctly non-zero loop context (representing loop point at sample 14).
+        let loop_ctx = AdpcmLoopContext {
+            pred_scale: 0x00,
+            history0: 4000,
+            history1: 2000,
+        };
+        let mut ctx_bytes = [0u8; AdpcmLoopContext::SIZE];
+        ctx_bytes[0..2].copy_from_slice(&loop_ctx.pred_scale.to_le_bytes());
+        ctx_bytes[2..4].copy_from_slice(&loop_ctx.history0.to_le_bytes());
+        ctx_bytes[4..6].copy_from_slice(&loop_ctx.history1.to_le_bytes());
+        mem.write(0x2000, &ctx_bytes);
+        // Coefs: coef0 = 2048 (1.0 * history0), coef1 = 0 so history0 directly affects output.
+        let mut coefs = [0i16; 16];
+        coefs[0] = 2048;
+
+        // 1) REV2+ looping buffer starting at sample 0: pass 0 must NOT load loop_ctx.
+        let wb_loop = WaveBufferInternal {
+            address: 0x1000,
+            size: adpcm_data.len() as u64,
+            start_sample_offset: 0,
+            end_sample_offset: 28,
+            loop_first_sample_offset: 14,
+            loop_last_sample_offset: 28,
+            should_loop: true,
+            context_address: 0x2000,
+            context_size: AdpcmLoopContext::SIZE as u64,
+            ..WaveBufferInternal::default()
+        };
+        let mut ctx_pass0 = AdpcmLoopContext::default();
+        let mut scratch = Vec::new();
+        let mut out_pass0 = [0i16; 14];
+        decode_window_from_memory(
+            SampleFormat::Adpcm,
+            &wb_loop,
+            0,
+            1,
+            0,
+            true,
+            0,
+            true,
+            14,
+            Some(&coefs),
+            &mut ctx_pass0,
+            &mem,
+            &mut scratch,
+            &mut out_pass0,
+        );
+        // First sample must start from zero history (not +4000 from loop_ctx).
+        assert!(
+            out_pass0[0].abs() < 100,
+            "pass 0 of REV2+ looping buffer corrupted by loop context: got {}",
+            out_pass0[0]
+        );
+
+        // Pass 1 (loops_done == 1) at loop_first_sample_offset MUST load loop_ctx.
+        let mut ctx_pass1 = AdpcmLoopContext::default();
+        let mut out_pass1 = [0i16; 14];
+        decode_window_from_memory(
+            SampleFormat::Adpcm,
+            &wb_loop,
+            0,
+            1,
+            14,
+            true,
+            1,
+            true,
+            14,
+            Some(&coefs),
+            &mut ctx_pass1,
+            &mem,
+            &mut scratch,
+            &mut out_pass1,
+        );
+        assert!(
+            out_pass1[0] > 3500,
+            "loop pass 1 must apply loop context: got {}",
+            out_pass1[0]
+        );
+
+        // 2) Non-looping consecutive buffer with explicit continuation context MUST load it.
+        let wb_cont = WaveBufferInternal {
+            should_loop: false,
+            ..wb_loop
+        };
+        let mut ctx_cont = AdpcmLoopContext::default();
+        let mut out_cont = [0i16; 14];
+        decode_window_from_memory(
+            SampleFormat::Adpcm,
+            &wb_cont,
+            0,
+            1,
+            0,
+            true,
+            0,
+            true,
+            14,
+            Some(&coefs),
+            &mut ctx_cont,
+            &mem,
+            &mut scratch,
+            &mut out_cont,
+        );
+        assert!(
+            out_cont[0] > 3500,
+            "non-looping continuation buffer must honor explicit context: got {}",
+            out_cont[0]
+        );
     }
 }
