@@ -93,7 +93,7 @@ export const FEATURES: { title: string; text: string }[] = [
 ];
 
 export const REQUIREMENTS: [string, string, string][] = [
-    ["System", "Windows 10/11 (64-bit), Linux x86_64 (glibc 2.31+), or macOS 13+ (Nightly via MoltenVK)", "Windows 11, Ubuntu 24.04, or macOS 15 (Apple Silicon / Intel)"],
+    ["System", "Windows 10/11 (64-bit), Linux x86_64 (glibc 2.31+), or macOS 13+ (MoltenVK)", "Windows 11, Ubuntu 24.04, or macOS 15 (Apple Silicon / Intel)"],
     ["CPU", "x86_64 or arm64 (macOS) with 4 threads", "8 threads or more (AVX2 on x86_64)"],
     ["GPU", "Vulkan 1.2 (MoltenVK on macOS) or OpenGL 4.6", "Vulkan 1.3 with VK_EXT_graphics_pipeline_library"],
     ["Memory", "8 GB", "16 GB, especially for Switch 2 titles"],

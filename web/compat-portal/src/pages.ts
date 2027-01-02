@@ -772,8 +772,8 @@ export function buildFaq(stats: PortalStats, range: FpsRange): { q: string; a: s
             a: `Yes. ${fmtInt(s2Tested)} of the ${fmtInt(stats.consoles.switch2 ?? 0)} Switch 2 titles in this catalog have been tested, and ${fmtInt(s2.playable ?? 0)} of those are rated Playable. The rest are untested.${spread}`,
         },
         {
-            q: "What hardware do I need?",
-            a: "A 64-bit Windows 10/11 or Linux PC with at least 4 CPU threads and 8 GB of RAM (16 GB is recommended for Switch 2 titles), and a GPU that supports Vulkan 1.2 or OpenGL 4.6. Vulkan 1.3 with VK_EXT_graphics_pipeline_library is recommended because it reduces shader stutter.",
+            q: "What hardware and files do I need?",
+            a: "A 64-bit Windows 10/11, Linux x86_64, or macOS 13+ (Apple Silicon or Intel via MoltenVK) machine with at least 4 CPU threads, 8 GB of RAM (16 GB recommended for Switch 2 titles), and a GPU supporting Vulkan 1.2 (or OpenGL 4.6). Vulkan 1.3 with VK_EXT_graphics_pipeline_library is recommended to reduce shader stutter. For system files, you only need ONE up-to-date Switch 2 (or Switch 1) firmware and ONE up-to-date prod.keys dumped from your own console — that single setup runs both Switch 1 and Switch 2 games.",
         },
         {
             q: "How are the compatibility tiers defined?",

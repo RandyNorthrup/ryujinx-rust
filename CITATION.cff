@@ -2,7 +2,7 @@
 cff-version: 1.2.0
 message: "If you use SwitchEmu in your work, please cite it with this metadata."
 type: software
-title: "SwitchEmu (ryujinx-rust)"
+title: "SwitchEmu"
 abstract: >-
   An open-source Nintendo Switch and Nintendo Switch 2 emulator written in Rust,
   with an AArch64/AArch32 JIT and Vulkan and OpenGL renderers. The Switch 1 core
@@ -11,13 +11,13 @@ abstract: >-
 authors:
   - family-names: Northrup
     given-names: Randy
-version: 0.4.0
-date-released: "2026-12-24"
+version: 0.5.0
+date-released: "2026-12-25"
 license: MIT
 url: "https://switchemu.dev/"
-repository-code: "https://github.com/RandyNorthrup/ryujinx-rust"
-repository: "https://git.switchemu.dev/RandyNorthrup/ryujinx-rust"
-repository-artifact: "https://github.com/RandyNorthrup/ryujinx-rust/releases"
+repository-code: "https://github.com/RandyNorthrup/switchemu"
+repository: "https://git.switchemu.dev/RandyNorthrup/switchemu"
+repository-artifact: "https://github.com/RandyNorthrup/switchemu/releases"
 keywords:
   - emulator
   - nintendo-switch

@@ -1,9 +1,18 @@
 # Changelog
 
-All notable changes to **SwitchEmu (`ryujinx-rust`)** are documented in this file.
+All notable changes to **SwitchEmu** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [Unreleased]
+
+- **Full SwitchEmu Rebrand, Direct-to-GUI Launch & Cross-Platform Icons (PR #35, PR #36)**: Renamed repository, binaries (`switchemu`, `switchemu-shader-tools`), release archives, and 600+ localized strings across all 20 languages; launching `switchemu` with no arguments opens the Desktop GUI directly with embedded platform icons across Windows, Linux, and macOS.
+- **4-Platform Rolling Nightly Pre-Releases, Windows Azure Artifact Signing & Provenance Hardening (PR #35, PR #36, PR #37, PR #39)**: Automated `nightly` branch sync + immutable dated `nightly-YYYY-MM-DD-<shortsha>` pre-releases for Windows `x86_64` (Authenticode-signed via Azure Artifact Signing `CN=Randy Northrup`), Linux `x86_64`, and macOS (`arm64` & `x86_64` MoltenVK); bound stable tags to `origin/main` ancestry + `Cargo.toml`; resolved CodeQL `#62` and `zbus` `RUSTSEC-2026-0752` (`5.19.3`); earned 100% Passing **OpenSSF Best Practices Badge `#19156`**.
+- **In-Window Boot Loading Splash & Waves 21.64–21.80 Performance/Visual Fixes (PR #34–#37)**: Added live game-logo + progress boot splash screen eliminating 15–45 s white/black startup stalls; fixed Ampere `BRX` shader control flow (eliminating *Yoshi* red/cyan/purple page flashes & invisible Yoshis), Intel Windows `igc64.dll` GS multi-return heap corruption, EDS3 shadow-box rendering, FFmpeg VP9 decode, Linux 4 MiB BDA slabs, and Vulkan/GPU hot paths lifting **14 / 17 Switch 2** titles past `>= 30 FPS` steady at Native 4K on GTX 1080 Ti (including *Kirby Air Riders* `48.70 FPS`, *Yoshi* `59.48 FPS`, *Hyrule Warriors AoI* `58.56 FPS`, *Splatoon Raiders* `64.59 FPS`, *SMB Wonder S2* `107.11 FPS`).
+- **Website, Portal D1 & Documentation Accuracy Pass**: Added migration `0010` fixing 1080p-vs-4K resolution mismatches on Switch 1 flagships, idempotently reconciling legacy `cert-0001..0005` seed reports, updating all Switch 2 & Switch 1 benchmarks with visually verified live-gameplay figures, clarifying single-firmware / single-`prod.keys` setup for Switch 1 + Switch 2, fixing `cheats/MANIFEST.json` counts + `switchemu-cheats-archive.zip`, and syncing all 10 Wiki pages.
 
 ---
 
@@ -15,12 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Per-Refresh-Rate (`30 / 60 / 120 / 144 Hz`) Quality-Tier Compatibility Benchmarks (`web/compat-portal/migrations/0008_multitier_refresh_benchmarks.sql`, `web/compat-portal/src/{index.ts,data.ts,pages.ts,feeds.ts}`, `web/compat-portal/public/{app.js,styles.css}`)**:
   - Added `game_benchmarks` D1 schema and populated dual-GPU (`Intel Iris Xe 96 EU` Windows 11 + `NVIDIA GeForce GTX 1650 4 GiB` NeoDesk OS Linux) multi-tier (`720p` / `900p` / `1080p` / `1440p` / `1620p` / `4K` / `Auto-Tune`) benchmarks across all 17 Switch 2 and 15 flagship Switch 1 titles.
   - Added interactive `30 / 60 / 120 / 144 Hz` selector inside game detail modals and server-rendered HTML/Markdown/OpenAPI pages recommending the highest verified quality preset per GPU tier that hits the user's target refresh rate.
-  - Idempotently cleaned legacy seed report entries (`cert-0001..0005`) to eliminate all unproven `'perfect'` status claims.
+  - Legacy seed report entries (`cert-0001..0005`) were cleaned via `scripts/data-fixes/2026-12-24-correct-seeded-reports.sql` (and idempotently folded into migration `0010`) to eliminate unproven `'perfect'` status claims.
 - **Hardware-Aware Automatic Performance Tuning (`--auto-tune`, `--auto-target-fps <HZ>`) (`crates/ryujinx-graphics-gpu/src/gpu_context.rs`, `crates/ryujinx-hle/src/gpu_executor.rs`, `src/{cli.rs,config.rs,gui.rs,big_picture.rs,emulator.rs}`)**:
   - Profiles host GPU, `DEVICE_LOCAL` VRAM budget, `VK_EXT_graphics_pipeline_library`, and CPU threads to classify iGPU / 4 GiB / 6–8 GiB / 10–12 GiB / 16+ GiB hardware tiers and adapt runtime resolution scale with clean ladder steps, hysteresis, CPU-bound backoff, and VRAM-pressure protection.
   - Exposed via CLI (`--auto-tune --auto-target-fps <30|60|120|144>`), one-click Desktop Settings **"Auto-Tune Now"**, and Switch 2 Big Picture Quick Settings.
 - **In-App "Star on GitHub" Menu Item (`src/{gui.rs,big_picture.rs}`)**:
-  - Added a direct, zero-popup **"Star on GitHub"** link to the Desktop Help/About menu and Switch 2 Big Picture dock opening `https://github.com/RandyNorthrup/ryujinx-rust`.
+  - Added a direct, zero-popup **"Star on GitHub"** link to the Desktop Help/About menu and Switch 2 Big Picture dock (originally pointing to `ryujinx-rust`, updated to `https://github.com/RandyNorthrup/switchemu` in the SwitchEmu rebrand).
 
 ### Performance & Stability — 4-Wave Dual-PC Optimization Assault (CPU/JIT, Kernel/Memory, GPU/Shader & Vulkan)
 - **5.1× AVX2 ASTC Software Decoder & 13–18× Bit-Exact AVX2 BC7 Encoder (`crates/ryujinx-graphics-texture/src/{decoders/astc/simd.rs,encoders/bc7_simd.rs,worker_pool.rs}`)**:

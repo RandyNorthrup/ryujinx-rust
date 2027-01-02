@@ -33,7 +33,7 @@ Thank you for your interest in contributing to **SwitchEmu**, an open-source Nin
 
 ## Quick Development Setup
 
-1. Install the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`rustup show` installs it automatically; MSRV is Rust `1.91`).
+1. Install the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`rustup show` installs it automatically; MSRV is Rust `1.85`).
 2. Install system libraries (Ubuntu/Debian example):
    ```bash
    sudo apt-get update && sudo apt-get install -y \
@@ -56,7 +56,7 @@ All workspace crates enforce strict static standards verified automatically on e
 - **Formatting**: Configured in [`rustfmt.toml`](rustfmt.toml); enforced via `cargo fmt --all --check`.
 - **Linting**: Configured in [`clippy.toml`](clippy.toml) with `#![deny(warnings)]`, `#![deny(clippy::all)]`, `#![deny(clippy::pedantic)]`, `#![deny(clippy::nursery)]`, and `#![deny(missing_docs)]` (except low-level texture swizzle tables); enforced via `cargo clippy --workspace --all-targets --locked`.
 - **Documentation**: Every public item must carry clear rustdoc comments; enforced via `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`.
-- **MSRV Compatibility**: Keep code compatible with Rust `1.91` (avoid newer stabilized APIs without bumping `rust-version`).
+- **MSRV Compatibility**: Keep code compatible with Rust `1.85` (avoid newer stabilized APIs without bumping `rust-version`).
 - **Dependency Hygiene**: Enforced via [`deny.toml`](deny.toml) (`cargo deny check bans licenses sources advisories`). Only OSI-approved, MIT-compatible crates from `crates.io` are permitted.
 - **Unsafe Code Discipline**: Frontend and parser crates enforce `#![deny(unsafe_code)]`. Where `unsafe` is strictly required (JIT memory, FFI, Vulkan/OpenGL calls), scope it tightly and include a `// SAFETY:` invariant comment immediately above every `unsafe` block.
 

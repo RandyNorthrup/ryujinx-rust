@@ -325,7 +325,7 @@ def main() -> int:
 
     manifest: dict[str, Any] = {
         "name": "SwitchEmu Curated Switch 2 & Switch 1 Cheat Archive",
-        "version": "0.3.0",
+        "version": "0.5.0",
         "license": "MIT",
         "switch2_count": len(s2_entries),
         "switch1_count": len(SWITCH1_TITLES),
@@ -376,8 +376,9 @@ def main() -> int:
         "## How to Install\n\n"
         "- **Desktop GUI:** Open **Mods & Cheats** → click **Download Official Cheat Archive** (or **Import Archive .zip**).\n"
         "- **Switch 2 Big Picture Mode:** Open any game's **Cheats** overlay → **Download Official Cheat Archive**.\n"
-        "- **CLI:** `ryujinx-rust --import-cheats switchemu-cheats-archive.zip`\n"
+        "- **CLI:** `switchemu --import-cheats switchemu-cheats-archive.zip`\n"
         "- **Live Toggle:** Press `F2` during gameplay to hot-reload cheats with instant JIT invalidation and automatic byte restoration.\n"
+        "- **Save Inspector:** Run `switchemu --inspect-save --save-title <ROM_OR_TID>` to inspect save container formats (see `SAVE_STRUCTURES.md`).\n"
     )
     readme_path.write_text(readme_text, encoding="utf-8")
 

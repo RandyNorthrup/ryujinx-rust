@@ -606,7 +606,7 @@ async function handleSubmitReport(request: Request, env: AppEnv, ctx: ExecutionC
     const titleName = sanitizeUserText(String(payload.title_name ?? ""), 120);
     const consoleFamily = String(payload.console ?? "").trim().toLowerCase();
     const status = String(payload.status ?? "").trim().toLowerCase();
-    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.4.0"), 32);
+    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.5.0"), 32);
     const gameVersion = sanitizeUserText(String(payload.game_version ?? "1.0.0"), 32);
     const os = sanitizeUserText(String(payload.os ?? "Unknown"), 48);
     const gpuModel = sanitizeUserText(String(payload.gpu_model ?? "Unknown GPU"), 96);
@@ -779,7 +779,7 @@ async function handleSubmitDump(request: Request, env: AppEnv): Promise<Response
 
     const kindRaw = String(payload.kind ?? "bug_report").trim().toLowerCase();
     const kind = VALID_DUMP_KINDS.has(kindRaw) ? kindRaw : "bug_report";
-    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.4.0"), 32);
+    const emuVersion = sanitizeUserText(String(payload.emulator_version ?? "0.5.0"), 32);
     const consoleRaw = String(payload.console ?? "unknown").trim().toLowerCase();
     const consoleFamily = VALID_CONSOLES.has(consoleRaw) ? consoleRaw : "unknown";
     const titleIdRaw = String(payload.title_id ?? "").trim().toLowerCase();
@@ -1202,7 +1202,7 @@ export default {
                 return jsonResponse({
                     ok: true,
                     service: "switchemu-compat-portal",
-                    version: env.PORTAL_VERSION ?? "0.4.0",
+                    version: env.PORTAL_VERSION ?? "0.5.0",
                 });
             }
             if (path === "/api/reports/recent" && request.method === "GET") {

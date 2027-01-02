@@ -165,7 +165,7 @@ const LINK_SECTION = [
     "## Project",
     "",
     `- [GitHub repository](${LINKS.github}): source code, issues, and discussions`,
-    `- [Releases](${LINKS.releases}): Windows and Linux x86_64 builds with checksums and build attestations`,
+    `- [Releases](${LINKS.releases}): Stable and rolling Nightly builds for Windows x86_64 (Azure-signed), Linux x86_64, and macOS (arm64 & x86_64 via MoltenVK) with SHA-256 checksums, SPDX 2.3 SBOMs, and Sigstore attestations`,
     `- [Wiki](${LINKS.wiki}): setup, controls, graphics tuning, and troubleshooting`,
     `- [Forgejo mirror](${LINKS.forgejo}): self-hosted copy of the repository`,
     `- [Website](${LINKS.site}): project overview`,
@@ -228,12 +228,12 @@ const REQUIREMENTS = [
     "",
     "| Component | Minimum | Recommended |",
     "|---|---|---|",
-    "| Operating system | Windows 10/11 64-bit, or Linux x86_64 with glibc 2.31+ | Windows 11 64-bit or Ubuntu 24.04 LTS |",
-    "| CPU | 64-bit, 4 or more threads | 8 or more threads with AVX2 |",
-    "| GPU | Vulkan 1.2, or OpenGL 4.6 | Vulkan 1.3 with VK_EXT_graphics_pipeline_library |",
+    "| Operating system | Windows 10/11 64-bit, Linux x86_64 (glibc 2.31+), or macOS 13+ (MoltenVK) | Windows 11 64-bit, Ubuntu 24.04 LTS, or macOS 15 (Apple Silicon / Intel) |",
+    "| CPU | 64-bit (x86_64 or macOS arm64), 4 or more threads | 8 or more threads (AVX2 on x86_64) |",
+    "| GPU | Vulkan 1.2 (MoltenVK on macOS), or OpenGL 4.6 | Vulkan 1.3 with VK_EXT_graphics_pipeline_library |",
     "| RAM | 8 GiB | 16 GiB or more for Switch 2 titles |",
     "",
-    "You also need prod.keys and system firmware dumped from your own console.",
+    "You also need one up-to-date prod.keys file and one up-to-date Switch 2 (or Switch 1) system firmware dumped from your own console; a single firmware and key set covers both Switch 1 and Switch 2 games.",
 ];
 
 /** Flag names and meanings follow `switchemu --help` (src/cli.rs). */
